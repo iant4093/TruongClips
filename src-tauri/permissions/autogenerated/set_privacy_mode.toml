@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-privacy-mode"
+description = "Enables the set_privacy_mode command without any pre-configured scope."
+commands.allow = ["set_privacy_mode"]
+
+[[permission]]
+identifier = "deny-set-privacy-mode"
+description = "Denies the set_privacy_mode command without any pre-configured scope."
+commands.deny = ["set_privacy_mode"]

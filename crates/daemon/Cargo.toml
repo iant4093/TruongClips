@@ -1,0 +1,29 @@
+[package]
+name = "truongclips-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "truongclips-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+truongclips-capture-traits.workspace = true
+truongclips-core.workspace = true
+truongclips-media.workspace = true
+truongclips-platform-mac.workspace = true
+truongclips-platform-win.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

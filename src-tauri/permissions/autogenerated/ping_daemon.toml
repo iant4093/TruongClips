@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ping-daemon"
+description = "Enables the ping_daemon command without any pre-configured scope."
+commands.allow = ["ping_daemon"]
+
+[[permission]]
+identifier = "deny-ping-daemon"
+description = "Denies the ping_daemon command without any pre-configured scope."
+commands.deny = ["ping_daemon"]

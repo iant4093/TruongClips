@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Exact TruongPaper / TruongPhoto / TruongSync dark slate gradient -->
+    <linearGradient id="bg-slate" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#20222B" />
+      <stop offset="100%" stop-color="#1A1C27" />
+    </linearGradient>
+    <filter id="dock-shadow" x="60" y="72" width="904" height="904" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#000000" flood-opacity="0.34" />
+    </filter>
+  </defs>
+
+  <!-- Standard macOS squircle tile (824x824 centered inside 1024x1024) -->
+  <g filter="url(#dock-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg-slate)" />
+    <rect x="102" y="102" width="820" height="820" rx="183" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="4" />
+  </g>
+
+  <!-- Pure-white (#FFFFFF) Instant Replay arc + clip play triangle inside 520x520 optical box -->
+  <g id="glyph">
+    <!-- Counter-clockwise instant replay arc -->
+    <path
+      d="M 326 372 A 226 226 0 1 1 288 534"
+      stroke="#FFFFFF"
+      stroke-width="46"
+      stroke-linecap="round"
+      fill="none"
+    />
+    <!-- Rewind arrowhead at upper-left of arc -->
+    <path
+      d="M 278 278 L 288 408 L 418 394"
+      stroke="#FFFFFF"
+      stroke-width="46"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      fill="none"
+    />
+    <!-- Crisp rounded play/clip triangle at center -->
+    <path
+      d="M 464 416 C 464 398 483 387 498 396 L 634 492 C 649 501 649 523 634 532 L 498 628 C 483 637 464 626 464 608 Z"
+      fill="#FFFFFF"
+    />
+  </g>
+</svg>

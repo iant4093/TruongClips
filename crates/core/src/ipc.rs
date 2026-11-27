@@ -1,0 +1,190 @@
+use crate::types::{BufferMode, EncoderBackend, PlatformKind, VideoCodec};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum IpcError {
+    #[error("IPC I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("IPC JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("IPC frame too large: {0} bytes (max {MAX_IPC_FRAME_BYTES})")]
+    FrameTooLarge(usize),
+    #[error("IPC connection closed unexpectedly")]
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecorderState {
+    Idle,
+    Buffering,
+    RecordingSession,
+    PausedAfk,
+    PausedSensitiveWindow,
+    PausedLowDisk,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BufferStatus {
+    pub mode: BufferMode,
+    pub buffered_secs: f32,
+    pub target_secs: u32,
+    pub memory_bytes: u64,
+    pub disk_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthSnapshot {
+    pub dropped_frames: u64,
+    pub avg_fps: f32,
+    pub encoder_load_pct: Option<f32>,
+    pub active_encoder: Option<EncoderBackend>,
+    pub active_codec: Option<VideoCodec>,
+    pub on_battery: bool,
+    pub sleep_guard_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuCapabilities {
+    pub adapter_name: String,
+    pub available_backends: Vec<EncoderBackend>,
+    pub supported_codecs: Vec<VideoCodec>,
+    pub software_fallback_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub protocol_version: u32,
+    pub daemon_version: String,
+    pub pid: u32,
+    pub platform: PlatformKind,
+    pub uptime_secs: u64,
+    pub state: RecorderState,
+    pub active_game: Option<String>,
+    pub privacy_mode_active: bool,
+    pub buffer: BufferStatus,
+    pub health: HealthSnapshot,
+    pub gpu: GpuCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveBufferInfo {
+    pub available: bool,
+    pub snapshot_path: Option<String>,
+    pub buffered_secs: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Ping { client_version: String },
+    GetStatus,
+    ReloadConfig,
+    TriggerSaveReplay { tag: Option<String> },
+    ToggleRecording,
+    SetPrivacyMode { enabled: bool },
+    GetLiveBufferInfo,
+    QuiesceForUpdate,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Pong {
+        protocol_version: u32,
+        daemon_version: String,
+        pid: u32,
+    },
+    Status(DaemonStatus),
+    Ack {
+        message: String,
+    },
+    LiveBuffer(LiveBufferInfo),
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+/// Returns the default OS-specific IPC endpoint (Named Pipe on Windows, Unix Domain Socket on macOS/Unix).
+pub fn default_ipc_endpoint() -> String {
+    if let Ok(custom) = std::env::var("TRUONGCLIPS_IPC_ENDPOINT") {
+        if !custom.trim().is_empty() {
+            return custom;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        r"\\.\pipe\truongclips-daemon-v1".to_string()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::temp_dir()
+            .join("truongclips-daemon-v1.sock")
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Writes a length-prefixed UTF-8 JSON frame (u32 big-endian length + payload).
+pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = serde_json::to_vec(value)?;
+    if payload.len() > MAX_IPC_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge(payload.len()));
+    }
+    let len = payload.len() as u32;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads a length-prefixed UTF-8 JSON frame (u32 big-endian length + payload).
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, IpcError>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(IpcError::Disconnected);
+        }
+        Err(err) => return Err(IpcError::Io(err)),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_IPC_FRAME_BYTES {
+        return Err(IpcError::FrameTooLarge(len));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frame_round_trip() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let req = IpcRequest::Ping {
+            client_version: "0.1.0".into(),
+        };
+        write_frame(&mut client, &req).await.expect("write");
+        let decoded: IpcRequest = read_frame(&mut server).await.expect("read");
+        assert_eq!(decoded, req);
+    }
+}

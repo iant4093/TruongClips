@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/capture-traits",
+    "crates/platform-win",
+    "crates/platform-mac",
+    "crates/media",
+    "crates/ai-local",
+    "crates/daemon",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "GPL-3.0-only"
+repository = "https://github.com/iant4093/TruongClips"
+
+[workspace.dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6.0"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.47", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.18", features = ["v4", "serde"] }
+
+truongclips-core = { path = "crates/core" }
+truongclips-capture-traits = { path = "crates/capture-traits" }
+truongclips-platform-win = { path = "crates/platform-win" }
+truongclips-platform-mac = { path = "crates/platform-mac" }
+truongclips-media = { path = "crates/media" }
+truongclips-ai-local = { path = "crates/ai-local" }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,190 @@
+//! Tauri 2 signed GitHub Releases self-updater commands.
+//! Sourced from TruongTemplate updater/tauri/updater.rs.
+
+use crate::state::AppState;
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_updater::UpdaterExt;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateFeedStatus {
+    pub available: bool,
+    pub version: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// Minimal state contract expected from the app's `AppState`.
+pub trait UpdaterAppState: Send + Sync + 'static {
+    fn try_lock_update(&self) -> Option<UpdateLockGuard>;
+    fn enter_update_quiesce(&self) -> UpdateLockGuard;
+    fn begin_shutdown(&self);
+    fn cancel_all_and_wait(&self, timeout: std::time::Duration);
+    fn data_dir(&self) -> &std::path::Path;
+}
+
+pub struct UpdateLockGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl UpdateLockGuard {
+    pub fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
+    }
+
+    pub fn set_scoped(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self {
+            flag: Arc::clone(flag),
+        }
+    }
+}
+
+impl Drop for UpdateLockGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Checks `latest.json` from GitHub Releases and returns availability + release notes.
+#[tauri::command]
+pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, String> {
+    let updater = match app.updater() {
+        Ok(updater) => updater,
+        Err(err) => {
+            return Ok(UpdateFeedStatus {
+                available: false,
+                version: None,
+                notes: Some(format!("Updater unavailable: {err}")),
+            });
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => Ok(UpdateFeedStatus {
+            available: true,
+            version: Some(update.version),
+            notes: update.body,
+        }),
+        Ok(None) => Ok(UpdateFeedStatus {
+            available: false,
+            version: None,
+            notes: None,
+        }),
+        Err(err) => Ok(UpdateFeedStatus {
+            available: false,
+            version: None,
+            notes: Some(format!("Update feed unavailable: {err}")),
+        }),
+    }
+}
+
+/// Downloads, verifies signature, quiesces active daemon/exports, installs, and restarts the app.
+#[tauri::command]
+pub async fn install_native_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let Some(_update_guard) = state.try_lock_update() else {
+        return Err("An update installation is already in progress.".into());
+    };
+
+    let exit_handle = app.clone();
+    let updater = app
+        .updater_builder()
+        .on_before_exit(move || {
+            if let Some(st) = exit_handle.try_state::<AppState>() {
+                st.begin_shutdown();
+                st.cancel_all_and_wait(std::time::Duration::from_secs(3));
+            }
+            exit_handle.cleanup_before_exit();
+        })
+        .build()
+        .map_err(|e| format!("Updater unavailable: {e}"))?;
+
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("Failed to check for updates: {e}"))?
+    else {
+        return Err("No update available.".to_string());
+    };
+
+    let marker_path = state.data_dir().join("post_update_relaunch");
+    let marker_for_finish = marker_path.clone();
+
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let last_emitted = Arc::new(AtomicU64::new(0));
+    let progress_app = app.clone();
+    let finish_app = app.clone();
+    let dl_counter = Arc::clone(&downloaded);
+    let emit_counter = Arc::clone(&last_emitted);
+
+    let bytes = match update
+        .download(
+            move |chunk_len, content_length| {
+                let total_dl =
+                    dl_counter.fetch_add(chunk_len as u64, Ordering::Relaxed) + chunk_len as u64;
+                let prev = emit_counter.load(Ordering::Relaxed);
+                let should_emit = total_dl.saturating_sub(prev) >= 256 * 1024
+                    || content_length.is_some_and(|total| total_dl >= total);
+                if should_emit {
+                    emit_counter.store(total_dl, Ordering::Relaxed);
+                    let _ = progress_app.emit(
+                        "desktop-update-progress",
+                        serde_json::json!({
+                            "downloaded": total_dl,
+                            "total": content_length,
+                            "finished": false,
+                        }),
+                    );
+                }
+            },
+            move || {
+                let _ = std::fs::write(&marker_for_finish, "1");
+                let _ = finish_app.emit(
+                    "desktop-update-progress",
+                    serde_json::json!({
+                        "downloaded": downloaded.load(Ordering::Relaxed),
+                        "total": serde_json::Value::Null,
+                        "finished": true,
+                    }),
+                );
+            },
+        )
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_file(&marker_path);
+            return Err(format!("Failed to download update: {e}"));
+        }
+    };
+
+    // Quiesce daemon buffers and export jobs before swapping the bundle.
+    let _quiesce_guard = state.enter_update_quiesce();
+    let endpoint = state.ipc_endpoint().to_string();
+    let _ =
+        crate::ipc_client::send_request(&endpoint, &truongclips_core::IpcRequest::QuiesceForUpdate)
+            .await;
+
+    let cancel_app = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(st) = cancel_app.try_state::<AppState>() {
+            st.cancel_all_and_wait(std::time::Duration::from_secs(3));
+        }
+    })
+    .await;
+
+    if let Err(e) = update.install(bytes) {
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(format!("Failed to install update: {e}"));
+    }
+
+    app.restart();
+}
