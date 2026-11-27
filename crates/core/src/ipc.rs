@@ -1,4 +1,6 @@
-use crate::types::{BufferMode, EncoderBackend, PlatformKind, VideoCodec};
+use crate::types::{
+    BufferMode, CaptureTarget, EncoderBackend, MacPermissionStatus, PlatformKind, VideoCodec,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -47,6 +49,7 @@ pub struct HealthSnapshot {
     pub active_codec: Option<VideoCodec>,
     pub on_battery: bool,
     pub sleep_guard_active: bool,
+    pub silent_mic_warning: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +61,32 @@ pub struct GpuCapabilities {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorSummary {
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioDeviceSummary {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_input: bool,
+    pub is_bluetooth_hfp: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompetingRecorderSummary {
+    pub name: String,
+    pub process_name: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub protocol_version: u32,
     pub daemon_version: String,
@@ -66,10 +95,12 @@ pub struct DaemonStatus {
     pub uptime_secs: u64,
     pub state: RecorderState,
     pub active_game: Option<String>,
+    pub capture_target: CaptureTarget,
     pub privacy_mode_active: bool,
     pub buffer: BufferStatus,
     pub health: HealthSnapshot,
     pub gpu: GpuCapabilities,
+    pub competing_recorders: Vec<CompetingRecorderSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +108,7 @@ pub struct LiveBufferInfo {
     pub available: bool,
     pub snapshot_path: Option<String>,
     pub buffered_secs: f32,
+    pub packet_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,7 +120,15 @@ pub enum IpcRequest {
     TriggerSaveReplay { tag: Option<String> },
     ToggleRecording,
     SetPrivacyMode { enabled: bool },
+    DropBookmark { note: String, source: String },
+    SetCaptureTarget { target: CaptureTarget },
+    ListMonitors,
+    ListAudioDevices,
+    DetectCompetingRecorders,
+    StopCompetingRecorder { pid: u32 },
     GetLiveBufferInfo,
+    CreateLiveSnapshot,
+    GetMacPermissions,
     QuiesceForUpdate,
     Shutdown,
 }
@@ -101,11 +141,21 @@ pub enum IpcResponse {
         daemon_version: String,
         pid: u32,
     },
-    Status(DaemonStatus),
+    Status(Box<DaemonStatus>),
     Ack {
         message: String,
     },
+    Monitors {
+        items: Vec<MonitorSummary>,
+    },
+    AudioDevices {
+        items: Vec<AudioDeviceSummary>,
+    },
+    CompetingRecorders {
+        items: Vec<CompetingRecorderSummary>,
+    },
     LiveBuffer(LiveBufferInfo),
+    MacPermissions(MacPermissionStatus),
     Error {
         code: String,
         message: String,
@@ -144,8 +194,10 @@ where
         return Err(IpcError::FrameTooLarge(payload.len()));
     }
     let len = payload.len() as u32;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&payload).await?;
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(&payload);
+    writer.write_all(&framed).await?;
     writer.flush().await?;
     Ok(())
 }

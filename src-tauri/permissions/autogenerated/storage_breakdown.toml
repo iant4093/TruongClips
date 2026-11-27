@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-storage-breakdown"
+description = "Enables the storage_breakdown command without any pre-configured scope."
+commands.allow = ["storage_breakdown"]
+
+[[permission]]
+identifier = "deny-storage-breakdown"
+description = "Denies the storage_breakdown command without any pre-configured scope."
+commands.deny = ["storage_breakdown"]

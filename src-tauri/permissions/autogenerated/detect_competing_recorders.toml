@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-detect-competing-recorders"
+description = "Enables the detect_competing_recorders command without any pre-configured scope."
+commands.allow = ["detect_competing_recorders"]
+
+[[permission]]
+identifier = "deny-detect-competing-recorders"
+description = "Denies the detect_competing_recorders command without any pre-configured scope."
+commands.deny = ["detect_competing_recorders"]

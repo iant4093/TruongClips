@@ -10,12 +10,15 @@ pub use db::{
     ExportJobRecord, GameProfileRecord, LibrarySearchHit, NewClip, TagRecord, TranscriptRecord,
 };
 pub use ipc::{
-    default_ipc_endpoint, read_frame, write_frame, BufferStatus, DaemonStatus, GpuCapabilities,
-    HealthSnapshot, IpcError, IpcRequest, IpcResponse, LiveBufferInfo, RecorderState,
-    IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES,
+    default_ipc_endpoint, read_frame, write_frame, AudioDeviceSummary, BufferStatus,
+    CompetingRecorderSummary, DaemonStatus, GpuCapabilities, HealthSnapshot, IpcError, IpcRequest,
+    IpcResponse, LiveBufferInfo, MonitorSummary, RecorderState, IPC_PROTOCOL_VERSION,
+    MAX_IPC_FRAME_BYTES,
 };
 pub use naming::{render_clip_path, sanitize_filename_segment, NamingContext};
 pub use types::{
-    AudioCodec, AudioTrackRole, BufferMode, CaptureTarget, ClipHealth, ClipTrackMeta,
-    EncoderBackend, ExportPreset, PlatformKind, VideoCodec,
+    AudioCodec, AudioTrackRole, BufferMode, CaptionSegment, CaptureTarget, ClipEditPayload,
+    ClipHealth, ClipTrackMeta, CropPreset, CropSettings, DuckingSettings, EncoderBackend,
+    ExportPreset, MacPermissionStatus, PlatformKind, StorageBreakdownEntry, TccGrantState,
+    TimeRangeMs, TrackEditSettings, VideoCodec,
 };

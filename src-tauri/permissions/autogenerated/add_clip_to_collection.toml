@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-clip-to-collection"
+description = "Enables the add_clip_to_collection command without any pre-configured scope."
+commands.allow = ["add_clip_to_collection"]
+
+[[permission]]
+identifier = "deny-add-clip-to-collection"
+description = "Denies the add_clip_to_collection command without any pre-configured scope."
+commands.deny = ["add_clip_to_collection"]

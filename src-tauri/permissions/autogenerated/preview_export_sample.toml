@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-export-sample"
+description = "Enables the preview_export_sample command without any pre-configured scope."
+commands.allow = ["preview_export_sample"]
+
+[[permission]]
+identifier = "deny-preview-export-sample"
+description = "Denies the preview_export_sample command without any pre-configured scope."
+commands.deny = ["preview_export_sample"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-enqueue-and-run-export"
+description = "Enables the enqueue_and_run_export command without any pre-configured scope."
+commands.allow = ["enqueue_and_run_export"]
+
+[[permission]]
+identifier = "deny-enqueue-and-run-export"
+description = "Denies the enqueue_and_run_export command without any pre-configured scope."
+commands.deny = ["enqueue_and_run_export"]

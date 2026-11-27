@@ -17,9 +17,10 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = ["macos-private-api"] }
+tauri = { version = "2", features = ["macos-private-api", "protocol-asset"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
@@ -27,7 +28,12 @@ tauri-plugin-updater = "2"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+truongclips-ai-local.workspace = true
+truongclips-capture-traits.workspace = true
 truongclips-core.workspace = true
+truongclips-media.workspace = true
+truongclips-platform-mac.workspace = true
+truongclips-platform-win.workspace = true
 
 [lints]
 workspace = true

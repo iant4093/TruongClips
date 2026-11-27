@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-clip-edit"
+description = "Enables the get_clip_edit command without any pre-configured scope."
+commands.allow = ["get_clip_edit"]
+
+[[permission]]
+identifier = "deny-get-clip-edit"
+description = "Denies the get_clip_edit command without any pre-configured scope."
+commands.deny = ["get_clip_edit"]

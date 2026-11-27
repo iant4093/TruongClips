@@ -14,8 +14,12 @@
     "macOSPrivateApi": true,
     "windows": [],
     "security": {
-      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost;",
-      "devCsp": "default-src 'self' http://localhost:1420 ws://localhost:1420 ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' http://localhost:1420 ws://localhost:1420 ipc: http://ipc.localhost;"
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      },
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost;",
+      "devCsp": "default-src 'self' http://localhost:1420 ws://localhost:1420 ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' http://localhost:1420 ws://localhost:1420 ipc: http://ipc.localhost asset: http://asset.localhost;"
     }
   },
   "bundle": {
@@ -38,7 +42,7 @@
   },
   "plugins": {
     "shell": {
-      "open": "https://github\\.com/iant4093/TruongClips(?:/[A-Za-z0-9\\-._~/%#?=&]*)?"
+      "open": "(?:https://github\\.com/iant4093/TruongClips(?:/[A-Za-z0-9\\-._~/%#?=&]*)?|x-apple\\.systempreferences:com\\.apple\\.preference\\.security\\?Privacy_[A-Za-z]+)"
     },
     "updater": {
       "pubkey": "",

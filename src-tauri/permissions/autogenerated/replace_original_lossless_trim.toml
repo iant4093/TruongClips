@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-replace-original-lossless-trim"
+description = "Enables the replace_original_lossless_trim command without any pre-configured scope."
+commands.allow = ["replace_original_lossless_trim"]
+
+[[permission]]
+identifier = "deny-replace-original-lossless-trim"
+description = "Denies the replace_original_lossless_trim command without any pre-configured scope."
+commands.deny = ["replace_original_lossless_trim"]

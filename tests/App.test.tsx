@@ -3,14 +3,48 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { useStudioStore } from '../src/store/useStudioStore';
 
+const sampleClip = {
+  id: 'clip-1',
+  file_path: 'C:/Videos/Valorant/Valorant 2026.11.27 - 12.00.00.00.DVR.mp4',
+  drive_uuid: 'VOL-1',
+  game_name: 'Valorant',
+  session_id: 'session-20261127',
+  created_at: 1795723200,
+  duration_ms: 42000,
+  width: 1920,
+  height: 1080,
+  fps: 60,
+  codec: 'hevc',
+  is_hdr: true,
+  file_size_bytes: 52428800,
+  cover_frame_ms: null,
+  tracks_json:
+    '[{"index":0,"role":"game","label":"Game","codec":"aac","sample_rate_hz":48000,"channels":2},{"index":1,"role":"mic","label":"Microphone","codec":"aac","sample_rate_hz":48000,"channels":1}]',
+  health_json: '{"dropped_frames":0,"avg_fps":60}',
+  watched_at: null,
+  is_favorite: false,
+  deleted_at: null,
+};
+
 describe('TruongClips Studio Shell', () => {
   beforeEach(() => {
     useStudioStore.setState({
       activeView: 'library',
+      selectedClipId: null,
       daemonConnected: false,
       daemonStatus: null,
       daemonError: null,
       clips: [],
+      trashedClips: [],
+      collections: [],
+      tags: [],
+      storage: [],
+      exportJobs: [],
+      monitors: [],
+      audioDevices: [],
+      competingRecorders: [],
+      macPermissions: null,
+      whisperModels: [],
       toasts: [],
       hydrate: vi.fn().mockResolvedValue(undefined),
     });
@@ -25,17 +59,32 @@ describe('TruongClips Studio Shell', () => {
     expect(screen.getByText('No clips recorded yet')).toBeInTheDocument();
   });
 
-  it('switches to Settings and displays default hotkeys and updates card', async () => {
+  it('opens a clip in the Non-Destructive Editor with multi-track mixer, crop presets, and Whisper captions', async () => {
+    useStudioStore.setState({
+      clips: [sampleClip],
+    });
+    render(<App />);
+    fireEvent.click(screen.getByText('Valorant', { selector: 'strong' }));
+    await waitFor(() => {
+      expect(screen.getByText('Multi-Track Audio Mixer')).toBeInTheDocument();
+    });
+    expect(screen.getByText('9:16 Center')).toBeInTheDocument();
+    expect(screen.getByText('Offline Whisper Captions')).toBeInTheDocument();
+    expect(screen.getByText('Discord 10 MB')).toBeInTheDocument();
+  });
+
+  it('switches to Settings and displays hotkeys, buffer controls, and updates card', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument();
     });
     expect(screen.getByText('Alt+F10')).toBeInTheDocument();
+    expect(screen.getByText('RAM-Only')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Check for Updates/i })).toBeInTheDocument();
   });
 
-  it('reflects connected daemon status in Live Buffer view', async () => {
+  it('reflects connected daemon status and GPU probe in Live Buffer view', async () => {
     useStudioStore.setState({
       activeView: 'live',
       daemonConnected: true,
@@ -46,7 +95,8 @@ describe('TruongClips Studio Shell', () => {
         platform: 'windows',
         uptime_secs: 18,
         state: 'buffering',
-        active_game: null,
+        active_game: 'Counter-Strike 2',
+        capture_target: { kind: 'active_game_or_display' },
         privacy_mode_active: false,
         buffer: {
           mode: 'ram_only',
@@ -63,6 +113,7 @@ describe('TruongClips Studio Shell', () => {
           active_codec: 'hevc',
           on_battery: false,
           sleep_guard_active: false,
+          silent_mic_warning: false,
         },
         gpu: {
           adapter_name: 'NVIDIA RTX 4080',
@@ -70,6 +121,7 @@ describe('TruongClips Studio Shell', () => {
           supported_codecs: ['hevc', 'h264', 'av1'],
           software_fallback_only: false,
         },
+        competing_recorders: [],
       },
     });
 
@@ -79,5 +131,23 @@ describe('TruongClips Studio Shell', () => {
     });
     expect(screen.getByText('NVIDIA RTX 4080')).toBeInTheDocument();
     expect(screen.getByText('Daemon Connected')).toBeInTheDocument();
+  });
+
+  it('shows macOS Post-Update TCC re-grant modal when recommended', async () => {
+    useStudioStore.setState({
+      macPermissions: {
+        screen_recording: 'denied_or_stale',
+        system_audio: 'denied_or_stale',
+        microphone: 'granted',
+        post_update_regrant_recommended: true,
+        screen_settings_url: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+        audio_settings_url: 'x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture',
+        mic_settings_url: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
+      },
+    });
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('Re-enable macOS Capture Permissions')).toBeInTheDocument();
+    });
   });
 });

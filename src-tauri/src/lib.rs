@@ -22,8 +22,8 @@ pub fn run() {
         .setup(|app| {
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("TruongClips")
-                .inner_size(1200.0, 780.0)
-                .min_inner_size(920.0, 620.0)
+                .inner_size(1280.0, 820.0)
+                .min_inner_size(960.0, 640.0)
                 .center();
 
             #[cfg(target_os = "windows")]
@@ -50,10 +50,56 @@ pub fn run() {
             commands::trigger_save_replay,
             commands::toggle_recording,
             commands::set_privacy_mode,
+            commands::drop_bookmark_live,
+            commands::set_capture_target,
+            commands::list_monitors,
+            commands::list_audio_devices,
+            commands::detect_competing_recorders,
+            commands::stop_competing_recorder,
+            commands::create_live_snapshot,
+            commands::get_mac_permissions,
+            commands::dismiss_post_update_marker,
             commands::get_config,
             commands::update_config,
+            commands::export_portable_config,
+            commands::import_portable_config,
             commands::list_clips,
+            commands::list_trashed_clips,
+            commands::import_folder,
+            commands::mark_clip_watched,
+            commands::toggle_favorite,
+            commands::set_cover_frame,
+            commands::soft_delete_clip,
+            commands::restore_clip,
+            commands::permanently_delete_clip,
+            commands::empty_trash,
             commands::search_library,
+            commands::list_collections,
+            commands::create_collection,
+            commands::add_clip_to_collection,
+            commands::list_collection_clip_ids,
+            commands::list_tags,
+            commands::upsert_tag,
+            commands::tag_clip,
+            commands::untag_clip,
+            commands::list_clip_tags,
+            commands::storage_breakdown,
+            commands::list_cleanup_candidates,
+            commands::get_clip_edit,
+            commands::save_clip_edit,
+            commands::list_bookmarks,
+            commands::add_bookmark,
+            commands::delete_bookmark,
+            commands::extract_waveform,
+            commands::grab_frame,
+            commands::replace_original_lossless_trim,
+            commands::list_export_jobs,
+            commands::enqueue_and_run_export,
+            commands::preview_export_sample,
+            commands::list_whisper_models,
+            commands::get_transcript,
+            commands::save_transcript,
+            commands::generate_captions,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TruongClips");

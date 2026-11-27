@@ -1,14 +1,53 @@
-import { invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import type {
   AppConfig,
   AppInfo,
+  AudioDeviceSummary,
+  BookmarkRecord,
+  CaptionSegment,
+  CaptureTarget,
+  ClipEditPayload,
+  ClipEditRecord,
   ClipRecord,
+  CollectionRecord,
+  CompetingRecorderSummary,
   DaemonConnectionResult,
+  ExportJobRecord,
+  ExportPreset,
+  ImportFolderResult,
+  LibrarySearchHit,
+  LiveBufferInfo,
+  MacPermissionStatus,
+  MonitorSummary,
   PingResult,
+  StorageBreakdownEntry,
+  TagRecord,
+  TranscriptRecord,
+  WhisperModelSpec,
 } from '../types/ipc';
 
 export const isTauriRuntime = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+export function toAssetUrl(filePath: string): string {
+  if (!isTauriRuntime()) return filePath;
+  return convertFileSrc(filePath);
+}
+
+export async function pickFolder(title: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({ directory: true, multiple: false, title });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickSavePath(
+  title: string,
+  defaultPath: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return saveDialog({ title, defaultPath });
+}
 
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
@@ -18,6 +57,8 @@ export async function getAppInfo(): Promise<AppInfo> {
       platform: 'other',
       ipc_endpoint: 'preview-mode',
       releases_url: 'https://github.com/iant4093/TruongClips/releases',
+      ffmpeg_available: false,
+      ffprobe_available: false,
     };
   }
   return invoke<AppInfo>('get_app_info');
@@ -25,49 +66,146 @@ export async function getAppInfo(): Promise<AppInfo> {
 
 export async function getDaemonStatus(): Promise<DaemonConnectionResult> {
   if (!isTauriRuntime()) {
-    return {
-      connected: false,
-      status: null,
-      error: 'Running outside Tauri desktop host.',
-    };
+    return { connected: false, status: null, error: 'Running outside Tauri desktop host.' };
   }
   return invoke<DaemonConnectionResult>('get_daemon_status');
 }
 
 export async function pingDaemon(): Promise<PingResult> {
   if (!isTauriRuntime()) {
-    return {
-      ok: false,
-      daemon_version: null,
-      pid: null,
-      error: 'Running outside Tauri desktop host.',
-    };
+    return { ok: false, daemon_version: null, pid: null, error: 'Running outside Tauri desktop host.' };
   }
   return invoke<PingResult>('ping_daemon');
 }
 
-export async function triggerSaveReplay(tag?: string): Promise<string> {
-  return invoke<string>('trigger_save_replay', { tag: tag ?? null });
-}
+export const triggerSaveReplay = (tag?: string) =>
+  invoke<string>('trigger_save_replay', { tag: tag ?? null });
+export const toggleRecording = () => invoke<string>('toggle_recording');
+export const setPrivacyMode = (enabled: boolean) =>
+  invoke<string>('set_privacy_mode', { enabled });
+export const dropBookmarkLive = (note: string) =>
+  invoke<string>('drop_bookmark_live', { note });
+export const setCaptureTarget = (target: CaptureTarget) =>
+  invoke<string>('set_capture_target', { target });
+export const listMonitors = () =>
+  isTauriRuntime() ? invoke<MonitorSummary[]>('list_monitors') : Promise.resolve([]);
+export const listAudioDevices = () =>
+  isTauriRuntime() ? invoke<AudioDeviceSummary[]>('list_audio_devices') : Promise.resolve([]);
+export const detectCompetingRecorders = () =>
+  isTauriRuntime()
+    ? invoke<CompetingRecorderSummary[]>('detect_competing_recorders')
+    : Promise.resolve([]);
+export const stopCompetingRecorder = (pid: number) =>
+  invoke<string>('stop_competing_recorder', { pid });
+export const createLiveSnapshot = () => invoke<LiveBufferInfo>('create_live_snapshot');
+export const getMacPermissions = () =>
+  isTauriRuntime()
+    ? invoke<MacPermissionStatus>('get_mac_permissions')
+    : Promise.resolve(null);
+export const dismissPostUpdateMarker = () => invoke<void>('dismiss_post_update_marker');
 
-export async function toggleRecording(): Promise<string> {
-  return invoke<string>('toggle_recording');
-}
+export const getConfig = () =>
+  isTauriRuntime() ? invoke<AppConfig>('get_config') : Promise.resolve(null);
+export const updateConfig = (config: AppConfig) =>
+  invoke<AppConfig>('update_config', { config });
+export const exportPortableConfig = () => invoke<string>('export_portable_config');
+export const importPortableConfig = (rawJson: string) =>
+  invoke<AppConfig>('import_portable_config', { rawJson });
 
-export async function setPrivacyMode(enabled: boolean): Promise<string> {
-  return invoke<string>('set_privacy_mode', { enabled });
-}
+export const listClips = (includeDeleted = false) =>
+  isTauriRuntime()
+    ? invoke<ClipRecord[]>('list_clips', { includeDeleted })
+    : Promise.resolve([]);
+export const listTrashedClips = () =>
+  isTauriRuntime() ? invoke<ClipRecord[]>('list_trashed_clips') : Promise.resolve([]);
+export const importFolder = (folderPath: string) =>
+  invoke<ImportFolderResult>('import_folder', { folderPath });
+export const markClipWatched = (clipId: string) =>
+  invoke<boolean>('mark_clip_watched', { clipId });
+export const toggleFavorite = (clipId: string) =>
+  invoke<boolean>('toggle_favorite', { clipId });
+export const setCoverFrame = (clipId: string, coverFrameMs: number) =>
+  invoke<boolean>('set_cover_frame', { clipId, coverFrameMs });
+export const softDeleteClip = (clipId: string) =>
+  invoke<boolean>('soft_delete_clip', { clipId });
+export const restoreClip = (clipId: string) => invoke<boolean>('restore_clip', { clipId });
+export const permanentlyDeleteClip = (clipId: string, deleteFileOnDisk = false) =>
+  invoke<boolean>('permanently_delete_clip', { clipId, deleteFileOnDisk });
+export const emptyTrash = (deleteFilesOnDisk = false) =>
+  invoke<number>('empty_trash', { deleteFilesOnDisk });
+export const searchLibrary = (query: string, limit = 50) =>
+  isTauriRuntime()
+    ? invoke<LibrarySearchHit[]>('search_library', { query, limit })
+    : Promise.resolve([]);
 
-export async function getConfig(): Promise<AppConfig | null> {
-  if (!isTauriRuntime()) return null;
-  return invoke<AppConfig>('get_config');
-}
+export const listCollections = () =>
+  isTauriRuntime() ? invoke<CollectionRecord[]>('list_collections') : Promise.resolve([]);
+export const createCollection = (name: string) =>
+  invoke<CollectionRecord>('create_collection', { name });
+export const addClipToCollection = (collectionId: string, clipId: string) =>
+  invoke<void>('add_clip_to_collection', { collectionId, clipId });
+export const listCollectionClipIds = (collectionId: string) =>
+  invoke<string[]>('list_collection_clip_ids', { collectionId });
 
-export async function updateConfig(config: AppConfig): Promise<AppConfig> {
-  return invoke<AppConfig>('update_config', { config });
-}
+export const listTags = () =>
+  isTauriRuntime() ? invoke<TagRecord[]>('list_tags') : Promise.resolve([]);
+export const upsertTag = (name: string, tagType: 'general' | 'squad') =>
+  invoke<TagRecord>('upsert_tag', { name, tagType });
+export const tagClip = (clipId: string, tagId: string) =>
+  invoke<void>('tag_clip', { clipId, tagId });
+export const untagClip = (clipId: string, tagId: string) =>
+  invoke<void>('untag_clip', { clipId, tagId });
+export const listClipTags = (clipId: string) =>
+  invoke<TagRecord[]>('list_clip_tags', { clipId });
 
-export async function listClips(includeDeleted = false): Promise<ClipRecord[]> {
-  if (!isTauriRuntime()) return [];
-  return invoke<ClipRecord[]>('list_clips', { includeDeleted });
-}
+export const storageBreakdown = () =>
+  isTauriRuntime() ? invoke<StorageBreakdownEntry[]>('storage_breakdown') : Promise.resolve([]);
+export const listCleanupCandidates = (olderThanDays: number) =>
+  isTauriRuntime()
+    ? invoke<ClipRecord[]>('list_cleanup_candidates', { olderThanDays })
+    : Promise.resolve([]);
+
+export const getClipEdit = (clipId: string) =>
+  invoke<ClipEditRecord | null>('get_clip_edit', { clipId });
+export const saveClipEdit = (clipId: string, edit: ClipEditPayload) =>
+  invoke<ClipEditRecord>('save_clip_edit', { clipId, edit });
+
+export const listBookmarks = (clipId: string) =>
+  invoke<BookmarkRecord[]>('list_bookmarks', { clipId });
+export const addBookmark = (clipId: string, timestampMs: number, note: string) =>
+  invoke<BookmarkRecord>('add_bookmark', { clipId, timestampMs, note, source: 'manual' });
+export const deleteBookmark = (bookmarkId: string) =>
+  invoke<boolean>('delete_bookmark', { bookmarkId });
+
+export const extractWaveform = (filePath: string, trackIndex: number, buckets = 160) =>
+  invoke<number[]>('extract_waveform', { filePath, trackIndex, buckets });
+export const grabFrame = (filePath: string, timestampMs: number, outputPath: string) =>
+  invoke<string>('grab_frame', { filePath, timestampMs, outputPath });
+export const replaceOriginalLosslessTrim = (
+  clipId: string,
+  edit: ClipEditPayload,
+  smartCut: boolean,
+) => invoke<string>('replace_original_lossless_trim', { clipId, edit, smartCut });
+
+export const listExportJobs = () =>
+  isTauriRuntime() ? invoke<ExportJobRecord[]>('list_export_jobs') : Promise.resolve([]);
+export const enqueueAndRunExport = (
+  clipId: string,
+  preset: ExportPreset,
+  outputPath: string,
+  edit: ClipEditPayload,
+) => invoke<ExportJobRecord>('enqueue_and_run_export', { clipId, preset, outputPath, edit });
+export const previewExportSample = (
+  clipId: string,
+  preset: ExportPreset,
+  edit: ClipEditPayload,
+) => invoke<string>('preview_export_sample', { clipId, preset, edit });
+
+export const listWhisperModels = () =>
+  isTauriRuntime() ? invoke<WhisperModelSpec[]>('list_whisper_models') : Promise.resolve([]);
+export const getTranscript = (clipId: string) =>
+  invoke<TranscriptRecord | null>('get_transcript', { clipId });
+export const saveTranscript = (clipId: string, segments: CaptionSegment[]) =>
+  invoke<TranscriptRecord>('save_transcript', { clipId, segments });
+export const generateCaptions = (clipId: string, trackIndex: number, modelId: string) =>
+  invoke<CaptionSegment[]>('generate_captions', { clipId, trackIndex, modelId });

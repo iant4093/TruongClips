@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-trashed-clips"
+description = "Enables the list_trashed_clips command without any pre-configured scope."
+commands.allow = ["list_trashed_clips"]
+
+[[permission]]
+identifier = "deny-list-trashed-clips"
+description = "Denies the list_trashed_clips command without any pre-configured scope."
+commands.deny = ["list_trashed_clips"]

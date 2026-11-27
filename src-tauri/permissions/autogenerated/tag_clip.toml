@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tag-clip"
+description = "Enables the tag_clip command without any pre-configured scope."
+commands.allow = ["tag_clip"]
+
+[[permission]]
+identifier = "deny-tag-clip"
+description = "Denies the tag_clip command without any pre-configured scope."
+commands.deny = ["tag_clip"]

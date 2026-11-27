@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-portable-config"
+description = "Enables the import_portable_config command without any pre-configured scope."
+commands.allow = ["import_portable_config"]
+
+[[permission]]
+identifier = "deny-import-portable-config"
+description = "Denies the import_portable_config command without any pre-configured scope."
+commands.deny = ["import_portable_config"]

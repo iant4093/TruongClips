@@ -11,6 +11,31 @@ export type RecorderState =
   | 'paused_sensitive_window'
   | 'paused_low_disk';
 
+export type ExportPreset =
+  | 'discord10_mb'
+  | 'discord25_mb'
+  | 'discord50_mb'
+  | 'original_quality'
+  | 'gif'
+  | 'animated_webp'
+  | 'audio_mp3'
+  | 'audio_wav'
+  | 'lossless_smart_cut'
+  | 'lossless_keyframe_copy';
+
+export type CropPreset =
+  | 'none'
+  | 'zoom16x9'
+  | 'vertical9x16_center'
+  | 'vertical9x16_left'
+  | 'vertical9x16_right'
+  | 'custom';
+
+export type CaptureTarget =
+  | { kind: 'active_game_or_display' }
+  | { kind: 'monitor'; id: string; name: string }
+  | { kind: 'window'; handle_id: number; title: string };
+
 export interface BufferStatus {
   mode: BufferMode;
   buffered_secs: number;
@@ -27,6 +52,7 @@ export interface HealthSnapshot {
   active_codec: VideoCodec | null;
   on_battery: boolean;
   sleep_guard_active: boolean;
+  silent_mic_warning: boolean;
 }
 
 export interface GpuCapabilities {
@@ -34,6 +60,29 @@ export interface GpuCapabilities {
   available_backends: EncoderBackend[];
   supported_codecs: VideoCodec[];
   software_fallback_only: boolean;
+}
+
+export interface MonitorSummary {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  refresh_hz: number;
+  is_primary: boolean;
+}
+
+export interface AudioDeviceSummary {
+  id: string;
+  name: string;
+  is_default: boolean;
+  is_input: boolean;
+  is_bluetooth_hfp: boolean;
+}
+
+export interface CompetingRecorderSummary {
+  name: string;
+  process_name: string;
+  pid: number;
 }
 
 export interface DaemonStatus {
@@ -44,10 +93,29 @@ export interface DaemonStatus {
   uptime_secs: number;
   state: RecorderState;
   active_game: string | null;
+  capture_target: CaptureTarget;
   privacy_mode_active: boolean;
   buffer: BufferStatus;
   health: HealthSnapshot;
   gpu: GpuCapabilities;
+  competing_recorders: CompetingRecorderSummary[];
+}
+
+export interface LiveBufferInfo {
+  available: boolean;
+  snapshot_path: string | null;
+  buffered_secs: number;
+  packet_count: number;
+}
+
+export interface MacPermissionStatus {
+  screen_recording: 'granted' | 'denied_or_stale' | 'not_applicable';
+  system_audio: 'granted' | 'denied_or_stale' | 'not_applicable';
+  microphone: 'granted' | 'denied_or_stale' | 'not_applicable';
+  post_update_regrant_recommended: boolean;
+  screen_settings_url: string;
+  audio_settings_url: string;
+  mic_settings_url: string;
 }
 
 export interface AppInfo {
@@ -56,6 +124,8 @@ export interface AppInfo {
   platform: PlatformKind;
   ipc_endpoint: string;
   releases_url: string;
+  ffmpeg_available: boolean;
+  ffprobe_available: boolean;
 }
 
 export interface DaemonConnectionResult {
@@ -69,6 +139,21 @@ export interface PingResult {
   daemon_version: string | null;
   pid: number | null;
   error: string | null;
+}
+
+export interface ImportFolderResult {
+  scanned: number;
+  imported: number;
+  skipped_existing: number;
+}
+
+export interface ClipTrackMeta {
+  index: number;
+  role: 'game' | 'voice' | 'music' | 'mic' | 'system_other';
+  label: string;
+  codec: AudioCodec;
+  sample_rate_hz: number;
+  channels: number;
 }
 
 export interface ClipRecord {
@@ -93,6 +178,126 @@ export interface ClipRecord {
   deleted_at: number | null;
 }
 
+export interface TimeRangeMs {
+  start_ms: number;
+  end_ms: number;
+}
+
+export interface TrackEditSettings {
+  track_index: number;
+  volume: number;
+  muted: boolean;
+  sync_offset_ms: number;
+  fade_in_ms: number;
+  fade_out_ms: number;
+  spot_mutes: TimeRangeMs[];
+}
+
+export interface CropSettings {
+  preset: CropPreset;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  zoom: number;
+}
+
+export interface DuckingSettings {
+  enabled: boolean;
+  trigger_track_index: number;
+  target_track_index: number;
+  attenuation_db: number;
+}
+
+export interface ClipEditPayload {
+  trim_start_ms: number;
+  trim_end_ms: number | null;
+  middle_cuts: TimeRangeMs[];
+  tracks: TrackEditSettings[];
+  crop: CropSettings;
+  auto_normalize_lufs: number | null;
+  ducking: DuckingSettings;
+  hdr_to_sdr: boolean;
+  burn_captions: boolean;
+}
+
+export interface ClipEditRecord {
+  clip_id: string;
+  trim_start_ms: number;
+  trim_end_ms: number | null;
+  middle_cuts_json: string;
+  track_settings_json: string;
+  crop_json: string;
+  updated_at: number;
+}
+
+export interface BookmarkRecord {
+  id: string;
+  clip_id: string;
+  timestamp_ms: number;
+  note: string;
+  source: string;
+}
+
+export interface CaptionSegment {
+  id: number;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export interface TranscriptRecord {
+  clip_id: string;
+  segments_json: string;
+  full_text: string;
+  updated_at: number;
+}
+
+export interface CollectionRecord {
+  id: string;
+  name: string;
+  created_at: number;
+}
+
+export interface TagRecord {
+  id: string;
+  name: string;
+  tag_type: string;
+}
+
+export interface LibrarySearchHit {
+  clip_id: string;
+  source_kind: string;
+  snippet: string;
+}
+
+export interface StorageBreakdownEntry {
+  game_name: string;
+  clip_count: number;
+  total_bytes: number;
+}
+
+export interface ExportJobRecord {
+  id: string;
+  clip_id: string;
+  preset: string;
+  output_path: string;
+  status: string;
+  progress_pct: number;
+  error_message: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WhisperModelSpec {
+  id: string;
+  label: string;
+  size_mb: number;
+  filename: string;
+  download_url: string;
+  multilingual: boolean;
+}
+
 export interface AppConfig {
   schema_version: number;
   output_dir: string;
@@ -107,10 +312,7 @@ export interface AppConfig {
     codec_preference: VideoCodec[];
     hdr_enabled: boolean;
     gpu_downscale: boolean;
-    capture_target:
-      | { kind: 'active_game_or_display' }
-      | { kind: 'monitor'; id: string; name: string }
-      | { kind: 'window'; handle_id: number; title: string };
+    capture_target: CaptureTarget;
   };
   buffer: {
     mode: BufferMode;

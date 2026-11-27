@@ -1,9 +1,19 @@
 use crate::ipc_client;
 use crate::state::AppState;
+use crate::updater::UpdaterAppState;
+use chrono::Utc;
 use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
 use tauri::State;
+use truongclips_ai_local::{available_whisper_models, transcribe_clip_track, WhisperModelSpec};
+use truongclips_capture_traits::AppDetector;
 use truongclips_core::{
-    AppConfig, ClipRecord, DaemonStatus, IpcRequest, IpcResponse, LibrarySearchHit, PlatformKind,
+    AppConfig, AudioDeviceSummary, BookmarkRecord, CaptionSegment, CaptureTarget, ClipEditPayload,
+    ClipEditRecord, ClipRecord, CollectionRecord, CompetingRecorderSummary, DaemonStatus,
+    EncoderBackend, ExportJobRecord, ExportPreset, IpcRequest, IpcResponse, LibrarySearchHit,
+    LiveBufferInfo, MacPermissionStatus, MonitorSummary, NewClip, PlatformKind,
+    StorageBreakdownEntry, TagRecord, TranscriptRecord, VideoCodec,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -13,6 +23,8 @@ pub struct AppInfo {
     pub platform: PlatformKind,
     pub ipc_endpoint: String,
     pub releases_url: String,
+    pub ffmpeg_available: bool,
+    pub ffprobe_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +42,13 @@ pub struct PingResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportFolderResult {
+    pub scanned: usize,
+    pub imported: usize,
+    pub skipped_existing: usize,
+}
+
 #[tauri::command]
 pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
     AppInfo {
@@ -38,6 +57,8 @@ pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
         platform: PlatformKind::current(),
         ipc_endpoint: state.ipc_endpoint().to_string(),
         releases_url: "https://github.com/iant4093/TruongClips/releases".into(),
+        ffmpeg_available: truongclips_media::locate_binary("ffmpeg").is_some(),
+        ffprobe_available: truongclips_media::locate_binary("ffprobe").is_some(),
     }
 }
 
@@ -48,7 +69,7 @@ pub async fn get_daemon_status(
     match ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::GetStatus).await {
         Ok(IpcResponse::Status(status)) => Ok(DaemonConnectionResult {
             connected: true,
-            status: Some(status),
+            status: Some(*status),
             error: None,
         }),
         Ok(IpcResponse::Error { message, .. }) => Ok(DaemonConnectionResult {
@@ -144,6 +165,169 @@ pub async fn set_privacy_mode(state: State<'_, AppState>, enabled: bool) -> Resu
 }
 
 #[tauri::command]
+pub async fn drop_bookmark_live(
+    state: State<'_, AppState>,
+    note: String,
+) -> Result<String, String> {
+    match ipc_client::send_request(
+        state.ipc_endpoint(),
+        &IpcRequest::DropBookmark {
+            note,
+            source: "manual".into(),
+        },
+    )
+    .await?
+    {
+        IpcResponse::Ack { message } => Ok(message),
+        IpcResponse::Error { message, .. } => Err(message),
+        other => Err(format!("Unexpected IPC response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+pub async fn set_capture_target(
+    state: State<'_, AppState>,
+    target: CaptureTarget,
+) -> Result<String, String> {
+    match ipc_client::send_request(
+        state.ipc_endpoint(),
+        &IpcRequest::SetCaptureTarget { target },
+    )
+    .await?
+    {
+        IpcResponse::Ack { message } => Ok(message),
+        IpcResponse::Error { message, .. } => Err(message),
+        other => Err(format!("Unexpected IPC response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+pub async fn list_monitors(state: State<'_, AppState>) -> Result<Vec<MonitorSummary>, String> {
+    if let Ok(IpcResponse::Monitors { items }) =
+        ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::ListMonitors).await
+    {
+        return Ok(items);
+    }
+    let det = platform_detector();
+    det.list_monitors()
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|m| MonitorSummary {
+                    id: m.id,
+                    name: m.name,
+                    width: m.width,
+                    height: m.height,
+                    refresh_hz: m.refresh_hz,
+                    is_primary: m.is_primary,
+                })
+                .collect()
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_audio_devices(
+    state: State<'_, AppState>,
+) -> Result<Vec<AudioDeviceSummary>, String> {
+    if let Ok(IpcResponse::AudioDevices { items }) =
+        ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::ListAudioDevices).await
+    {
+        return Ok(items);
+    }
+    #[cfg(target_os = "windows")]
+    let list = truongclips_platform_win::WinAppDetector::new().list_audio_devices();
+    #[cfg(target_os = "macos")]
+    let list = truongclips_platform_mac::MacAppDetector::new().list_audio_devices();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let list = truongclips_platform_win::WinAppDetector::new().list_audio_devices();
+
+    Ok(list
+        .into_iter()
+        .map(|d| AudioDeviceSummary {
+            id: d.id,
+            name: d.name,
+            is_default: d.is_default,
+            is_input: d.is_input,
+            is_bluetooth_hfp: d.is_bluetooth_hfp,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn detect_competing_recorders(
+    state: State<'_, AppState>,
+) -> Result<Vec<CompetingRecorderSummary>, String> {
+    if let Ok(IpcResponse::CompetingRecorders { items }) =
+        ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::DetectCompetingRecorders).await
+    {
+        return Ok(items);
+    }
+    let det = platform_detector();
+    det.detect_competing_recorders()
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|r| CompetingRecorderSummary {
+                    name: r.name,
+                    process_name: r.process_name,
+                    pid: r.pid,
+                })
+                .collect()
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn stop_competing_recorder(
+    state: State<'_, AppState>,
+    pid: u32,
+) -> Result<String, String> {
+    if let Ok(IpcResponse::Ack { message }) = ipc_client::send_request(
+        state.ipc_endpoint(),
+        &IpcRequest::StopCompetingRecorder { pid },
+    )
+    .await
+    {
+        return Ok(message);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        truongclips_platform_win::WinAppDetector::stop_competing_recorder(pid)
+            .map_err(|e| e.to_string())?;
+        Ok(format!("Stopped competing recorder (PID {pid})."))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        Ok("Competing recorder stop is Windows-only.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn create_live_snapshot(state: State<'_, AppState>) -> Result<LiveBufferInfo, String> {
+    match ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::CreateLiveSnapshot).await? {
+        IpcResponse::LiveBuffer(info) => Ok(info),
+        IpcResponse::Error { message, .. } => Err(message),
+        other => Err(format!("Unexpected IPC response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+pub fn get_mac_permissions(state: State<'_, AppState>) -> MacPermissionStatus {
+    truongclips_platform_mac::check_tcc_permissions(state.data_dir())
+}
+
+#[tauri::command]
+pub fn dismiss_post_update_marker(state: State<'_, AppState>) -> Result<(), String> {
+    let marker = state.data_dir().join("post_update_relaunch");
+    if marker.exists() {
+        fs::remove_file(marker).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     AppConfig::load_or_default(state.config_path()).map_err(|e| e.to_string())
 }
@@ -161,6 +345,24 @@ pub async fn update_config(
 }
 
 #[tauri::command]
+pub fn export_portable_config(state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = AppConfig::load_or_default(state.config_path()).map_err(|e| e.to_string())?;
+    cfg.export_portable_json().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn import_portable_config(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<AppConfig, String> {
+    let cfg = AppConfig::import_portable_json(&raw_json).map_err(|e| e.to_string())?;
+    cfg.save_atomic(state.config_path())
+        .map_err(|e| e.to_string())?;
+    let _ = ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::ReloadConfig).await;
+    Ok(cfg)
+}
+
+#[tauri::command]
 pub fn list_clips(
     state: State<'_, AppState>,
     include_deleted: Option<bool>,
@@ -174,15 +376,696 @@ pub fn list_clips(
 }
 
 #[tauri::command]
+pub fn list_trashed_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>, String> {
+    let db = state
+        .db()
+        .lock()
+        .map_err(|_| "Database mutex poisoned".to_string())?;
+    db.list_trashed_clips().map_err(|e| e.to_string())
+}
+
+/// Imports an existing NVIDIA ShadowPlay / video folder in place (zero copying).
+#[tauri::command]
+pub async fn import_folder(
+    state: State<'_, AppState>,
+    folder_path: String,
+) -> Result<ImportFolderResult, String> {
+    let root = PathBuf::from(&folder_path);
+    if !root.is_dir() {
+        return Err(format!("Folder does not exist: {folder_path}"));
+    }
+
+    let video_files = tokio::task::spawn_blocking(move || collect_video_files(&root))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let detector = platform_detector();
+    let mut imported = 0usize;
+    let mut skipped_existing = 0usize;
+    let scanned = video_files.len();
+
+    for path in video_files {
+        let game_name = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Desktop")
+            .to_string();
+
+        let drive_uuid = detector
+            .resolve_volume_for_path(&path)
+            .ok()
+            .flatten()
+            .map(|v| v.drive_uuid);
+
+        let probed = truongclips_media::probe_clip(&path).ok();
+        let meta = fs::metadata(&path).ok();
+        let file_size_bytes = meta.as_ref().map_or(0, |m| m.len() as i64);
+        let created_at = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or_else(|| Utc::now().timestamp(), |d| d.as_secs() as i64);
+
+        let new_clip = NewClip {
+            file_path: path.to_string_lossy().into_owned(),
+            drive_uuid,
+            game_name,
+            session_id: Some(format!("import-{}", created_at / 14_400)),
+            created_at,
+            duration_ms: probed.as_ref().map_or(0, |p| p.duration_ms),
+            width: probed.as_ref().map_or(1920, |p| p.width),
+            height: probed.as_ref().map_or(1080, |p| p.height),
+            fps: probed.as_ref().map_or(60.0, |p| p.fps),
+            codec: probed
+                .as_ref()
+                .map_or_else(|| "h264".into(), |p| p.codec.clone()),
+            is_hdr: probed.as_ref().is_some_and(|p| p.is_hdr),
+            file_size_bytes,
+            tracks_json: probed
+                .as_ref()
+                .and_then(|p| serde_json::to_string(&p.tracks).ok())
+                .unwrap_or_else(|| {
+                    r#"[{"index":0,"role":"game","label":"Game","codec":"aac","sample_rate_hz":48000,"channels":2}]"#.into()
+                }),
+            health_json: r#"{"dropped_frames":0,"avg_fps":60.0,"warnings":[]}"#.into(),
+        };
+
+        let db = state
+            .db()
+            .lock()
+            .map_err(|_| "Database mutex poisoned".to_string())?;
+        match db
+            .insert_clip_ignore_duplicate(&new_clip)
+            .map_err(|e| e.to_string())?
+        {
+            Some(_) => imported += 1,
+            None => skipped_existing += 1,
+        }
+    }
+
+    Ok(ImportFolderResult {
+        scanned,
+        imported,
+        skipped_existing,
+    })
+}
+
+fn collect_video_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some(".trash") {
+                    stack.push(path);
+                }
+            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "mp4" | "mkv" | "mov" | "webm"
+                ) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub fn mark_clip_watched(state: State<'_, AppState>, clip_id: String) -> Result<bool, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.mark_clip_watched(&clip_id, Utc::now().timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn toggle_favorite(state: State<'_, AppState>, clip_id: String) -> Result<bool, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.toggle_favorite(&clip_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_cover_frame(
+    state: State<'_, AppState>,
+    clip_id: String,
+    cover_frame_ms: i64,
+) -> Result<bool, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.set_cover_frame(&clip_id, cover_frame_ms)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn soft_delete_clip(state: State<'_, AppState>, clip_id: String) -> Result<bool, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.soft_delete_clip(&clip_id, Utc::now().timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn restore_clip(state: State<'_, AppState>, clip_id: String) -> Result<bool, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.restore_clip(&clip_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn permanently_delete_clip(
+    state: State<'_, AppState>,
+    clip_id: String,
+    delete_file_on_disk: Option<bool>,
+) -> Result<bool, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    if delete_file_on_disk.unwrap_or(false) {
+        if let Some(clip) = db.get_clip(&clip_id).map_err(|e| e.to_string())? {
+            let p = PathBuf::from(&clip.file_path);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    db.permanently_delete_clip(&clip_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn empty_trash(
+    state: State<'_, AppState>,
+    delete_files_on_disk: Option<bool>,
+) -> Result<usize, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    let trashed = db.list_trashed_clips().map_err(|e| e.to_string())?;
+    let count = trashed.len();
+    for clip in trashed {
+        if delete_files_on_disk.unwrap_or(false) {
+            let p = PathBuf::from(&clip.file_path);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+        let _ = db.permanently_delete_clip(&clip.id);
+    }
+    Ok(count)
+}
+
+#[tauri::command]
 pub fn search_library(
     state: State<'_, AppState>,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<LibrarySearchHit>, String> {
-    let db = state
-        .db()
-        .lock()
-        .map_err(|_| "Database mutex poisoned".to_string())?;
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
     db.search_fts(&query, limit.unwrap_or(50))
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_collections(state: State<'_, AppState>) -> Result<Vec<CollectionRecord>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.list_collections().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_collection(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<CollectionRecord, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.create_collection(&name, Utc::now().timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn add_clip_to_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+    clip_id: String,
+) -> Result<(), String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.add_clip_to_collection(&collection_id, &clip_id, Utc::now().timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_collection_clip_ids(
+    state: State<'_, AppState>,
+    collection_id: String,
+) -> Result<Vec<String>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.list_collection_clip_ids(&collection_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_tags(state: State<'_, AppState>) -> Result<Vec<TagRecord>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.list_tags().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn upsert_tag(
+    state: State<'_, AppState>,
+    name: String,
+    tag_type: String,
+) -> Result<TagRecord, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.upsert_tag(&name, &tag_type).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn tag_clip(state: State<'_, AppState>, clip_id: String, tag_id: String) -> Result<(), String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.tag_clip(&clip_id, &tag_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn untag_clip(
+    state: State<'_, AppState>,
+    clip_id: String,
+    tag_id: String,
+) -> Result<(), String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.untag_clip(&clip_id, &tag_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_clip_tags(
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<Vec<TagRecord>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.list_clip_tags(&clip_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn storage_breakdown(state: State<'_, AppState>) -> Result<Vec<StorageBreakdownEntry>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.storage_breakdown().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_cleanup_candidates(
+    state: State<'_, AppState>,
+    older_than_days: u32,
+) -> Result<Vec<ClipRecord>, String> {
+    let cutoff = Utc::now().timestamp() - i64::from(older_than_days) * 86_400;
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.list_cleanup_candidates(cutoff)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_clip_edit(
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<Option<ClipEditRecord>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.get_clip_edit(&clip_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_clip_edit(
+    state: State<'_, AppState>,
+    clip_id: String,
+    edit: ClipEditPayload,
+) -> Result<ClipEditRecord, String> {
+    let record = ClipEditRecord {
+        clip_id,
+        trim_start_ms: edit.trim_start_ms,
+        trim_end_ms: edit.trim_end_ms,
+        middle_cuts_json: serde_json::to_string(&edit.middle_cuts).map_err(|e| e.to_string())?,
+        track_settings_json: serde_json::to_string(&serde_json::json!({
+            "tracks": edit.tracks,
+            "auto_normalize_lufs": edit.auto_normalize_lufs,
+            "ducking": edit.ducking,
+            "hdr_to_sdr": edit.hdr_to_sdr,
+            "burn_captions": edit.burn_captions,
+        }))
+        .map_err(|e| e.to_string())?,
+        crop_json: serde_json::to_string(&edit.crop).map_err(|e| e.to_string())?,
+        updated_at: Utc::now().timestamp(),
+    };
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.upsert_clip_edit(&record).map_err(|e| e.to_string())?;
+    Ok(record)
+}
+
+#[tauri::command]
+pub fn list_bookmarks(
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<Vec<BookmarkRecord>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.list_bookmarks(&clip_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn add_bookmark(
+    state: State<'_, AppState>,
+    clip_id: String,
+    timestamp_ms: i64,
+    note: String,
+    source: Option<String>,
+) -> Result<BookmarkRecord, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.add_bookmark(
+        &clip_id,
+        timestamp_ms,
+        &note,
+        source.as_deref().unwrap_or("manual"),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_bookmark(state: State<'_, AppState>, bookmark_id: String) -> Result<bool, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.delete_bookmark(&bookmark_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn extract_waveform(
+    file_path: String,
+    track_index: u32,
+    buckets: Option<usize>,
+) -> Result<Vec<f32>, String> {
+    let p = PathBuf::from(file_path);
+    let count = buckets.unwrap_or(160);
+    tokio::task::spawn_blocking(move || {
+        truongclips_media::extract_waveform_peaks(&p, track_index, count)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn grab_frame(
+    file_path: String,
+    timestamp_ms: i64,
+    output_path: String,
+) -> Result<String, String> {
+    let input = PathBuf::from(file_path);
+    let output = PathBuf::from(&output_path);
+    tokio::task::spawn_blocking(move || {
+        truongclips_media::extract_frame_grab(&input, timestamp_ms, &output)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(output_path)
+}
+
+#[tauri::command]
+pub async fn replace_original_lossless_trim(
+    state: State<'_, AppState>,
+    clip_id: String,
+    edit: ClipEditPayload,
+    smart_cut: bool,
+) -> Result<String, String> {
+    let clip = {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        db.get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Clip not found".to_string())?
+    };
+
+    let orig = PathBuf::from(&clip.file_path);
+    let tmp = orig.with_extension("trimmed.tmp.mp4");
+    let preset = if smart_cut {
+        ExportPreset::LosslessSmartCut
+    } else {
+        ExportPreset::LosslessKeyframeCopy
+    };
+    let (backends, codecs) = local_gpu_caps();
+    let plan = truongclips_media::build_export_plan(
+        &orig,
+        &tmp,
+        clip.duration_ms,
+        &edit,
+        preset,
+        &backends,
+        &codecs,
+        false,
+        None,
+        false,
+    );
+
+    let orig_for_swap = orig.clone();
+    let tmp_for_swap = tmp.clone();
+    let probed = tokio::task::spawn_blocking(move || {
+        truongclips_media::run_ffmpeg(&plan.args)?;
+        truongclips_media::atomic_write_verify_swap(&orig_for_swap, &tmp_for_swap)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    let _ = db.update_clip_after_replace(
+        &clip_id,
+        probed.duration_ms,
+        probed.file_size_bytes,
+        &probed.codec,
+    );
+    Ok(format!(
+        "Safely replaced original clip via atomic write-verify-swap ({:.2} MB).",
+        probed.file_size_bytes as f64 / (1024.0 * 1024.0)
+    ))
+}
+
+#[tauri::command]
+pub fn list_export_jobs(state: State<'_, AppState>) -> Result<Vec<ExportJobRecord>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.list_export_jobs().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn enqueue_and_run_export(
+    state: State<'_, AppState>,
+    clip_id: String,
+    preset: ExportPreset,
+    output_path: String,
+    edit: ClipEditPayload,
+) -> Result<ExportJobRecord, String> {
+    let now = Utc::now().timestamp();
+    let (clip, job, cfg) = {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        let clip = db
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Clip not found".to_string())?;
+        let job = db
+            .enqueue_export_job(&clip_id, preset.as_str(), &output_path, now)
+            .map_err(|e| e.to_string())?;
+        let cfg = AppConfig::load_or_default(state.config_path()).unwrap_or_default();
+        (clip, job, cfg)
+    };
+
+    let (backends, codecs) = local_gpu_caps();
+    let input_path = PathBuf::from(&clip.file_path);
+    let out_path = PathBuf::from(&output_path);
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    // Optional SRT temp file if burn_captions is enabled
+    let mut srt_temp: Option<PathBuf> = None;
+    if edit.burn_captions {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        if let Ok(Some(tr)) = db.get_transcript(&clip_id) {
+            if let Ok(segs) = serde_json::from_str::<Vec<CaptionSegment>>(&tr.segments_json) {
+                let p = state.data_dir().join(format!("burn_{}.srt", job.id));
+                let _ = fs::write(&p, truongclips_media::render_srt(&segs));
+                srt_temp = Some(p);
+            }
+        }
+    }
+
+    let plan = truongclips_media::build_export_plan(
+        &input_path,
+        &out_path,
+        clip.duration_ms,
+        &edit,
+        preset,
+        &backends,
+        &codecs,
+        cfg.export.strip_metadata_on_share,
+        srt_temp.as_deref(),
+        false,
+    );
+
+    {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        let _ = db.update_export_job_status(&job.id, "running", 15.0, None, Utc::now().timestamp());
+    }
+
+    let res = tokio::task::spawn_blocking(move || truongclips_media::run_ffmpeg(&plan.args))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some(srt) = srt_temp {
+        let _ = fs::remove_file(srt);
+    }
+
+    let updated_at = Utc::now().timestamp();
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    match res {
+        Ok(()) => {
+            let _ = db.update_export_job_status(&job.id, "completed", 100.0, None, updated_at);
+            Ok(ExportJobRecord {
+                status: "completed".into(),
+                progress_pct: 100.0,
+                updated_at,
+                ..job
+            })
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let _ = db.update_export_job_status(&job.id, "failed", 0.0, Some(&msg), updated_at);
+            Err(msg)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn preview_export_sample(
+    state: State<'_, AppState>,
+    clip_id: String,
+    preset: ExportPreset,
+    edit: ClipEditPayload,
+) -> Result<String, String> {
+    let clip = {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        db.get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Clip not found".to_string())?
+    };
+    let preview_dir = state.data_dir().join("previews");
+    let _ = fs::create_dir_all(&preview_dir);
+    let out_path = preview_dir.join(format!("sample_{clip_id}.mp4"));
+    let (backends, codecs) = local_gpu_caps();
+    let plan = truongclips_media::build_export_plan(
+        Path::new(&clip.file_path),
+        &out_path,
+        clip.duration_ms,
+        &edit,
+        preset,
+        &backends,
+        &codecs,
+        true,
+        None,
+        true,
+    );
+    tokio::task::spawn_blocking(move || truongclips_media::run_ffmpeg(&plan.args))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(out_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn list_whisper_models() -> Vec<WhisperModelSpec> {
+    available_whisper_models()
+}
+
+#[tauri::command]
+pub fn get_transcript(
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<Option<TranscriptRecord>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.get_transcript(&clip_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_transcript(
+    state: State<'_, AppState>,
+    clip_id: String,
+    segments: Vec<CaptionSegment>,
+) -> Result<TranscriptRecord, String> {
+    let full_text = segments
+        .iter()
+        .map(|s| s.text.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let record = TranscriptRecord {
+        clip_id,
+        segments_json: serde_json::to_string(&segments).map_err(|e| e.to_string())?,
+        full_text,
+        updated_at: Utc::now().timestamp(),
+    };
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.upsert_transcript(&record).map_err(|e| e.to_string())?;
+    Ok(record)
+}
+
+#[tauri::command]
+pub async fn generate_captions(
+    state: State<'_, AppState>,
+    clip_id: String,
+    track_index: u32,
+    model_id: String,
+) -> Result<Vec<CaptionSegment>, String> {
+    let clip = {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        db.get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Clip not found".to_string())?
+    };
+
+    let models_dir = state.data_dir().join("models");
+    let work_dir = state.data_dir().join("whisper_work");
+    let clip_path = PathBuf::from(&clip.file_path);
+
+    let segments = tokio::task::spawn_blocking(move || {
+        transcribe_clip_track(&clip_path, track_index, &models_dir, &model_id, &work_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let full_text = segments
+        .iter()
+        .map(|s| s.text.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let record = TranscriptRecord {
+        clip_id,
+        segments_json: serde_json::to_string(&segments).map_err(|e| e.to_string())?,
+        full_text,
+        updated_at: Utc::now().timestamp(),
+    };
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.upsert_transcript(&record).map_err(|e| e.to_string())?;
+    Ok(segments)
+}
+
+fn platform_detector() -> Box<dyn AppDetector> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(truongclips_platform_win::WinAppDetector::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(truongclips_platform_mac::MacAppDetector::new())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Box::new(truongclips_platform_win::WinAppDetector::new())
+    }
+}
+
+fn local_gpu_caps() -> (Vec<EncoderBackend>, Vec<VideoCodec>) {
+    #[cfg(target_os = "windows")]
+    let caps = truongclips_platform_win::probe_gpu_capabilities();
+    #[cfg(target_os = "macos")]
+    let caps = truongclips_platform_mac::probe_gpu_capabilities();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let caps = truongclips_platform_win::probe_gpu_capabilities();
+    (caps.available_backends, caps.supported_codecs)
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-grab-frame"
+description = "Enables the grab_frame command without any pre-configured scope."
+commands.allow = ["grab_frame"]
+
+[[permission]]
+identifier = "deny-grab-frame"
+description = "Denies the grab_frame command without any pre-configured scope."
+commands.deny = ["grab_frame"]

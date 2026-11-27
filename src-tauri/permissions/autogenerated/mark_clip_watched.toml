@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mark-clip-watched"
+description = "Enables the mark_clip_watched command without any pre-configured scope."
+commands.allow = ["mark_clip_watched"]
+
+[[permission]]
+identifier = "deny-mark-clip-watched"
+description = "Denies the mark_clip_watched command without any pre-configured scope."
+commands.deny = ["mark_clip_watched"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dismiss-post-update-marker"
+description = "Enables the dismiss_post_update_marker command without any pre-configured scope."
+commands.allow = ["dismiss_post_update_marker"]
+
+[[permission]]
+identifier = "deny-dismiss-post-update-marker"
+description = "Denies the dismiss_post_update_marker command without any pre-configured scope."
+commands.deny = ["dismiss_post_update_marker"]

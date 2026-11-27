@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-permanently-delete-clip"
+description = "Enables the permanently_delete_clip command without any pre-configured scope."
+commands.allow = ["permanently_delete_clip"]
+
+[[permission]]
+identifier = "deny-permanently-delete-clip"
+description = "Denies the permanently_delete_clip command without any pre-configured scope."
+commands.deny = ["permanently_delete_clip"]

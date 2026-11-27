@@ -1,5 +1,18 @@
-//! Media pipeline: RAM-only bounded VecDeque ring buffer, crash-safe segmented disk buffer,
-//! strict CFR muxer, FFmpeg export/Smart-Cut runner, audio waveforms, and hover-to-scrub sprites.
-//! Implemented across Phases 2, 5, and 6.
+pub mod audio_dsp;
+pub mod cfr_muxer;
+pub mod disk_buffer;
+pub mod ffmpeg;
+pub mod ring_buffer;
+
+pub use audio_dsp::{synthesize_chime_wav, ChimeKind, MicSoftLimiter, SilentMicDetector};
+pub use cfr_muxer::{CfrPacer, PaceDecision};
+pub use disk_buffer::{DiskBufferError, DiskRingBuffer, DiskSegment, LowDiskAction};
+pub use ffmpeg::{
+    atomic_write_verify_swap, build_export_plan, calculate_target_video_kbps,
+    choose_export_encoder, extract_frame_grab, extract_waveform_peaks, ffmpeg_video_encoder_name,
+    generate_hover_sprite_sheet, locate_binary, probe_clip, render_srt, run_ffmpeg, ExportPlan,
+    MediaError, ProbedClipInfo,
+};
+pub use ring_buffer::RamRingBuffer;
 
 pub const MEDIA_PIPELINE_VERSION: &str = env!("CARGO_PKG_VERSION");

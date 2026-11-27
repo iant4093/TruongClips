@@ -1,3 +1,4 @@
+use crate::types::StorageBreakdownEntry;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -134,6 +135,30 @@ pub struct Database {
     conn: Connection,
 }
 
+fn map_clip_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
+    Ok(ClipRecord {
+        id: row.get(0)?,
+        file_path: row.get(1)?,
+        drive_uuid: row.get(2)?,
+        game_name: row.get(3)?,
+        session_id: row.get(4)?,
+        created_at: row.get(5)?,
+        duration_ms: row.get(6)?,
+        width: row.get(7)?,
+        height: row.get(8)?,
+        fps: row.get(9)?,
+        codec: row.get(10)?,
+        is_hdr: row.get::<_, i32>(11)? != 0,
+        file_size_bytes: row.get(12)?,
+        cover_frame_ms: row.get(13)?,
+        tracks_json: row.get(14)?,
+        health_json: row.get(15)?,
+        watched_at: row.get(16)?,
+        is_favorite: row.get::<_, i32>(17)? != 0,
+        deleted_at: row.get(18)?,
+    })
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         if let Some(parent) = path.parent() {
@@ -253,6 +278,38 @@ impl Database {
         })
     }
 
+    pub fn insert_clip_ignore_duplicate(
+        &self,
+        clip: &NewClip,
+    ) -> Result<Option<ClipRecord>, DbError> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM clips WHERE file_path = ?1",
+                params![clip.file_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Ok(None);
+        }
+        self.insert_clip(clip).map(Some)
+    }
+
+    pub fn get_clip(&self, clip_id: &str) -> Result<Option<ClipRecord>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
+                        duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
+                        cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+                 FROM clips WHERE id = ?1",
+                params![clip_id],
+                map_clip_row,
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
     pub fn list_clips(&self, include_deleted: bool) -> Result<Vec<ClipRecord>, DbError> {
         let sql = if include_deleted {
             "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
@@ -270,35 +327,107 @@ impl Database {
         };
 
         let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ClipRecord {
-                id: row.get(0)?,
-                file_path: row.get(1)?,
-                drive_uuid: row.get(2)?,
-                game_name: row.get(3)?,
-                session_id: row.get(4)?,
-                created_at: row.get(5)?,
-                duration_ms: row.get(6)?,
-                width: row.get(7)?,
-                height: row.get(8)?,
-                fps: row.get(9)?,
-                codec: row.get(10)?,
-                is_hdr: row.get::<_, i32>(11)? != 0,
-                file_size_bytes: row.get(12)?,
-                cover_frame_ms: row.get(13)?,
-                tracks_json: row.get(14)?,
-                health_json: row.get(15)?,
-                watched_at: row.get(16)?,
-                is_favorite: row.get::<_, i32>(17)? != 0,
-                deleted_at: row.get(18)?,
-            })
-        })?;
-
+        let rows = stmt.query_map([], map_clip_row)?;
         let mut out = Vec::new();
         for item in rows {
             out.push(item?);
         }
         Ok(out)
+    }
+
+    pub fn list_trashed_clips(&self) -> Result<Vec<ClipRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
+                    duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
+                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+             FROM clips
+             WHERE deleted_at IS NOT NULL
+             ORDER BY deleted_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_clip_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_clip_watched(&self, clip_id: &str, watched_at: i64) -> Result<bool, DbError> {
+        let updated = self.conn.execute(
+            "UPDATE clips SET watched_at = ?1 WHERE id = ?2",
+            params![watched_at, clip_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn toggle_favorite(&self, clip_id: &str) -> Result<bool, DbError> {
+        self.conn.execute(
+            "UPDATE clips SET is_favorite = CASE WHEN is_favorite = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            params![clip_id],
+        )?;
+        let fav: i32 = self.conn.query_row(
+            "SELECT is_favorite FROM clips WHERE id = ?1",
+            params![clip_id],
+            |row| row.get(0),
+        )?;
+        Ok(fav != 0)
+    }
+
+    pub fn set_cover_frame(&self, clip_id: &str, cover_frame_ms: i64) -> Result<bool, DbError> {
+        let updated = self.conn.execute(
+            "UPDATE clips SET cover_frame_ms = ?1 WHERE id = ?2",
+            params![cover_frame_ms, clip_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn update_clip_after_replace(
+        &self,
+        clip_id: &str,
+        duration_ms: i64,
+        file_size_bytes: i64,
+        codec: &str,
+    ) -> Result<bool, DbError> {
+        let updated = self.conn.execute(
+            "UPDATE clips SET duration_ms = ?1, file_size_bytes = ?2, codec = ?3 WHERE id = ?4",
+            params![duration_ms, file_size_bytes, codec, clip_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn update_clip_path(&self, clip_id: &str, new_path: &str) -> Result<bool, DbError> {
+        let updated = self.conn.execute(
+            "UPDATE clips SET file_path = ?1 WHERE id = ?2",
+            params![new_path, clip_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Re-links clips whose drive mount prefix changed (e.g., Windows E:\ -> F:\) using matching Volume UUID.
+    pub fn relink_drive_prefix(
+        &self,
+        drive_uuid: &str,
+        old_prefix: &str,
+        new_prefix: &str,
+    ) -> Result<usize, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, file_path FROM clips WHERE drive_uuid = ?1")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![drive_uuid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut count = 0usize;
+        for (id, path) in rows {
+            if let Some(rest) = path.strip_prefix(old_prefix) {
+                let updated_path = format!("{new_prefix}{rest}");
+                self.conn.execute(
+                    "UPDATE clips SET file_path = ?1 WHERE id = ?2",
+                    params![updated_path, id],
+                )?;
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub fn soft_delete_clip(&self, clip_id: &str, deleted_at: i64) -> Result<bool, DbError> {
@@ -315,6 +444,57 @@ impl Database {
             params![clip_id],
         )?;
         Ok(updated > 0)
+    }
+
+    pub fn permanently_delete_clip(&self, clip_id: &str) -> Result<bool, DbError> {
+        self.conn.execute(
+            "DELETE FROM transcripts_fts WHERE clip_id = ?1",
+            params![clip_id],
+        )?;
+        let deleted = self
+            .conn
+            .execute("DELETE FROM clips WHERE id = ?1", params![clip_id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn purge_expired_trash(&self, cutoff_deleted_at: i64) -> Result<Vec<ClipRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
+                    duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
+                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+             FROM clips
+             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+        )?;
+        let expired: Vec<ClipRecord> = stmt
+            .query_map(params![cutoff_deleted_at], map_clip_row)?
+            .collect::<Result<_, _>>()?;
+        for clip in &expired {
+            let _ = self.permanently_delete_clip(&clip.id)?;
+        }
+        Ok(expired)
+    }
+
+    pub fn get_clip_edit(&self, clip_id: &str) -> Result<Option<ClipEditRecord>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT clip_id, trim_start_ms, trim_end_ms, middle_cuts_json,
+                        track_settings_json, crop_json, updated_at
+                 FROM clip_edits WHERE clip_id = ?1",
+                params![clip_id],
+                |row| {
+                    Ok(ClipEditRecord {
+                        clip_id: row.get(0)?,
+                        trim_start_ms: row.get(1)?,
+                        trim_end_ms: row.get(2)?,
+                        middle_cuts_json: row.get(3)?,
+                        track_settings_json: row.get(4)?,
+                        crop_json: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(DbError::from)
     }
 
     pub fn upsert_clip_edit(&self, edit: &ClipEditRecord) -> Result<(), DbError> {
@@ -356,10 +536,12 @@ impl Database {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, clip_id, timestamp_ms, note, source],
         )?;
-        self.conn.execute(
-            "INSERT INTO transcripts_fts (clip_id, source_kind, body) VALUES (?1, 'bookmark', ?2)",
-            params![clip_id, note],
-        )?;
+        if !note.trim().is_empty() {
+            self.conn.execute(
+                "INSERT INTO transcripts_fts (clip_id, source_kind, body) VALUES (?1, 'bookmark', ?2)",
+                params![clip_id, note],
+            )?;
+        }
         Ok(BookmarkRecord {
             id,
             clip_id: clip_id.to_string(),
@@ -367,6 +549,55 @@ impl Database {
             note: note.to_string(),
             source: source.to_string(),
         })
+    }
+
+    pub fn list_bookmarks(&self, clip_id: &str) -> Result<Vec<BookmarkRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, clip_id, timestamp_ms, note, source
+             FROM bookmarks
+             WHERE clip_id = ?1
+             ORDER BY timestamp_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![clip_id], |row| {
+            Ok(BookmarkRecord {
+                id: row.get(0)?,
+                clip_id: row.get(1)?,
+                timestamp_ms: row.get(2)?,
+                note: row.get(3)?,
+                source: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_bookmark(&self, bookmark_id: &str) -> Result<bool, DbError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM bookmarks WHERE id = ?1", params![bookmark_id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn get_transcript(&self, clip_id: &str) -> Result<Option<TranscriptRecord>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT clip_id, segments_json, full_text, updated_at
+                 FROM transcripts WHERE clip_id = ?1",
+                params![clip_id],
+                |row| {
+                    Ok(TranscriptRecord {
+                        clip_id: row.get(0)?,
+                        segments_json: row.get(1)?,
+                        full_text: row.get(2)?,
+                        updated_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(DbError::from)
     }
 
     pub fn upsert_transcript(&self, record: &TranscriptRecord) -> Result<(), DbError> {
@@ -388,10 +619,12 @@ impl Database {
             "DELETE FROM transcripts_fts WHERE clip_id = ?1 AND source_kind = 'transcript'",
             params![record.clip_id],
         )?;
-        self.conn.execute(
-            "INSERT INTO transcripts_fts (clip_id, source_kind, body) VALUES (?1, 'transcript', ?2)",
-            params![record.clip_id, record.full_text],
-        )?;
+        if !record.full_text.trim().is_empty() {
+            self.conn.execute(
+                "INSERT INTO transcripts_fts (clip_id, source_kind, body) VALUES (?1, 'transcript', ?2)",
+                params![record.clip_id, record.full_text],
+            )?;
+        }
         Ok(())
     }
 
@@ -418,6 +651,250 @@ impl Database {
             hits.push(hit?);
         }
         Ok(hits)
+    }
+
+    pub fn create_collection(&self, name: &str, now_ts: i64) -> Result<CollectionRecord, DbError> {
+        let id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT INTO collections (id, name, created_at) VALUES (?1, ?2, ?3)",
+            params![id, name.trim(), now_ts],
+        )?;
+        Ok(CollectionRecord {
+            id,
+            name: name.trim().to_string(),
+            created_at: now_ts,
+        })
+    }
+
+    pub fn list_collections(&self) -> Result<Vec<CollectionRecord>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, created_at FROM collections ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CollectionRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_clip_to_collection(
+        &self,
+        collection_id: &str,
+        clip_id: &str,
+        now_ts: i64,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO collection_clips (collection_id, clip_id, added_at)
+             VALUES (?1, ?2, ?3)",
+            params![collection_id, clip_id, now_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_collection_clip_ids(&self, collection_id: &str) -> Result<Vec<String>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT clip_id FROM collection_clips WHERE collection_id = ?1 ORDER BY added_at DESC",
+        )?;
+        let rows = stmt.query_map(params![collection_id], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for id in rows {
+            out.push(id?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_tag(&self, name: &str, tag_type: &str) -> Result<TagRecord, DbError> {
+        let clean = name.trim();
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM tags WHERE name = ?1 AND type = ?2",
+                params![clean, tag_type],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(TagRecord {
+                id,
+                name: clean.to_string(),
+                tag_type: tag_type.to_string(),
+            });
+        }
+        let id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT INTO tags (id, name, type) VALUES (?1, ?2, ?3)",
+            params![id, clean, tag_type],
+        )?;
+        Ok(TagRecord {
+            id,
+            name: clean.to_string(),
+            tag_type: tag_type.to_string(),
+        })
+    }
+
+    pub fn list_tags(&self) -> Result<Vec<TagRecord>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, type FROM tags ORDER BY type ASC, name ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TagRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                tag_type: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn tag_clip(&self, clip_id: &str, tag_id: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO clip_tags (clip_id, tag_id) VALUES (?1, ?2)",
+            params![clip_id, tag_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn untag_clip(&self, clip_id: &str, tag_id: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM clip_tags WHERE clip_id = ?1 AND tag_id = ?2",
+            params![clip_id, tag_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_clip_tags(&self, clip_id: &str) -> Result<Vec<TagRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.name, t.type
+             FROM tags t
+             INNER JOIN clip_tags ct ON ct.tag_id = t.id
+             WHERE ct.clip_id = ?1
+             ORDER BY t.type ASC, t.name ASC",
+        )?;
+        let rows = stmt.query_map(params![clip_id], |row| {
+            Ok(TagRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                tag_type: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_game_profile(&self, profile: &GameProfileRecord) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO game_profiles (
+                exe_or_bundle_id, display_name, capture_mode, bitrate_cqp, fps,
+                downscale_res, buffer_mode, audio_rules_json, blacklisted
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(exe_or_bundle_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                capture_mode = excluded.capture_mode,
+                bitrate_cqp = excluded.bitrate_cqp,
+                fps = excluded.fps,
+                downscale_res = excluded.downscale_res,
+                buffer_mode = excluded.buffer_mode,
+                audio_rules_json = excluded.audio_rules_json,
+                blacklisted = excluded.blacklisted",
+            params![
+                profile.exe_or_bundle_id,
+                profile.display_name,
+                profile.capture_mode,
+                profile.bitrate_cqp,
+                profile.fps,
+                profile.downscale_res,
+                profile.buffer_mode,
+                profile.audio_rules_json,
+                i32::from(profile.blacklisted),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_game_profiles(&self) -> Result<Vec<GameProfileRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT exe_or_bundle_id, display_name, capture_mode, bitrate_cqp, fps,
+                    downscale_res, buffer_mode, audio_rules_json, blacklisted
+             FROM game_profiles
+             ORDER BY display_name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(GameProfileRecord {
+                exe_or_bundle_id: row.get(0)?,
+                display_name: row.get(1)?,
+                capture_mode: row.get(2)?,
+                bitrate_cqp: row.get(3)?,
+                fps: row.get(4)?,
+                downscale_res: row.get(5)?,
+                buffer_mode: row.get(6)?,
+                audio_rules_json: row.get(7)?,
+                blacklisted: row.get::<_, i32>(8)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn storage_breakdown(&self) -> Result<Vec<StorageBreakdownEntry>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT game_name, COUNT(*) AS cnt, COALESCE(SUM(file_size_bytes), 0) AS total_bytes
+             FROM clips
+             WHERE deleted_at IS NULL
+             GROUP BY game_name
+             ORDER BY total_bytes DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StorageBreakdownEntry {
+                game_name: row.get(0)?,
+                clip_count: row.get(1)?,
+                total_bytes: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Returns unwatched, unedited, non-favorite clips created before `older_than_ts`.
+    pub fn list_cleanup_candidates(&self, older_than_ts: i64) -> Result<Vec<ClipRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.file_path, c.drive_uuid, c.game_name, c.session_id, c.created_at,
+                    c.duration_ms, c.width, c.height, c.fps, c.codec, c.is_hdr, c.file_size_bytes,
+                    c.cover_frame_ms, c.tracks_json, c.health_json, c.watched_at, c.is_favorite, c.deleted_at
+             FROM clips c
+             LEFT JOIN clip_edits e ON e.clip_id = c.id
+             WHERE c.deleted_at IS NULL
+               AND c.watched_at IS NULL
+               AND c.is_favorite = 0
+               AND e.clip_id IS NULL
+               AND c.created_at <= ?1
+             ORDER BY c.file_size_bytes DESC",
+        )?;
+        let rows = stmt.query_map(params![older_than_ts], map_clip_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
     }
 
     pub fn enqueue_export_job(
@@ -448,12 +925,29 @@ impl Database {
         })
     }
 
+    pub fn update_export_job_status(
+        &self,
+        job_id: &str,
+        status: &str,
+        progress_pct: f64,
+        error_message: Option<&str>,
+        updated_at: i64,
+    ) -> Result<bool, DbError> {
+        let updated = self.conn.execute(
+            "UPDATE export_jobs
+             SET status = ?1, progress_pct = ?2, error_message = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![status, progress_pct, error_message, updated_at, job_id],
+        )?;
+        Ok(updated > 0)
+    }
+
     pub fn list_export_jobs(&self) -> Result<Vec<ExportJobRecord>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, clip_id, preset, output_path, status, progress_pct,
                     error_message, created_at, updated_at
              FROM export_jobs
-             ORDER BY created_at ASC",
+             ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ExportJobRecord {
@@ -596,7 +1090,7 @@ mod tests {
 
     fn sample_clip() -> NewClip {
         NewClip {
-            file_path: "/Videos/Valorant/Valorant 2026.11.27 - 12.00.00.00.DVR.mp4".into(),
+            file_path: "E:\\Videos\\Valorant\\Valorant 2026.11.27 - 12.00.00.00.DVR.mp4".into(),
             drive_uuid: Some("VOL-1234".into()),
             game_name: "Valorant".into(),
             session_id: Some("sess-1".into()),
@@ -622,9 +1116,40 @@ mod tests {
     }
 
     #[test]
-    fn clip_lifecycle_fts_and_export_queue() {
+    fn clip_lifecycle_collections_tags_relink_and_fts() {
         let db = Database::open_in_memory().expect("in-memory db");
         let clip = db.insert_clip(&sample_clip()).expect("insert clip");
+
+        let breakdown = db.storage_breakdown().expect("breakdown");
+        assert_eq!(breakdown.len(), 1);
+        assert_eq!(breakdown[0].total_bytes, 64_000_000);
+
+        let cleanup = db
+            .list_cleanup_candidates(clip.created_at + 100)
+            .expect("cleanup");
+        assert_eq!(cleanup.len(), 1);
+
+        let col = db
+            .create_collection("Best Aces", 1_795_723_205)
+            .expect("collection");
+        db.add_clip_to_collection(&col.id, &clip.id, 1_795_723_206)
+            .expect("add to col");
+        assert_eq!(db.list_collection_clip_ids(&col.id).expect("ids").len(), 1);
+
+        let tag = db.upsert_tag("Alex", "squad").expect("tag");
+        db.tag_clip(&clip.id, &tag.id).expect("tag clip");
+        assert_eq!(db.list_clip_tags(&clip.id).expect("clip tags").len(), 1);
+
+        let relinked = db
+            .relink_drive_prefix("VOL-1234", "E:\\", "F:\\")
+            .expect("relink");
+        assert_eq!(relinked, 1);
+        assert!(db
+            .get_clip(&clip.id)
+            .expect("get")
+            .unwrap()
+            .file_path
+            .starts_with("F:\\"));
 
         db.upsert_clip_edit(&ClipEditRecord {
             clip_id: clip.id.clone(),
@@ -636,6 +1161,12 @@ mod tests {
             updated_at: 1_795_723_210,
         })
         .expect("upsert edit");
+
+        // Now clip is edited, so it is no longer a cleanup candidate.
+        assert!(db
+            .list_cleanup_candidates(clip.created_at + 100)
+            .expect("cleanup2")
+            .is_empty());
 
         db.add_bookmark(&clip.id, 12_000, "insane clutch ace", "manual")
             .expect("bookmark");
@@ -659,13 +1190,15 @@ mod tests {
             .enqueue_export_job(&clip.id, "discord_10mb", "/tmp/out.mp4", 1_795_723_230)
             .expect("enqueue export");
         assert_eq!(job.status, "queued");
-        assert_eq!(db.list_export_jobs().expect("list jobs").len(), 1);
+        assert!(db
+            .update_export_job_status(&job.id, "completed", 100.0, None, 1_795_723_240)
+            .expect("update job"));
 
         assert!(db
             .soft_delete_clip(&clip.id, 1_795_723_300)
             .expect("soft delete"));
         assert!(db.list_clips(false).expect("active clips").is_empty());
-        assert_eq!(db.list_clips(true).expect("all clips").len(), 1);
+        assert_eq!(db.list_trashed_clips().expect("trashed").len(), 1);
         assert!(db.restore_clip(&clip.id).expect("restore"));
         assert_eq!(db.list_clips(false).expect("restored").len(), 1);
     }

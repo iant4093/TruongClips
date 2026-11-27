@@ -61,6 +61,19 @@ pub enum EncoderBackend {
     X264,
 }
 
+impl EncoderBackend {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Nvenc => "NVIDIA NVENC",
+            Self::Amf => "AMD AMF",
+            Self::Qsv => "Intel QSV",
+            Self::VideoToolbox => "Apple VideoToolbox",
+            Self::SvtAv1 => "SVT-AV1",
+            Self::X264 => "CPU x264",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BufferMode {
@@ -118,4 +131,153 @@ pub enum ExportPreset {
     AudioWav,
     LosslessSmartCut,
     LosslessKeyframeCopy,
+}
+
+impl ExportPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Discord10Mb => "discord_10mb",
+            Self::Discord25Mb => "discord_25mb",
+            Self::Discord50Mb => "discord_50mb",
+            Self::OriginalQuality => "original_quality",
+            Self::Gif => "gif",
+            Self::AnimatedWebp => "animated_webp",
+            Self::AudioMp3 => "audio_mp3",
+            Self::AudioWav => "audio_wav",
+            Self::LosslessSmartCut => "lossless_smart_cut",
+            Self::LosslessKeyframeCopy => "lossless_keyframe_copy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRangeMs {
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackEditSettings {
+    pub track_index: u32,
+    pub volume: f32,
+    pub muted: bool,
+    pub sync_offset_ms: i32,
+    pub fade_in_ms: u32,
+    pub fade_out_ms: u32,
+    pub spot_mutes: Vec<TimeRangeMs>,
+}
+
+impl Default for TrackEditSettings {
+    fn default() -> Self {
+        Self {
+            track_index: 0,
+            volume: 1.0,
+            muted: false,
+            sync_offset_ms: 0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            spot_mutes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CropPreset {
+    None,
+    Zoom16x9,
+    Vertical9x16Center,
+    Vertical9x16Left,
+    Vertical9x16Right,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CropSettings {
+    pub preset: CropPreset,
+    /// Normalized 0.0..=1.0 crop box.
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub zoom: f32,
+}
+
+impl Default for CropSettings {
+    fn default() -> Self {
+        Self {
+            preset: CropPreset::None,
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            zoom: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuckingSettings {
+    pub enabled: bool,
+    pub trigger_track_index: u32,
+    pub target_track_index: u32,
+    pub attenuation_db: f32,
+}
+
+impl Default for DuckingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trigger_track_index: 3,
+            target_track_index: 0,
+            attenuation_db: -8.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClipEditPayload {
+    pub trim_start_ms: i64,
+    pub trim_end_ms: Option<i64>,
+    pub middle_cuts: Vec<TimeRangeMs>,
+    pub tracks: Vec<TrackEditSettings>,
+    pub crop: CropSettings,
+    pub auto_normalize_lufs: Option<f32>,
+    pub ducking: DuckingSettings,
+    pub hdr_to_sdr: bool,
+    pub burn_captions: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptionSegment {
+    pub id: u32,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StorageBreakdownEntry {
+    pub game_name: String,
+    pub clip_count: i64,
+    pub total_bytes: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TccGrantState {
+    Granted,
+    DeniedOrStale,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacPermissionStatus {
+    pub screen_recording: TccGrantState,
+    pub system_audio: TccGrantState,
+    pub microphone: TccGrantState,
+    pub post_update_regrant_recommended: bool,
+    pub screen_settings_url: String,
+    pub audio_settings_url: String,
+    pub mic_settings_url: String,
 }

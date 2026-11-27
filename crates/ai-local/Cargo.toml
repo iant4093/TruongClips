@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+serde.workspace = true
+thiserror.workspace = true
 truongclips-core.workspace = true
+truongclips-media.workspace = true
 
 [lints]
 workspace = true

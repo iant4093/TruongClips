@@ -1,0 +1,435 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CircleDot,
+  Film,
+  FolderPlus,
+  Layers,
+  Play,
+  Plus,
+  RotateCcw,
+  Search,
+  Star,
+  Trash2,
+} from 'lucide-react';
+import * as api from '../lib/tauri';
+import { useStudioStore } from '../store/useStudioStore';
+import type { ClipRecord, LibrarySearchHit } from '../types/ipc';
+
+function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function parseHealthBadge(healthJson: string, fps: number): string {
+  try {
+    const parsed = JSON.parse(healthJson) as { dropped_frames?: number; avg_fps?: number };
+    const dropped = parsed.dropped_frames ?? 0;
+    const avg = parsed.avg_fps ?? fps;
+    return `${dropped} dropped · ${avg.toFixed(0)} fps`;
+  } catch {
+    return `${fps.toFixed(0)} fps`;
+  }
+}
+
+export const LibraryView: React.FC = () => {
+  const {
+    clips,
+    collections,
+    daemonConnected,
+    daemonStatus,
+    competingRecorders,
+    openClipInEditor,
+    refreshLibrary,
+    pingDaemon,
+    triggerSaveReplay,
+    toggleRecording,
+    stopCompetingRecorder,
+    pushToast,
+  } = useStudioStore();
+
+  const [query, setQuery] = useState('');
+  const [ftsHits, setFtsHits] = useState<LibrarySearchHit[] | null>(null);
+  const [selectedGame, setSelectedGame] = useState<string>('ALL');
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [groupBySession, setGroupBySession] = useState(false);
+  const [newCollectionName, setNewCollectionName] = useState('');
+  const [importing, setImporting] = useState(false);
+
+  const games = useMemo(() => {
+    const set = new Set<string>();
+    clips.forEach((c) => set.add(c.game_name));
+    return ['ALL', ...Array.from(set).sort()];
+  }, [clips]);
+
+  const handleSearch = async (text: string) => {
+    setQuery(text);
+    if (text.trim().length >= 2 && api.isTauriRuntime()) {
+      try {
+        const hits = await api.searchLibrary(text.trim(), 50);
+        setFtsHits(hits);
+      } catch {
+        setFtsHits(null);
+      }
+    } else {
+      setFtsHits(null);
+    }
+  };
+
+  const filteredClips = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const ftsIds = ftsHits ? new Set(ftsHits.map((h) => h.clip_id)) : null;
+
+    return clips.filter((clip) => {
+      if (selectedGame !== 'ALL' && clip.game_name !== selectedGame) return false;
+      if (favoritesOnly && !clip.is_favorite) return false;
+      if (!q) return true;
+      if (clip.game_name.toLowerCase().includes(q)) return true;
+      if (clip.file_path.toLowerCase().includes(q)) return true;
+      if (ftsIds?.has(clip.id)) return true;
+      return false;
+    });
+  }, [clips, selectedGame, favoritesOnly, query, ftsHits]);
+
+  const grouped = useMemo(() => {
+    if (!groupBySession) {
+      return [['All Clips', filteredClips] as const];
+    }
+    const map = new Map<string, ClipRecord[]>();
+    for (const clip of filteredClips) {
+      const key = clip.session_id ?? 'Ungrouped Session';
+      const arr = map.get(key) ?? [];
+      arr.push(clip);
+      map.set(key, arr);
+    }
+    return Array.from(map.entries());
+  }, [filteredClips, groupBySession]);
+
+  const handleImportFolder = async () => {
+    const dir = await api.pickFolder('Import Existing NVIDIA / Video Clips Folder');
+    if (!dir) return;
+    setImporting(true);
+    try {
+      const res = await api.importFolder(dir);
+      pushToast(
+        'success',
+        `Imported ${res.imported} clips in place (${res.skipped_existing} already indexed).`,
+      );
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', `Folder import failed: ${String(err)}`);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleCreateCollection = async () => {
+    if (!newCollectionName.trim()) return;
+    try {
+      await api.createCollection(newCollectionName.trim());
+      setNewCollectionName('');
+      pushToast('success', 'Collection created.');
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
+  const handleToggleFav = async (e: React.MouseEvent, clipId: string) => {
+    e.stopPropagation();
+    try {
+      await api.toggleFavorite(clipId);
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
+  const handleDelete = async (e: React.MouseEvent, clipId: string) => {
+    e.stopPropagation();
+    try {
+      await api.softDeleteClip(clipId);
+      pushToast('info', 'Moved clip to Recently Deleted.');
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
+  return (
+    <div className="view-content">
+      <div className="view-header">
+        <div>
+          <h2>Clip Library</h2>
+          <div className="view-subtitle tabular">
+            {clips.length} indexed clips · SQLite WAL + FTS5 subtitles &amp; bookmarks search
+          </div>
+        </div>
+        <div className="view-actions">
+          <button
+            type="button"
+            className="button"
+            disabled={importing}
+            onClick={() => void handleImportFolder()}
+          >
+            <FolderPlus size={14} /> {importing ? 'Scanning…' : 'Import NVIDIA Folder'}
+          </button>
+          <button
+            type="button"
+            className="button"
+            disabled={!daemonConnected}
+            onClick={() => void toggleRecording()}
+          >
+            <CircleDot size={14} />
+            {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Record Session'}
+          </button>
+          <button
+            type="button"
+            className="button button-primary"
+            disabled={!daemonConnected}
+            onClick={() => void triggerSaveReplay()}
+          >
+            <RotateCcw size={14} /> Save Replay
+          </button>
+        </div>
+      </div>
+
+      {!daemonConnected && (
+        <div className="warn-banner">
+          <span>
+            Background daemon is offline. Launch <code className="mono">truongclips-daemon</code>{' '}
+            for live instant-replay buffering.
+          </span>
+          <button type="button" className="button" onClick={() => void pingDaemon()}>
+            Retry IPC
+          </button>
+        </div>
+      )}
+
+      {competingRecorders.length > 0 && (
+        <div className="warn-banner">
+          <div className="row" style={{ gap: 8 }}>
+            <AlertTriangle size={15} />
+            <span>
+              Competing recorder detected:{' '}
+              <strong>{competingRecorders.map((r) => r.name).join(', ')}</strong> (may double-encode
+              on your GPU).
+            </span>
+          </div>
+          <div className="row" style={{ gap: 6 }}>
+            {competingRecorders.map((rec) => (
+              <button
+                key={rec.pid}
+                type="button"
+                className="button"
+                onClick={() => void stopCompetingRecorder(rec.pid)}
+              >
+                Stop {rec.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="row-between" style={{ marginBottom: 14, gap: 10 }}>
+        <div className="row" style={{ flex: 1, minWidth: 240 }}>
+          <div style={{ position: 'relative', flex: 1 }}>
+            <Search
+              size={14}
+              style={{
+                position: 'absolute',
+                left: 10,
+                top: '50%',
+                transform: 'translateY(-50%)',
+                color: 'var(--text-muted)',
+              }}
+            />
+            <input
+              type="text"
+              className="text-input"
+              style={{ paddingLeft: 30 }}
+              placeholder="Search games, filenames, bookmark notes, or Whisper captions (FTS5)…"
+              value={query}
+              onChange={(e) => void handleSearch(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="row-wrap">
+          <button
+            type="button"
+            className={`button ${favoritesOnly ? 'button-primary' : ''}`}
+            onClick={() => setFavoritesOnly((v) => !v)}
+          >
+            <Star size={13} /> Favorites
+          </button>
+          <button
+            type="button"
+            className={`button ${groupBySession ? 'button-primary' : ''}`}
+            onClick={() => setGroupBySession((v) => !v)}
+          >
+            <Layers size={13} /> Group by Session
+          </button>
+        </div>
+      </div>
+
+      <div className="row-between" style={{ marginBottom: 16, gap: 10 }}>
+        <div className="segmented-control">
+          {games.map((g) => (
+            <button
+              key={g}
+              type="button"
+              className="button"
+              aria-pressed={selectedGame === g}
+              onClick={() => setSelectedGame(g)}
+            >
+              {g === 'ALL' ? 'All Games' : g}
+            </button>
+          ))}
+        </div>
+
+        <div className="row" style={{ gap: 6 }}>
+          <input
+            type="text"
+            className="text-input"
+            style={{ width: 170 }}
+            placeholder="New collection…"
+            value={newCollectionName}
+            onChange={(e) => setNewCollectionName(e.target.value)}
+          />
+          <button type="button" className="button" onClick={() => void handleCreateCollection()}>
+            <Plus size={13} /> Add ({collections.length})
+          </button>
+        </div>
+      </div>
+
+      {filteredClips.length === 0 ? (
+        <div className="empty-state">
+          <Film size={28} />
+          <div className="empty-state-title">No clips recorded yet</div>
+          <div className="empty-state-description">
+            Save an instant replay via your hotkey or import an existing NVIDIA ShadowPlay folder in
+            place — zero files are copied or modified.
+          </div>
+        </div>
+      ) : (
+        <div className="stack-md">
+          {grouped.map(([sectionTitle, list]) => (
+            <div key={sectionTitle}>
+              {groupBySession && <div className="section-title">{sectionTitle}</div>}
+              <div className="grid-3">
+                {list.map((clip) => (
+                  <div
+                    key={clip.id}
+                    className="selectable-card"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => openClipInEditor(clip.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') openClipInEditor(clip.id);
+                    }}
+                  >
+                    <div
+                      style={{
+                        position: 'relative',
+                        aspectRatio: '16 / 9',
+                        background: 'var(--surface-stage)',
+                        borderRadius: 6,
+                        overflow: 'hidden',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                      onMouseMove={(e) => {
+                        const video = e.currentTarget.querySelector('video');
+                        if (video && video.duration && Number.isFinite(video.duration)) {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const ratio = Math.min(
+                            1,
+                            Math.max(0, (e.clientX - rect.left) / rect.width),
+                          );
+                          video.currentTime = ratio * video.duration;
+                        }
+                      }}
+                    >
+                      <video
+                        src={api.toAssetUrl(clip.file_path)}
+                        muted
+                        preload="metadata"
+                        style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                      />
+                      <span
+                        className="badge tabular"
+                        style={{ position: 'absolute', right: 6, bottom: 6 }}
+                      >
+                        {formatDuration(clip.duration_ms)}
+                      </span>
+                      {clip.is_hdr && (
+                        <span
+                          className="badge badge-info"
+                          style={{ position: 'absolute', left: 6, top: 6 }}
+                        >
+                          HDR
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="row-between" style={{ gap: 6 }}>
+                      <strong style={{ fontSize: 13 }}>{clip.game_name}</strong>
+                      <div className="row" style={{ gap: 2 }}>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label="Favorite clip"
+                          onClick={(e) => void handleToggleFav(e, clip.id)}
+                        >
+                          <Star
+                            size={13}
+                            fill={clip.is_favorite ? '#ededed' : 'none'}
+                            color={clip.is_favorite ? '#ededed' : 'currentColor'}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label="Move to Trash"
+                          onClick={(e) => void handleDelete(e, clip.id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="row-between muted tabular" style={{ fontSize: 11 }}>
+                      <span>
+                        {clip.width}×{clip.height} · {clip.codec.toUpperCase()} ·{' '}
+                        {formatBytes(clip.file_size_bytes)}
+                      </span>
+                      <span className="row" style={{ gap: 4 }}>
+                        <Play size={11} /> Edit
+                      </span>
+                    </div>
+
+                    <div className="row-wrap" style={{ gap: 4 }}>
+                      <span className="badge badge-ok">
+                        {parseHealthBadge(clip.health_json, clip.fps)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};

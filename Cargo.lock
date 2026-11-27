@@ -1458,6 +1458,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-range"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2149c4b4b83390c71fab669730347d578ec6bdf759f2160c581ad8b8819733b4"
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3948,6 +3954,7 @@ dependencies = [
  "gtk",
  "heck 0.5.0",
  "http",
+ "http-range",
  "jni 0.21.1",
  "libc",
  "log",
@@ -4670,6 +4677,7 @@ dependencies = [
 name = "truongclips"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "serde",
  "serde_json",
  "tauri",
@@ -4681,14 +4689,22 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "truongclips-ai-local",
+ "truongclips-capture-traits",
  "truongclips-core",
+ "truongclips-media",
+ "truongclips-platform-mac",
+ "truongclips-platform-win",
 ]
 
 [[package]]
 name = "truongclips-ai-local"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "thiserror 2.0.21",
  "truongclips-core",
+ "truongclips-media",
 ]
 
 [[package]]
@@ -4720,6 +4736,7 @@ name = "truongclips-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "serde",
  "serde_json",
  "tokio",
@@ -4737,6 +4754,13 @@ dependencies = [
 name = "truongclips-media"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "truongclips-capture-traits",
  "truongclips-core",
 ]
@@ -4753,8 +4777,10 @@ dependencies = [
 name = "truongclips-platform-win"
 version = "0.1.0"
 dependencies = [
+ "tracing",
  "truongclips-capture-traits",
  "truongclips-core",
+ "windows",
 ]
 
 [[package]]
