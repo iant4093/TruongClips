@@ -770,14 +770,18 @@ fn build_single_file_capture_args(
             fps.to_string(),
             "-draw_mouse".into(),
             "1".into(),
+            "-offset_x".into(),
+            "0".into(),
+            "-offset_y".into(),
+            "0".into(),
             "-i".into(),
             "desktop".into(),
+            "-vf".into(),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".into(),
             "-fps_mode".into(),
             "cfr".into(),
             "-r".into(),
             fps.to_string(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
@@ -791,6 +795,7 @@ fn build_single_file_capture_args(
     }
     #[cfg(target_os = "macos")]
     {
+        let vt_q = (100u8.saturating_sub(cqp.saturating_mul(2))).clamp(35, 85);
         vec![
             "-y".into(),
             "-hide_banner".into(),
@@ -810,6 +815,8 @@ fn build_single_file_capture_args(
             fps.to_string(),
             "-c:v".into(),
             "h264_videotoolbox".into(),
+            "-q:v".into(),
+            vt_q.to_string(),
             "-g".into(),
             gop.to_string(),
             dest_mkv.to_string_lossy().into_owned(),
