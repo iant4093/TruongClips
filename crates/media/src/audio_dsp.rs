@@ -1,8 +1,8 @@
-//! Audio DSP safeguards: Built-in Mic Soft Limiter, Silent-Mic detector, and synthesized audio chimes.
+//! Audio DSP safeguards: Built-in Mic Soft Limiter, Silent-Mic AC-RMS detector, and synthesized audio chimes.
 
 use std::f32::consts::PI;
 
-/// Smooth soft-knee limiter that prevents loud mic shouting from clipping past `-1.0 dBFS`.
+/// Smooth soft-knee limiter that prevents loud mic shouting from clipping past ceiling dBFS.
 #[derive(Debug, Clone)]
 pub struct MicSoftLimiter {
     threshold: f32,
@@ -17,15 +17,18 @@ impl Default for MicSoftLimiter {
 
 impl MicSoftLimiter {
     pub fn new(threshold_db: f32, ceiling_db: f32) -> Self {
-        Self {
-            threshold: db_to_linear(threshold_db),
-            ceiling: db_to_linear(ceiling_db).min(0.99),
-        }
+        let ceiling = db_to_linear(ceiling_db).clamp(0.02, 0.99);
+        let threshold = db_to_linear(threshold_db).clamp(0.0, ceiling - 0.01);
+        Self { threshold, ceiling }
     }
 
     pub fn process_in_place(&self, samples: &mut [f32]) {
         let headroom = (self.ceiling - self.threshold).max(0.01);
         for s in samples.iter_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+                continue;
+            }
             let abs = s.abs();
             if abs > self.threshold {
                 let sign = s.signum();
@@ -37,7 +40,7 @@ impl MicSoftLimiter {
     }
 }
 
-/// Detects dead/muted microphones by tracking sustained near-zero RMS across packets.
+/// Detects dead/muted microphones by tracking sustained near-zero AC-RMS (DC-offset immune).
 #[derive(Debug, Clone)]
 pub struct SilentMicDetector {
     silence_threshold: f32,
@@ -48,21 +51,43 @@ pub struct SilentMicDetector {
 impl SilentMicDetector {
     pub fn new(required_silent_secs: u64) -> Self {
         Self {
-            silence_threshold: 0.0005, // ~-66 dBFS
-            required_silent_ms: required_silent_secs * 1000,
+            silence_threshold: 0.0005,
+            required_silent_ms: required_silent_secs.max(1).saturating_mul(1000),
             accumulated_silent_ms: 0,
         }
     }
 
-    /// Feeds an audio buffer and returns `true` when the mic has been dead longer than threshold.
     pub fn feed(&mut self, samples: &[f32], duration_ms: u64) -> bool {
         if samples.is_empty() {
-            self.accumulated_silent_ms += duration_ms;
+            self.accumulated_silent_ms = self.accumulated_silent_ms.saturating_add(duration_ms);
             return self.accumulated_silent_ms >= self.required_silent_ms;
         }
-        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
-        if rms < self.silence_threshold {
-            self.accumulated_silent_ms += duration_ms;
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for &s in samples {
+            if s.is_finite() {
+                sum += f64::from(s);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            self.accumulated_silent_ms = self.accumulated_silent_ms.saturating_add(duration_ms);
+            return self.accumulated_silent_ms >= self.required_silent_ms;
+        }
+        let mean = sum / count as f64;
+        let var = samples
+            .iter()
+            .filter(|s| s.is_finite())
+            .map(|&s| {
+                let d = f64::from(s) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / count as f64;
+        let ac_rms = var.sqrt() as f32;
+
+        if ac_rms < self.silence_threshold {
+            self.accumulated_silent_ms = self.accumulated_silent_ms.saturating_add(duration_ms);
         } else {
             self.accumulated_silent_ms = 0;
         }
@@ -83,11 +108,11 @@ pub enum ChimeKind {
 pub fn synthesize_chime_wav(kind: ChimeKind) -> Vec<u8> {
     let sample_rate = 44_100u32;
     let notes: &[(f32, f32)] = match kind {
-        ChimeKind::ReplaySaved => &[(587.33, 0.08), (880.0, 0.14)], // D5 -> A5 crisp confirmation
-        ChimeKind::RecordingStarted => &[(523.25, 0.09), (659.25, 0.11)], // C5 -> E5
-        ChimeKind::RecordingStopped => &[(659.25, 0.09), (440.0, 0.12)], // E5 -> A4
-        ChimeKind::BookmarkDropped => &[(783.99, 0.09)],            // G5 subtle tick
-        ChimeKind::Warning => &[(330.0, 0.11), (261.63, 0.15)],     // E4 -> C4
+        ChimeKind::ReplaySaved => &[(587.33, 0.08), (880.0, 0.14)],
+        ChimeKind::RecordingStarted => &[(523.25, 0.09), (659.25, 0.11)],
+        ChimeKind::RecordingStopped => &[(659.25, 0.09), (440.0, 0.12)],
+        ChimeKind::BookmarkDropped => &[(783.99, 0.09)],
+        ChimeKind::Warning => &[(330.0, 0.11), (261.63, 0.15)],
     };
 
     let mut pcm = Vec::<i16>::new();
@@ -116,7 +141,7 @@ fn encode_pcm16_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8>
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&sample_rate.to_le_bytes());
     out.extend_from_slice(&byte_rate.to_le_bytes());
@@ -139,20 +164,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn soft_limiter_prevents_hard_clipping() {
+    fn soft_limiter_prevents_hard_clipping_and_sanitizes_nan() {
         let limiter = MicSoftLimiter::default();
-        let mut buf = vec![0.1, -0.2, 1.8, -2.5];
+        let mut buf = vec![0.1, -0.2, 1.8, -2.5, f32::NAN];
         limiter.process_in_place(&mut buf);
-        assert!(buf.iter().all(|s| s.abs() < 1.0));
+        assert!(buf.iter().all(|s| s.is_finite() && s.abs() < 1.0));
         assert!((buf[0] - 0.1).abs() < 1e-6);
     }
 
     #[test]
-    fn silent_mic_detector_flags_prolonged_silence() {
+    fn silent_mic_detector_flags_prolonged_silence_and_dc_offset() {
         let mut det = SilentMicDetector::new(5);
-        let zeros = vec![0.0; 480];
-        assert!(!det.feed(&zeros, 3000));
-        assert!(det.feed(&zeros, 2500));
+        let dc_bias = vec![0.01; 480];
+        assert!(!det.feed(&dc_bias, 3000));
+        assert!(det.feed(&dc_bias, 2500));
         assert!(!det.feed(&[0.2, -0.2, 0.15], 100));
     }
 

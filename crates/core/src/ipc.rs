@@ -6,7 +6,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
-pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -176,7 +176,7 @@ pub fn default_ipc_endpoint() -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        std::env::temp_dir()
+        crate::config::default_data_dir()
             .join("truongclips-daemon-v1.sock")
             .to_string_lossy()
             .into_owned()
@@ -202,7 +202,8 @@ where
     Ok(())
 }
 
-/// Reads a length-prefixed UTF-8 JSON frame (u32 big-endian length + payload).
+/// Reads a length-prefixed UTF-8 JSON frame (u32 big-endian length + payload)
+/// without eagerly allocating `len` bytes before data arrives.
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, IpcError>
 where
     R: AsyncRead + Unpin,
@@ -220,8 +221,12 @@ where
     if len > MAX_IPC_FRAME_BYTES {
         return Err(IpcError::FrameTooLarge(len));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
+    let mut buf = Vec::with_capacity(len.min(4096));
+    let mut limited = reader.take(len as u64);
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() != len {
+        return Err(IpcError::Disconnected);
+    }
     Ok(serde_json::from_slice(&buf)?)
 }
 

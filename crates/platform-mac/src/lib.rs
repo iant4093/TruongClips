@@ -68,12 +68,23 @@ pub fn probe_stub_capabilities() -> GpuCapabilities {
 pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
     #[cfg(target_os = "macos")]
     {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CHIME_COUNTER: AtomicU64 = AtomicU64::new(1);
+
         std::thread::spawn(move || {
-            let tmp = std::env::temp_dir().join("truongclips_chime.wav");
+            let dir = truongclips_core::config::default_data_dir().join("chimes");
+            let base_dir = if std::fs::create_dir_all(&dir).is_ok() {
+                dir
+            } else {
+                std::env::temp_dir()
+            };
+            let seq = CHIME_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = base_dir.join(format!("chime_{}_{}.wav", std::process::id(), seq));
             if std::fs::write(&tmp, &wav_bytes).is_ok() {
                 let _ = std::process::Command::new("/usr/bin/afplay")
                     .arg(&tmp)
                     .status();
+                let _ = std::fs::remove_file(&tmp);
             }
         });
     }
@@ -87,10 +98,19 @@ pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
     #[cfg(target_os = "macos")]
     {
-        let escaped = path.to_string_lossy().replace('"', "\\\"");
-        let script = format!("set the clipboard to POSIX file \"{escaped}\"");
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| CaptureError::Backend(format!("Clipboard file does not exist: {e}")))?;
         let out = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "set the clipboard to POSIX file (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+            ])
+            .arg(&canonical)
             .output()
             .map_err(|e| CaptureError::Backend(format!("osascript clipboard failed: {e}")))?;
         if !out.status.success() {
@@ -147,9 +167,27 @@ pub fn check_tcc_permissions(data_dir: &Path) -> MacPermissionStatus {
     }
 }
 
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Generates a macOS `launchd` LaunchAgent plist targeting `TruongClips.app/Contents/MacOS/truongclips-daemon`.
 pub fn render_launch_agent_plist(daemon_binary: &Path, delay_secs: u32) -> String {
-    let bin = daemon_binary.to_string_lossy();
+    let bin = xml_escape(&daemon_binary.to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -10,6 +10,7 @@ pub struct AppState {
     config_path: PathBuf,
     ipc_endpoint: String,
     db: Mutex<Database>,
+    config_lock: Mutex<()>,
     update_lock: Arc<AtomicBool>,
     quiescing: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
@@ -27,11 +28,17 @@ impl AppState {
             )
         })?;
 
+        // Crash-recovery housekeeping: mark any interrupted export jobs as failed and purge >30d trash.
+        let now = chrono::Utc::now().timestamp();
+        let _ = db.reset_stuck_export_jobs(now);
+        let _ = db.purge_expired_trash(now - 30 * 86_400);
+
         Ok(Self {
             data_dir,
             config_path,
             ipc_endpoint: default_ipc_endpoint(),
             db: Mutex::new(db),
+            config_lock: Mutex::new(()),
             update_lock: Arc::new(AtomicBool::new(false)),
             quiescing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -49,6 +56,10 @@ impl AppState {
     pub fn db(&self) -> &Mutex<Database> {
         &self.db
     }
+
+    pub fn config_lock(&self) -> &Mutex<()> {
+        &self.config_lock
+    }
 }
 
 impl UpdaterAppState for AppState {
@@ -65,7 +76,9 @@ impl UpdaterAppState for AppState {
     }
 
     fn cancel_all_and_wait(&self, _timeout: std::time::Duration) {
-        // Phase 6 export queue workers will join here cleanly before bundle replacement.
+        if let Ok(db) = self.db.lock() {
+            let _ = db.wal_checkpoint_truncate();
+        }
     }
 
     fn data_dir(&self) -> &Path {

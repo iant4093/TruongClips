@@ -5,7 +5,7 @@ use std::path::Path;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 1;
+pub const LATEST_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -13,6 +13,8 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("I/O error opening database: {0}")]
     Io(#[from] std::io::Error),
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +161,28 @@ fn map_clip_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
     })
 }
 
+/// Converts arbitrary user search text into a safe FTS5 MATCH expression so punctuation,
+/// hyphens, quotes, colons, or boolean operators can never cause FTS5 syntax errors.
+pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .filter_map(|word| {
+            let cleaned: String = word.chars().filter(|c| !c.is_control()).collect();
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let escaped = trimmed.replace('"', "\"\"");
+            Some(format!("\"{escaped}\"*"))
+        })
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         if let Some(parent) = path.parent() {
@@ -180,16 +204,17 @@ impl Database {
     }
 
     fn configure_pragmas(&self, in_memory: bool) -> Result<(), DbError> {
+        // Set busy_timeout FIRST so concurrent daemon/UI opens wait instead of throwing SQLITE_BUSY on WAL.
+        self.conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;",
+        )?;
         if !in_memory {
             let _: String = self
                 .conn
                 .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
         }
-        self.conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;",
-        )?;
         Ok(())
     }
 
@@ -211,22 +236,62 @@ impl Database {
     }
 
     fn migrate(&self) -> Result<(), DbError> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY,
-                applied_at INTEGER NOT NULL
-            );",
-        )?;
-
-        let current = self.schema_version()?;
-        if current < 1 {
-            self.conn.execute_batch(MIGRATION_V1)?;
-            self.conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, strftime('%s','now'))",
-                params![1i64],
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), DbError> {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at INTEGER NOT NULL
+                );",
             )?;
+
+            let mut current = self.schema_version()?;
+            if current < 1 {
+                self.conn.execute_batch(MIGRATION_V1)?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (1, strftime('%s','now'))",
+                    [],
+                )?;
+                current = 1;
+            }
+            if current < 2 {
+                self.conn.execute_batch(MIGRATION_V2)?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (2, strftime('%s','now'))",
+                    [],
+                )?;
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
         }
+    }
+
+    pub fn wal_checkpoint_truncate(&self) -> Result<(), DbError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
+    }
+
+    pub fn reset_stuck_export_jobs(&self, now_ts: i64) -> Result<usize, DbError> {
+        let updated = self.conn.execute(
+            "UPDATE export_jobs
+             SET status = 'failed',
+                 error_message = 'Interrupted by unexpected app shutdown',
+                 updated_at = ?1
+             WHERE status = 'running'",
+            params![now_ts],
+        )?;
+        Ok(updated)
     }
 
     pub fn insert_clip(&self, clip: &NewClip) -> Result<ClipRecord, DbError> {
@@ -244,13 +309,13 @@ impl Database {
                 clip.game_name,
                 clip.session_id,
                 clip.created_at,
-                clip.duration_ms,
-                clip.width,
-                clip.height,
-                clip.fps,
+                clip.duration_ms.max(0),
+                clip.width.max(0),
+                clip.height.max(0),
+                clip.fps.max(0.0),
                 clip.codec,
                 i32::from(clip.is_hdr),
-                clip.file_size_bytes,
+                clip.file_size_bytes.max(0),
                 clip.tracks_json,
                 clip.health_json,
             ],
@@ -262,13 +327,13 @@ impl Database {
             game_name: clip.game_name.clone(),
             session_id: clip.session_id.clone(),
             created_at: clip.created_at,
-            duration_ms: clip.duration_ms,
-            width: clip.width,
-            height: clip.height,
-            fps: clip.fps,
+            duration_ms: clip.duration_ms.max(0),
+            width: clip.width.max(0),
+            height: clip.height.max(0),
+            fps: clip.fps.max(0.0),
             codec: clip.codec.clone(),
             is_hdr: clip.is_hdr,
-            file_size_bytes: clip.file_size_bytes,
+            file_size_bytes: clip.file_size_bytes.max(0),
             cover_frame_ms: None,
             tracks_json: clip.tracks_json.clone(),
             health_json: clip.health_json.clone(),
@@ -282,18 +347,35 @@ impl Database {
         &self,
         clip: &NewClip,
     ) -> Result<Option<ClipRecord>, DbError> {
-        let existing: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM clips WHERE file_path = ?1",
-                params![clip.file_path],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if existing.is_some() {
+        let id = Uuid::new_v4().to_string();
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO clips (
+                id, file_path, drive_uuid, game_name, session_id, created_at,
+                duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
+                cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, NULL)",
+            params![
+                id,
+                clip.file_path,
+                clip.drive_uuid,
+                clip.game_name,
+                clip.session_id,
+                clip.created_at,
+                clip.duration_ms.max(0),
+                clip.width.max(0),
+                clip.height.max(0),
+                clip.fps.max(0.0),
+                clip.codec,
+                i32::from(clip.is_hdr),
+                clip.file_size_bytes.max(0),
+                clip.tracks_json,
+                clip.health_json,
+            ],
+        )?;
+        if inserted == 0 {
             return Ok(None);
         }
-        self.insert_clip(clip).map(Some)
+        self.get_clip(&id)
     }
 
     pub fn get_clip(&self, clip_id: &str) -> Result<Option<ClipRecord>, DbError> {
@@ -361,26 +443,27 @@ impl Database {
     }
 
     pub fn toggle_favorite(&self, clip_id: &str) -> Result<bool, DbError> {
-        self.conn.execute(
-            "UPDATE clips SET is_favorite = CASE WHEN is_favorite = 0 THEN 1 ELSE 0 END WHERE id = ?1",
-            params![clip_id],
-        )?;
-        let fav: i32 = self.conn.query_row(
-            "SELECT is_favorite FROM clips WHERE id = ?1",
-            params![clip_id],
-            |row| row.get(0),
-        )?;
-        Ok(fav != 0)
+        let fav: Option<i32> = self
+            .conn
+            .query_row(
+                "UPDATE clips SET is_favorite = 1 - is_favorite WHERE id = ?1 RETURNING is_favorite",
+                params![clip_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(fav.unwrap_or(0) != 0)
     }
 
     pub fn set_cover_frame(&self, clip_id: &str, cover_frame_ms: i64) -> Result<bool, DbError> {
         let updated = self.conn.execute(
             "UPDATE clips SET cover_frame_ms = ?1 WHERE id = ?2",
-            params![cover_frame_ms, clip_id],
+            params![cover_frame_ms.max(0), clip_id],
         )?;
         Ok(updated > 0)
     }
 
+    /// Atomically updates clip metadata after a lossless trim replace and resets stale `clip_edits`
+    /// and out-of-bounds `cover_frame_ms` so trim bounds aren't applied twice.
     pub fn update_clip_after_replace(
         &self,
         clip_id: &str,
@@ -388,11 +471,30 @@ impl Database {
         file_size_bytes: i64,
         codec: &str,
     ) -> Result<bool, DbError> {
-        let updated = self.conn.execute(
-            "UPDATE clips SET duration_ms = ?1, file_size_bytes = ?2, codec = ?3 WHERE id = ?4",
-            params![duration_ms, file_size_bytes, codec, clip_id],
-        )?;
-        Ok(updated > 0)
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<bool, DbError> {
+            let updated = self.conn.execute(
+                "UPDATE clips
+                 SET duration_ms = ?1, file_size_bytes = ?2, codec = ?3, cover_frame_ms = NULL
+                 WHERE id = ?4",
+                params![duration_ms.max(0), file_size_bytes.max(0), codec, clip_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM clip_edits WHERE clip_id = ?1",
+                params![clip_id],
+            )?;
+            Ok(updated > 0)
+        })();
+        match res {
+            Ok(val) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
     }
 
     pub fn update_clip_path(&self, clip_id: &str, new_path: &str) -> Result<bool, DbError> {
@@ -410,24 +512,50 @@ impl Database {
         old_prefix: &str,
         new_prefix: &str,
     ) -> Result<usize, DbError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, file_path FROM clips WHERE drive_uuid = ?1")?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map(params![drive_uuid], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        let mut count = 0usize;
-        for (id, path) in rows {
-            if let Some(rest) = path.strip_prefix(old_prefix) {
-                let updated_path = format!("{new_prefix}{rest}");
-                self.conn.execute(
-                    "UPDATE clips SET file_path = ?1 WHERE id = ?2",
-                    params![updated_path, id],
-                )?;
-                count += 1;
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<usize, DbError> {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, file_path FROM clips WHERE drive_uuid = ?1")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map(params![drive_uuid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            drop(stmt);
+
+            let old_lower = old_prefix.to_ascii_lowercase();
+            let mut count = 0usize;
+            for (id, path) in rows {
+                let matched_rest = if cfg!(target_os = "windows") {
+                    if path.to_ascii_lowercase().starts_with(&old_lower) {
+                        Some(&path[old_prefix.len()..])
+                    } else {
+                        None
+                    }
+                } else {
+                    path.strip_prefix(old_prefix)
+                };
+                if let Some(rest) = matched_rest {
+                    let updated_path = format!("{new_prefix}{rest}");
+                    self.conn.execute(
+                        "UPDATE clips SET file_path = ?1 WHERE id = ?2",
+                        params![updated_path, id],
+                    )?;
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })();
+
+        match res {
+            Ok(c) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(c)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
             }
         }
-        Ok(count)
     }
 
     pub fn soft_delete_clip(&self, clip_id: &str, deleted_at: i64) -> Result<bool, DbError> {
@@ -447,31 +575,64 @@ impl Database {
     }
 
     pub fn permanently_delete_clip(&self, clip_id: &str) -> Result<bool, DbError> {
-        self.conn.execute(
-            "DELETE FROM transcripts_fts WHERE clip_id = ?1",
-            params![clip_id],
-        )?;
-        let deleted = self
-            .conn
-            .execute("DELETE FROM clips WHERE id = ?1", params![clip_id])?;
-        Ok(deleted > 0)
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<bool, DbError> {
+            let deleted = self
+                .conn
+                .execute("DELETE FROM clips WHERE id = ?1", params![clip_id])?;
+            self.conn.execute(
+                "DELETE FROM transcripts_fts WHERE clip_id = ?1",
+                params![clip_id],
+            )?;
+            Ok(deleted > 0)
+        })();
+        match res {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
     }
 
     pub fn purge_expired_trash(&self, cutoff_deleted_at: i64) -> Result<Vec<ClipRecord>, DbError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
-                    duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
-             FROM clips
-             WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
-        )?;
-        let expired: Vec<ClipRecord> = stmt
-            .query_map(params![cutoff_deleted_at], map_clip_row)?
-            .collect::<Result<_, _>>()?;
-        for clip in &expired {
-            let _ = self.permanently_delete_clip(&clip.id)?;
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<Vec<ClipRecord>, DbError> {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
+                        duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
+                        cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+                 FROM clips
+                 WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+            )?;
+            let expired: Vec<ClipRecord> = stmt
+                .query_map(params![cutoff_deleted_at], map_clip_row)?
+                .collect::<Result<_, _>>()?;
+            drop(stmt);
+
+            for clip in &expired {
+                self.conn
+                    .execute("DELETE FROM clips WHERE id = ?1", params![clip.id])?;
+                self.conn.execute(
+                    "DELETE FROM transcripts_fts WHERE clip_id = ?1",
+                    params![clip.id],
+                )?;
+            }
+            Ok(expired)
+        })();
+        match res {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
         }
-        Ok(expired)
     }
 
     pub fn get_clip_edit(&self, clip_id: &str) -> Result<Option<ClipEditRecord>, DbError> {
@@ -512,7 +673,7 @@ impl Database {
                 updated_at = excluded.updated_at",
             params![
                 edit.clip_id,
-                edit.trim_start_ms,
+                edit.trim_start_ms.max(0),
                 edit.trim_end_ms,
                 edit.middle_cuts_json,
                 edit.track_settings_json,
@@ -531,24 +692,39 @@ impl Database {
         source: &str,
     ) -> Result<BookmarkRecord, DbError> {
         let id = Uuid::new_v4().to_string();
-        self.conn.execute(
-            "INSERT INTO bookmarks (id, clip_id, timestamp_ms, note, source)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, clip_id, timestamp_ms, note, source],
-        )?;
-        if !note.trim().is_empty() {
+        let ts = timestamp_ms.max(0);
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), DbError> {
             self.conn.execute(
-                "INSERT INTO transcripts_fts (clip_id, source_kind, body) VALUES (?1, 'bookmark', ?2)",
-                params![clip_id, note],
+                "INSERT INTO bookmarks (id, clip_id, timestamp_ms, note, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, clip_id, ts, note, source],
             )?;
+            if !note.trim().is_empty() {
+                self.conn.execute(
+                    "INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
+                     VALUES (?1, 'bookmark', ?2, ?3)",
+                    params![clip_id, id, note],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(BookmarkRecord {
+                    id,
+                    clip_id: clip_id.to_string(),
+                    timestamp_ms: ts,
+                    note: note.to_string(),
+                    source: source.to_string(),
+                })
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
         }
-        Ok(BookmarkRecord {
-            id,
-            clip_id: clip_id.to_string(),
-            timestamp_ms,
-            note: note.to_string(),
-            source: source.to_string(),
-        })
     }
 
     pub fn list_bookmarks(&self, clip_id: &str) -> Result<Vec<BookmarkRecord>, DbError> {
@@ -575,10 +751,27 @@ impl Database {
     }
 
     pub fn delete_bookmark(&self, bookmark_id: &str) -> Result<bool, DbError> {
-        let deleted = self
-            .conn
-            .execute("DELETE FROM bookmarks WHERE id = ?1", params![bookmark_id])?;
-        Ok(deleted > 0)
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<bool, DbError> {
+            let deleted = self
+                .conn
+                .execute("DELETE FROM bookmarks WHERE id = ?1", params![bookmark_id])?;
+            self.conn.execute(
+                "DELETE FROM transcripts_fts WHERE source_kind = 'bookmark' AND source_id = ?1",
+                params![bookmark_id],
+            )?;
+            Ok(deleted > 0)
+        })();
+        match res {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
     }
 
     pub fn get_transcript(&self, clip_id: &str) -> Result<Option<TranscriptRecord>, DbError> {
@@ -601,45 +794,63 @@ impl Database {
     }
 
     pub fn upsert_transcript(&self, record: &TranscriptRecord) -> Result<(), DbError> {
-        self.conn.execute(
-            "INSERT INTO transcripts (clip_id, segments_json, full_text, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(clip_id) DO UPDATE SET
-                segments_json = excluded.segments_json,
-                full_text = excluded.full_text,
-                updated_at = excluded.updated_at",
-            params![
-                record.clip_id,
-                record.segments_json,
-                record.full_text,
-                record.updated_at,
-            ],
-        )?;
-        self.conn.execute(
-            "DELETE FROM transcripts_fts WHERE clip_id = ?1 AND source_kind = 'transcript'",
-            params![record.clip_id],
-        )?;
-        if !record.full_text.trim().is_empty() {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), DbError> {
             self.conn.execute(
-                "INSERT INTO transcripts_fts (clip_id, source_kind, body) VALUES (?1, 'transcript', ?2)",
-                params![record.clip_id, record.full_text],
+                "INSERT INTO transcripts (clip_id, segments_json, full_text, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(clip_id) DO UPDATE SET
+                    segments_json = excluded.segments_json,
+                    full_text = excluded.full_text,
+                    updated_at = excluded.updated_at",
+                params![
+                    record.clip_id,
+                    record.segments_json,
+                    record.full_text,
+                    record.updated_at,
+                ],
             )?;
+            self.conn.execute(
+                "DELETE FROM transcripts_fts WHERE clip_id = ?1 AND source_kind = 'transcript'",
+                params![record.clip_id],
+            )?;
+            if !record.full_text.trim().is_empty() {
+                self.conn.execute(
+                    "INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
+                     VALUES (?1, 'transcript', ?1, ?2)",
+                    params![record.clip_id, record.full_text],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
         }
-        Ok(())
     }
 
+    /// Searches indexed transcripts & bookmark notes safely (never crashes on FTS5 punctuation
+    /// and excludes soft-deleted clips).
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<LibrarySearchHit>, DbError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
+        let Some(safe_query) = sanitize_fts5_query(query) else {
             return Ok(Vec::new());
-        }
+        };
+        let clamped_limit = limit.clamp(1, 500) as i64;
         let mut stmt = self.conn.prepare(
-            "SELECT clip_id, source_kind, snippet(transcripts_fts, 2, '[', ']', '...', 12)
-             FROM transcripts_fts
-             WHERE transcripts_fts MATCH ?1
+            "SELECT f.clip_id, f.source_kind, snippet(transcripts_fts, 3, '[', ']', '...', 12)
+             FROM transcripts_fts f
+             INNER JOIN clips c ON c.id = f.clip_id
+             WHERE transcripts_fts MATCH ?1 AND c.deleted_at IS NULL
+             ORDER BY bm25(transcripts_fts)
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![trimmed, limit as i64], |row| {
+        let rows = stmt.query_map(params![safe_query, clamped_limit], |row| {
             Ok(LibrarySearchHit {
                 clip_id: row.get(0)?,
                 source_kind: row.get(1)?,
@@ -654,14 +865,20 @@ impl Database {
     }
 
     pub fn create_collection(&self, name: &str, now_ts: i64) -> Result<CollectionRecord, DbError> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(DbError::InvalidInput(
+                "Collection name cannot be empty.".into(),
+            ));
+        }
         let id = Uuid::new_v4().to_string();
         self.conn.execute(
             "INSERT INTO collections (id, name, created_at) VALUES (?1, ?2, ?3)",
-            params![id, name.trim(), now_ts],
+            params![id, clean, now_ts],
         )?;
         Ok(CollectionRecord {
             id,
-            name: name.trim().to_string(),
+            name: clean.to_string(),
             created_at: now_ts,
         })
     }
@@ -712,28 +929,22 @@ impl Database {
 
     pub fn upsert_tag(&self, name: &str, tag_type: &str) -> Result<TagRecord, DbError> {
         let clean = name.trim();
-        let existing: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM tags WHERE name = ?1 AND type = ?2",
-                params![clean, tag_type],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = existing {
-            return Ok(TagRecord {
-                id,
-                name: clean.to_string(),
-                tag_type: tag_type.to_string(),
-            });
+        if clean.is_empty() {
+            return Err(DbError::InvalidInput("Tag name cannot be empty.".into()));
         }
         let id = Uuid::new_v4().to_string();
         self.conn.execute(
-            "INSERT INTO tags (id, name, type) VALUES (?1, ?2, ?3)",
+            "INSERT INTO tags (id, name, type) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name, type) DO NOTHING",
             params![id, clean, tag_type],
         )?;
+        let resolved_id: String = self.conn.query_row(
+            "SELECT id FROM tags WHERE name = ?1 AND type = ?2",
+            params![clean, tag_type],
+            |r| r.get(0),
+        )?;
         Ok(TagRecord {
-            id,
+            id: resolved_id,
             name: clean.to_string(),
             tag_type: tag_type.to_string(),
         })
@@ -874,7 +1085,6 @@ impl Database {
         Ok(out)
     }
 
-    /// Returns unwatched, unedited, non-favorite clips created before `older_than_ts`.
     pub fn list_cleanup_candidates(&self, older_than_ts: i64) -> Result<Vec<ClipRecord>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT c.id, c.file_path, c.drive_uuid, c.game_name, c.session_id, c.created_at,
@@ -933,11 +1143,12 @@ impl Database {
         error_message: Option<&str>,
         updated_at: i64,
     ) -> Result<bool, DbError> {
+        let pct = progress_pct.clamp(0.0, 100.0);
         let updated = self.conn.execute(
             "UPDATE export_jobs
              SET status = ?1, progress_pct = ?2, error_message = ?3, updated_at = ?4
              WHERE id = ?5",
-            params![status, progress_pct, error_message, updated_at, job_id],
+            params![status, pct, error_message, updated_at, job_id],
         )?;
         Ok(updated > 0)
     }
@@ -1083,6 +1294,30 @@ CREATE TABLE IF NOT EXISTS export_jobs (
 CREATE INDEX IF NOT EXISTS idx_export_jobs_status ON export_jobs (status, created_at);
 "#;
 
+const MIGRATION_V2: &str = r#"
+DROP TABLE IF EXISTS transcripts_fts;
+
+CREATE VIRTUAL TABLE transcripts_fts USING fts5(
+    clip_id UNINDEXED,
+    source_kind UNINDEXED,
+    source_id UNINDEXED,
+    body
+);
+
+INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
+SELECT clip_id, 'transcript', clip_id, full_text FROM transcripts WHERE trim(full_text) != '';
+
+INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
+SELECT clip_id, 'bookmark', id, note FROM bookmarks WHERE trim(note) != '';
+
+CREATE INDEX IF NOT EXISTS idx_clips_drive_uuid ON clips (drive_uuid);
+CREATE INDEX IF NOT EXISTS idx_clips_active_created ON clips (created_at DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_clips_trashed ON clips (deleted_at DESC) WHERE deleted_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_collection_clips_clip ON collection_clips (clip_id);
+CREATE INDEX IF NOT EXISTS idx_clip_tags_tag ON clip_tags (tag_id);
+CREATE INDEX IF NOT EXISTS idx_export_jobs_clip ON export_jobs (clip_id);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,6 +1348,45 @@ mod tests {
         let db = Database::open(&dir.path().join("library.db")).expect("open");
         assert_eq!(db.journal_mode().expect("journal").to_lowercase(), "wal");
         assert_eq!(db.schema_version().expect("version"), LATEST_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn fts5_handles_punctuation_deleted_bookmarks_and_trashed_clips() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let clip = db.insert_clip(&sample_clip()).expect("insert clip");
+
+        let bm = db
+            .add_bookmark(&clip.id, 12_000, "insane cs-go 1v5 clutch!", "manual")
+            .expect("bookmark");
+        // Special characters & unbalanced quotes must never crash FTS5
+        for tricky in ["\"unbalanced", "cs-go", "12:30", "OR", "*+-()"] {
+            let _ = db.search_fts(tricky, 20).expect("fts5 must not error");
+        }
+        assert_eq!(db.search_fts("clutch", 10).expect("hit").len(), 1);
+
+        // Deleting bookmark removes its FTS row cleanly
+        assert!(db.delete_bookmark(&bm.id).expect("delete bm"));
+        assert!(db
+            .search_fts("clutch", 10)
+            .expect("deleted bm gone")
+            .is_empty());
+
+        // Soft-deleted clip must not appear in live search
+        db.upsert_transcript(&TranscriptRecord {
+            clip_id: clip.id.clone(),
+            segments_json: "[]".into(),
+            full_text: "nice shot buddy".into(),
+            updated_at: 1_795_723_220,
+        })
+        .expect("transcript");
+        assert_eq!(db.search_fts("buddy", 10).expect("active hit").len(), 1);
+        assert!(db
+            .soft_delete_clip(&clip.id, 1_795_723_300)
+            .expect("soft del"));
+        assert!(db
+            .search_fts("buddy", 10)
+            .expect("trashed excluded")
+            .is_empty());
     }
 
     #[test]
@@ -1162,37 +1436,19 @@ mod tests {
         })
         .expect("upsert edit");
 
-        // Now clip is edited, so it is no longer a cleanup candidate.
         assert!(db
             .list_cleanup_candidates(clip.created_at + 100)
             .expect("cleanup2")
             .is_empty());
-
-        db.add_bookmark(&clip.id, 12_000, "insane clutch ace", "manual")
-            .expect("bookmark");
-        db.upsert_transcript(&TranscriptRecord {
-            clip_id: clip.id.clone(),
-            segments_json: r#"[{"start":10.0,"end":12.5,"text":"nice shot buddy"}]"#.into(),
-            full_text: "nice shot buddy".into(),
-            updated_at: 1_795_723_220,
-        })
-        .expect("transcript");
-
-        let hits = db.search_fts("clutch", 10).expect("fts bookmark");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].source_kind, "bookmark");
-
-        let hits2 = db.search_fts("buddy", 10).expect("fts transcript");
-        assert_eq!(hits2.len(), 1);
-        assert_eq!(hits2[0].source_kind, "transcript");
 
         let job = db
             .enqueue_export_job(&clip.id, "discord_10mb", "/tmp/out.mp4", 1_795_723_230)
             .expect("enqueue export");
         assert_eq!(job.status, "queued");
         assert!(db
-            .update_export_job_status(&job.id, "completed", 100.0, None, 1_795_723_240)
-            .expect("update job"));
+            .update_export_job_status(&job.id, "running", 25.0, None, 1_795_723_235)
+            .expect("running"));
+        assert_eq!(db.reset_stuck_export_jobs(1_795_723_240).expect("reset"), 1);
 
         assert!(db
             .soft_delete_clip(&clip.id, 1_795_723_300)

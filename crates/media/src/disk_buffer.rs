@@ -69,10 +69,21 @@ impl DiskRingBuffer {
         for entry in fs::read_dir(&self.root_dir)? {
             let entry = entry?;
             let path = entry.path();
+            let valid_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mkv" | "mp4"));
+            if !valid_ext {
+                continue;
+            }
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 if let Some(num_str) = stem.strip_prefix("seg_") {
                     if let Ok(idx) = num_str.parse::<u64>() {
                         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        if size == 0 {
+                            let _ = fs::remove_file(&path);
+                            continue;
+                        }
                         found.push((idx, path, size));
                     }
                 }
@@ -159,7 +170,11 @@ impl DiskRingBuffer {
     pub fn write_concat_manifest(&self, dest: &Path) -> Result<usize, DiskBufferError> {
         let mut lines = String::new();
         for seg in &self.segments {
-            let escaped = seg.path.to_string_lossy().replace('\'', "'\\''");
+            let escaped = seg
+                .path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace('\'', "'\\''");
             lines.push_str(&format!("file '{escaped}'\n"));
         }
         fs::write(dest, lines)?;

@@ -4,7 +4,9 @@ mod state;
 mod updater;
 
 use state::AppState;
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use truongclips_core::AppConfig;
+use updater::UpdaterAppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -20,6 +22,17 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // Allow configured clip output directory and app data dir in the scoped asset protocol.
+            let state = app.state::<AppState>();
+            let _ = app
+                .asset_protocol_scope()
+                .allow_directory(state.data_dir(), true);
+            if let Ok(cfg) = AppConfig::load_or_default(state.config_path()) {
+                let _ = app
+                    .asset_protocol_scope()
+                    .allow_directory(&cfg.output_dir, true);
+            }
+
             // Auto-start bundled headless daemon silently if it isn't already running.
             let endpoint = truongclips_core::default_ipc_endpoint();
             tauri::async_runtime::spawn(async move {

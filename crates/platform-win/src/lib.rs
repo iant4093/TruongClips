@@ -182,19 +182,30 @@ pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
     }
 }
 
-/// Copies a file path to the Windows file clipboard (`CF_HDROP` via PowerShell `Set-Clipboard -Path`)
-/// so Discord exports can be pasted immediately with `Ctrl+V`.
+/// Copies a file path to the Windows file clipboard (`CF_HDROP` via PowerShell `Set-Clipboard -LiteralPath`)
+/// passing the path strictly via environment variable (zero string interpolation / command injection).
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
     #[cfg(target_os = "windows")]
     {
-        let escaped = path.to_string_lossy().replace('\'', "''");
-        let out = std::process::Command::new("powershell")
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let ps_exe = Path::new(&sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+
+        let out = std::process::Command::new(ps_exe)
+            .env("TRUONGCLIPS_CLIP_PATH", path)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                &format!("Set-Clipboard -Path '{escaped}'"),
+                "Set-Clipboard -LiteralPath $env:TRUONGCLIPS_CLIP_PATH",
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| CaptureError::Backend(format!("Clipboard copy failed: {e}")))?;
         if !out.status.success() {
@@ -330,13 +341,59 @@ impl WinAppDetector {
     pub fn stop_competing_recorder(pid: u32) -> Result<(), CaptureError> {
         #[cfg(target_os = "windows")]
         {
+            use windows::core::PWSTR;
             use windows::Win32::Foundation::CloseHandle;
             use windows::Win32::System::Threading::{
-                OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+                OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
             };
 
-            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }
-                .map_err(|e| CaptureError::Backend(format!("Unable to open process {pid}: {e}")))?;
+            if pid == 0 || pid == std::process::id() {
+                return Err(CaptureError::Backend(format!(
+                    "Refusing to terminate invalid or current PID {pid}"
+                )));
+            }
+
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                )
+            }
+            .map_err(|e| CaptureError::Backend(format!("Unable to open process {pid}: {e}")))?;
+
+            let mut path_buf = vec![0u16; 1024];
+            let mut size = path_buf.len() as u32;
+            let image_ok = unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(path_buf.as_mut_ptr()),
+                    &mut size,
+                )
+            }
+            .is_ok();
+
+            if !image_ok {
+                let _ = unsafe { CloseHandle(handle) };
+                return Err(CaptureError::Backend(format!(
+                    "Unable to verify executable identity of PID {pid}; refusing to terminate"
+                )));
+            }
+
+            let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+            let exe_name = Path::new(&full_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if match_competing_recorder_name(exe_name).is_none() {
+                let _ = unsafe { CloseHandle(handle) };
+                return Err(CaptureError::Backend(format!(
+                    "PID {pid} ('{exe_name}') is not a recognized competing recorder; refusing to terminate"
+                )));
+            }
+
             let res = unsafe { TerminateProcess(handle, 0) };
             let _ = unsafe { CloseHandle(handle) };
             res.map_err(|e| {
@@ -671,11 +728,32 @@ pub fn configure_hkcu_daemon_autostart(
         }
 
         let res = if enabled {
-            let cmd = format!(
-                "\"{}\" --delay-secs {}",
-                daemon_exe_path.display(),
-                delay_secs
-            );
+            let canonical = std::fs::canonicalize(daemon_exe_path).map_err(|e| {
+                CaptureError::Backend(format!(
+                    "Daemon executable path is invalid or missing ({}): {e}",
+                    daemon_exe_path.display()
+                ))
+            })?;
+            let fname = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !fname.eq_ignore_ascii_case("truongclips-daemon.exe") {
+                let _ = unsafe { RegCloseKey(hkey) };
+                return Err(CaptureError::Backend(format!(
+                    "Refusing to register unexpected autostart binary: {fname}"
+                )));
+            }
+            let display = canonical.to_string_lossy();
+            let cleaned = display.strip_prefix(r"\\?\").unwrap_or(&display);
+            if cleaned.contains('"')
+                || cleaned.ends_with('\\')
+                || cleaned.chars().any(|c| c.is_control())
+            {
+                let _ = unsafe { RegCloseKey(hkey) };
+                return Err(CaptureError::Backend(
+                    "Daemon executable path contains unsafe characters for Run key".into(),
+                ));
+            }
+            let safe_delay = delay_secs.min(300);
+            let cmd = format!("\"{cleaned}\" --delay-secs {safe_delay}");
             let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes =
                 unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };

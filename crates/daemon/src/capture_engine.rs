@@ -6,16 +6,19 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
-use truongclips_core::{AppConfig, EncoderBackend, GpuCapabilities, VideoCodec};
-use truongclips_media::{ffmpeg_video_encoder_name, locate_binary};
+use truongclips_core::{AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec};
+use truongclips_media::{encoder_quality_args, ffmpeg_video_encoder_name, locate_binary};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct CaptureProfile {
@@ -37,10 +40,13 @@ pub struct LiveCaptureSupervisor {
     ring_dir: PathBuf,
     segment_secs: u32,
     max_duration_secs: u32,
+    generation: u64,
     child: Option<Child>,
     started_at: Option<Instant>,
     profiles: Vec<CaptureProfile>,
     active_profile_idx: usize,
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
     paused: bool,
     session_child: Option<(Child, PathBuf, PathBuf, String)>,
 }
@@ -49,18 +55,34 @@ impl LiveCaptureSupervisor {
     pub fn new(ring_dir: PathBuf, config: &AppConfig, gpu: &GpuCapabilities) -> Self {
         let _ = fs::create_dir_all(&ring_dir);
         let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
-        let profiles = build_capture_profiles(&ring_dir, segment_secs, config, gpu);
+        let max_duration_secs = config.buffer.duration_secs.max(15);
+        let generation = 1;
+        let profiles = build_capture_profiles(
+            &ring_dir,
+            generation,
+            segment_secs,
+            max_duration_secs,
+            config,
+            gpu,
+        );
         Self {
             ring_dir,
             segment_secs,
-            max_duration_secs: config.buffer.duration_secs.max(15),
+            max_duration_secs,
+            generation,
             child: None,
             started_at: None,
             profiles,
             active_profile_idx: 0,
+            consecutive_failures: 0,
+            next_retry_at: None,
             paused: false,
             session_child: None,
         }
+    }
+
+    pub fn ring_dir(&self) -> &Path {
+        &self.ring_dir
     }
 
     pub fn active_profile(&self) -> Option<&CaptureProfile> {
@@ -69,10 +91,21 @@ impl LiveCaptureSupervisor {
 
     pub fn reconfigure(&mut self, config: &AppConfig, gpu: &GpuCapabilities) {
         self.stop_ring_capture();
+        self.clear_ring_segments();
+        self.generation = self.generation.saturating_add(1);
         self.segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         self.max_duration_secs = config.buffer.duration_secs.max(15);
-        self.profiles = build_capture_profiles(&self.ring_dir, self.segment_secs, config, gpu);
+        self.profiles = build_capture_profiles(
+            &self.ring_dir,
+            self.generation,
+            self.segment_secs,
+            self.max_duration_secs,
+            config,
+            gpu,
+        );
         self.active_profile_idx = 0;
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -83,14 +116,27 @@ impl LiveCaptureSupervisor {
         if paused {
             self.stop_ring_capture();
         } else {
-            // Reset to preferred zero-copy hardware profile when resuming from lock screen / privacy pause
             self.active_profile_idx = 0;
+            self.consecutive_failures = 0;
+            self.next_retry_at = None;
+        }
+    }
+
+    fn clear_ring_segments(&self) {
+        if let Ok(entries) = fs::read_dir(&self.ring_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("mkv") {
+                    let _ = fs::remove_file(p);
+                }
+            }
         }
     }
 
     /// Called periodically (~1-2s) by the daemon watchdog:
     /// - Ensures the capture process is alive when not paused
-    /// - Automatically falls back across GPU/CPU profiles if a driver/capture mode fails immediately
+    /// - Automatically falls back across GPU/CPU profiles if a driver/capture mode fails quickly
+    /// - Applies exponential backoff if all profiles fail (e.g., locked desktop / missing TCC)
     /// - Prunes old rolling ring segments to stay within `max_duration_secs`
     pub fn tick(&mut self) {
         self.prune_old_segments();
@@ -114,23 +160,53 @@ impl LiveCaptureSupervisor {
                     );
                     self.child = None;
                     self.started_at = None;
-                    // Fast exit (< 3s) means this capture/encoder profile is unsupported here -> advance fallback
-                    if ran_for < Duration::from_secs(3)
-                        && self.active_profile_idx + 1 < self.profiles.len()
-                    {
-                        self.active_profile_idx += 1;
-                        info!(
-                            "Falling back to capture profile: {}",
-                            self.profiles[self.active_profile_idx].label
-                        );
+
+                    // Fast exit (< 6s) indicates unsupported capture/encoder mode -> advance fallback
+                    if ran_for < Duration::from_secs(6) {
+                        if self.active_profile_idx + 1 < self.profiles.len() {
+                            self.active_profile_idx += 1;
+                            self.clear_ring_segments();
+                            info!(
+                                "Falling back to capture profile: {}",
+                                self.profiles[self.active_profile_idx].label
+                            );
+                        } else {
+                            // Exhausted all profiles: wrap back to 0 with exponential backoff
+                            self.active_profile_idx = 0;
+                            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                            let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
+                            self.next_retry_at =
+                                Some(Instant::now() + Duration::from_secs(backoff_secs));
+                            warn!(
+                                "All capture profiles exited quickly; retrying in {backoff_secs}s"
+                            );
+                        }
+                    } else {
+                        self.consecutive_failures = 0;
+                        self.next_retry_at = None;
                     }
                 }
-                Ok(None) => return, // Still running cleanly!
+                Ok(None) => {
+                    if self
+                        .started_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+                    {
+                        self.consecutive_failures = 0;
+                    }
+                    return;
+                }
                 Err(_) => {
                     self.child = None;
                     self.started_at = None;
                 }
             }
+        }
+
+        if let Some(retry_at) = self.next_retry_at {
+            if Instant::now() < retry_at {
+                return;
+            }
+            self.next_retry_at = None;
         }
 
         self.spawn_ring_capture();
@@ -165,6 +241,9 @@ impl LiveCaptureSupervisor {
             }
             Err(err) => {
                 warn!("Failed to spawn capture worker '{}': {err}", profile.label);
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
+                self.next_retry_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
             }
         }
     }
@@ -198,7 +277,6 @@ impl LiveCaptureSupervisor {
         let total_bytes: u64 = segs.iter().map(|(_, _, sz)| *sz).sum();
         let segments: Vec<PathBuf> = segs.into_iter().map(|(_, p, _)| p).collect();
         let count = segments.len();
-        // Estimate buffered seconds from finalized segments
         let buffered_secs =
             (count as f32 * self.segment_secs as f32).min(self.max_duration_secs as f32);
 
@@ -221,66 +299,39 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    /// Remuxes the active rolling segments losslessly (`-c copy -movflags +faststart`) into `dest_mp4`.
-    pub fn remux_ring_to_mp4(&self, dest_mp4: &Path) -> Result<usize, String> {
+    /// Collects finalized segments currently ready to be remuxed without blocking the caller.
+    pub fn collect_remux_segments(&self) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
         let stats = self.ring_stats();
         if stats.segments.is_empty() {
             return Err("No captured ring-buffer segments available yet.".into());
         }
 
-        // Prefer finalized segments (all except the currently-open last segment) if >= 2 exist,
-        // otherwise use the single segment available.
         let usable: &[PathBuf] = if stats.segments.len() >= 2 {
             &stats.segments[..stats.segments.len() - 1]
         } else {
             &stats.segments[..]
         };
 
-        let non_empty: Vec<&PathBuf> = usable
+        let non_empty: Vec<PathBuf> = usable
             .iter()
             .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 1024))
+            .cloned()
             .collect();
 
         if non_empty.is_empty() {
-            return Err("Ring-buffer segments are still initializing (< 1 KB). Wait 2–3 seconds and try again.".into());
+            return Err(
+                "Ring-buffer segments are still initializing (< 1 KB). Wait 2–3 seconds and try again."
+                    .into(),
+            );
         }
 
-        if let Some(parent) = dest_mp4.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+        Ok((self.ring_dir.clone(), non_empty, stats.buffered_secs))
+    }
 
-        let manifest_path = self.ring_dir.join("remux_concat.txt");
-        let mut content = String::new();
-        for seg in &non_empty {
-            let escaped = seg
-                .to_string_lossy()
-                .replace('\\', "/")
-                .replace('\'', "'\\''");
-            content.push_str(&format!("file '{escaped}'\n"));
-        }
-        fs::write(&manifest_path, content).map_err(|e| e.to_string())?;
-
-        let args = vec![
-            "-y".into(),
-            "-v".into(),
-            "error".into(),
-            "-f".into(),
-            "concat".into(),
-            "-safe".into(),
-            "0".into(),
-            "-i".into(),
-            manifest_path.to_string_lossy().into_owned(),
-            "-c".into(),
-            "copy".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-            dest_mp4.to_string_lossy().into_owned(),
-        ];
-
-        let res = truongclips_media::run_ffmpeg(&args);
-        let _ = fs::remove_file(&manifest_path);
-        res.map_err(|e| e.to_string())?;
-        Ok(non_empty.len())
+    /// Remuxes the active rolling segments losslessly (`-c copy -movflags +faststart`) into `dest_mp4`.
+    pub fn remux_ring_to_mp4(&self, dest_mp4: &Path) -> Result<usize, String> {
+        let (ring_dir, segments, _) = self.collect_remux_segments()?;
+        remux_segments_to_mp4(&ring_dir, &segments, dest_mp4)
     }
 
     pub fn start_session_recording(
@@ -318,32 +369,17 @@ impl LiveCaptureSupervisor {
         Ok(())
     }
 
+    /// Detaches the active full-session recording handle so it can be stopped & remuxed off-lock.
+    pub fn take_session_recording(&mut self) -> Option<(Child, PathBuf, PathBuf, String)> {
+        self.session_child.take()
+    }
+
     /// Stops an active full-session recording, remuxes `.mkv` -> `.mp4` (`+faststart`), and returns `(dest_mp4, game_name)`.
     pub fn stop_session_recording(&mut self) -> Result<Option<(PathBuf, String)>, String> {
-        let Some((mut child, temp_mkv, dest_mp4, game_name)) = self.session_child.take() else {
+        let Some(handle) = self.session_child.take() else {
             return Ok(None);
         };
-        graceful_stop_ffmpeg(&mut child);
-
-        if temp_mkv.is_file() && fs::metadata(&temp_mkv).is_ok_and(|m| m.len() > 1024) {
-            let args = vec![
-                "-y".into(),
-                "-v".into(),
-                "error".into(),
-                "-i".into(),
-                temp_mkv.to_string_lossy().into_owned(),
-                "-c".into(),
-                "copy".into(),
-                "-movflags".into(),
-                "+faststart".into(),
-                dest_mp4.to_string_lossy().into_owned(),
-            ];
-            truongclips_media::run_ffmpeg(&args).map_err(|e| e.to_string())?;
-            let _ = fs::remove_file(&temp_mkv);
-            return Ok(Some((dest_mp4, game_name)));
-        }
-        let _ = fs::remove_file(&temp_mkv);
-        Ok(None)
+        finalize_session_recording(handle)
     }
 
     pub fn shutdown(&mut self) {
@@ -356,6 +392,81 @@ impl Drop for LiveCaptureSupervisor {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Standalone remux helper designed to run inside `spawn_blocking` without holding daemon state locks.
+pub fn remux_segments_to_mp4(
+    ring_dir: &Path,
+    segments: &[PathBuf],
+    dest_mp4: &Path,
+) -> Result<usize, String> {
+    if segments.is_empty() {
+        return Err("No captured ring-buffer segments available yet.".into());
+    }
+    if let Some(parent) = dest_mp4.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let manifest_path = ring_dir.join(format!("remux_concat_{}_{}.txt", std::process::id(), seq));
+    let mut content = String::new();
+    for seg in segments {
+        let escaped = seg
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('\'', "'\\''");
+        content.push_str(&format!("file '{escaped}'\n"));
+    }
+    fs::write(&manifest_path, content).map_err(|e| e.to_string())?;
+
+    let args = vec![
+        "-y".into(),
+        "-v".into(),
+        "error".into(),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        manifest_path.to_string_lossy().into_owned(),
+        "-c".into(),
+        "copy".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        dest_mp4.to_string_lossy().into_owned(),
+    ];
+
+    let res = truongclips_media::run_ffmpeg(&args);
+    let _ = fs::remove_file(&manifest_path);
+    res.map_err(|e| e.to_string())?;
+    Ok(segments.len())
+}
+
+/// Finalizes a detached full-session recording handle (intended for `spawn_blocking`).
+pub fn finalize_session_recording(
+    (mut child, temp_mkv, dest_mp4, game_name): (Child, PathBuf, PathBuf, String),
+) -> Result<Option<(PathBuf, String)>, String> {
+    graceful_stop_ffmpeg(&mut child);
+
+    if temp_mkv.is_file() && fs::metadata(&temp_mkv).is_ok_and(|m| m.len() > 1024) {
+        let args = vec![
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-i".into(),
+            temp_mkv.to_string_lossy().into_owned(),
+            "-c".into(),
+            "copy".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            dest_mp4.to_string_lossy().into_owned(),
+        ];
+        truongclips_media::run_ffmpeg(&args).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&temp_mkv);
+        return Ok(Some((dest_mp4, game_name)));
+    }
+    let _ = fs::remove_file(&temp_mkv);
+    Ok(None)
 }
 
 fn graceful_stop_ffmpeg(child: &mut Child) {
@@ -390,16 +501,31 @@ fn pick_preferred_codec(config: &AppConfig, gpu: &GpuCapabilities) -> VideoCodec
     VideoCodec::H264
 }
 
+fn gdigrab_input_spec(target: &CaptureTarget) -> String {
+    match target {
+        CaptureTarget::Window { title, .. } if !title.trim().is_empty() => {
+            format!("title={}", title.trim())
+        }
+        _ => "desktop".to_string(),
+    }
+}
+
 fn build_capture_profiles(
     ring_dir: &Path,
+    generation: u64,
     segment_secs: u32,
+    max_duration_secs: u32,
     config: &AppConfig,
     gpu: &GpuCapabilities,
 ) -> Vec<CaptureProfile> {
     let fps = config.recording.fps.clamp(15, 240);
     let gop = fps * 2;
     let cqp = config.recording.cqp.clamp(14, 38);
-    let pattern = ring_dir.join("seg_%06d.mkv").to_string_lossy().into_owned();
+    let wrap_count = ((max_duration_secs / segment_secs.max(1)).max(4) + 6).min(1000);
+    let pattern = ring_dir
+        .join(format!("seg_g{generation}_%06d.mkv"))
+        .to_string_lossy()
+        .into_owned();
     let mut profiles = Vec::new();
 
     // Optional synthetic testsrc2 + sine audio source for headless/locked-screen CI & E2E verification
@@ -415,47 +541,53 @@ fn build_capture_profiles(
         let codec = pick_preferred_codec(config, gpu);
         if let Some(backend) = hw_backend {
             let enc = ffmpeg_video_encoder_name(backend, codec);
+            let mut args = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "warning".into(),
+                "-re".into(),
+                "-f".into(),
+                "lavfi".into(),
+                "-i".into(),
+                format!("testsrc2=size=1920x1080:rate={fps}"),
+                "-f".into(),
+                "lavfi".into(),
+                "-i".into(),
+                "sine=frequency=440:sample_rate=48000".into(),
+                "-fps_mode".into(),
+                "cfr".into(),
+                "-r".into(),
+                fps.to_string(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-c:v".into(),
+                enc.into(),
+            ];
+            args.extend(encoder_quality_args(backend, codec, cqp, true));
+            args.extend([
+                "-g".into(),
+                gop.to_string(),
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                "192k".into(),
+                "-f".into(),
+                "segment".into(),
+                "-segment_time".into(),
+                segment_secs.to_string(),
+                "-segment_wrap".into(),
+                wrap_count.to_string(),
+                "-reset_timestamps".into(),
+                "1".into(),
+                "-segment_format".into(),
+                "matroska".into(),
+                pattern.clone(),
+            ]);
             profiles.push(CaptureProfile {
                 label: format!("Synthetic 1080p60 + {enc}"),
                 backend,
                 codec,
-                args: vec![
-                    "-hide_banner".into(),
-                    "-loglevel".into(),
-                    "warning".into(),
-                    "-re".into(),
-                    "-f".into(),
-                    "lavfi".into(),
-                    "-i".into(),
-                    format!("testsrc2=size=1920x1080:rate={fps}"),
-                    "-f".into(),
-                    "lavfi".into(),
-                    "-i".into(),
-                    "sine=frequency=440:sample_rate=48000".into(),
-                    "-fps_mode".into(),
-                    "cfr".into(),
-                    "-r".into(),
-                    fps.to_string(),
-                    "-pix_fmt".into(),
-                    "yuv420p".into(),
-                    "-c:v".into(),
-                    enc.into(),
-                    "-g".into(),
-                    gop.to_string(),
-                    "-c:a".into(),
-                    "aac".into(),
-                    "-b:a".into(),
-                    "192k".into(),
-                    "-f".into(),
-                    "segment".into(),
-                    "-segment_time".into(),
-                    segment_secs.to_string(),
-                    "-reset_timestamps".into(),
-                    "1".into(),
-                    "-segment_format".into(),
-                    "matroska".into(),
-                    pattern.clone(),
-                ],
+                args,
             });
         }
         profiles.push(CaptureProfile {
@@ -497,6 +629,8 @@ fn build_capture_profiles(
                 "segment".into(),
                 "-segment_time".into(),
                 segment_secs.to_string(),
+                "-segment_wrap".into(),
+                wrap_count.to_string(),
                 "-reset_timestamps".into(),
                 "1".into(),
                 "-segment_format".into(),
@@ -522,90 +656,65 @@ fn build_capture_profiles(
         } else {
             "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
         };
+        let gdi_input = gdigrab_input_spec(&config.recording.capture_target);
+        let is_window_target = matches!(
+            config.recording.capture_target,
+            CaptureTarget::Window { .. }
+        );
 
         if let Some(backend) = hw_backend {
             let enc = ffmpeg_video_encoder_name(backend, codec);
-            // Profile 1: True zero-copy DXGI Desktop Duplication (`ddagrab`) -> Hardware Encoder
-            profiles.push(CaptureProfile {
-                label: format!("Windows DXGI ddagrab (zero-copy) + {enc}"),
-                backend,
-                codec,
-                args: vec![
+
+            // Profile 1: DXGI Desktop Duplication (`ddagrab`) -> nv12 -> Hardware Encoder (skip if pinned to a specific window)
+            if !is_window_target {
+                let dda_filter = if config.recording.gpu_downscale {
+                    format!(
+                        "ddagrab=framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format=nv12"
+                    )
+                } else {
+                    format!(
+                        "ddagrab=framerate={fps}:draw_mouse=1,hwdownload,format=bgra,format=nv12"
+                    )
+                };
+                let mut args = vec![
                     "-hide_banner".into(),
                     "-loglevel".into(),
                     "warning".into(),
                     "-filter_complex".into(),
-                    format!("ddagrab=framerate={fps}:draw_mouse=1"),
+                    dda_filter,
                     "-fps_mode".into(),
                     "cfr".into(),
                     "-r".into(),
                     fps.to_string(),
                     "-c:v".into(),
                     enc.into(),
+                ];
+                args.extend(encoder_quality_args(backend, codec, cqp, true));
+                args.extend([
                     "-g".into(),
                     gop.to_string(),
                     "-f".into(),
                     "segment".into(),
                     "-segment_time".into(),
                     segment_secs.to_string(),
+                    "-segment_wrap".into(),
+                    wrap_count.to_string(),
                     "-reset_timestamps".into(),
                     "1".into(),
                     "-segment_format".into(),
                     "matroska".into(),
                     pattern.clone(),
-                ],
-            });
+                ]);
+                profiles.push(CaptureProfile {
+                    label: format!("Windows DXGI ddagrab + {enc}"),
+                    backend,
+                    codec,
+                    args,
+                });
+            }
 
-            // Profile 2: Primary-monitor GDI capture -> Hardware Encoder
-            profiles.push(CaptureProfile {
-                label: format!("Windows gdigrab + {enc}"),
-                backend,
-                codec,
-                args: vec![
-                    "-hide_banner".into(),
-                    "-loglevel".into(),
-                    "warning".into(),
-                    "-f".into(),
-                    "gdigrab".into(),
-                    "-framerate".into(),
-                    fps.to_string(),
-                    "-draw_mouse".into(),
-                    "1".into(),
-                    "-offset_x".into(),
-                    "0".into(),
-                    "-offset_y".into(),
-                    "0".into(),
-                    "-i".into(),
-                    "desktop".into(),
-                    "-vf".into(),
-                    scale_vf.clone(),
-                    "-fps_mode".into(),
-                    "cfr".into(),
-                    "-r".into(),
-                    fps.to_string(),
-                    "-c:v".into(),
-                    enc.into(),
-                    "-g".into(),
-                    gop.to_string(),
-                    "-f".into(),
-                    "segment".into(),
-                    "-segment_time".into(),
-                    segment_secs.to_string(),
-                    "-reset_timestamps".into(),
-                    "1".into(),
-                    "-segment_format".into(),
-                    "matroska".into(),
-                    pattern.clone(),
-                ],
-            });
-        }
-
-        // Profile 3: Universal CPU x264 ultrafast fallback (GT 1030, RX 6400, VMs, RDP)
-        profiles.push(CaptureProfile {
-            label: "Windows gdigrab + CPU x264 ultrafast".into(),
-            backend: EncoderBackend::X264,
-            codec: VideoCodec::H264,
-            args: vec![
+            // Profile 2: GDI capture -> Hardware Encoder
+            let mut gdi_args = vec![
                 "-hide_banner".into(),
                 "-loglevel".into(),
                 "warning".into(),
@@ -615,36 +724,105 @@ fn build_capture_profiles(
                 fps.to_string(),
                 "-draw_mouse".into(),
                 "1".into(),
-                "-offset_x".into(),
-                "0".into(),
-                "-offset_y".into(),
-                "0".into(),
+            ];
+            if !is_window_target {
+                gdi_args.extend([
+                    "-offset_x".into(),
+                    "0".into(),
+                    "-offset_y".into(),
+                    "0".into(),
+                ]);
+            }
+            gdi_args.extend([
                 "-i".into(),
-                "desktop".into(),
+                gdi_input.clone(),
                 "-vf".into(),
-                scale_vf,
+                scale_vf.clone(),
                 "-fps_mode".into(),
                 "cfr".into(),
                 "-r".into(),
                 fps.to_string(),
                 "-c:v".into(),
-                "libx264".into(),
-                "-preset".into(),
-                "ultrafast".into(),
-                "-crf".into(),
-                cqp.to_string(),
+                enc.into(),
+            ]);
+            gdi_args.extend(encoder_quality_args(backend, codec, cqp, true));
+            gdi_args.extend([
                 "-g".into(),
                 gop.to_string(),
                 "-f".into(),
                 "segment".into(),
                 "-segment_time".into(),
                 segment_secs.to_string(),
+                "-segment_wrap".into(),
+                wrap_count.to_string(),
                 "-reset_timestamps".into(),
                 "1".into(),
                 "-segment_format".into(),
                 "matroska".into(),
-                pattern,
-            ],
+                pattern.clone(),
+            ]);
+            profiles.push(CaptureProfile {
+                label: format!("Windows gdigrab + {enc}"),
+                backend,
+                codec,
+                args: gdi_args,
+            });
+        }
+
+        // Profile 3: Universal CPU x264 ultrafast fallback (GT 1030, RX 6400, VMs, RDP)
+        let mut x264_args = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "warning".into(),
+            "-f".into(),
+            "gdigrab".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-draw_mouse".into(),
+            "1".into(),
+        ];
+        if !is_window_target {
+            x264_args.extend([
+                "-offset_x".into(),
+                "0".into(),
+                "-offset_y".into(),
+                "0".into(),
+            ]);
+        }
+        x264_args.extend([
+            "-i".into(),
+            gdi_input,
+            "-vf".into(),
+            scale_vf,
+            "-fps_mode".into(),
+            "cfr".into(),
+            "-r".into(),
+            fps.to_string(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "ultrafast".into(),
+            "-crf".into(),
+            cqp.to_string(),
+            "-g".into(),
+            gop.to_string(),
+            "-f".into(),
+            "segment".into(),
+            "-segment_time".into(),
+            segment_secs.to_string(),
+            "-segment_wrap".into(),
+            wrap_count.to_string(),
+            "-reset_timestamps".into(),
+            "1".into(),
+            "-segment_format".into(),
+            "matroska".into(),
+            pattern,
+        ]);
+        profiles.push(CaptureProfile {
+            label: "Windows gdigrab + CPU x264 ultrafast".into(),
+            backend: EncoderBackend::X264,
+            codec: VideoCodec::H264,
+            args: x264_args,
         });
     }
 
@@ -652,41 +830,109 @@ fn build_capture_profiles(
     {
         let codec = pick_preferred_codec(config, gpu);
         let vt_enc = ffmpeg_video_encoder_name(EncoderBackend::VideoToolbox, codec);
+        let av_input = if config.audio.privacy_mode_active {
+            "1:none"
+        } else {
+            "1:0"
+        };
+        let mut vt_args = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "warning".into(),
+            "-f".into(),
+            "avfoundation".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-capture_cursor".into(),
+            "1".into(),
+            "-i".into(),
+            av_input.into(),
+            "-fps_mode".into(),
+            "cfr".into(),
+            "-r".into(),
+            fps.to_string(),
+            "-c:v".into(),
+            vt_enc.into(),
+        ];
+        vt_args.extend(encoder_quality_args(
+            EncoderBackend::VideoToolbox,
+            codec,
+            cqp,
+            true,
+        ));
+        if !config.audio.privacy_mode_active {
+            vt_args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+        }
+        vt_args.extend([
+            "-g".into(),
+            gop.to_string(),
+            "-f".into(),
+            "segment".into(),
+            "-segment_time".into(),
+            segment_secs.to_string(),
+            "-segment_wrap".into(),
+            wrap_count.to_string(),
+            "-reset_timestamps".into(),
+            "1".into(),
+            "-segment_format".into(),
+            "matroska".into(),
+            pattern.clone(),
+        ]);
         profiles.push(CaptureProfile {
             label: format!("macOS AVFoundation + {vt_enc}"),
             backend: EncoderBackend::VideoToolbox,
             codec,
-            args: vec![
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "warning".into(),
-                "-f".into(),
-                "avfoundation".into(),
-                "-framerate".into(),
-                fps.to_string(),
-                "-capture_cursor".into(),
-                "1".into(),
-                "-i".into(),
-                "1:none".into(),
-                "-fps_mode".into(),
-                "cfr".into(),
-                "-r".into(),
-                fps.to_string(),
-                "-c:v".into(),
-                vt_enc.into(),
-                "-g".into(),
-                gop.to_string(),
-                "-f".into(),
-                "segment".into(),
-                "-segment_time".into(),
-                segment_secs.to_string(),
-                "-reset_timestamps".into(),
-                "1".into(),
-                "-segment_format".into(),
-                "matroska".into(),
-                pattern.clone(),
-            ],
+            args: vt_args,
         });
+
+        // Video-only VideoToolbox fallback (in case mic TCC is denied)
+        let mut vt_no_audio = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "warning".into(),
+            "-f".into(),
+            "avfoundation".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-capture_cursor".into(),
+            "1".into(),
+            "-i".into(),
+            "1:none".into(),
+            "-fps_mode".into(),
+            "cfr".into(),
+            "-r".into(),
+            fps.to_string(),
+            "-c:v".into(),
+            vt_enc.into(),
+        ];
+        vt_no_audio.extend(encoder_quality_args(
+            EncoderBackend::VideoToolbox,
+            codec,
+            cqp,
+            true,
+        ));
+        vt_no_audio.extend([
+            "-g".into(),
+            gop.to_string(),
+            "-f".into(),
+            "segment".into(),
+            "-segment_time".into(),
+            segment_secs.to_string(),
+            "-segment_wrap".into(),
+            wrap_count.to_string(),
+            "-reset_timestamps".into(),
+            "1".into(),
+            "-segment_format".into(),
+            "matroska".into(),
+            pattern.clone(),
+        ]);
+        profiles.push(CaptureProfile {
+            label: format!("macOS AVFoundation (video-only) + {vt_enc}"),
+            backend: EncoderBackend::VideoToolbox,
+            codec,
+            args: vt_no_audio,
+        });
+
         profiles.push(CaptureProfile {
             label: "macOS AVFoundation + CPU x264".into(),
             backend: EncoderBackend::X264,
@@ -721,6 +967,8 @@ fn build_capture_profiles(
                 "segment".into(),
                 "-segment_time".into(),
                 segment_secs.to_string(),
+                "-segment_wrap".into(),
+                wrap_count.to_string(),
                 "-reset_timestamps".into(),
                 "1".into(),
                 "-segment_format".into(),
@@ -736,11 +984,14 @@ fn build_capture_profiles(
             fps,
             gop,
             cqp,
+            wrap_count,
             pattern,
             config,
             gpu,
             pick_preferred_codec,
             ffmpeg_video_encoder_name,
+            encoder_quality_args,
+            gdigrab_input_spec,
         );
     }
 
@@ -755,11 +1006,30 @@ fn build_single_file_capture_args(
     let fps = config.recording.fps.clamp(15, 240);
     let gop = fps * 2;
     let cqp = config.recording.cqp.clamp(14, 38);
-    let _ = gpu;
+    let codec = pick_preferred_codec(config, gpu);
+    let backend = gpu
+        .available_backends
+        .first()
+        .copied()
+        .unwrap_or(EncoderBackend::X264);
+    let enc = ffmpeg_video_encoder_name(backend, codec);
 
     #[cfg(target_os = "windows")]
     {
-        vec![
+        let target_w = config.recording.width.max(640) & !1;
+        let target_h = config.recording.height.max(360) & !1;
+        let scale_vf = if config.recording.gpu_downscale {
+            format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
+        } else {
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
+        };
+        let gdi_input = gdigrab_input_spec(&config.recording.capture_target);
+        let is_window_target = matches!(
+            config.recording.capture_target,
+            CaptureTarget::Window { .. }
+        );
+
+        let mut args = vec![
             "-y".into(),
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -770,33 +1040,38 @@ fn build_single_file_capture_args(
             fps.to_string(),
             "-draw_mouse".into(),
             "1".into(),
-            "-offset_x".into(),
-            "0".into(),
-            "-offset_y".into(),
-            "0".into(),
+        ];
+        if !is_window_target {
+            args.extend([
+                "-offset_x".into(),
+                "0".into(),
+                "-offset_y".into(),
+                "0".into(),
+            ]);
+        }
+        args.extend([
             "-i".into(),
-            "desktop".into(),
+            gdi_input,
             "-vf".into(),
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".into(),
+            scale_vf,
             "-fps_mode".into(),
             "cfr".into(),
             "-r".into(),
             fps.to_string(),
             "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "ultrafast".into(),
-            "-crf".into(),
-            cqp.to_string(),
+            enc.into(),
+        ]);
+        args.extend(encoder_quality_args(backend, codec, cqp, true));
+        args.extend([
             "-g".into(),
             gop.to_string(),
             dest_mkv.to_string_lossy().into_owned(),
-        ]
+        ]);
+        args
     }
     #[cfg(target_os = "macos")]
     {
-        let vt_q = (100u8.saturating_sub(cqp.saturating_mul(2))).clamp(35, 85);
-        vec![
+        let mut args = vec![
             "-y".into(),
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -814,17 +1089,19 @@ fn build_single_file_capture_args(
             "-r".into(),
             fps.to_string(),
             "-c:v".into(),
-            "h264_videotoolbox".into(),
-            "-q:v".into(),
-            vt_q.to_string(),
+            enc.into(),
+        ];
+        args.extend(encoder_quality_args(backend, codec, cqp, true));
+        args.extend([
             "-g".into(),
             gop.to_string(),
             dest_mkv.to_string_lossy().into_owned(),
-        ]
+        ]);
+        args
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (fps, gop, cqp, dest_mkv);
+        let _ = (fps, gop, cqp, enc, backend, codec, dest_mkv);
         Vec::new()
     }
 }

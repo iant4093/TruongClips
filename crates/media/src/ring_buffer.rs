@@ -2,8 +2,7 @@ use std::collections::VecDeque;
 use truongclips_capture_traits::EncodedPacket;
 
 /// Bounded RAM-only ring buffer storing encoded GOPs in memory for zero SSD wear.
-/// Guarantees the oldest retained packet is always an IDR keyframe so every saved replay
-/// or live-buffer scrub snapshot starts cleanly without macroblocking.
+/// Guarantees the oldest retained packet is always an IDR keyframe and enforces a hard byte cap.
 #[derive(Debug)]
 pub struct RamRingBuffer {
     packets: VecDeque<EncodedPacket>,
@@ -25,6 +24,10 @@ impl RamRingBuffer {
     }
 
     pub fn push(&mut self, packet: EncodedPacket) {
+        // Maintain the IDR-first invariant: drop leading non-keyframes while empty.
+        if self.packets.is_empty() && !packet.is_keyframe {
+            return;
+        }
         self.current_bytes += packet.data.len();
         self.packets.push_back(packet);
         self.evict_if_needed();
@@ -33,6 +36,11 @@ impl RamRingBuffer {
     fn evict_if_needed(&mut self) {
         while self.exceeds_limits() {
             if !self.drop_oldest_gop() {
+                // Hard byte-cap safeguard: if a single runaway GOP exceeds max_bytes, clear cleanly.
+                if self.current_bytes > self.max_bytes {
+                    self.clear();
+                    self.dropped_gops += 1;
+                }
                 break;
             }
         }
@@ -43,17 +51,15 @@ impl RamRingBuffer {
             return true;
         }
         if let (Some(first), Some(last)) = (self.packets.front(), self.packets.back()) {
-            return last.pts_ns.saturating_sub(first.pts_ns) > self.max_duration_ns;
+            return last.dts_ns.saturating_sub(first.dts_ns) > self.max_duration_ns;
         }
         false
     }
 
-    /// Drops one full GOP from the front while leaving the next keyframe at the head.
     fn drop_oldest_gop(&mut self) -> bool {
         if self.packets.is_empty() {
             return false;
         }
-        // Find the second keyframe index so we keep at least one complete GOP.
         let next_kf = self
             .packets
             .iter()
@@ -62,9 +68,8 @@ impl RamRingBuffer {
             .find(|(_, p)| p.is_keyframe)
             .map(|(idx, _)| idx);
 
-        let drop_count = match next_kf {
-            Some(idx) => idx,
-            None => return false,
+        let Some(drop_count) = next_kf else {
+            return false;
         };
 
         for _ in 0..drop_count {
@@ -100,14 +105,13 @@ impl RamRingBuffer {
     pub fn buffered_secs(&self) -> f32 {
         match (self.packets.front(), self.packets.back()) {
             (Some(first), Some(last)) => {
-                let span_ns = last.pts_ns.saturating_sub(first.pts_ns).max(0);
+                let span_ns = last.dts_ns.saturating_sub(first.dts_ns).max(0);
                 (span_ns as f64 / 1_000_000_000.0) as f32
             }
             _ => 0.0,
         }
     }
 
-    /// Extracts a snapshot starting from the first keyframe at or before the requested lookback.
     pub fn snapshot_packets(&self, lookback_secs: Option<u32>) -> Vec<EncodedPacket> {
         if self.packets.is_empty() {
             return Vec::new();
@@ -115,12 +119,12 @@ impl RamRingBuffer {
         let Some(secs) = lookback_secs else {
             return self.packets.iter().cloned().collect();
         };
-        let last_pts = self.packets.back().map_or(0, |p| p.pts_ns);
-        let cutoff = last_pts.saturating_sub(i64::from(secs) * 1_000_000_000);
+        let last_dts = self.packets.back().map_or(0, |p| p.dts_ns);
+        let cutoff = last_dts.saturating_sub(i64::from(secs) * 1_000_000_000);
 
         let mut start_idx = 0;
         for (i, pkt) in self.packets.iter().enumerate() {
-            if pkt.is_keyframe && pkt.pts_ns <= cutoff {
+            if pkt.is_keyframe && pkt.dts_ns <= cutoff {
                 start_idx = i;
             }
         }
@@ -144,6 +148,10 @@ mod tests {
     #[test]
     fn evicts_full_gops_and_preserves_leading_keyframe() {
         let mut buf = RamRingBuffer::new(5, 64);
+        // Leading non-keyframe must be dropped
+        buf.push(mk_pkt(0, false, 512));
+        assert!(buf.is_empty());
+
         for sec in 0..10 {
             let kf = sec % 2 == 0;
             buf.push(mk_pkt(sec, kf, 1024));
@@ -157,8 +165,8 @@ mod tests {
 
     #[test]
     fn respects_byte_cap() {
-        let mut buf = RamRingBuffer::new(300, 32); // 32 MB cap
-        let chunk = 10 * 1024 * 1024; // 10 MB per keyframe
+        let mut buf = RamRingBuffer::new(300, 32);
+        let chunk = 10 * 1024 * 1024;
         for sec in 0..6 {
             buf.push(mk_pkt(sec, true, chunk));
         }

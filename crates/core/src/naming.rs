@@ -6,6 +6,8 @@ const WINDOWS_RESERVED: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+const MAX_SEGMENT_CHARS: usize = 120;
+
 #[derive(Debug, Clone)]
 pub struct NamingContext {
     pub game_name: String,
@@ -36,17 +38,27 @@ pub fn sanitize_filename_segment(input: &str) -> String {
         })
         .collect();
 
-    let trimmed = cleaned.trim().trim_end_matches('.').trim();
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .trim();
     if trimmed.is_empty() {
         return "Desktop".to_string();
     }
 
-    let upper = trimmed.to_ascii_uppercase();
-    let stem = upper.split('.').next().unwrap_or("");
+    let capped: String = trimmed.chars().take(MAX_SEGMENT_CHARS).collect();
+    let capped = capped.trim().trim_end_matches('.').trim();
+    if capped.is_empty() {
+        return "Desktop".to_string();
+    }
+
+    let upper = capped.to_ascii_uppercase();
+    let stem = upper.split('.').next().unwrap_or("").trim();
     if WINDOWS_RESERVED.contains(&stem) {
-        format!("_{trimmed}")
+        format!("_{capped}")
     } else {
-        trimmed.to_string()
+        capped.to_string()
     }
 }
 
@@ -71,7 +83,7 @@ pub fn render_clip_path(
         .as_deref()
         .map(sanitize_filename_segment)
         .unwrap_or_default();
-    let ext = sanitize_filename_segment(&ctx.ext);
+    let ext = sanitize_filename_segment(&ctx.ext).to_ascii_lowercase();
 
     let rendered = template
         .replace("{game}", &game)
@@ -85,7 +97,8 @@ pub fn render_clip_path(
         .replace("{ext}", &ext);
 
     let file_name = sanitize_filename_segment(&rendered);
-    let final_file_name = if file_name.contains('.') {
+    let expected_suffix = format!(".{ext}");
+    let final_file_name = if file_name.to_ascii_lowercase().ends_with(&expected_suffix) {
         file_name
     } else {
         format!("{file_name}.{ext}")
@@ -125,9 +138,22 @@ mod tests {
     }
 
     #[test]
+    fn enforces_expected_extension_even_when_dots_present() {
+        let ts = Local
+            .with_ymd_and_hms(2026, 11, 27, 14, 5, 9)
+            .single()
+            .expect("valid local ts");
+        let ctx = NamingContext::new("Game", ts);
+        let path = render_clip_path(Path::new("/Videos"), false, "{game} {date}.bat", &ctx);
+        assert!(path.to_string_lossy().ends_with(".mp4"));
+    }
+
+    #[test]
     fn sanitizes_illegal_and_reserved_names() {
         assert_eq!(sanitize_filename_segment("   "), "Desktop");
+        assert_eq!(sanitize_filename_segment("...hidden"), "hidden");
         assert_eq!(sanitize_filename_segment("CON"), "_CON");
+        assert_eq!(sanitize_filename_segment("CON .txt"), "_CON .txt");
         assert_eq!(
             sanitize_filename_segment("Apex: Legends?"),
             "Apex_ Legends_"

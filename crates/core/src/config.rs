@@ -1,9 +1,11 @@
 use crate::types::{AudioCodec, BufferMode, CaptureTarget, PlatformKind, VideoCodec};
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use uuid::Uuid;
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
@@ -15,9 +17,12 @@ pub enum ConfigError {
     Json(#[from] serde_json::Error),
     #[error("Unsupported config schema version: {0}")]
     UnsupportedVersion(u32),
+    #[error("Invalid configuration value: {0}")]
+    Validation(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RecordingConfig {
     pub width: u32,
     pub height: u32,
@@ -45,6 +50,7 @@ impl Default for RecordingConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BufferConfig {
     pub mode: BufferMode,
     pub duration_secs: u32,
@@ -68,6 +74,7 @@ impl Default for BufferConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioConfig {
     pub codec: AudioCodec,
     pub bitrate_kbps: u32,
@@ -100,6 +107,7 @@ impl Default for AudioConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HotkeyConfig {
     pub save_replay: String,
     pub toggle_recording: String,
@@ -127,6 +135,7 @@ impl Default for HotkeyConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DaemonConfig {
     pub autostart: bool,
     pub startup_delay_secs: u32,
@@ -159,6 +168,7 @@ impl Default for DaemonConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExportConfig {
     pub discord_default_target_mb: u32,
     pub strip_metadata_on_share: bool,
@@ -178,6 +188,7 @@ impl Default for ExportConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiConfig {
     pub whisper_model: String,
     pub wake_word_enabled: bool,
@@ -195,6 +206,7 @@ impl Default for AiConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub schema_version: u32,
     pub output_dir: PathBuf,
@@ -230,6 +242,46 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.schema_version == 0 || self.schema_version > CONFIG_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedVersion(self.schema_version));
+        }
+        if self.recording.width < 320 || self.recording.height < 240 {
+            return Err(ConfigError::Validation(
+                "Recording resolution must be at least 320x240.".into(),
+            ));
+        }
+        if self.recording.fps == 0 || self.recording.fps > 240 {
+            return Err(ConfigError::Validation(
+                "Recording FPS must be between 1 and 240.".into(),
+            ));
+        }
+        if self.recording.cqp > 51 {
+            return Err(ConfigError::Validation(
+                "CQP quality must be between 0 and 51.".into(),
+            ));
+        }
+        if self.buffer.duration_secs < 5 {
+            return Err(ConfigError::Validation(
+                "Replay buffer duration must be at least 5 seconds.".into(),
+            ));
+        }
+        if self.export.discord_default_target_mb == 0 {
+            return Err(ConfigError::Validation(
+                "Discord target size must be at least 1 MB.".into(),
+            ));
+        }
+        if self.naming_template.contains("..")
+            || self.naming_template.contains('/')
+            || self.naming_template.contains('\\')
+        {
+            return Err(ConfigError::Validation(
+                "Naming template cannot contain path separators or '..'.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
         if !path.exists() {
             return Ok(Self::default());
@@ -242,18 +294,27 @@ impl AppConfig {
         Ok(cfg)
     }
 
-    /// Writes configuration atomically (temp file + rename) so sudden crashes never corrupt settings.
+    /// Writes configuration durably and atomically (unique temp file + `sync_all` + atomic replace).
+    /// Never removes the existing config file before replacement so power loss cannot wipe settings.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        self.validate()?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
         let payload = serde_json::to_string_pretty(self)?;
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, payload)?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        let tmp_name = format!(".config-{}-{}.tmp", std::process::id(), Uuid::new_v4());
+        let tmp_path = parent.join(tmp_name);
+
+        {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(payload.as_bytes())?;
+            file.sync_all()?;
         }
-        fs::rename(&tmp_path, path)?;
+
+        if let Err(err) = replace_file_atomic(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io(err));
+        }
         Ok(())
     }
 
@@ -263,10 +324,36 @@ impl AppConfig {
 
     pub fn import_portable_json(raw: &str) -> Result<Self, ConfigError> {
         let cfg: Self = serde_json::from_str(raw)?;
-        if cfg.schema_version > CONFIG_SCHEMA_VERSION {
-            return Err(ConfigError::UnsupportedVersion(cfg.schema_version));
-        }
+        cfg.validate()?;
         Ok(cfg)
+    }
+}
+
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        // Try standard rename first (succeeds if dst does not exist); if dst exists on Windows,
+        // swap via sibling backup so dst is never unlinked without an immediate rollback path.
+        if !dst.exists() {
+            return fs::rename(src, dst);
+        }
+        let backup = dst.with_extension(format!("json.bak.{}", std::process::id()));
+        let _ = fs::remove_file(&backup);
+        fs::rename(dst, &backup)?;
+        match fs::rename(src, dst) {
+            Ok(()) => {
+                let _ = fs::remove_file(&backup);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::rename(&backup, dst);
+                Err(err)
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(src, dst)
     }
 }
 
@@ -308,6 +395,9 @@ mod tests {
         cfg.recording.fps = 120;
         cfg.buffer.duration_secs = 300;
         cfg.save_atomic(&path).expect("save");
+        // Second save exercises overwrite path on Windows/Unix
+        cfg.recording.cqp = 18;
+        cfg.save_atomic(&path).expect("overwrite save");
 
         let loaded = AppConfig::load_or_default(&path).expect("load");
         assert_eq!(loaded, cfg);
@@ -326,5 +416,14 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("json");
         let err = AppConfig::import_portable_json(&json).unwrap_err();
         assert!(matches!(err, ConfigError::UnsupportedVersion(_)));
+    }
+
+    #[test]
+    fn config_rejects_invalid_naming_template_traversal() {
+        let cfg = AppConfig {
+            naming_template: "../evil.mp4".into(),
+            ..Default::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
     }
 }
