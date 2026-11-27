@@ -53,6 +53,7 @@ interface StudioState {
   hydrate: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
   refreshDaemon: () => Promise<void>;
+  startDaemon: () => Promise<void>;
   pingDaemon: () => Promise<void>;
   triggerSaveReplay: () => Promise<void>;
   toggleRecording: () => Promise<void>;
@@ -199,6 +200,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         daemonStatus: null,
         daemonError: String(err),
       });
+    }
+  },
+
+  startDaemon: async () => {
+    try {
+      const msg = await api.startDaemon();
+      get().pushToast('success', msg);
+      await get().refreshDaemon();
+    } catch (err) {
+      get().pushToast('error', String(err));
     }
   },
 

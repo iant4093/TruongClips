@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 truongclips-capture-traits.workspace = true
 truongclips-core.workspace = true
 

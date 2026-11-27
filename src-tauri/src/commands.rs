@@ -5,8 +5,12 @@ use chrono::Utc;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tauri::State;
-use truongclips_ai_local::{available_whisper_models, transcribe_clip_track, WhisperModelSpec};
+use std::process::{Command, Stdio};
+use tauri::{AppHandle, Emitter, State};
+use truongclips_ai_local::{
+    available_whisper_models, download_whisper_model as dl_whisper_model, transcribe_clip_track,
+    WhisperModelSpec,
+};
 use truongclips_capture_traits::AppDetector;
 use truongclips_core::{
     AppConfig, AudioDeviceSummary, BookmarkRecord, CaptionSegment, CaptureTarget, ClipEditPayload,
@@ -60,6 +64,69 @@ pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
         ffmpeg_available: truongclips_media::locate_binary("ffmpeg").is_some(),
         ffprobe_available: truongclips_media::locate_binary("ffprobe").is_some(),
     }
+}
+
+/// Locates the bundled or dev `truongclips-daemon` binary and launches it detached if offline.
+pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "truongclips-daemon.exe"
+    } else {
+        "truongclips-daemon"
+    };
+
+    let daemon_bin = truongclips_media::locate_binary("truongclips-daemon").or_else(|| {
+        let dev_debug = PathBuf::from("target/debug").join(exe_name);
+        if dev_debug.is_file() {
+            return Some(dev_debug);
+        }
+        let dev_release = PathBuf::from("target/release").join(exe_name);
+        if dev_release.is_file() {
+            return Some(dev_release);
+        }
+        None
+    });
+
+    let Some(bin) = daemon_bin else {
+        return Err(format!(
+            "Could not locate {exe_name}. Build with `cargo build -p truongclips-daemon` or install the full package."
+        ));
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd.env("TRUONGCLIPS_IPC_ENDPOINT", endpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
+    Ok(format!(
+        "Started truongclips-daemon (PID {}) from {}",
+        child.id(),
+        bin.display()
+    ))
+}
+
+#[tauri::command]
+pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> {
+    let ping = IpcRequest::Ping {
+        client_version: env!("CARGO_PKG_VERSION").into(),
+    };
+    if let Ok(IpcResponse::Pong { pid, .. }) =
+        ipc_client::send_request(state.ipc_endpoint(), &ping).await
+    {
+        return Ok(format!("Daemon is already running (PID {pid})."));
+    }
+
+    let msg = spawn_daemon_if_offline(state.ipc_endpoint())?;
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -866,6 +933,29 @@ pub async fn enqueue_and_run_export(
         (clip, job, cfg)
     };
 
+    // Pause background export if a fullscreen game is currently active
+    if cfg.export.pause_queue_on_game_launch {
+        if let Ok(IpcResponse::Status(status)) =
+            ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::GetStatus).await
+        {
+            if status.active_game.is_some() {
+                let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+                let _ = db.update_export_job_status(
+                    &job.id,
+                    "paused",
+                    0.0,
+                    Some("Paused automatically while a game is running"),
+                    Utc::now().timestamp(),
+                );
+                return Ok(ExportJobRecord {
+                    status: "paused".into(),
+                    error_message: Some("Paused automatically while a game is running".into()),
+                    ..job
+                });
+            }
+        }
+    }
+
     let (backends, codecs) = local_gpu_caps();
     let input_path = PathBuf::from(&clip.file_path);
     let out_path = PathBuf::from(&output_path);
@@ -917,6 +1007,16 @@ pub async fn enqueue_and_run_export(
     match res {
         Ok(()) => {
             let _ = db.update_export_job_status(&job.id, "completed", 100.0, None, updated_at);
+            // Automatically copy exported Discord clips to the OS clipboard for instant Ctrl+V / Cmd+V
+            if matches!(
+                preset,
+                ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb
+            ) {
+                #[cfg(target_os = "windows")]
+                let _ = truongclips_platform_win::copy_file_to_clipboard(&out_path);
+                #[cfg(target_os = "macos")]
+                let _ = truongclips_platform_mac::copy_file_to_clipboard(&out_path);
+            }
             Ok(ExportJobRecord {
                 status: "completed".into(),
                 progress_pct: 100.0,
@@ -969,8 +1069,92 @@ pub async fn preview_export_sample(
 }
 
 #[tauri::command]
-pub fn list_whisper_models() -> Vec<WhisperModelSpec> {
-    available_whisper_models()
+pub async fn stitch_montage(
+    state: State<'_, AppState>,
+    clip_ids: Vec<String>,
+    output_path: String,
+) -> Result<String, String> {
+    let paths: Vec<PathBuf> = {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        let mut out = Vec::new();
+        for id in &clip_ids {
+            if let Some(clip) = db.get_clip(id).map_err(|e| e.to_string())? {
+                out.push(PathBuf::from(clip.file_path));
+            }
+        }
+        out
+    };
+    let work_dir = state.data_dir().join("montage_work");
+    let out_pb = PathBuf::from(&output_path);
+    let out_for_task = out_pb.clone();
+    tokio::task::spawn_blocking(move || {
+        truongclips_media::stitch_montage_clips(&paths, &out_for_task, &work_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    // Index the stitched montage directly into the SQLite clip library
+    let probed = truongclips_media::probe_clip(&out_pb).ok();
+    let size = fs::metadata(&out_pb).map_or(0, |m| m.len() as i64);
+    let new_clip = NewClip {
+        file_path: output_path.clone(),
+        drive_uuid: platform_detector()
+            .resolve_volume_for_path(&out_pb)
+            .ok()
+            .flatten()
+            .map(|v| v.drive_uuid),
+        game_name: "Montage".into(),
+        session_id: Some("montages".into()),
+        created_at: Utc::now().timestamp(),
+        duration_ms: probed.as_ref().map_or(0, |p| p.duration_ms),
+        width: probed.as_ref().map_or(1920, |p| p.width),
+        height: probed.as_ref().map_or(1080, |p| p.height),
+        fps: probed.as_ref().map_or(60.0, |p| p.fps),
+        codec: probed
+            .as_ref()
+            .map_or_else(|| "h264".into(), |p| p.codec.clone()),
+        is_hdr: probed.as_ref().is_some_and(|p| p.is_hdr),
+        file_size_bytes: size,
+        tracks_json: probed
+            .as_ref()
+            .and_then(|p| serde_json::to_string(&p.tracks).ok())
+            .unwrap_or_else(|| "[]".into()),
+        health_json: r#"{"dropped_frames":0,"avg_fps":60.0,"warnings":[]}"#.into(),
+    };
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    let _ = db.insert_clip_ignore_duplicate(&new_clip);
+    Ok(output_path)
+}
+
+#[tauri::command]
+pub fn list_whisper_models(state: State<'_, AppState>) -> Vec<WhisperModelSpec> {
+    let models_dir = state.data_dir().join("models");
+    available_whisper_models(Some(&models_dir))
+}
+
+#[tauri::command]
+pub async fn download_whisper_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<String, String> {
+    let models_dir = state.data_dir().join("models");
+    let emit_app = app.clone();
+    let emit_id = model_id.clone();
+    let dest = dl_whisper_model(&models_dir, &model_id, move |downloaded, total| {
+        let _ = emit_app.emit(
+            "whisper-download-progress",
+            serde_json::json!({
+                "model_id": emit_id,
+                "downloaded": downloaded,
+                "total": total,
+            }),
+        );
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(dest.to_string_lossy().into_owned())
 }
 
 #[tauri::command]

@@ -1,6 +1,8 @@
 //! macOS 14.2+ Apple Silicon platform backend:
 //! - VideoToolbox + Metal / SVT-AV1 / x264 GPU capability probing
+//! - Real Core Audio device enumeration (`system_profiler SPAudioDataType -json`)
 //! - Frontmost app detection, monitor listing, DiskArbitration/diskutil Volume UUID matching
+//! - Zero-overlay `afplay` audio chime playback & Finder/Discord POSIX file clipboard copy
 //! - Ad-hoc TCC Screen Recording & System Audio permission health check + System Settings deep links
 //! - `launchd` LaunchAgent plist generator pointing inside `TruongClips.app/Contents/MacOS/`
 
@@ -62,12 +64,54 @@ pub fn probe_stub_capabilities() -> GpuCapabilities {
     probe_gpu_capabilities()
 }
 
+/// Plays a synthesized PCM WAV chime asynchronously on macOS via `/usr/bin/afplay`.
+pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::spawn(move || {
+            let tmp = std::env::temp_dir().join("truongclips_chime.wav");
+            if std::fs::write(&tmp, &wav_bytes).is_ok() {
+                let _ = std::process::Command::new("/usr/bin/afplay")
+                    .arg(&tmp)
+                    .status();
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = wav_bytes;
+    }
+}
+
+/// Copies a file onto the macOS pasteboard as a POSIX file so it pastes directly into Discord.
+pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = path.to_string_lossy().replace('"', "\\\"");
+        let script = format!("set the clipboard to POSIX file \"{escaped}\"");
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| CaptureError::Backend(format!("osascript clipboard failed: {e}")))?;
+        if !out.status.success() {
+            return Err(CaptureError::Backend(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Checks macOS Screen Recording / System Audio / Microphone TCC readiness and post-update marker.
 pub fn check_tcc_permissions(data_dir: &Path) -> MacPermissionStatus {
     #[cfg(target_os = "macos")]
     {
         let post_update = data_dir.join("post_update_relaunch").exists();
-        // When ad-hoc signed builds self-update, CDHash changes and macOS invalidates TCC grants.
         let screen_state = if post_update {
             TccGrantState::DeniedOrStale
         } else {
@@ -103,8 +147,7 @@ pub fn check_tcc_permissions(data_dir: &Path) -> MacPermissionStatus {
     }
 }
 
-/// Generates a macOS `launchd` LaunchAgent plist that launches `truongclips-daemon`
-/// nested inside `TruongClips.app/Contents/MacOS/` so TCC grants attribute cleanly to TruongClips.
+/// Generates a macOS `launchd` LaunchAgent plist targeting `TruongClips.app/Contents/MacOS/truongclips-daemon`.
 pub fn render_launch_agent_plist(daemon_binary: &Path, delay_secs: u32) -> String {
     let bin = daemon_binary.to_string_lossy();
     format!(
@@ -144,6 +187,56 @@ impl MacAppDetector {
     }
 
     pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("/usr/sbin/system_profiler")
+                .args(["SPAudioDataType", "-json"])
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                        let mut devices = Vec::new();
+                        if let Some(groups) = val["SPAudioDataType"].as_array() {
+                            for group in groups {
+                                if let Some(items) = group["_items"].as_array() {
+                                    for (idx, item) in items.iter().enumerate() {
+                                        let name = item["_name"]
+                                            .as_str()
+                                            .unwrap_or("Core Audio Device")
+                                            .to_string();
+                                        let has_in =
+                                            item["coreaudio_device_input"].as_i64().unwrap_or(0)
+                                                > 0;
+                                        let is_bt = item["coreaudio_device_transport"]
+                                            .as_str()
+                                            .is_some_and(|t| {
+                                                t.to_ascii_lowercase().contains("bluetooth")
+                                            });
+                                        let is_default =
+                                            item["coreaudio_default_audio_input_device"].as_str()
+                                                == Some("spaudio_yes")
+                                                || item["coreaudio_default_audio_output_device"]
+                                                    .as_str()
+                                                    == Some("spaudio_yes");
+                                        devices.push(AudioDeviceInfo {
+                                            id: format!("coreaudio-{idx}"),
+                                            name,
+                                            is_default,
+                                            is_input: has_in,
+                                            is_bluetooth_hfp: is_bt && has_in,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if !devices.is_empty() {
+                            return devices;
+                        }
+                    }
+                }
+            }
+        }
+
         vec![
             AudioDeviceInfo {
                 id: "coreaudio-default-mic".into(),
@@ -219,7 +312,6 @@ impl AppDetector for MacAppDetector {
     }
 
     fn detect_competing_recorders(&self) -> Result<Vec<CompetingRecorder>, CaptureError> {
-        // Gracefully disabled on macOS per Section 6.1.
         Ok(Vec::new())
     }
 

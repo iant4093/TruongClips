@@ -296,6 +296,7 @@ export interface WhisperModelSpec {
   filename: string;
   download_url: string;
   multilingual: boolean;
+  installed: boolean;
 }
 
 export interface AppConfig {

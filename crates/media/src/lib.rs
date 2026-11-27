@@ -10,8 +10,8 @@ pub use disk_buffer::{DiskBufferError, DiskRingBuffer, DiskSegment, LowDiskActio
 pub use ffmpeg::{
     atomic_write_verify_swap, build_export_plan, calculate_target_video_kbps,
     choose_export_encoder, extract_frame_grab, extract_waveform_peaks, ffmpeg_video_encoder_name,
-    generate_hover_sprite_sheet, locate_binary, probe_clip, render_srt, run_ffmpeg, ExportPlan,
-    MediaError, ProbedClipInfo,
+    generate_hover_sprite_sheet, locate_binary, probe_clip, render_srt, run_ffmpeg,
+    stitch_montage_clips, ExportPlan, MediaError, ProbedClipInfo,
 };
 pub use ring_buffer::RamRingBuffer;
 

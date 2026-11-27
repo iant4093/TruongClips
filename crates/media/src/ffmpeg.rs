@@ -711,6 +711,82 @@ pub fn extract_frame_grab(
     run_ffmpeg(&args)
 }
 
+/// Builds FFmpeg args to stitch multiple clips into a single seamless montage `.mp4`.
+pub fn stitch_montage_clips(
+    input_paths: &[PathBuf],
+    output_path: &Path,
+    work_dir: &Path,
+) -> Result<(), MediaError> {
+    if input_paths.len() < 2 {
+        return Err(MediaError::InvalidInput(
+            "Select at least 2 clips to stitch a montage.".into(),
+        ));
+    }
+    fs::create_dir_all(work_dir)?;
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let manifest = work_dir.join("montage_concat.txt");
+    let mut lines = String::new();
+    for p in input_paths {
+        let escaped = p
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('\'', "'\\''");
+        lines.push_str(&format!("file '{escaped}'\n"));
+    }
+    fs::write(&manifest, lines)?;
+
+    // Attempt fast stream-copy concat first; fall back to normalized re-encode if codecs/resolutions differ.
+    let copy_args = vec![
+        "-y".into(),
+        "-v".into(),
+        "error".into(),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        manifest.to_string_lossy().into_owned(),
+        "-c".into(),
+        "copy".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output_path.to_string_lossy().into_owned(),
+    ];
+
+    let res = run_ffmpeg(&copy_args).or_else(|_| {
+        let reencode_args = vec![
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-f".into(),
+            "concat".into(),
+            "-safe".into(),
+            "0".into(),
+            "-i".into(),
+            manifest.to_string_lossy().into_owned(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "fast".into(),
+            "-crf".into(),
+            "21".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            output_path.to_string_lossy().into_owned(),
+        ];
+        run_ffmpeg(&reencode_args)
+    });
+    let _ = fs::remove_file(&manifest);
+    res
+}
+
 /// Generates an `.srt` subtitle file from editable caption segments for FFmpeg burn-in.
 pub fn render_srt(segments: &[CaptionSegment]) -> String {
     let mut out = String::new();

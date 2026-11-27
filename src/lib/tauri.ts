@@ -78,6 +78,7 @@ export async function pingDaemon(): Promise<PingResult> {
   return invoke<PingResult>('ping_daemon');
 }
 
+export const startDaemon = () => invoke<string>('start_daemon');
 export const triggerSaveReplay = (tag?: string) =>
   invoke<string>('trigger_save_replay', { tag: tag ?? null });
 export const toggleRecording = () => invoke<string>('toggle_recording');
@@ -201,8 +202,13 @@ export const previewExportSample = (
   edit: ClipEditPayload,
 ) => invoke<string>('preview_export_sample', { clipId, preset, edit });
 
+export const stitchMontage = (clipIds: string[], outputPath: string) =>
+  invoke<string>('stitch_montage', { clipIds, outputPath });
+
 export const listWhisperModels = () =>
   isTauriRuntime() ? invoke<WhisperModelSpec[]>('list_whisper_models') : Promise.resolve([]);
+export const downloadWhisperModel = (modelId: string) =>
+  invoke<string>('download_whisper_model', { modelId });
 export const getTranscript = (clipId: string) =>
   invoke<TranscriptRecord | null>('get_transcript', { clipId });
 export const saveTranscript = (clipId: string, segments: CaptionSegment[]) =>

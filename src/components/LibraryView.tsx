@@ -49,6 +49,7 @@ export const LibraryView: React.FC = () => {
     competingRecorders,
     openClipInEditor,
     refreshLibrary,
+    startDaemon,
     pingDaemon,
     triggerSaveReplay,
     toggleRecording,
@@ -61,8 +62,34 @@ export const LibraryView: React.FC = () => {
   const [selectedGame, setSelectedGame] = useState<string>('ALL');
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [groupBySession, setGroupBySession] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [stitching, setStitching] = useState(false);
   const [newCollectionName, setNewCollectionName] = useState('');
   const [importing, setImporting] = useState(false);
+
+  const toggleSelectClip = (e: React.MouseEvent, clipId: string) => {
+    e.stopPropagation();
+    setSelectedIds((prev) =>
+      prev.includes(clipId) ? prev.filter((id) => id !== clipId) : [...prev, clipId],
+    );
+  };
+
+  const handleStitchMontage = async () => {
+    if (selectedIds.length < 2) return;
+    const out = await api.pickSavePath('Save Stitched Montage', 'TruongClips_Montage.mp4');
+    if (!out) return;
+    setStitching(true);
+    try {
+      await api.stitchMontage(selectedIds, out);
+      setSelectedIds([]);
+      pushToast('success', `Montage stitched and added to Library: ${out}`);
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', `Montage stitch failed: ${String(err)}`);
+    } finally {
+      setStitching(false);
+    }
+  };
 
   const games = useMemo(() => {
     const set = new Set<string>();
@@ -205,12 +232,36 @@ export const LibraryView: React.FC = () => {
       {!daemonConnected && (
         <div className="warn-banner">
           <span>
-            Background daemon is offline. Launch <code className="mono">truongclips-daemon</code>{' '}
-            for live instant-replay buffering.
+            Background daemon is offline. Start <code className="mono">truongclips-daemon</code>{' '}
+            for live instant-replay buffering and global hotkeys.
           </span>
-          <button type="button" className="button" onClick={() => void pingDaemon()}>
-            Retry IPC
-          </button>
+          <div className="row" style={{ gap: 6 }}>
+            <button type="button" className="button button-primary" onClick={() => void startDaemon()}>
+              Start Daemon
+            </button>
+            <button type="button" className="button" onClick={() => void pingDaemon()}>
+              Retry IPC
+            </button>
+          </div>
+        </div>
+      )}
+
+      {selectedIds.length >= 2 && (
+        <div className="ok-banner row-between">
+          <span>{selectedIds.length} clips selected for Quick Montage Stitcher</span>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="button button-primary"
+              disabled={stitching}
+              onClick={() => void handleStitchMontage()}
+            >
+              {stitching ? 'Stitching…' : `Stitch ${selectedIds.length} Clips`}
+            </button>
+            <button type="button" className="button" onClick={() => setSelectedIds([])}>
+              Clear
+            </button>
+          </div>
         </div>
       )}
 
@@ -383,7 +434,16 @@ export const LibraryView: React.FC = () => {
                     </div>
 
                     <div className="row-between" style={{ gap: 6 }}>
-                      <strong style={{ fontSize: 13 }}>{clip.game_name}</strong>
+                      <div className="row" style={{ gap: 6 }}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${clip.game_name} for montage`}
+                          checked={selectedIds.includes(clip.id)}
+                          onClick={(e) => toggleSelectClip(e, clip.id)}
+                          onChange={() => {}}
+                        />
+                        <strong style={{ fontSize: 13 }}>{clip.game_name}</strong>
+                      </div>
                       <div className="row" style={{ gap: 2 }}>
                         <button
                           type="button"

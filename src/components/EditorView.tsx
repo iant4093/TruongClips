@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
   ArrowLeft,
   Bookmark,
@@ -109,9 +110,42 @@ export const EditorView: React.FC = () => {
   const [selectedWhisperModel, setSelectedWhisperModel] = useState(
     config?.ai.whisper_model ?? 'small.en',
   );
+  const [whisperDlPct, setWhisperDlPct] = useState<number | null>(null);
   const [waveform, setWaveform] = useState<number[]>([]);
   const [exportPreset, setExportPreset] = useState<ExportPreset>('discord10_mb');
   const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!api.isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void listen<{ model_id: string; downloaded: number; total: number | null }>(
+      'whisper-download-progress',
+      (ev) => {
+        if (ev.payload.total && ev.payload.total > 0) {
+          setWhisperDlPct(Math.min(100, Math.round((ev.payload.downloaded / ev.payload.total) * 100)));
+        }
+      },
+    ).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  // Sync primary track volume/mute live to the video preview element
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || edit.tracks.length === 0) return;
+    const active = edit.tracks.filter((t) => !t.muted);
+    if (active.length === 0) {
+      v.muted = true;
+    } else {
+      v.muted = false;
+      const avgVol = active.reduce((acc, t) => acc + t.volume, 0) / active.length;
+      v.volume = Math.min(1, Math.max(0, avgVol));
+    }
+  }, [edit.tracks]);
 
   useEffect(() => {
     if (!clip) return;
@@ -322,6 +356,21 @@ export const EditorView: React.FC = () => {
       pushToast('error', `Export failed: ${String(err)}`);
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleDownloadWhisperModel = async () => {
+    setBusyAction('whisper-dl');
+    setWhisperDlPct(0);
+    try {
+      await api.downloadWhisperModel(selectedWhisperModel);
+      pushToast('success', `Downloaded Whisper model '${selectedWhisperModel}' locally.`);
+      await useStudioStore.getState().hydrate();
+    } catch (err) {
+      pushToast('error', `Model download failed: ${String(err)}`);
+    } finally {
+      setBusyAction(null);
+      setWhisperDlPct(null);
     }
   };
 
@@ -791,19 +840,31 @@ export const EditorView: React.FC = () => {
               <div className="row" style={{ gap: 6 }}>
                 <select
                   className="text-input"
-                  style={{ width: 140, minHeight: 28, padding: '2px 6px', fontSize: 12 }}
+                  style={{ width: 150, minHeight: 28, padding: '2px 6px', fontSize: 12 }}
                   value={selectedWhisperModel}
                   onChange={(e) => setSelectedWhisperModel(e.target.value)}
                 >
                   {(whisperModels.length > 0
                     ? whisperModels
-                    : [{ id: 'small.en', label: 'Small (EN)' }]
+                    : [{ id: 'small.en', label: 'Small (EN)', installed: false }]
                   ).map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.id}
+                      {'installed' in m && m.installed ? ' ✓' : ''}
                     </option>
                   ))}
                 </select>
+                {!whisperModels.find((m) => m.id === selectedWhisperModel)?.installed && (
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleDownloadWhisperModel()}
+                  >
+                    <Download size={13} />{' '}
+                    {whisperDlPct !== null ? `${whisperDlPct}%` : 'Download'}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="button button-primary"

@@ -1,9 +1,9 @@
 //! Windows platform backend:
 //! - DXGI GPU adapter & encoder capability probing (NVENC / AMF / QSV + x264 fallback)
+//! - Real WASAPI audio capture & render device enumeration (with Bluetooth HFP detection)
 //! - Win32 foreground game detection, monitor enumeration, competing-recorder detection
 //! - Win32 Volume GUID matching (`\\?\Volume{GUID}\`) and free-space checks
-//! - HKCU delayed silent daemon startup registration
-//! - WGC/DXGI DRM watchdog recovery policy
+//! - Zero-overlay Win32 memory WAV chime playback & HKCU delayed startup registration
 
 use std::path::Path;
 use truongclips_capture_traits::{
@@ -17,7 +17,6 @@ use truongclips_core::{EncoderBackend, GpuCapabilities, VideoCodec};
 pub fn classify_windows_gpu(vendor_id: u32, adapter_name: &str) -> GpuCapabilities {
     let lower = adapter_name.to_ascii_lowercase();
 
-    // Known encoder-less desktop/mobile GPUs that require CPU x264 fallback.
     let no_hw_encoder = lower.contains("gt 1030")
         || lower.contains("mx150")
         || lower.contains("mx250")
@@ -37,7 +36,6 @@ pub fn classify_windows_gpu(vendor_id: u32, adapter_name: &str) -> GpuCapabiliti
     }
 
     match vendor_id {
-        // NVIDIA
         0x10DE => {
             let mut codecs = vec![VideoCodec::Hevc, VideoCodec::H264];
             if lower.contains("rtx 40")
@@ -55,7 +53,6 @@ pub fn classify_windows_gpu(vendor_id: u32, adapter_name: &str) -> GpuCapabiliti
                 software_fallback_only: false,
             }
         }
-        // AMD
         0x1002 => {
             let mut codecs = vec![VideoCodec::Hevc, VideoCodec::H264];
             if lower.contains("rx 7")
@@ -76,7 +73,6 @@ pub fn classify_windows_gpu(vendor_id: u32, adapter_name: &str) -> GpuCapabiliti
                 software_fallback_only: false,
             }
         }
-        // Intel
         0x8086 => {
             let mut codecs = vec![VideoCodec::Hevc, VideoCodec::H264];
             if lower.contains("arc") || lower.contains("core ultra") || lower.contains("battlemage")
@@ -100,15 +96,23 @@ pub fn classify_windows_gpu(vendor_id: u32, adapter_name: &str) -> GpuCapabiliti
 }
 
 /// Probes the primary hardware GPU on Windows via DXGI (`IDXGIFactory1::EnumAdapters1`).
+/// Prefers the hardware adapter with the largest dedicated VRAM so discrete NVIDIA/AMD/Arc GPUs
+/// always take priority over integrated Ryzen/Intel iGPUs.
 pub fn probe_gpu_capabilities() -> GpuCapabilities {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        };
         if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
-            let mut best: Option<GpuCapabilities> = None;
+            let mut best: Option<(usize, GpuCapabilities)> = None;
             let mut idx = 0u32;
             while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
                 if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                    if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                        idx += 1;
+                        continue;
+                    }
                     let nul = desc
                         .Description
                         .iter()
@@ -116,21 +120,28 @@ pub fn probe_gpu_capabilities() -> GpuCapabilities {
                         .unwrap_or(desc.Description.len());
                     let name = String::from_utf16_lossy(&desc.Description[..nul]);
                     let caps = classify_windows_gpu(desc.VendorId, &name);
-                    if !caps.software_fallback_only {
-                        // Prefer discrete NVIDIA/AMD/Arc over integrated fallback
-                        if best.is_none()
-                            || (best.as_ref().is_some_and(|b| b.software_fallback_only))
-                            || matches!(desc.VendorId, 0x10DE | 0x1002)
-                        {
-                            best = Some(caps);
+                    let vram = desc.DedicatedVideoMemory;
+                    let should_replace = match &best {
+                        None => true,
+                        Some((best_vram, best_caps)) => {
+                            if best_caps.software_fallback_only && !caps.software_fallback_only {
+                                true
+                            } else if !best_caps.software_fallback_only
+                                && caps.software_fallback_only
+                            {
+                                false
+                            } else {
+                                vram > *best_vram
+                            }
                         }
-                    } else if best.is_none() {
-                        best = Some(caps);
+                    };
+                    if should_replace {
+                        best = Some((vram, caps));
                     }
                 }
                 idx += 1;
             }
-            if let Some(found) = best {
+            if let Some((_, found)) = best {
                 return found;
             }
         }
@@ -148,6 +159,165 @@ pub fn probe_stub_capabilities() -> GpuCapabilities {
     probe_gpu_capabilities()
 }
 
+/// Plays a synthesized PCM WAV chime directly from memory on Windows (zero external files).
+pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::spawn(move || {
+            use windows::core::PCWSTR;
+            use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+            // SND_SYNC keeps `wav_bytes` alive on this background thread until playback finishes.
+            let _ = unsafe {
+                PlaySoundW(
+                    PCWSTR(wav_bytes.as_ptr() as *const u16),
+                    None,
+                    SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+                )
+            };
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = wav_bytes;
+    }
+}
+
+/// Copies a file path to the Windows file clipboard (`CF_HDROP` via PowerShell `Set-Clipboard -Path`)
+/// so Discord exports can be pasted immediately with `Ctrl+V`.
+pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("Set-Clipboard -Path '{escaped}'"),
+            ])
+            .output()
+            .map_err(|e| CaptureError::Backend(format!("Clipboard copy failed: {e}")))?;
+        if !out.status.success() {
+            return Err(CaptureError::Backend(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Enumerates real active Windows WASAPI capture (microphone) and render (output/loopback) devices.
+pub fn enumerate_wasapi_devices() -> Vec<AudioDeviceInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+        use windows::Win32::Media::Audio::{
+            eCapture, eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+            DEVICE_STATE_ACTIVE,
+        };
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+            STGM_READ,
+        };
+
+        let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let should_uninit = com_init.is_ok();
+
+        let mut results = Vec::new();
+        if let Ok(enumerator) = unsafe {
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        } {
+            for (flow, is_input) in [(eCapture, true), (eRender, false)] {
+                let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+                    .ok()
+                    .and_then(|dev| device_id(&dev));
+
+                if let Ok(collection) =
+                    unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }
+                {
+                    let count = unsafe { collection.GetCount() }.unwrap_or(0);
+                    for i in 0..count {
+                        if let Ok(dev) = unsafe { collection.Item(i) } {
+                            let id = device_id(&dev).unwrap_or_else(|| format!("wasapi-{i}"));
+                            let name = device_friendly_name(&dev, &PKEY_Device_FriendlyName)
+                                .unwrap_or_else(|| {
+                                    if is_input {
+                                        format!("Microphone #{i}")
+                                    } else {
+                                        format!("Audio Output #{i}")
+                                    }
+                                });
+                            let lower = name.to_ascii_lowercase();
+                            let is_bluetooth_hfp = lower.contains("hands-free")
+                                || lower.contains("hfp")
+                                || lower.contains("ag audio");
+                            let is_default = default_id.as_deref() == Some(id.as_str());
+                            results.push(AudioDeviceInfo {
+                                id,
+                                name,
+                                is_default,
+                                is_input,
+                                is_bluetooth_hfp,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if should_uninit {
+            unsafe { CoUninitialize() };
+        }
+
+        fn device_id(dev: &IMMDevice) -> Option<String> {
+            let pwstr = unsafe { dev.GetId() }.ok()?;
+            let s = unsafe { pwstr.to_string() }.ok();
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _)) };
+            s
+        }
+
+        fn device_friendly_name(
+            dev: &IMMDevice,
+            key: &windows::Win32::Foundation::PROPERTYKEY,
+        ) -> Option<String> {
+            let store = unsafe { dev.OpenPropertyStore(STGM_READ) }.ok()?;
+            let prop = unsafe { store.GetValue(key) }.ok()?;
+            let text = prop.to_string();
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+
+        if !results.is_empty() {
+            return results;
+        }
+    }
+
+    vec![
+        AudioDeviceInfo {
+            id: "default-mic".into(),
+            name: "System Default Microphone (WASAPI)".into(),
+            is_default: true,
+            is_input: true,
+            is_bluetooth_hfp: false,
+        },
+        AudioDeviceInfo {
+            id: "default-loopback".into(),
+            name: "System Audio Loopback (WASAPI)".into(),
+            is_default: true,
+            is_input: false,
+            is_bluetooth_hfp: false,
+        },
+    ]
+}
+
 /// Windows AppDetector implementation using Win32 APIs (strictly user-mode, 100% anti-cheat safe).
 #[derive(Debug, Default)]
 pub struct WinAppDetector;
@@ -157,7 +327,6 @@ impl WinAppDetector {
         Self
     }
 
-    /// Terminates a competing recorder process (one-click pause/quit from UI).
     pub fn stop_competing_recorder(pid: u32) -> Result<(), CaptureError> {
         #[cfg(target_os = "windows")]
         {
@@ -184,28 +353,11 @@ impl WinAppDetector {
         }
     }
 
-    /// Lists audio endpoints (placeholder metadata until WASAPI stream engine binds active endpoints).
     pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
-        vec![
-            AudioDeviceInfo {
-                id: "default-mic".into(),
-                name: "System Default Microphone (WASAPI)".into(),
-                is_default: true,
-                is_input: true,
-                is_bluetooth_hfp: false,
-            },
-            AudioDeviceInfo {
-                id: "default-loopback".into(),
-                name: "Per-App WASAPI Application Loopback".into(),
-                is_default: true,
-                is_input: false,
-                is_bluetooth_hfp: false,
-            },
-        ]
+        enumerate_wasapi_devices()
     }
 }
 
-/// Maps known Windows competing recorder process names to user-friendly labels.
 pub fn match_competing_recorder_name(exe_name: &str) -> Option<&'static str> {
     match exe_name.to_ascii_lowercase().as_str() {
         "nvidia share.exe" | "nvsphelper64.exe" => Some("NVIDIA ShadowPlay / Overlay"),
@@ -489,7 +641,6 @@ impl AppDetector for WinAppDetector {
     }
 }
 
-/// Registers or removes the delayed silent `truongclips-daemon` login entry under HKCU\...\Run.
 pub fn configure_hkcu_daemon_autostart(
     enabled: bool,
     daemon_exe_path: &Path,

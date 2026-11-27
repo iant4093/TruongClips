@@ -20,6 +20,7 @@
     "allow-check-update-feed",
     "allow-install-native-update",
     "allow-get-app-info",
+    "allow-start-daemon",
     "allow-get-daemon-status",
     "allow-ping-daemon",
     "allow-trigger-save-replay",
@@ -71,7 +72,9 @@
     "allow-list-export-jobs",
     "allow-enqueue-and-run-export",
     "allow-preview-export-sample",
+    "allow-stitch-montage",
     "allow-list-whisper-models",
+    "allow-download-whisper-model",
     "allow-get-transcript",
     "allow-save-transcript",
     "allow-generate-captions"

@@ -20,6 +20,17 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // Auto-start bundled headless daemon silently if it isn't already running.
+            let endpoint = truongclips_core::default_ipc_endpoint();
+            tauri::async_runtime::spawn(async move {
+                let ping = truongclips_core::IpcRequest::Ping {
+                    client_version: env!("CARGO_PKG_VERSION").into(),
+                };
+                if ipc_client::send_request(&endpoint, &ping).await.is_err() {
+                    let _ = commands::spawn_daemon_if_offline(&endpoint);
+                }
+            });
+
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("TruongClips")
                 .inner_size(1280.0, 820.0)
@@ -45,6 +56,7 @@ pub fn run() {
             updater::check_update_feed,
             updater::install_native_update,
             commands::get_app_info,
+            commands::start_daemon,
             commands::get_daemon_status,
             commands::ping_daemon,
             commands::trigger_save_replay,
@@ -96,7 +108,9 @@ pub fn run() {
             commands::list_export_jobs,
             commands::enqueue_and_run_export,
             commands::preview_export_sample,
+            commands::stitch_montage,
             commands::list_whisper_models,
+            commands::download_whisper_model,
             commands::get_transcript,
             commands::save_transcript,
             commands::generate_captions,

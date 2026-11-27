@@ -91,14 +91,18 @@ jobs:
         shell: bash
         run: cargo test --workspace --locked
 
-      - name: Build daemon binary
+      - name: Build daemon binary & stage sidecars
         shell: bash
-        run: cargo build --release --locked -p truongclips-daemon
-
-      # Phase 2/4 will populate scripts/fetch-sidecars.mjs to stage FFmpeg & libmpv.
-      # - name: Stage bundled sidecars
-      #   shell: bash
-      #   run: node scripts/fetch-sidecars.mjs
+        run: |
+          cargo build --release --locked -p truongclips-daemon
+          node scripts/fetch-sidecars.mjs
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/truongclips-daemon.exe src-tauri/resources/bin/truongclips-daemon.exe
+          else
+            cp target/release/truongclips-daemon src-tauri/resources/bin/truongclips-daemon
+            chmod +x src-tauri/resources/bin/truongclips-daemon
+          fi
+          ls -lh src-tauri/resources/bin/
 
       - name: Build installers
         shell: bash

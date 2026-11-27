@@ -1,20 +1,22 @@
+use crate::capture_engine::LiveCaptureSupervisor;
+use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction};
 use crate::power::{is_on_battery, SleepGuard};
 use chrono::Local;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{mpsc, watch, RwLock};
 use tracing::{info, warn};
 use truongclips_capture_traits::AppDetector;
 use truongclips_core::config::{default_config_path, default_data_dir, default_db_path};
 use truongclips_core::{
-    read_frame, render_clip_path, write_frame, AppConfig, AudioDeviceSummary, BufferMode,
-    BufferStatus, CaptureTarget, CompetingRecorderSummary, DaemonStatus, Database, GpuCapabilities,
+    read_frame, render_clip_path, write_frame, AppConfig, AudioDeviceSummary, BufferStatus,
+    CaptureTarget, CompetingRecorderSummary, DaemonStatus, Database, GpuCapabilities,
     HealthSnapshot, IpcRequest, IpcResponse, LiveBufferInfo, MacPermissionStatus, MonitorSummary,
     NamingContext, NewClip, PlatformKind, RecorderState, IPC_PROTOCOL_VERSION,
 };
-use truongclips_media::{CfrPacer, DiskRingBuffer, LowDiskAction, RamRingBuffer};
+use truongclips_media::{synthesize_chime_wav, CfrPacer, ChimeKind};
 
 pub struct PendingBookmark {
     pub offset_secs: f32,
@@ -35,8 +37,7 @@ pub struct DaemonState {
     silent_mic_warning: bool,
     gpu: GpuCapabilities,
     sleep_guard: Option<SleepGuard>,
-    ram_buffer: RamRingBuffer,
-    disk_buffer: Option<DiskRingBuffer>,
+    capture: LiveCaptureSupervisor,
     cfr_pacer: CfrPacer,
     competing_recorders: Vec<CompetingRecorderSummary>,
     pending_bookmarks: Vec<PendingBookmark>,
@@ -50,18 +51,7 @@ impl DaemonState {
         let gpu = probe_platform_gpu();
         let privacy_mode = config.audio.privacy_mode_active;
         let capture_target = config.recording.capture_target.clone();
-        let ram_buffer = RamRingBuffer::new(config.buffer.duration_secs, config.buffer.ram_cap_mb);
-        let disk_buffer = if config.buffer.mode == BufferMode::CrashSafeDisk {
-            DiskRingBuffer::open(
-                data_dir.join("ring_segments"),
-                config.buffer.disk_segment_secs,
-                config.buffer.duration_secs,
-                config.buffer.low_disk_threshold_gb,
-            )
-            .ok()
-        } else {
-            None
-        };
+        let capture = LiveCaptureSupervisor::new(data_dir.join("ring_segments"), &config, &gpu);
         let cfr_pacer = CfrPacer::new(config.recording.fps);
 
         Self {
@@ -77,8 +67,7 @@ impl DaemonState {
             silent_mic_warning: false,
             gpu,
             sleep_guard: None,
-            ram_buffer,
-            disk_buffer,
+            capture,
             cfr_pacer,
             competing_recorders: Vec::new(),
             pending_bookmarks: Vec::new(),
@@ -86,8 +75,23 @@ impl DaemonState {
         }
     }
 
-    /// Periodic watcher tick (called every ~2s): updates foreground game, sensitive-window pause,
-    /// Post-Exit Buffer Grace Period, Low-Disk Safety Brake, and Competing Recorder Detector.
+    fn play_chime(&self, kind: ChimeKind) {
+        if !self.config.daemon.audio_chimes_enabled || cfg!(test) {
+            return;
+        }
+        let wav = synthesize_chime_wav(kind);
+        #[cfg(target_os = "windows")]
+        truongclips_platform_win::play_wav_chime_async(wav);
+        #[cfg(target_os = "macos")]
+        truongclips_platform_mac::play_wav_chime_async(wav);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = wav;
+    }
+
+    /// Periodic watchdog tick (~1-2s):
+    /// - Keeps live capture running with auto-fallback & DXGI/stream recovery
+    /// - Enforces Sensitive-Window Auto-Pause & Post-Exit Buffer Grace Period
+    /// - Enforces Low-Disk Safety Brake & detects Windows Competing Recorders
     pub fn tick_watchers(&mut self) {
         let detector = platform_detector();
 
@@ -112,10 +116,12 @@ impl DaemonState {
             if blacklisted {
                 if self.recorder_state == RecorderState::Buffering {
                     self.recorder_state = RecorderState::PausedSensitiveWindow;
+                    self.capture.set_paused(true);
                 }
             } else {
                 if self.recorder_state == RecorderState::PausedSensitiveWindow {
                     self.recorder_state = RecorderState::Buffering;
+                    self.capture.set_paused(false);
                 }
                 if fg.is_fullscreen {
                     self.active_game = Some(fg.display_name);
@@ -133,22 +139,18 @@ impl DaemonState {
 
         // 2. Low-Disk Safety Brake
         if let Ok(Some(vol)) = detector.resolve_volume_for_path(&self.config.output_dir) {
-            if let Some(ref disk_buf) = self.disk_buffer {
-                match disk_buf.evaluate_low_disk_brake(vol.available_bytes, true) {
-                    LowDiskAction::Continue => {
-                        if self.recorder_state == RecorderState::PausedLowDisk {
-                            self.recorder_state = RecorderState::Buffering;
-                        }
-                    }
-                    LowDiskAction::FallbackToRam => {
-                        warn!("Low-disk safety brake triggered; falling back to RAM-only ring buffer.");
-                        self.config.buffer.mode = BufferMode::RamOnly;
-                        self.disk_buffer = None;
-                    }
-                    LowDiskAction::PauseRecording => {
-                        self.recorder_state = RecorderState::PausedLowDisk;
-                    }
+            let threshold_bytes =
+                u64::from(self.config.buffer.low_disk_threshold_gb) * 1024 * 1024 * 1024;
+            if vol.available_bytes > 0 && vol.available_bytes < threshold_bytes {
+                if self.recorder_state != RecorderState::PausedLowDisk {
+                    warn!("Low-disk safety brake triggered; pausing ring buffer capture.");
+                    self.recorder_state = RecorderState::PausedLowDisk;
+                    self.capture.set_paused(true);
+                    self.play_chime(ChimeKind::Warning);
                 }
+            } else if self.recorder_state == RecorderState::PausedLowDisk {
+                self.recorder_state = RecorderState::Buffering;
+                self.capture.set_paused(false);
             }
         }
 
@@ -163,24 +165,23 @@ impl DaemonState {
                 })
                 .collect();
         }
+
+        // 4. Advance live capture supervisor & prune rolling ring segments
+        self.capture.tick();
     }
 
     pub fn snapshot(&self) -> DaemonStatus {
-        let (buffered_secs, memory_bytes, disk_bytes) = match self.config.buffer.mode {
-            BufferMode::RamOnly => (
-                self.ram_buffer.buffered_secs(),
-                self.ram_buffer.memory_bytes(),
-                0,
-            ),
-            BufferMode::CrashSafeDisk => {
-                let db = self.disk_buffer.as_ref();
-                (
-                    db.map_or(0.0, DiskRingBuffer::buffered_secs),
-                    0,
-                    db.map_or(0, DiskRingBuffer::total_bytes),
-                )
-            }
-        };
+        let stats = self.capture.ring_stats();
+        let active_enc = self
+            .capture
+            .active_profile()
+            .map(|p| p.backend)
+            .or_else(|| self.gpu.available_backends.first().copied());
+        let active_codec = self
+            .capture
+            .active_profile()
+            .map(|p| p.codec)
+            .or_else(|| self.gpu.supported_codecs.first().copied());
 
         DaemonStatus {
             protocol_version: IPC_PROTOCOL_VERSION,
@@ -194,17 +195,17 @@ impl DaemonState {
             privacy_mode_active: self.privacy_mode,
             buffer: BufferStatus {
                 mode: self.config.buffer.mode,
-                buffered_secs,
+                buffered_secs: stats.buffered_secs,
                 target_secs: self.config.buffer.duration_secs,
-                memory_bytes,
-                disk_bytes,
+                memory_bytes: 0,
+                disk_bytes: stats.total_bytes,
             },
             health: HealthSnapshot {
                 dropped_frames: self.cfr_pacer.dropped_frames(),
                 avg_fps: self.cfr_pacer.target_fps() as f32,
                 encoder_load_pct: None,
-                active_encoder: self.gpu.available_backends.first().copied(),
-                active_codec: self.gpu.supported_codecs.first().copied(),
+                active_encoder: active_enc,
+                active_codec,
                 on_battery: is_on_battery(),
                 sleep_guard_active: self.sleep_guard.as_ref().is_some_and(SleepGuard::is_active),
                 silent_mic_warning: self.silent_mic_warning,
@@ -212,6 +213,22 @@ impl DaemonState {
             gpu: self.gpu.clone(),
             competing_recorders: self.competing_recorders.clone(),
         }
+    }
+
+    pub fn handle_hotkey(&mut self, action: HotkeyAction) {
+        let req = match action {
+            HotkeyAction::SaveReplay => IpcRequest::TriggerSaveReplay { tag: None },
+            HotkeyAction::ToggleRecording => IpcRequest::ToggleRecording,
+            HotkeyAction::DropBookmark => IpcRequest::DropBookmark {
+                note: "Hotkey bookmark".into(),
+                source: "manual".into(),
+            },
+            HotkeyAction::TogglePrivacyMode => IpcRequest::SetPrivacyMode {
+                enabled: !self.privacy_mode,
+            },
+        };
+        let (resp, _) = self.handle_request(req);
+        info!("Hotkey {action:?} handled -> {resp:?}");
     }
 
     pub fn handle_request(&mut self, request: IpcRequest) -> (IpcResponse, bool) {
@@ -227,9 +244,8 @@ impl DaemonState {
                 Ok(cfg) => {
                     self.privacy_mode = cfg.audio.privacy_mode_active;
                     self.capture_target = cfg.recording.capture_target.clone();
-                    self.ram_buffer =
-                        RamRingBuffer::new(cfg.buffer.duration_secs, cfg.buffer.ram_cap_mb);
                     self.cfr_pacer = CfrPacer::new(cfg.recording.fps);
+                    self.capture.reconfigure(&cfg, &self.gpu);
                     self.config = cfg;
                     IpcResponse::Ack {
                         message: "Configuration reloaded.".into(),
@@ -241,25 +257,7 @@ impl DaemonState {
                 },
             },
             IpcRequest::TriggerSaveReplay { tag } => self.save_replay_clip(tag),
-            IpcRequest::ToggleRecording => {
-                if self.recorder_state == RecorderState::RecordingSession {
-                    self.recorder_state = RecorderState::Buffering;
-                    self.sleep_guard = None;
-                    IpcResponse::Ack {
-                        message: "Full-session recording stopped; returned to replay buffer."
-                            .into(),
-                    }
-                } else {
-                    self.recorder_state = RecorderState::RecordingSession;
-                    self.sleep_guard = Some(SleepGuard::acquire(
-                        self.config.daemon.prevent_sleep_while_active,
-                        "TruongClips active recording",
-                    ));
-                    IpcResponse::Ack {
-                        message: "Full-session recording started.".into(),
-                    }
-                }
-            }
+            IpcRequest::ToggleRecording => self.toggle_full_session_recording(),
             IpcRequest::SetPrivacyMode { enabled } => {
                 self.privacy_mode = enabled;
                 IpcResponse::Ack {
@@ -271,12 +269,13 @@ impl DaemonState {
                 }
             }
             IpcRequest::DropBookmark { note, source } => {
-                let offset_secs = self.ram_buffer.buffered_secs();
+                let offset_secs = self.capture.ring_stats().buffered_secs;
                 self.pending_bookmarks.push(PendingBookmark {
                     offset_secs,
                     note: note.clone(),
                     source,
                 });
+                self.play_chime(ChimeKind::BookmarkDropped);
                 IpcResponse::Ack {
                     message: format!("Bookmark dropped at {offset_secs:.1}s: {note}"),
                 }
@@ -342,60 +341,41 @@ impl DaemonState {
                     }
                 }
             }
-            IpcRequest::GetLiveBufferInfo => IpcResponse::LiveBuffer(LiveBufferInfo {
-                available: !self.ram_buffer.is_empty()
-                    || self
-                        .disk_buffer
-                        .as_ref()
-                        .is_some_and(|b| !b.segments().is_empty()),
-                snapshot_path: None,
-                buffered_secs: self.ram_buffer.buffered_secs(),
-                packet_count: self.ram_buffer.len(),
-            }),
+            IpcRequest::GetLiveBufferInfo => {
+                let stats = self.capture.ring_stats();
+                IpcResponse::LiveBuffer(LiveBufferInfo {
+                    available: stats.segment_count > 0,
+                    snapshot_path: None,
+                    buffered_secs: stats.buffered_secs,
+                    packet_count: stats.segment_count,
+                })
+            }
             IpcRequest::CreateLiveSnapshot => {
                 let snap_dir = self.data_dir.join("live_snapshots");
                 let _ = std::fs::create_dir_all(&snap_dir);
-                let snap_path = snap_dir.join("live_buffer_latest.mkv");
-                if let Some(ref disk_buf) = self.disk_buffer {
-                    let manifest = snap_dir.join("concat.txt");
-                    if disk_buf.write_concat_manifest(&manifest).unwrap_or(0) > 0 {
-                        let args = vec![
-                            "-y".into(),
-                            "-f".into(),
-                            "concat".into(),
-                            "-safe".into(),
-                            "0".into(),
-                            "-i".into(),
-                            manifest.to_string_lossy().into_owned(),
-                            "-c".into(),
-                            "copy".into(),
-                            snap_path.to_string_lossy().into_owned(),
-                        ];
-                        if truongclips_media::run_ffmpeg(&args).is_ok() {
-                            return (
-                                IpcResponse::LiveBuffer(LiveBufferInfo {
-                                    available: true,
-                                    snapshot_path: Some(snap_path.to_string_lossy().into_owned()),
-                                    buffered_secs: disk_buf.buffered_secs(),
-                                    packet_count: disk_buf.segments().len(),
-                                }),
-                                false,
-                            );
-                        }
-                    }
+                let snap_path = snap_dir.join("live_buffer_latest.mp4");
+                let stats = self.capture.ring_stats();
+                match self.capture.remux_ring_to_mp4(&snap_path) {
+                    Ok(count) => IpcResponse::LiveBuffer(LiveBufferInfo {
+                        available: true,
+                        snapshot_path: Some(snap_path.to_string_lossy().into_owned()),
+                        buffered_secs: stats.buffered_secs,
+                        packet_count: count,
+                    }),
+                    Err(_) => IpcResponse::LiveBuffer(LiveBufferInfo {
+                        available: false,
+                        snapshot_path: None,
+                        buffered_secs: stats.buffered_secs,
+                        packet_count: stats.segment_count,
+                    }),
                 }
-                IpcResponse::LiveBuffer(LiveBufferInfo {
-                    available: false,
-                    snapshot_path: None,
-                    buffered_secs: self.ram_buffer.buffered_secs(),
-                    packet_count: self.ram_buffer.len(),
-                })
             }
             IpcRequest::GetMacPermissions => {
                 IpcResponse::MacPermissions(platform_mac_permissions(&self.data_dir))
             }
             IpcRequest::QuiesceForUpdate => {
                 self.recorder_state = RecorderState::Idle;
+                self.capture.shutdown();
                 self.sleep_guard = None;
                 IpcResponse::Ack {
                     message: "Daemon quiesced cleanly for update.".into(),
@@ -403,6 +383,7 @@ impl DaemonState {
             }
             IpcRequest::Shutdown => {
                 self.recorder_state = RecorderState::Idle;
+                self.capture.shutdown();
                 self.sleep_guard = None;
                 trigger_shutdown = true;
                 IpcResponse::Ack {
@@ -411,6 +392,60 @@ impl DaemonState {
             }
         };
         (response, trigger_shutdown)
+    }
+
+    fn toggle_full_session_recording(&mut self) -> IpcResponse {
+        if self.recorder_state == RecorderState::RecordingSession {
+            self.recorder_state = RecorderState::Buffering;
+            self.sleep_guard = None;
+            match self.capture.stop_session_recording() {
+                Ok(Some((dest, game))) => {
+                    self.index_saved_clip(&dest, &game);
+                    self.play_chime(ChimeKind::RecordingStopped);
+                    IpcResponse::Ack {
+                        message: format!("Saved full-session recording to {}", dest.display()),
+                    }
+                }
+                Ok(None) => {
+                    self.play_chime(ChimeKind::RecordingStopped);
+                    IpcResponse::Ack {
+                        message: "Full-session recording stopped; returned to replay buffer."
+                            .into(),
+                    }
+                }
+                Err(err) => IpcResponse::Error {
+                    code: "session_stop_failed".into(),
+                    message: err,
+                },
+            }
+        } else {
+            let game = self
+                .active_game
+                .clone()
+                .unwrap_or_else(|| "Desktop".to_string());
+            let mut ctx = NamingContext::new(&game, Local::now());
+            ctx.tag = Some("Session".into());
+            let dest = render_clip_path(
+                &self.config.output_dir,
+                self.config.nvidia_folder_structure,
+                &self.config.naming_template,
+                &ctx,
+            );
+            self.recorder_state = RecorderState::RecordingSession;
+            self.sleep_guard = Some(SleepGuard::acquire(
+                self.config.daemon.prevent_sleep_while_active,
+                "TruongClips active recording",
+            ));
+            if !cfg!(test) {
+                let _ = self
+                    .capture
+                    .start_session_recording(dest, game, &self.config, &self.gpu);
+            }
+            self.play_chime(ChimeKind::RecordingStarted);
+            IpcResponse::Ack {
+                message: "Full-session recording started.".into(),
+            }
+        }
     }
 
     fn save_replay_clip(&mut self, tag: Option<String>) -> IpcResponse {
@@ -428,45 +463,24 @@ impl DaemonState {
             &ctx,
         );
 
-        // If disk segments exist and FFmpeg is available, remux cleanly into a CFR MP4 & index in SQLite.
-        if let Some(ref disk_buf) = self.disk_buffer {
-            if !disk_buf.segments().is_empty() {
-                if let Some(parent) = dest.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let manifest = self.data_dir.join("save_concat.txt");
-                if disk_buf.write_concat_manifest(&manifest).is_ok() {
-                    let args = vec![
-                        "-y".into(),
-                        "-f".into(),
-                        "concat".into(),
-                        "-safe".into(),
-                        "0".into(),
-                        "-i".into(),
-                        manifest.to_string_lossy().into_owned(),
-                        "-c".into(),
-                        "copy".into(),
-                        "-movflags".into(),
-                        "+faststart".into(),
-                        dest.to_string_lossy().into_owned(),
-                    ];
-                    if truongclips_media::run_ffmpeg(&args).is_ok() {
-                        self.index_saved_clip(&dest, &game);
-                        return IpcResponse::Ack {
-                            message: format!("Saved replay clip to {}", dest.display()),
-                        };
-                    }
+        match self.capture.remux_ring_to_mp4(&dest) {
+            Ok(seg_count) => {
+                self.index_saved_clip(&dest, &game);
+                self.play_chime(ChimeKind::ReplaySaved);
+                IpcResponse::Ack {
+                    message: format!(
+                        "Saved replay clip ({seg_count} segments) to {}",
+                        dest.display()
+                    ),
                 }
             }
-        }
-
-        IpcResponse::Ack {
-            message: format!(
-                "Replay save #{} target resolved to {} (buffer currently at {:.1}s).",
-                self.saved_replay_count,
-                dest.display(),
-                self.ram_buffer.buffered_secs()
-            ),
+            Err(err) => {
+                self.play_chime(ChimeKind::Warning);
+                IpcResponse::Error {
+                    code: "save_replay_failed".into(),
+                    message: err,
+                }
+            }
         }
     }
 
@@ -501,7 +515,7 @@ impl DaemonState {
                 .map_or(f64::from(self.config.recording.fps), |p| p.fps),
             codec: probed
                 .as_ref()
-                .map_or_else(|| "hevc".into(), |p| p.codec.clone()),
+                .map_or_else(|| "h264".into(), |p| p.codec.clone()),
             is_hdr: probed.as_ref().is_some_and(|p| p.is_hdr),
             file_size_bytes: size,
             tracks_json: probed
@@ -515,7 +529,7 @@ impl DaemonState {
             .to_string(),
         };
 
-        if let Ok(clip) = db.insert_clip(&new_clip) {
+        if let Ok(Some(clip)) = db.insert_clip_ignore_duplicate(&new_clip) {
             for bm in self.pending_bookmarks.drain(..) {
                 let _ = db.add_bookmark(
                     &clip.id,
@@ -612,17 +626,38 @@ pub async fn run_ipc_server(
     config_path: Option<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
 ) -> anyhow::Result<()> {
-    let state = Arc::new(RwLock::new(DaemonState::new(
-        config_path.unwrap_or_else(default_config_path),
-    )));
+    let initial_state = DaemonState::new(config_path.unwrap_or_else(default_config_path));
+    let hotkeys_cfg = initial_state.config.hotkeys.clone();
+    let state = Arc::new(RwLock::new(initial_state));
     let mut shutdown_rx = shutdown_tx.subscribe();
 
-    // Background OS watcher (foreground game, sensitive-window pause, competing recorders)
+    // Global OS hotkey listener
+    let (hk_tx, mut hk_rx) = mpsc::unbounded_channel();
+    spawn_global_hotkeys(hotkeys_cfg, hk_tx);
+    let hk_state = Arc::clone(&state);
+    let mut hk_shutdown = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = hk_shutdown.changed() => {
+                    if *hk_shutdown.borrow() {
+                        break;
+                    }
+                }
+                Some(action) = hk_rx.recv() => {
+                    let mut guard = hk_state.write().await;
+                    guard.handle_hotkey(action);
+                }
+            }
+        }
+    });
+
+    // Background capture supervisor & OS watcher (starts capture promptly at 500ms, then ticks every 2s)
     let watcher_state = Arc::clone(&state);
     let mut watcher_shutdown = shutdown_tx.subscribe();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(2),
+            tokio::time::Instant::now() + Duration::from_millis(500),
             Duration::from_secs(2),
         );
         loop {
@@ -669,6 +704,8 @@ pub async fn run_ipc_server(
                 }
             }
         }
+        let mut guard = state.write().await;
+        guard.capture.shutdown();
         Ok(())
     }
 
@@ -702,6 +739,8 @@ pub async fn run_ipc_server(
                 }
             }
         }
+        let mut guard = state.write().await;
+        guard.capture.shutdown();
         let _ = std::fs::remove_file(&sock_path);
         Ok(())
     }

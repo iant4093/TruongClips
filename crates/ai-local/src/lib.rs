@@ -1,12 +1,14 @@
 //! On-demand offline AI services:
-//! - Whisper (`whisper.cpp` GGML models) auto-captions with on-demand model catalog & SRT parsing
+//! - Whisper (`whisper.cpp` GGML models) on-demand model downloader, catalog, transcription & SRT parsing
 //! - Opt-in offline wake-word ("Clip that") detector with Bluetooth HFP headset safeguard
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use truongclips_core::CaptionSegment;
 use truongclips_media::locate_binary;
 
@@ -16,10 +18,12 @@ pub const DEFAULT_WHISPER_MODEL: &str = "small.en";
 pub enum AiError {
     #[error("Whisper runtime (`whisper-cli`) not found in bundled sidecars or PATH.")]
     RuntimeNotFound,
-    #[error("Whisper model `{0}` is not downloaded yet. Download it on demand first.")]
+    #[error("Whisper model `{0}` is not downloaded yet. Click Download Model first.")]
     ModelNotDownloaded(String),
     #[error("Unknown Whisper model identifier: {0}")]
     UnknownModel(String),
+    #[error("Model download failed: {0}")]
+    DownloadFailed(String),
     #[error("Media extraction failed: {0}")]
     Media(#[from] truongclips_media::MediaError),
     #[error("I/O error: {0}")]
@@ -36,10 +40,11 @@ pub struct WhisperModelSpec {
     pub filename: String,
     pub download_url: String,
     pub multilingual: bool,
+    pub installed: bool,
 }
 
-pub fn available_whisper_models() -> Vec<WhisperModelSpec> {
-    vec![
+pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSpec> {
+    let mut list = vec![
         WhisperModelSpec {
             id: "tiny.en".into(),
             label: "Tiny (English, fastest)".into(),
@@ -47,6 +52,7 @@ pub fn available_whisper_models() -> Vec<WhisperModelSpec> {
             filename: "ggml-tiny.en.bin".into(),
             download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin".into(),
             multilingual: false,
+            installed: false,
         },
         WhisperModelSpec {
             id: "base".into(),
@@ -55,6 +61,7 @@ pub fn available_whisper_models() -> Vec<WhisperModelSpec> {
             filename: "ggml-base.bin".into(),
             download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin".into(),
             multilingual: true,
+            installed: false,
         },
         WhisperModelSpec {
             id: "small.en".into(),
@@ -63,6 +70,7 @@ pub fn available_whisper_models() -> Vec<WhisperModelSpec> {
             filename: "ggml-small.en.bin".into(),
             download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin".into(),
             multilingual: false,
+            installed: false,
         },
         WhisperModelSpec {
             id: "large-v3-turbo-q5_0".into(),
@@ -71,16 +79,81 @@ pub fn available_whisper_models() -> Vec<WhisperModelSpec> {
             filename: "ggml-large-v3-turbo-q5_0.bin".into(),
             download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin".into(),
             multilingual: true,
+            installed: false,
         },
-    ]
+    ];
+    if let Some(dir) = models_dir {
+        for m in &mut list {
+            m.installed = dir.join(&m.filename).is_file();
+        }
+    }
+    list
 }
 
 pub fn resolve_model_path(models_dir: &Path, model_id: &str) -> Result<PathBuf, AiError> {
-    let spec = available_whisper_models()
+    let spec = available_whisper_models(None)
         .into_iter()
         .find(|m| m.id == model_id)
         .ok_or_else(|| AiError::UnknownModel(model_id.to_string()))?;
     Ok(models_dir.join(spec.filename))
+}
+
+/// Streams a Whisper GGML model from Hugging Face into `<models_dir>` using an atomic `.part` swap.
+pub async fn download_whisper_model<F>(
+    models_dir: &Path,
+    model_id: &str,
+    mut on_progress: F,
+) -> Result<PathBuf, AiError>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let spec = available_whisper_models(None)
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| AiError::UnknownModel(model_id.to_string()))?;
+
+    fs::create_dir_all(models_dir)?;
+    let dest = models_dir.join(&spec.filename);
+    if dest.is_file() {
+        return Ok(dest);
+    }
+
+    let part_path = models_dir.join(format!("{}.part", spec.filename));
+    let client = reqwest::Client::builder()
+        .user_agent("TruongClips/0.1")
+        .build()
+        .map_err(|e| AiError::DownloadFailed(e.to_string()))?;
+
+    let resp = client
+        .get(&spec.download_url)
+        .send()
+        .await
+        .map_err(|e| AiError::DownloadFailed(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(AiError::DownloadFailed(format!("HTTP {}", resp.status())));
+    }
+
+    let total = resp.content_length();
+    let mut file = tokio::fs::File::create(&part_path).await?;
+    let mut stream = resp.bytes_stream();
+    let mut downloaded = 0u64;
+    let mut last_reported = 0u64;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| AiError::DownloadFailed(e.to_string()))?;
+        file.write_all(&bytes).await?;
+        downloaded += bytes.len() as u64;
+        if downloaded.saturating_sub(last_reported) >= 512 * 1024 {
+            last_reported = downloaded;
+            on_progress(downloaded, total);
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    on_progress(downloaded, total);
+
+    fs::rename(&part_path, &dest)?;
+    Ok(dest)
 }
 
 /// Runs on-demand offline Whisper transcription on a clip's audio track (e.g. Mic or Discord).
@@ -103,7 +176,6 @@ pub fn transcribe_clip_track(
     let wav_path = work_dir.join("whisper_input_16k.wav");
     let out_prefix = work_dir.join("whisper_out");
 
-    // Extract 16 kHz mono PCM WAV via FFmpeg for whisper.cpp
     let extract_args = vec![
         "-y".into(),
         "-v".into(),
@@ -212,7 +284,6 @@ impl WakeWordGuard {
         }
     }
 
-    /// Evaluates a locally recognized utterance against the configured wake phrase.
     pub fn check_utterance(&mut self, utterance: &str, now_ms: i64) -> bool {
         if !self.enabled {
             return false;
@@ -249,7 +320,7 @@ mod tests {
         assert!(!ww.check_utterance("yo clip that!", 1000));
         ww.enabled = true;
         assert!(ww.check_utterance("yo clip that!", 1000));
-        assert!(!ww.check_utterance("clip that again", 2500)); // within 4s cooldown
+        assert!(!ww.check_utterance("clip that again", 2500));
         assert!(ww.check_utterance("clip that now", 6000));
     }
 }
