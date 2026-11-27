@@ -1,0 +1,224 @@
+//! Real end-to-end integration test exercising every FFmpeg/FFprobe media feature
+//! (probe, multi-track mix, Discord 10 MB export, HDR-to-SDR tonemapping, GIF, Animated WebP,
+//! Soundboard MP3/WAV, Waveform peaks, Hover Sprite Sheet, Lossless Frame Grab,
+//! Smart Cut atomic write-verify-swap, and Quick Montage Stitcher).
+
+use std::fs;
+use std::path::PathBuf;
+use tempfile::tempdir;
+use truongclips_core::{
+    ClipEditPayload, CropPreset, EncoderBackend, ExportPreset, TimeRangeMs, TrackEditSettings,
+    VideoCodec,
+};
+use truongclips_media::{
+    atomic_write_verify_swap, build_export_plan, extract_frame_grab, extract_waveform_peaks,
+    generate_hover_sprite_sheet, locate_binary, probe_clip, run_ffmpeg, stitch_montage_clips,
+};
+
+#[test]
+fn real_ffmpeg_end_to_end_pipeline() {
+    if locate_binary("ffmpeg").is_none() || locate_binary("ffprobe").is_none() {
+        eprintln!("Skipping real_ffmpeg_end_to_end_pipeline: ffmpeg/ffprobe not staged");
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let src_clip = dir.path().join("source_multitrack.mp4");
+
+    // 1. Generate a real 3-second 720p30 multi-track (2 AAC audio tracks) test clip
+    let gen_args: Vec<String> = vec![
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1280x720:rate=30:duration=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:sample_rate=48000:duration=3",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        &src_clip.to_string_lossy(),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    run_ffmpeg(&gen_args).expect("generate multi-track source clip");
+
+    // 2. FFprobe inspection
+    let info = probe_clip(&src_clip).expect("probe_clip");
+    assert_eq!(info.width, 1280);
+    assert_eq!(info.height, 720);
+    assert_eq!(info.tracks.len(), 2);
+    assert!(info.duration_ms >= 2800);
+
+    // 3. Multi-track edit + Discord 10 MB export (with 9:16 crop, spot-mute, sync nudge, normalize)
+    let mut edit = ClipEditPayload {
+        trim_start_ms: 200,
+        trim_end_ms: Some(2600),
+        auto_normalize_lufs: Some(-14.0),
+        tracks: vec![
+            TrackEditSettings {
+                track_index: 0,
+                volume: 0.9,
+                muted: false,
+                sync_offset_ms: 0,
+                fade_in_ms: 150,
+                fade_out_ms: 150,
+                spot_mutes: vec![TimeRangeMs {
+                    start_ms: 500,
+                    end_ms: 900,
+                }],
+            },
+            TrackEditSettings {
+                track_index: 1,
+                volume: 1.1,
+                muted: false,
+                sync_offset_ms: 25,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                spot_mutes: vec![],
+            },
+        ],
+        ..Default::default()
+    };
+    edit.crop.preset = CropPreset::Vertical9x16Center;
+
+    let discord_out = dir.path().join("discord_10mb.mp4");
+    let discord_plan = build_export_plan(
+        &src_clip,
+        &discord_out,
+        info.duration_ms,
+        &edit,
+        ExportPreset::Discord10Mb,
+        &[EncoderBackend::X264],
+        &[VideoCodec::H264],
+        true,
+        None,
+        false,
+    );
+    run_ffmpeg(&discord_plan.args).expect("Discord 10 MB multi-track export");
+    let discord_info = probe_clip(&discord_out).expect("probe discord export");
+    assert!(discord_info.file_size_bytes > 1000 && discord_info.file_size_bytes < 10 * 1024 * 1024);
+    assert!(discord_info.width < discord_info.height); // 9:16 vertical verified!
+
+    // 4. HDR-to-SDR Hable tonemapping export
+    let hdr_edit = ClipEditPayload {
+        hdr_to_sdr: true,
+        ..Default::default()
+    };
+    let sdr_out = dir.path().join("tonemapped_sdr.mp4");
+    let sdr_plan = build_export_plan(
+        &src_clip,
+        &sdr_out,
+        info.duration_ms,
+        &hdr_edit,
+        ExportPreset::OriginalQuality,
+        &[EncoderBackend::X264],
+        &[VideoCodec::H264],
+        true,
+        None,
+        true,
+    );
+    run_ffmpeg(&sdr_plan.args).expect("HDR-to-SDR tonemapping export");
+    assert!(fs::metadata(&sdr_out).expect("sdr meta").len() > 1000);
+
+    // 5. GIF & Animated WebP & Soundboard MP3/WAV exports
+    for (preset, name) in [
+        (ExportPreset::Gif, "clip.gif"),
+        (ExportPreset::AnimatedWebp, "clip.webp"),
+        (ExportPreset::AudioMp3, "sound.mp3"),
+        (ExportPreset::AudioWav, "sound.wav"),
+    ] {
+        let out = dir.path().join(name);
+        let plan = build_export_plan(
+            &src_clip,
+            &out,
+            info.duration_ms,
+            &ClipEditPayload::default(),
+            preset,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            true,
+            None,
+            true,
+        );
+        run_ffmpeg(&plan.args).unwrap_or_else(|e| panic!("Preset {name} failed: {e}"));
+        assert!(fs::metadata(&out).expect(name).len() > 500);
+    }
+
+    // 6. Waveform peak extraction on both audio tracks
+    let peaks0 = extract_waveform_peaks(&src_clip, 0, 64).expect("waveform track 0");
+    let peaks1 = extract_waveform_peaks(&src_clip, 1, 64).expect("waveform track 1");
+    assert_eq!(peaks0.len(), 64);
+    assert_eq!(peaks1.len(), 64);
+    assert!(peaks0.iter().any(|&v| v > 0.05));
+    assert!(peaks1.iter().any(|&v| v > 0.05));
+
+    // 7. Hover-to-Scrub 5x4 Sprite Sheet & Lossless Frame Grab
+    let sprite = dir.path().join("sprite.jpg");
+    generate_hover_sprite_sheet(&src_clip, &sprite, info.duration_ms).expect("sprite sheet");
+    assert!(fs::metadata(&sprite).expect("sprite").len() > 1000);
+
+    let frame = dir.path().join("frame.png");
+    extract_frame_grab(&src_clip, 1000, &frame).expect("frame grab");
+    assert!(fs::metadata(&frame).expect("frame").len() > 1000);
+
+    // 8. Quick Montage Stitcher (2 clips -> ~6s seamless clip)
+    let clip2 = dir.path().join("source_copy.mp4");
+    fs::copy(&src_clip, &clip2).expect("copy clip2");
+    let montage = dir.path().join("montage.mp4");
+    stitch_montage_clips(
+        &[PathBuf::from(&src_clip), clip2],
+        &montage,
+        &dir.path().join("work"),
+    )
+    .expect("montage stitch");
+    let montage_info = probe_clip(&montage).expect("probe montage");
+    assert!(montage_info.duration_ms >= 5500);
+
+    // 9. Atomic Write-Verify-Swap Lossless Trim Replace
+    let replace_target = dir.path().join("replace_me.mp4");
+    fs::copy(&src_clip, &replace_target).expect("copy replace_target");
+    let trim_tmp = dir.path().join("replace_me.tmp.mp4");
+    let trim_edit = ClipEditPayload {
+        trim_start_ms: 500,
+        trim_end_ms: Some(2000),
+        ..Default::default()
+    };
+    let trim_plan = build_export_plan(
+        &replace_target,
+        &trim_tmp,
+        info.duration_ms,
+        &trim_edit,
+        ExportPreset::LosslessSmartCut,
+        &[EncoderBackend::X264],
+        &[VideoCodec::H264],
+        false,
+        None,
+        false,
+    );
+    run_ffmpeg(&trim_plan.args).expect("smart cut trim");
+    let swapped = atomic_write_verify_swap(&replace_target, &trim_tmp).expect("atomic swap");
+    assert!(swapped.duration_ms >= 1000 && swapped.duration_ms <= 2200);
+}
