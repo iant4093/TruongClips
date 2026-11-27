@@ -31,7 +31,7 @@ pub fn probe_gpu_capabilities() -> GpuCapabilities {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Apple Silicon".to_string());
 
-        return GpuCapabilities {
+        GpuCapabilities {
             adapter_name: format!("{brand} (VideoToolbox)"),
             available_backends: vec![
                 EncoderBackend::VideoToolbox,
@@ -40,7 +40,7 @@ pub fn probe_gpu_capabilities() -> GpuCapabilities {
             ],
             supported_codecs: vec![VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
             software_fallback_only: false,
-        };
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
