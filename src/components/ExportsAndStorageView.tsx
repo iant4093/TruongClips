@@ -17,10 +17,18 @@ export const ExportsAndStorageView: React.FC = () => {
 
   useEffect(() => {
     if (!api.isTauriRuntime()) return;
+    let cancelled = false;
     void api
       .listCleanupCandidates(cleanupDays)
-      .then(setCandidates)
-      .catch(() => setCandidates([]));
+      .then((list) => {
+        if (!cancelled) setCandidates(list);
+      })
+      .catch(() => {
+        if (!cancelled) setCandidates([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [cleanupDays, storage]);
 
   const totalBytes = storage.reduce((acc, s) => acc + s.total_bytes, 0);
@@ -79,11 +87,18 @@ export const ExportsAndStorageView: React.FC = () => {
                           ? 'badge-ok'
                           : job.status === 'failed'
                             ? 'badge-danger'
-                            : 'badge-info'
+                            : job.status === 'paused'
+                              ? 'badge-warn'
+                              : 'badge-info'
                       }`}
                     >
                       {job.status}
                     </span>
+                    {job.error_message && (
+                      <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
+                        {job.error_message}
+                      </div>
+                    )}
                   </td>
                   <td className="tabular">{Math.round(job.progress_pct)}%</td>
                   <td className="mono muted">{job.output_path}</td>

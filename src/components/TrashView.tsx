@@ -1,10 +1,16 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 
 export const TrashView: React.FC = () => {
   const { trashedClips, config, refreshLibrary, pushToast } = useStudioStore();
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: 'single'; clipId: string; name: string }
+    | { kind: 'all'; count: number }
+    | null
+  >(null);
+  const [deleteFilesOnDisk, setDeleteFilesOnDisk] = useState(false);
 
   const handleRestore = async (clipId: string) => {
     try {
@@ -16,20 +22,31 @@ export const TrashView: React.FC = () => {
     }
   };
 
-  const handlePermanentDelete = async (clipId: string) => {
-    try {
-      await api.permanentlyDeleteClip(clipId, false);
-      pushToast('info', 'Removed clip permanently from index.');
-      await refreshLibrary();
-    } catch (err) {
-      pushToast('error', String(err));
-    }
-  };
+  const handleConfirm = async () => {
+    if (!confirmAction) return;
+    const target = confirmAction;
+    const removeDisk = deleteFilesOnDisk;
+    setConfirmAction(null);
+    setDeleteFilesOnDisk(false);
 
-  const handleEmptyTrash = async () => {
     try {
-      const count = await api.emptyTrash(false);
-      pushToast('info', `Emptied ${count} clip(s) from Recently Deleted.`);
+      if (target.kind === 'single') {
+        await api.permanentlyDeleteClip(target.clipId, removeDisk);
+        pushToast(
+          'info',
+          removeDisk
+            ? 'Permanently deleted clip from library and disk.'
+            : 'Removed clip from library index (file kept on disk).',
+        );
+      } else {
+        const count = await api.emptyTrash(removeDisk);
+        pushToast(
+          'info',
+          removeDisk
+            ? `Permanently deleted ${count} clip(s) from library and disk.`
+            : `Removed ${count} clip(s) from library index (files kept on disk).`,
+        );
+      }
       await refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
@@ -51,7 +68,10 @@ export const TrashView: React.FC = () => {
             <button
               type="button"
               className="button button-danger"
-              onClick={() => void handleEmptyTrash()}
+              onClick={() => {
+                setDeleteFilesOnDisk(false);
+                setConfirmAction({ kind: 'all', count: trashedClips.length });
+              }}
             >
               <Trash2 size={14} /> Empty Trash
             </button>
@@ -86,13 +106,61 @@ export const TrashView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-danger-quiet"
-                  onClick={() => void handlePermanentDelete(clip.id)}
+                  onClick={() => {
+                    setDeleteFilesOnDisk(false);
+                    setConfirmAction({ kind: 'single', clipId: clip.id, name: clip.game_name });
+                  }}
                 >
                   Permanent Delete
                 </button>
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {confirmAction && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="trash-confirm-title"
+        >
+          <div className="panel confirm-dialog">
+            <h3 id="trash-confirm-title">
+              {confirmAction.kind === 'all'
+                ? `Empty ${confirmAction.count} Clip(s) from Trash?`
+                : `Permanently Delete "${confirmAction.name}"?`}
+            </h3>
+            <p>
+              This action removes the clip entry from your TruongClips library permanently and
+              cannot be undone.
+            </p>
+            <label className="row" style={{ gap: 8, cursor: 'pointer', marginBottom: 8 }}>
+              <input
+                type="checkbox"
+                checked={deleteFilesOnDisk}
+                onChange={(e) => setDeleteFilesOnDisk(e.target.checked)}
+              />
+              <span>Also delete original video file(s) from disk to free space</span>
+            </label>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="button"
+                onClick={() => setConfirmAction(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="button button-danger"
+                onClick={() => void handleConfirm()}
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

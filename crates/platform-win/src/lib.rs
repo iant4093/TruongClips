@@ -163,6 +163,9 @@ pub fn probe_stub_capabilities() -> GpuCapabilities {
 pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
     #[cfg(target_os = "windows")]
     {
+        if wav_bytes.len() < 44 || &wav_bytes[..4] != b"RIFF" {
+            return;
+        }
         std::thread::spawn(move || {
             use windows::core::PCWSTR;
             use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
@@ -227,6 +230,7 @@ pub fn enumerate_wasapi_devices() -> Vec<AudioDeviceInfo> {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
         use windows::Win32::Media::Audio::{
             eCapture, eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
             DEVICE_STATE_ACTIVE,
@@ -236,8 +240,20 @@ pub fn enumerate_wasapi_devices() -> Vec<AudioDeviceInfo> {
             STGM_READ,
         };
 
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+
         let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let should_uninit = com_init.is_ok();
+        if com_init.is_err() && com_init != RPC_E_CHANGED_MODE {
+            return default_wasapi_fallback();
+        }
+        let _com_guard = ComGuard(com_init.is_ok());
 
         let mut results = Vec::new();
         if let Ok(enumerator) = unsafe {
@@ -281,10 +297,6 @@ pub fn enumerate_wasapi_devices() -> Vec<AudioDeviceInfo> {
             }
         }
 
-        if should_uninit {
-            unsafe { CoUninitialize() };
-        }
-
         fn device_id(dev: &IMMDevice) -> Option<String> {
             let pwstr = unsafe { dev.GetId() }.ok()?;
             let s = unsafe { pwstr.to_string() }.ok();
@@ -311,6 +323,10 @@ pub fn enumerate_wasapi_devices() -> Vec<AudioDeviceInfo> {
         }
     }
 
+    default_wasapi_fallback()
+}
+
+fn default_wasapi_fallback() -> Vec<AudioDeviceInfo> {
     vec![
         AudioDeviceInfo {
             id: "default-mic".into(),
@@ -430,18 +446,53 @@ impl AppDetector for WinAppDetector {
         #[cfg(target_os = "windows")]
         {
             use windows::core::PWSTR;
-            use windows::Win32::Foundation::{CloseHandle, RECT};
+            use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
             use windows::Win32::Graphics::Gdi::{
                 GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+            };
+            use windows::Win32::System::StationsAndDesktops::{
+                CloseDesktop, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
             };
             use windows::Win32::System::Threading::{
                 OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION,
             };
             use windows::Win32::UI::WindowsAndMessaging::{
-                GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-                GetWindowThreadProcessId,
+                GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
+                GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+                GetWindowThreadProcessId, GWL_STYLE, WS_CAPTION, WS_THICKFRAME,
             };
+
+            struct OwnedHandle(HANDLE);
+            impl Drop for OwnedHandle {
+                fn drop(&mut self) {
+                    let _ = unsafe { CloseHandle(self.0) };
+                }
+            }
+
+            // Detect lock screen / UAC secure desktop cleanly without needing PPL process access.
+            const DESKTOP_READOBJECTS: u32 = 0x0001;
+            match unsafe {
+                OpenInputDesktop(
+                    DESKTOP_CONTROL_FLAGS(0),
+                    false,
+                    DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS),
+                )
+            } {
+                Ok(hdesk) => {
+                    let _ = unsafe { CloseDesktop(hdesk) };
+                }
+                Err(_) => {
+                    return Ok(Some(ForegroundApp {
+                        pid: 0,
+                        executable_or_bundle_id: "LockApp.exe".into(),
+                        display_name: "Windows Lock Screen".into(),
+                        window_title: "Windows Lock Screen".into(),
+                        is_fullscreen: false,
+                        is_lock_screen: true,
+                    }));
+                }
+            }
 
             let hwnd = unsafe { GetForegroundWindow() };
             if hwnd.0.is_null() {
@@ -465,10 +516,19 @@ impl AppDetector for WinAppDetector {
                 String::new()
             };
 
+            let mut class_buf = [0u16; 128];
+            let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+            let class_name = if class_len > 0 {
+                String::from_utf16_lossy(&class_buf[..class_len as usize])
+            } else {
+                String::new()
+            };
+
             let mut exe_name = String::new();
             if let Ok(proc_handle) =
                 unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
             {
+                let _guard = OwnedHandle(proc_handle);
                 let mut path_buf = vec![0u16; 1024];
                 let mut size = path_buf.len() as u32;
                 if unsafe {
@@ -486,22 +546,40 @@ impl AppDetector for WinAppDetector {
                         exe_name = file_name.to_string();
                     }
                 }
-                let _ = unsafe { CloseHandle(proc_handle) };
             }
+
+            let is_shell_or_desktop = hwnd == unsafe { GetDesktopWindow() }
+                || hwnd == unsafe { GetShellWindow() }
+                || matches!(
+                    class_name.as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                )
+                || matches!(
+                    exe_name.to_ascii_lowercase().as_str(),
+                    "explorer.exe"
+                        | "shellexperiencehost.exe"
+                        | "startmenuexperiencehost.exe"
+                        | "searchhost.exe"
+                );
 
             let mut win_rect = RECT::default();
             let mut is_fullscreen = false;
-            if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok() {
-                let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-                    is_fullscreen = win_rect.left <= mi.rcMonitor.left
-                        && win_rect.top <= mi.rcMonitor.top
-                        && win_rect.right >= mi.rcMonitor.right
-                        && win_rect.bottom >= mi.rcMonitor.bottom;
+            if !is_shell_or_desktop && unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok() {
+                let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+                let has_standard_frame =
+                    (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) == (WS_CAPTION.0 | WS_THICKFRAME.0);
+                if !has_standard_frame {
+                    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+                        is_fullscreen = win_rect.left <= mi.rcMonitor.left
+                            && win_rect.top <= mi.rcMonitor.top
+                            && win_rect.right >= mi.rcMonitor.right
+                            && win_rect.bottom >= mi.rcMonitor.bottom;
+                    }
                 }
             }
 
@@ -537,10 +615,11 @@ impl AppDetector for WinAppDetector {
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>, CaptureError> {
         #[cfg(target_os = "windows")]
         {
-            use windows::core::BOOL;
+            use windows::core::{BOOL, PCWSTR};
             use windows::Win32::Foundation::{LPARAM, RECT};
             use windows::Win32::Graphics::Gdi::{
-                EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+                EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
+                ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW,
             };
 
             unsafe extern "system" fn enum_proc(
@@ -549,31 +628,56 @@ impl AppDetector for WinAppDetector {
                 _rect: *mut RECT,
                 lparam: LPARAM,
             ) -> BOOL {
-                let monitors = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
-                let mut info = MONITORINFOEXW::default();
-                info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-                if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
-                    let r = info.monitorInfo.rcMonitor;
-                    let nul = info
-                        .szDevice
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(info.szDevice.len());
-                    let dev_name = String::from_utf16_lossy(&info.szDevice[..nul]);
-                    let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
-                    monitors.push(MonitorInfo {
-                        id: dev_name.clone(),
-                        name: if is_primary {
-                            format!("{dev_name} (Primary)")
-                        } else {
-                            dev_name
-                        },
-                        width: (r.right - r.left).max(0) as u32,
-                        height: (r.bottom - r.top).max(0) as u32,
-                        refresh_hz: 60,
-                        is_primary,
-                    });
+                if lparam.0 == 0 {
+                    return BOOL(0);
                 }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let monitors = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+                    let mut info = MONITORINFOEXW::default();
+                    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                    if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
+                        let r = info.monitorInfo.rcMonitor;
+                        let nul = info
+                            .szDevice
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(info.szDevice.len());
+                        let dev_name = String::from_utf16_lossy(&info.szDevice[..nul]);
+                        let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
+
+                        let mut dm = DEVMODEW {
+                            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                            ..Default::default()
+                        };
+                        let refresh_hz = if EnumDisplaySettingsW(
+                            PCWSTR(info.szDevice.as_ptr()),
+                            ENUM_CURRENT_SETTINGS,
+                            &mut dm,
+                        )
+                        .as_bool()
+                            && dm.dmDisplayFrequency > 1
+                        {
+                            dm.dmDisplayFrequency
+                        } else {
+                            60
+                        };
+
+                        monitors.push(MonitorInfo {
+                            id: dev_name.clone(),
+                            name: if is_primary {
+                                format!("{dev_name} (Primary)")
+                            } else {
+                                dev_name
+                            },
+                            width: (r.right - r.left).max(0) as u32,
+                            height: (r.bottom - r.top).max(0) as u32,
+                            offset_x: r.left,
+                            offset_y: r.top,
+                            refresh_hz,
+                            is_primary,
+                        });
+                    }
+                }));
                 BOOL(1)
             }
 
@@ -639,17 +743,18 @@ impl AppDetector for WinAppDetector {
     fn resolve_volume_for_path(&self, path: &Path) -> Result<Option<VolumeInfo>, CaptureError> {
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::ffi::OsStrExt;
             use windows::core::PCWSTR;
             use windows::Win32::Storage::FileSystem::{
                 GetDiskFreeSpaceExW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
             };
 
             let wide_path: Vec<u16> = path
-                .to_string_lossy()
-                .encode_utf16()
+                .as_os_str()
+                .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            let mut mount_buf = vec![0u16; 260];
+            let mut mount_buf = vec![0u16; wide_path.len().max(260) + 1];
             if unsafe { GetVolumePathNameW(PCWSTR(wide_path.as_ptr()), &mut mount_buf) }.is_err() {
                 return Ok(None);
             }
@@ -675,19 +780,25 @@ impl AppDetector for WinAppDetector {
             };
 
             let mut free_avail = 0u64;
-            let _ = unsafe {
+            let available_bytes = if unsafe {
                 GetDiskFreeSpaceExW(
                     PCWSTR(mount_buf.as_ptr()),
                     Some(&mut free_avail),
                     None,
                     None,
                 )
+            }
+            .is_ok()
+            {
+                Some(free_avail)
+            } else {
+                None
             };
 
             Ok(Some(VolumeInfo {
                 mount_point,
                 drive_uuid,
-                available_bytes: free_avail,
+                available_bytes,
             }))
         }
         #[cfg(not(target_os = "windows"))]
@@ -706,9 +817,51 @@ pub fn configure_hkcu_daemon_autostart(
     #[cfg(target_os = "windows")]
     {
         use windows::core::w;
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
         use windows::Win32::System::Registry::{
             RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
             KEY_SET_VALUE, REG_SZ,
+        };
+
+        struct OwnedHkey(HKEY);
+        impl Drop for OwnedHkey {
+            fn drop(&mut self) {
+                let _ = unsafe { RegCloseKey(self.0) };
+            }
+        }
+
+        let wide_cmd = if enabled {
+            let canonical = std::fs::canonicalize(daemon_exe_path).map_err(|e| {
+                CaptureError::Backend(format!(
+                    "Daemon executable path is invalid or missing ({}): {e}",
+                    daemon_exe_path.display()
+                ))
+            })?;
+            let fname = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !fname.eq_ignore_ascii_case("truongclips-daemon.exe") {
+                return Err(CaptureError::Backend(format!(
+                    "Refusing to register unexpected autostart binary: {fname}"
+                )));
+            }
+            let display = canonical.to_string_lossy();
+            let cleaned = display.strip_prefix(r"\\?\").unwrap_or(&display);
+            if cleaned.contains('"')
+                || cleaned.ends_with('\\')
+                || cleaned.chars().any(|c| c.is_control())
+            {
+                return Err(CaptureError::Backend(
+                    "Daemon executable path contains unsafe characters for Run key".into(),
+                ));
+            }
+            let safe_delay = delay_secs.min(120);
+            let cmd = format!("\"{cleaned}\" --delay-secs {safe_delay}");
+            Some(
+                cmd.encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<u16>>(),
+            )
+        } else {
+            None
         };
 
         let mut hkey = HKEY::default();
@@ -726,43 +879,16 @@ pub fn configure_hkcu_daemon_autostart(
                 "Failed to open HKCU Run key: {status:?}"
             )));
         }
+        let _hkey_guard = OwnedHkey(hkey);
 
-        let res = if enabled {
-            let canonical = std::fs::canonicalize(daemon_exe_path).map_err(|e| {
-                CaptureError::Backend(format!(
-                    "Daemon executable path is invalid or missing ({}): {e}",
-                    daemon_exe_path.display()
-                ))
-            })?;
-            let fname = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !fname.eq_ignore_ascii_case("truongclips-daemon.exe") {
-                let _ = unsafe { RegCloseKey(hkey) };
-                return Err(CaptureError::Backend(format!(
-                    "Refusing to register unexpected autostart binary: {fname}"
-                )));
-            }
-            let display = canonical.to_string_lossy();
-            let cleaned = display.strip_prefix(r"\\?\").unwrap_or(&display);
-            if cleaned.contains('"')
-                || cleaned.ends_with('\\')
-                || cleaned.chars().any(|c| c.is_control())
-            {
-                let _ = unsafe { RegCloseKey(hkey) };
-                return Err(CaptureError::Backend(
-                    "Daemon executable path contains unsafe characters for Run key".into(),
-                ));
-            }
-            let safe_delay = delay_secs.min(300);
-            let cmd = format!("\"{cleaned}\" --delay-secs {safe_delay}");
-            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let res = if let Some(wide) = wide_cmd {
             let bytes =
                 unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
             unsafe { RegSetValueExW(hkey, w!("TruongClipsDaemon"), Some(0), REG_SZ, Some(bytes)) }
         } else {
             unsafe { RegDeleteValueW(hkey, w!("TruongClipsDaemon")) }
         };
-        let _ = unsafe { RegCloseKey(hkey) };
-        if res.is_err() && enabled {
+        if res.is_err() && (enabled || res != ERROR_FILE_NOT_FOUND) {
             return Err(CaptureError::Backend(format!(
                 "Failed to update HKCU Run key: {res:?}"
             )));

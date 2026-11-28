@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>TruongClips uses your microphone to record voice audio tracks and optional offline voice-activated clipping.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>TruongClips uses Screen Recording to capture your games and display into the local instant-replay buffer.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>TruongClips uses System Audio Recording to capture game and app audio tracks locally without virtual drivers.</string>
+</dict>
+</plist>

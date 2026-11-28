@@ -11,6 +11,7 @@ pub fn is_on_battery() -> bool {
             .args(["-g", "batt"])
             .output()
             .ok()
+            .filter(|o| o.status.success())
             .map(|o| {
                 String::from_utf8_lossy(&o.stdout)
                     .to_ascii_lowercase()
@@ -23,7 +24,10 @@ pub fn is_on_battery() -> bool {
         use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
         let mut status = SYSTEM_POWER_STATUS::default();
         if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() {
-            return status.ACLineStatus == 0;
+            // Exclude desktops/VMs with BatteryFlag == 128 (no battery) or 255 (unknown).
+            return status.ACLineStatus == 0
+                && (status.BatteryFlag & 128) == 0
+                && status.BatteryFlag != 255;
         }
         false
     }

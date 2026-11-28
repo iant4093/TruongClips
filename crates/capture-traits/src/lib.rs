@@ -164,7 +164,7 @@ pub struct CompetingRecorder {
 pub struct VolumeInfo {
     pub mount_point: String,
     pub drive_uuid: String,
-    pub available_bytes: u64,
+    pub available_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +173,8 @@ pub struct MonitorInfo {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
     pub refresh_hz: u32,
     pub is_primary: bool,
 }

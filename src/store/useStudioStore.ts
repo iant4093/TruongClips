@@ -52,6 +52,7 @@ interface StudioState {
   dismissToast: (id: number) => void;
   hydrate: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
+  refreshWhisperModels: () => Promise<void>;
   refreshDaemon: () => Promise<void>;
   startDaemon: () => Promise<void>;
   pingDaemon: () => Promise<void>;
@@ -60,6 +61,7 @@ interface StudioState {
   togglePrivacyMode: () => Promise<void>;
   stopCompetingRecorder: (pid: number) => Promise<void>;
   saveConfig: (next: AppConfig) => Promise<void>;
+  importConfig: (rawJson: string) => Promise<AppConfig>;
   dismissMacPostUpdateModal: () => Promise<void>;
 }
 
@@ -99,9 +101,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   pushToast: (kind, message) => {
     const id = nextToastId++;
     set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, message }] }));
+    const duration = kind === 'error' ? 6500 : 3800;
     window.setTimeout(() => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 3800);
+    }, duration);
   },
 
   dismissToast: (id) =>
@@ -110,22 +113,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   hydrate: async () => {
     set({ loading: true });
     try {
-      const [
-        appInfo,
-        daemon,
-        config,
-        clips,
-        trashedClips,
-        collections,
-        tags,
-        storage,
-        exportJobs,
-        monitors,
-        audioDevices,
-        competingRecorders,
-        macPermissions,
-        whisperModels,
-      ] = await Promise.all([
+      const results = await Promise.allSettled([
         api.getAppInfo(),
         api.getDaemonStatus(),
         api.getConfig(),
@@ -141,44 +129,74 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         api.getMacPermissions(),
         api.listWhisperModels(),
       ]);
-      set({
-        appInfo,
-        daemonConnected: daemon.connected,
-        daemonStatus: daemon.status,
-        daemonError: daemon.error,
-        config,
-        clips,
-        trashedClips,
-        collections,
-        tags,
-        storage,
-        exportJobs,
-        monitors,
-        audioDevices,
-        competingRecorders,
-        macPermissions,
-        whisperModels,
-      });
-    } catch (err) {
-      get().pushToast('error', `Failed to load studio state: ${String(err)}`);
+
+      const patch: Partial<StudioState> = {};
+      const failures: string[] = [];
+
+      if (results[0].status === 'fulfilled') patch.appInfo = results[0].value;
+      else failures.push('app info');
+
+      if (results[1].status === 'fulfilled') {
+        patch.daemonConnected = results[1].value.connected;
+        patch.daemonStatus = results[1].value.status;
+        patch.daemonError = results[1].value.error;
+      } else {
+        patch.daemonConnected = false;
+        patch.daemonError = String(results[1].reason);
+      }
+
+      if (results[2].status === 'fulfilled') patch.config = results[2].value;
+      else failures.push('config');
+
+      if (results[3].status === 'fulfilled') patch.clips = results[3].value;
+      else failures.push('clips');
+
+      if (results[4].status === 'fulfilled') patch.trashedClips = results[4].value;
+      if (results[5].status === 'fulfilled') patch.collections = results[5].value;
+      if (results[6].status === 'fulfilled') patch.tags = results[6].value;
+      if (results[7].status === 'fulfilled') patch.storage = results[7].value;
+      if (results[8].status === 'fulfilled') patch.exportJobs = results[8].value;
+      if (results[9].status === 'fulfilled') patch.monitors = results[9].value;
+      if (results[10].status === 'fulfilled') patch.audioDevices = results[10].value;
+      if (results[11].status === 'fulfilled') patch.competingRecorders = results[11].value;
+      if (results[12].status === 'fulfilled') patch.macPermissions = results[12].value;
+      if (results[13].status === 'fulfilled') patch.whisperModels = results[13].value;
+
+      set(patch);
+
+      if (failures.length > 0) {
+        get().pushToast('error', `Partial studio load issue (${failures.join(', ')}).`);
+      }
     } finally {
       set({ loading: false });
     }
   },
 
   refreshLibrary: async () => {
+    const results = await Promise.allSettled([
+      api.listClips(false),
+      api.listTrashedClips(),
+      api.listCollections(),
+      api.listTags(),
+      api.storageBreakdown(),
+      api.listExportJobs(),
+    ]);
+    const patch: Partial<StudioState> = {};
+    if (results[0].status === 'fulfilled') patch.clips = results[0].value;
+    if (results[1].status === 'fulfilled') patch.trashedClips = results[1].value;
+    if (results[2].status === 'fulfilled') patch.collections = results[2].value;
+    if (results[3].status === 'fulfilled') patch.tags = results[3].value;
+    if (results[4].status === 'fulfilled') patch.storage = results[4].value;
+    if (results[5].status === 'fulfilled') patch.exportJobs = results[5].value;
+    set(patch);
+  },
+
+  refreshWhisperModels: async () => {
     try {
-      const [clips, trashedClips, collections, tags, storage, exportJobs] = await Promise.all([
-        api.listClips(false),
-        api.listTrashedClips(),
-        api.listCollections(),
-        api.listTags(),
-        api.storageBreakdown(),
-        api.listExportJobs(),
-      ]);
-      set({ clips, trashedClips, collections, tags, storage, exportJobs });
-    } catch (err) {
-      get().pushToast('error', `Refresh failed: ${String(err)}`);
+      const whisperModels = await api.listWhisperModels();
+      set({ whisperModels });
+    } catch {
+      // ignore
     }
   },
 
@@ -186,7 +204,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const [daemon, competingRecorders] = await Promise.all([
         api.getDaemonStatus(),
-        api.detectCompetingRecorders(),
+        api.detectCompetingRecorders().catch(() => get().competingRecorders),
       ]);
       set({
         daemonConnected: daemon.connected,
@@ -240,7 +258,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const msg = await api.toggleRecording();
       get().pushToast('info', msg);
-      await get().refreshDaemon();
+      await Promise.all([get().refreshDaemon(), get().refreshLibrary()]);
     } catch (err) {
       get().pushToast('error', String(err));
     }
@@ -276,6 +294,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     } catch (err) {
       get().pushToast('error', `Could not save settings: ${String(err)}`);
     }
+  },
+
+  importConfig: async (rawJson) => {
+    const imported = await api.importPortableConfig(rawJson);
+    set({ config: imported });
+    await get().refreshDaemon();
+    return imported;
   },
 
   dismissMacPostUpdateModal: async () => {

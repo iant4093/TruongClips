@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::info;
@@ -19,8 +21,23 @@ fn parse_delay_secs() -> u64 {
     0
 }
 
+#[cfg(target_os = "windows")]
+fn enable_per_monitor_dpi_awareness() {
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4isize
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(-4);
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    enable_per_monitor_dpi_awareness();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -41,10 +58,38 @@ async fn main() -> anyhow::Result<()> {
     let ctrlc_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            info!("received shutdown signal");
+            info!("received ctrl-c shutdown signal");
             let _ = ctrlc_tx.send(true);
         }
     });
+
+    #[cfg(target_os = "windows")]
+    {
+        let logoff_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) = tokio::signal::windows::ctrl_logoff() {
+                sig.recv().await;
+                info!("received Windows logoff signal");
+                let _ = logoff_tx.send(true);
+            }
+        });
+        let shutdown_sig_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) = tokio::signal::windows::ctrl_shutdown() {
+                sig.recv().await;
+                info!("received Windows shutdown signal");
+                let _ = shutdown_sig_tx.send(true);
+            }
+        });
+        let close_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) = tokio::signal::windows::ctrl_close() {
+                sig.recv().await;
+                info!("received Windows close signal");
+                let _ = close_tx.send(true);
+            }
+        });
+    }
 
     run_ipc_server(endpoint, None, shutdown_tx).await
 }

@@ -346,6 +346,8 @@ pub async fn list_monitors(state: State<'_, AppState>) -> Result<Vec<MonitorSumm
                     name: m.name,
                     width: m.width,
                     height: m.height,
+                    offset_x: m.offset_x,
+                    offset_y: m.offset_y,
                     refresh_hz: m.refresh_hz,
                     is_primary: m.is_primary,
                 })
@@ -363,12 +365,17 @@ pub async fn list_audio_devices(
     {
         return Ok(items);
     }
-    #[cfg(target_os = "windows")]
-    let list = truongclips_platform_win::WinAppDetector::new().list_audio_devices();
-    #[cfg(target_os = "macos")]
-    let list = truongclips_platform_mac::MacAppDetector::new().list_audio_devices();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let list = truongclips_platform_win::WinAppDetector::new().list_audio_devices();
+    let list = tokio::task::spawn_blocking(|| {
+        #[cfg(target_os = "windows")]
+        let raw = truongclips_platform_win::WinAppDetector::new().list_audio_devices();
+        #[cfg(target_os = "macos")]
+        let raw = truongclips_platform_mac::MacAppDetector::new().list_audio_devices();
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let raw = truongclips_platform_win::WinAppDetector::new().list_audio_devices();
+        raw
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     Ok(list
         .into_iter()
@@ -460,6 +467,25 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     AppConfig::load_or_default(state.config_path()).map_err(|e| e.to_string())
 }
 
+fn sync_daemon_autostart(config: &AppConfig) {
+    if let Some(daemon_bin) = truongclips_media::locate_binary("truongclips-daemon") {
+        #[cfg(target_os = "windows")]
+        let _ = truongclips_platform_win::configure_hkcu_daemon_autostart(
+            config.daemon.autostart,
+            &daemon_bin,
+            config.daemon.startup_delay_secs,
+        );
+        #[cfg(target_os = "macos")]
+        let _ = truongclips_platform_mac::configure_launch_agent_autostart(
+            config.daemon.autostart,
+            &daemon_bin,
+            config.daemon.startup_delay_secs,
+        );
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = (config, daemon_bin);
+    }
+}
+
 #[tauri::command]
 pub async fn update_config(
     app: AppHandle,
@@ -476,6 +502,7 @@ pub async fn update_config(
             .save_atomic(state.config_path())
             .map_err(|e| e.to_string())?;
     }
+    sync_daemon_autostart(&config);
     let _ = app
         .asset_protocol_scope()
         .allow_directory(&config.output_dir, true);
@@ -534,6 +561,15 @@ pub fn list_trashed_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>,
     db.list_trashed_clips().map_err(|e| e.to_string())
 }
 
+fn strip_win_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Imports an existing NVIDIA ShadowPlay / video folder in place (zero copying).
 #[tauri::command]
 pub async fn import_folder(
@@ -541,8 +577,9 @@ pub async fn import_folder(
     state: State<'_, AppState>,
     folder_path: String,
 ) -> Result<ImportFolderResult, String> {
-    let root = fs::canonicalize(&folder_path)
+    let canonical = fs::canonicalize(&folder_path)
         .map_err(|_| format!("Folder does not exist: {folder_path}"))?;
+    let root = strip_win_verbatim_prefix(&canonical);
     if !root.is_dir() {
         return Err(format!("Path is not a folder: {folder_path}"));
     }
@@ -1163,19 +1200,28 @@ pub async fn enqueue_and_run_export(
         Err(join_err) => Err(join_err.to_string()),
     };
 
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
     match res {
         Ok(()) => {
-            let _ = db.update_export_job_status(&job.id, "completed", 100.0, None, updated_at);
-            // Automatically copy exported Discord clips to the OS clipboard for instant Ctrl+V / Cmd+V
+            {
+                let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+                let _ = db.update_export_job_status(&job.id, "completed", 100.0, None, updated_at);
+            }
+            // Automatically copy exported Discord clips to the OS clipboard off the async thread
+            // and without holding the SQLite mutex.
             if matches!(
                 preset,
                 ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb
             ) {
-                #[cfg(target_os = "windows")]
-                let _ = truongclips_platform_win::copy_file_to_clipboard(&out_path);
-                #[cfg(target_os = "macos")]
-                let _ = truongclips_platform_mac::copy_file_to_clipboard(&out_path);
+                let clip_copy_path = out_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    #[cfg(target_os = "windows")]
+                    let _ = truongclips_platform_win::copy_file_to_clipboard(&clip_copy_path);
+                    #[cfg(target_os = "macos")]
+                    let _ = truongclips_platform_mac::copy_file_to_clipboard(&clip_copy_path);
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    let _ = clip_copy_path;
+                })
+                .await;
             }
             Ok(ExportJobRecord {
                 status: "completed".into(),
@@ -1185,6 +1231,7 @@ pub async fn enqueue_and_run_export(
             })
         }
         Err(msg) => {
+            let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
             let _ = db.update_export_job_status(&job.id, "failed", 0.0, Some(&msg), updated_at);
             Err(msg)
         }

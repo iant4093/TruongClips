@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CircleDot,
@@ -66,9 +66,31 @@ export const LibraryView: React.FC = () => {
   const [stitching, setStitching] = useState(false);
   const [newCollectionName, setNewCollectionName] = useState('');
   const [importing, setImporting] = useState(false);
+  const searchSeqRef = useRef(0);
 
-  const toggleSelectClip = (e: React.MouseEvent, clipId: string) => {
-    e.stopPropagation();
+  // Debounced, race-free FTS5 library search
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2 || !api.isTauriRuntime()) {
+      searchSeqRef.current += 1;
+      setFtsHits(null);
+      return;
+    }
+    const seq = ++searchSeqRef.current;
+    const timer = window.setTimeout(() => {
+      void api
+        .searchLibrary(trimmed, 50)
+        .then((hits) => {
+          if (searchSeqRef.current === seq) setFtsHits(hits);
+        })
+        .catch(() => {
+          if (searchSeqRef.current === seq) setFtsHits(null);
+        });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  const toggleSelectClip = (clipId: string) => {
     setSelectedIds((prev) =>
       prev.includes(clipId) ? prev.filter((id) => id !== clipId) : [...prev, clipId],
     );
@@ -96,20 +118,6 @@ export const LibraryView: React.FC = () => {
     clips.forEach((c) => set.add(c.game_name));
     return ['ALL', ...Array.from(set).sort()];
   }, [clips]);
-
-  const handleSearch = async (text: string) => {
-    setQuery(text);
-    if (text.trim().length >= 2 && api.isTauriRuntime()) {
-      try {
-        const hits = await api.searchLibrary(text.trim(), 50);
-        setFtsHits(hits);
-      } catch {
-        setFtsHits(null);
-      }
-    } else {
-      setFtsHits(null);
-    }
-  };
 
   const filteredClips = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -184,6 +192,7 @@ export const LibraryView: React.FC = () => {
     e.stopPropagation();
     try {
       await api.softDeleteClip(clipId);
+      setSelectedIds((prev) => prev.filter((id) => id !== clipId));
       pushToast('info', 'Moved clip to Recently Deleted.');
       await refreshLibrary();
     } catch (err) {
@@ -305,11 +314,12 @@ export const LibraryView: React.FC = () => {
             />
             <input
               type="text"
+              aria-label="Search clips, bookmarks, and captions"
               className="text-input"
               style={{ paddingLeft: 30 }}
               placeholder="Search games, filenames, bookmark notes, or Whisper captions (FTS5)…"
               value={query}
-              onChange={(e) => void handleSearch(e.target.value)}
+              onChange={(e) => setQuery(e.target.value)}
             />
           </div>
         </div>
@@ -318,6 +328,7 @@ export const LibraryView: React.FC = () => {
           <button
             type="button"
             className={`button ${favoritesOnly ? 'button-primary' : ''}`}
+            aria-pressed={favoritesOnly}
             onClick={() => setFavoritesOnly((v) => !v)}
           >
             <Star size={13} /> Favorites
@@ -325,6 +336,7 @@ export const LibraryView: React.FC = () => {
           <button
             type="button"
             className={`button ${groupBySession ? 'button-primary' : ''}`}
+            aria-pressed={groupBySession}
             onClick={() => setGroupBySession((v) => !v)}
           >
             <Layers size={13} /> Group by Session
@@ -350,6 +362,7 @@ export const LibraryView: React.FC = () => {
         <div className="row" style={{ gap: 6 }}>
           <input
             type="text"
+            aria-label="New collection name"
             className="text-input"
             style={{ width: 170 }}
             placeholder="New collection…"
@@ -365,10 +378,13 @@ export const LibraryView: React.FC = () => {
       {filteredClips.length === 0 ? (
         <div className="empty-state">
           <Film size={28} />
-          <div className="empty-state-title">No clips recorded yet</div>
+          <div className="empty-state-title">
+            {clips.length === 0 ? 'No clips recorded yet' : 'No matching clips'}
+          </div>
           <div className="empty-state-description">
-            Save an instant replay via your hotkey or import an existing NVIDIA ShadowPlay folder in
-            place — zero files are copied or modified.
+            {clips.length === 0
+              ? 'Save an instant replay via your hotkey or import an existing NVIDIA ShadowPlay folder in place — zero files are copied or modified.'
+              : 'Try clearing your search query or adjusting the active game/favorites filter.'}
           </div>
         </div>
       ) : (
@@ -380,12 +396,16 @@ export const LibraryView: React.FC = () => {
                 {list.map((clip) => (
                   <div
                     key={clip.id}
-                    className="selectable-card"
+                    className={`selectable-card ${selectedIds.includes(clip.id) ? 'is-selected' : ''}`}
                     role="button"
                     tabIndex={0}
                     onClick={() => openClipInEditor(clip.id)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') openClipInEditor(clip.id);
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        openClipInEditor(clip.id);
+                      }
                     }}
                   >
                     <div
@@ -401,8 +421,13 @@ export const LibraryView: React.FC = () => {
                       }}
                       onMouseMove={(e) => {
                         const video = e.currentTarget.querySelector('video');
-                        if (video && video.duration && Number.isFinite(video.duration)) {
-                          const rect = e.currentTarget.getBoundingClientRect();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (
+                          rect.width > 0 &&
+                          video &&
+                          video.duration &&
+                          Number.isFinite(video.duration)
+                        ) {
                           const ratio = Math.min(
                             1,
                             Math.max(0, (e.clientX - rect.left) / rect.width),
@@ -415,6 +440,18 @@ export const LibraryView: React.FC = () => {
                         src={api.toAssetUrl(clip.file_path)}
                         muted
                         preload="metadata"
+                        onLoadedMetadata={(e) => {
+                          if (
+                            clip.cover_frame_ms &&
+                            clip.cover_frame_ms > 0 &&
+                            Number.isFinite(e.currentTarget.duration)
+                          ) {
+                            e.currentTarget.currentTime = Math.min(
+                              e.currentTarget.duration,
+                              clip.cover_frame_ms / 1000,
+                            );
+                          }
+                        }}
                         style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                       />
                       <span
@@ -439,8 +476,8 @@ export const LibraryView: React.FC = () => {
                           type="checkbox"
                           aria-label={`Select ${clip.game_name} for montage`}
                           checked={selectedIds.includes(clip.id)}
-                          onClick={(e) => toggleSelectClip(e, clip.id)}
-                          onChange={() => {}}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleSelectClip(clip.id)}
                         />
                         <strong style={{ fontSize: 13 }}>{clip.game_name}</strong>
                       </div>
@@ -449,6 +486,7 @@ export const LibraryView: React.FC = () => {
                           type="button"
                           className="icon-button"
                           aria-label="Favorite clip"
+                          aria-pressed={clip.is_favorite}
                           onClick={(e) => void handleToggleFav(e, clip.id)}
                         >
                           <Star

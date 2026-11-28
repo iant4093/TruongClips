@@ -1,7 +1,7 @@
 use crate::capture_engine::{
     finalize_session_recording, remux_segments_to_mp4, LiveCaptureSupervisor,
 };
-use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction};
+use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
 use chrono::Local;
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch, RwLock, Semaphore};
 use tracing::{info, warn};
-use truongclips_capture_traits::AppDetector;
+use truongclips_capture_traits::{AppDetector, MonitorInfo};
 use truongclips_core::config::{default_config_path, default_data_dir, default_db_path};
 use truongclips_core::{
     read_frame, render_clip_path, write_frame, AppConfig, AudioDeviceSummary, BufferStatus,
@@ -40,6 +40,9 @@ pub struct DaemonState {
     recorder_state: RecorderState,
     sensitive_paused: bool,
     low_disk_paused: bool,
+    on_battery_cached: bool,
+    last_slow_poll: Option<Instant>,
+    monitors_cached: Vec<MonitorInfo>,
     active_game: Option<String>,
     last_game_seen_at: Option<Instant>,
     capture_target: CaptureTarget,
@@ -47,6 +50,7 @@ pub struct DaemonState {
     silent_mic_warning: bool,
     gpu: GpuCapabilities,
     sleep_guard: Option<SleepGuard>,
+    hotkey_controller: Option<HotkeyController>,
     capture: LiveCaptureSupervisor,
     cfr_pacer: CfrPacer,
     competing_recorders: Vec<CompetingRecorderSummary>,
@@ -59,9 +63,15 @@ impl DaemonState {
         let data_dir = default_data_dir();
         let config = AppConfig::load_or_default(&config_path).unwrap_or_default();
         let gpu = probe_platform_gpu();
+        let monitors_cached = platform_detector().list_monitors().unwrap_or_default();
         let privacy_mode = config.audio.privacy_mode_active;
         let capture_target = config.recording.capture_target.clone();
-        let capture = LiveCaptureSupervisor::new(data_dir.join("ring_segments"), &config, &gpu);
+        let capture = LiveCaptureSupervisor::new(
+            data_dir.join("ring_segments"),
+            &config,
+            &gpu,
+            &monitors_cached,
+        );
         let cfr_pacer = CfrPacer::new(config.recording.fps);
 
         Self {
@@ -72,6 +82,9 @@ impl DaemonState {
             recorder_state: RecorderState::Buffering,
             sensitive_paused: false,
             low_disk_paused: false,
+            on_battery_cached: false,
+            last_slow_poll: None,
+            monitors_cached,
             active_game: None,
             last_game_seen_at: None,
             capture_target,
@@ -79,12 +92,17 @@ impl DaemonState {
             silent_mic_warning: false,
             gpu,
             sleep_guard: None,
+            hotkey_controller: None,
             capture,
             cfr_pacer,
             competing_recorders: Vec::new(),
             pending_bookmarks: Vec::new(),
             saved_replay_count: 0,
         }
+    }
+
+    pub fn set_hotkey_controller(&mut self, controller: HotkeyController) {
+        self.hotkey_controller = Some(controller);
     }
 
     fn sync_pause_state(&mut self) {
@@ -124,10 +142,7 @@ impl DaemonState {
         let _ = wav;
     }
 
-    /// Periodic watchdog tick (~1-2s):
-    /// - Keeps live capture running with auto-fallback & DXGI/stream recovery
-    /// - Enforces Sensitive-Window Auto-Pause & Post-Exit Buffer Grace Period
-    /// - Enforces Low-Disk Safety Brake & detects Windows Competing Recorders
+    /// Periodic watchdog tick (~2s).
     pub fn tick_watchers(&mut self) {
         let detector = platform_detector();
 
@@ -166,35 +181,43 @@ impl DaemonState {
             }
         }
 
-        // 2. Low-Disk Safety Brake
+        // 2. Low-Disk Safety Brake (uses Option<u64> so 0 bytes free stays paused!)
         if let Ok(Some(vol)) = detector.resolve_volume_for_path(&self.config.output_dir) {
             let threshold_bytes =
                 u64::from(self.config.buffer.low_disk_threshold_gb) * 1024 * 1024 * 1024;
-            let now_low = vol.available_bytes > 0 && vol.available_bytes < threshold_bytes;
-            if now_low && !self.low_disk_paused {
-                warn!("Low-disk safety brake triggered; pausing capture.");
-                self.play_chime(ChimeKind::Warning);
+            if let Some(avail) = vol.available_bytes {
+                let now_low = avail < threshold_bytes;
+                if now_low && !self.low_disk_paused {
+                    warn!("Low-disk safety brake triggered ({avail} bytes free); pausing capture.");
+                    self.play_chime(ChimeKind::Warning);
+                }
+                self.low_disk_paused = now_low;
             }
-            self.low_disk_paused = now_low;
         }
 
         self.sync_pause_state();
 
-        // Prune stale pending bookmarks older than buffer duration + 30s
         let max_bm_age = Duration::from_secs(u64::from(self.config.buffer.duration_secs) + 30);
         self.pending_bookmarks
             .retain(|b| b.dropped_at.elapsed() <= max_bm_age);
 
-        // 3. Competing Recorders (Windows only; empty on macOS)
-        if let Ok(recorders) = detector.detect_competing_recorders() {
-            self.competing_recorders = recorders
-                .into_iter()
-                .map(|r| CompetingRecorderSummary {
-                    name: r.name,
-                    process_name: r.process_name,
-                    pid: r.pid,
-                })
-                .collect();
+        // 3. Slow-cadence OS probes (every 10s: competing recorders, battery status)
+        let should_slow_poll = self
+            .last_slow_poll
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        if should_slow_poll {
+            self.last_slow_poll = Some(Instant::now());
+            self.on_battery_cached = is_on_battery();
+            if let Ok(recorders) = detector.detect_competing_recorders() {
+                self.competing_recorders = recorders
+                    .into_iter()
+                    .map(|r| CompetingRecorderSummary {
+                        name: r.name,
+                        process_name: r.process_name,
+                        pid: r.pid,
+                    })
+                    .collect();
+            }
         }
 
         // 4. Advance live capture supervisor & prune rolling ring segments
@@ -237,7 +260,7 @@ impl DaemonState {
                 encoder_load_pct: None,
                 active_encoder: active_enc,
                 active_codec,
-                on_battery: is_on_battery(),
+                on_battery: self.on_battery_cached,
                 sleep_guard_active: self.sleep_guard.as_ref().is_some_and(SleepGuard::is_active),
                 silent_mic_warning: self.silent_mic_warning,
             },
@@ -260,7 +283,12 @@ impl DaemonState {
                     self.privacy_mode = cfg.audio.privacy_mode_active;
                     self.capture_target = cfg.recording.capture_target.clone();
                     self.cfr_pacer = CfrPacer::new(cfg.recording.fps);
-                    self.capture.reconfigure(&cfg, &self.gpu);
+                    self.monitors_cached = platform_detector().list_monitors().unwrap_or_default();
+                    if let Some(ref hk) = self.hotkey_controller {
+                        hk.reload(cfg.hotkeys.clone());
+                    }
+                    self.capture
+                        .reconfigure(&cfg, &self.gpu, &self.monitors_cached);
                     self.config = cfg;
                     IpcResponse::Ack {
                         message: "Configuration reloaded.".into(),
@@ -276,7 +304,8 @@ impl DaemonState {
             IpcRequest::SetPrivacyMode { enabled } => {
                 self.privacy_mode = enabled;
                 self.config.audio.privacy_mode_active = enabled;
-                self.capture.reconfigure(&self.config, &self.gpu);
+                self.capture
+                    .reconfigure(&self.config, &self.gpu, &self.monitors_cached);
                 IpcResponse::Ack {
                     message: if enabled {
                         "Audio-Only Privacy Mode enabled (Mic/Voice muted in recordings).".into()
@@ -300,7 +329,9 @@ impl DaemonState {
             IpcRequest::SetCaptureTarget { target } => {
                 self.capture_target = target.clone();
                 self.config.recording.capture_target = target;
-                self.capture.reconfigure(&self.config, &self.gpu);
+                self.monitors_cached = platform_detector().list_monitors().unwrap_or_default();
+                self.capture
+                    .reconfigure(&self.config, &self.gpu, &self.monitors_cached);
                 IpcResponse::Ack {
                     message: "Capture target updated.".into(),
                 }
@@ -308,19 +339,24 @@ impl DaemonState {
             IpcRequest::ListMonitors => {
                 let detector = platform_detector();
                 match detector.list_monitors() {
-                    Ok(list) => IpcResponse::Monitors {
-                        items: list
-                            .into_iter()
-                            .map(|m| MonitorSummary {
-                                id: m.id,
-                                name: m.name,
-                                width: m.width,
-                                height: m.height,
-                                refresh_hz: m.refresh_hz,
-                                is_primary: m.is_primary,
-                            })
-                            .collect(),
-                    },
+                    Ok(list) => {
+                        self.monitors_cached = list.clone();
+                        IpcResponse::Monitors {
+                            items: list
+                                .into_iter()
+                                .map(|m| MonitorSummary {
+                                    id: m.id,
+                                    name: m.name,
+                                    width: m.width,
+                                    height: m.height,
+                                    offset_x: m.offset_x,
+                                    offset_y: m.offset_y,
+                                    refresh_hz: m.refresh_hz,
+                                    is_primary: m.is_primary,
+                                })
+                                .collect(),
+                        }
+                    }
                     Err(e) => IpcResponse::Error {
                         code: "list_monitors_failed".into(),
                         message: e.to_string(),
@@ -331,6 +367,7 @@ impl DaemonState {
                 items: platform_audio_devices(),
             },
             IpcRequest::DetectCompetingRecorders => {
+                self.last_slow_poll = None;
                 self.tick_watchers();
                 IpcResponse::CompetingRecorders {
                     items: self.competing_recorders.clone(),
@@ -374,17 +411,27 @@ impl DaemonState {
                 IpcResponse::MacPermissions(platform_mac_permissions(&self.data_dir))
             }
             IpcRequest::QuiesceForUpdate => {
+                // Stop capture and trigger clean daemon exit so binaries are unlocked during update.
                 self.recorder_state = RecorderState::Idle;
+                self.capture.set_paused(true);
                 self.capture.shutdown();
                 self.sleep_guard = None;
+                if let Some(ref hk) = self.hotkey_controller {
+                    hk.shutdown();
+                }
+                trigger_shutdown = true;
                 IpcResponse::Ack {
-                    message: "Daemon quiesced cleanly for update.".into(),
+                    message: "Daemon quiesced and exiting cleanly for update.".into(),
                 }
             }
             IpcRequest::Shutdown => {
                 self.recorder_state = RecorderState::Idle;
+                self.capture.set_paused(true);
                 self.capture.shutdown();
                 self.sleep_guard = None;
+                if let Some(ref hk) = self.hotkey_controller {
+                    hk.shutdown();
+                }
                 trigger_shutdown = true;
                 IpcResponse::Ack {
                     message: "Daemon shutting down.".into(),
@@ -441,8 +488,9 @@ impl DaemonState {
     fn toggle_full_session_recording_sync(&mut self) -> IpcResponse {
         if self.recorder_state == RecorderState::RecordingSession {
             self.recorder_state = RecorderState::Buffering;
+            let res = self.capture.stop_session_recording();
             self.sleep_guard = None;
-            match self.capture.stop_session_recording() {
+            match res {
                 Ok(Some((dest, game))) => {
                     self.index_saved_clip(&dest, &game);
                     self.play_chime(ChimeKind::RecordingStopped);
@@ -481,10 +529,13 @@ impl DaemonState {
             &ctx,
         );
         if !cfg!(test) {
-            if let Err(err) =
-                self.capture
-                    .start_session_recording(dest, game, &self.config, &self.gpu)
-            {
+            if let Err(err) = self.capture.start_session_recording(
+                dest,
+                game,
+                &self.config,
+                &self.gpu,
+                &self.monitors_cached,
+            ) {
                 self.play_chime(ChimeKind::Warning);
                 return IpcResponse::Error {
                     code: "session_start_failed".into(),
@@ -621,13 +672,29 @@ fn index_saved_clip_detached(
     }
 }
 
-/// Executes potentially long-running IPC requests (remux, snapshot, session stop) inside
-/// `spawn_blocking` so the DaemonState `RwLock` is never held across FFmpeg invocations.
 async fn dispatch_request(
     state: &Arc<RwLock<DaemonState>>,
     request: IpcRequest,
 ) -> (IpcResponse, bool) {
     match request {
+        IpcRequest::GetStatus => {
+            let guard = state.read().await;
+            (IpcResponse::Status(Box::new(guard.snapshot())), false)
+        }
+        IpcRequest::Ping { .. } => (
+            IpcResponse::Pong {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: std::process::id(),
+            },
+            false,
+        ),
+        IpcRequest::ListAudioDevices => {
+            let items = tokio::task::spawn_blocking(platform_audio_devices)
+                .await
+                .unwrap_or_default();
+            (IpcResponse::AudioDevices { items }, false)
+        }
         IpcRequest::TriggerSaveReplay { tag } => {
             let prep = {
                 let mut guard = state.write().await;
@@ -794,12 +861,13 @@ async fn dispatch_request(
                 let mut guard = state.write().await;
                 if guard.recorder_state == RecorderState::RecordingSession {
                     guard.recorder_state = RecorderState::Buffering;
-                    guard.sleep_guard = None;
                     let handle = guard.capture.take_session_recording();
+                    let sleep_guard = guard.sleep_guard.take();
                     let bookmarks: Vec<PendingBookmark> =
                         guard.pending_bookmarks.drain(..).collect();
                     Some((
                         handle,
+                        sleep_guard,
                         guard.config.recording.width,
                         guard.config.recording.height,
                         guard.config.recording.fps,
@@ -812,8 +880,11 @@ async fn dispatch_request(
                 }
             };
 
-            if let Some((Some(handle), w, h, fps, dropped, target_fps, bookmarks)) = stop_payload {
+            if let Some((Some(handle), sleep_guard, w, h, fps, dropped, target_fps, bookmarks)) =
+                stop_payload
+            {
                 let res = tokio::task::spawn_blocking(move || {
+                    let _keep_awake = sleep_guard;
                     let out = finalize_session_recording(handle)?;
                     if let Some((ref dest, ref game)) = out {
                         index_saved_clip_detached(
@@ -957,15 +1028,16 @@ pub async fn run_ipc_server(
     config_path: Option<PathBuf>,
     shutdown_tx: watch::Sender<bool>,
 ) -> anyhow::Result<()> {
-    let initial_state = DaemonState::new(config_path.unwrap_or_else(default_config_path));
+    let mut initial_state = DaemonState::new(config_path.unwrap_or_else(default_config_path));
     let hotkeys_cfg = initial_state.config.hotkeys.clone();
+    let (hk_tx, mut hk_rx) = mpsc::unbounded_channel();
+    let hk_controller = spawn_global_hotkeys(hotkeys_cfg, hk_tx);
+    initial_state.set_hotkey_controller(hk_controller);
+
     let state = Arc::new(RwLock::new(initial_state));
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
     let mut shutdown_rx = shutdown_tx.subscribe();
 
-    // Global OS hotkey listener
-    let (hk_tx, mut hk_rx) = mpsc::unbounded_channel();
-    spawn_global_hotkeys(hotkeys_cfg, hk_tx);
     let hk_state = Arc::clone(&state);
     let mut hk_shutdown = shutdown_tx.subscribe();
     tokio::spawn(async move {
@@ -996,7 +1068,7 @@ pub async fn run_ipc_server(
         }
     });
 
-    // Background capture supervisor & OS watcher (starts capture promptly at 500ms, then ticks every 2s)
+    // Background capture supervisor & OS watcher
     let watcher_state = Arc::clone(&state);
     let mut watcher_shutdown = shutdown_tx.subscribe();
     tokio::spawn(async move {
@@ -1038,23 +1110,35 @@ pub async fn run_ipc_server(
                     }
                 }
                 res = server.connect() => {
-                    res?;
-                    let connected = server;
-                    server = ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(&endpoint)?;
-                    if let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() {
-                        let state_clone = Arc::clone(&state);
-                        let tx_clone = shutdown_tx.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            handle_connection(connected, state_clone, tx_clone).await;
-                        });
+                    match res {
+                        Ok(()) => {
+                            let connected = server;
+                            server = ServerOptions::new()
+                                .reject_remote_clients(true)
+                                .create(&endpoint)?;
+                            if let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() {
+                                let state_clone = Arc::clone(&state);
+                                let tx_clone = shutdown_tx.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    handle_connection(connected, state_clone, tx_clone).await;
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            warn!("Transient Named Pipe connect error: {err}; recreating pipe instance");
+                            server = ServerOptions::new()
+                                .reject_remote_clients(true)
+                                .create(&endpoint)?;
+                        }
                     }
                 }
             }
         }
         let mut guard = state.write().await;
+        if let Some(ref hk) = guard.hotkey_controller {
+            hk.shutdown();
+        }
         guard.capture.shutdown();
         Ok(())
     }
@@ -1062,10 +1146,14 @@ pub async fn run_ipc_server(
     #[cfg(not(target_os = "windows"))]
     {
         use std::os::unix::fs::PermissionsExt;
-        use tokio::net::UnixListener;
+        use tokio::net::{UnixListener, UnixStream};
 
         let sock_path = PathBuf::from(&endpoint);
         if sock_path.exists() {
+            // Check whether another daemon instance is actively listening before unlinking.
+            if UnixStream::connect(&sock_path).await.is_ok() {
+                anyhow::bail!("Another truongclips-daemon is already listening on {endpoint}");
+            }
             let _ = std::fs::remove_file(&sock_path);
         }
         if let Some(parent) = sock_path.parent() {
@@ -1082,14 +1170,20 @@ pub async fn run_ipc_server(
                     }
                 }
                 res = listener.accept() => {
-                    let (stream, _) = res?;
-                    if let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() {
-                        let state_clone = Arc::clone(&state);
-                        let tx_clone = shutdown_tx.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            handle_connection(stream, state_clone, tx_clone).await;
-                        });
+                    match res {
+                        Ok((stream, _)) => {
+                            if let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() {
+                                let state_clone = Arc::clone(&state);
+                                let tx_clone = shutdown_tx.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    handle_connection(stream, state_clone, tx_clone).await;
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            warn!("Transient Unix socket accept error: {err}");
+                        }
                     }
                 }
             }

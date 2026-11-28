@@ -28,6 +28,7 @@ export const LiveBufferView: React.FC = () => {
 
   const [liveBookmarkNote, setLiveBookmarkNote] = useState('');
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
+  const [snapshotNonce, setSnapshotNonce] = useState(0);
 
   const handleDropBookmark = async () => {
     try {
@@ -53,7 +54,9 @@ export const LiveBufferView: React.FC = () => {
     try {
       const info = await api.createLiveSnapshot();
       if (info.available && info.snapshot_path) {
-        setSnapshotUrl(api.toAssetUrl(info.snapshot_path));
+        const nextNonce = snapshotNonce + 1;
+        setSnapshotNonce(nextNonce);
+        setSnapshotUrl(`${api.toAssetUrl(info.snapshot_path)}?v=${nextNonce}`);
         pushToast('success', `Live buffer snapshot ready (${info.buffered_secs.toFixed(1)}s).`);
       } else {
         pushToast(
@@ -153,7 +156,12 @@ export const LiveBufferView: React.FC = () => {
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-body stack">
             <strong>Live Buffer Scrub Preview</strong>
-            <video src={snapshotUrl} controls style={{ width: '100%', borderRadius: 6 }} />
+            <video
+              key={snapshotNonce}
+              src={snapshotUrl}
+              controls
+              style={{ width: '100%', borderRadius: 6 }}
+            />
           </div>
         </div>
       )}
@@ -174,19 +182,25 @@ export const LiveBufferView: React.FC = () => {
               >
                 Auto-Follow Active Game / Display
               </button>
-              {monitors.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  className="button"
-                  disabled={!daemonConnected}
-                  onClick={() =>
-                    void handlePinMonitor({ kind: 'monitor', id: m.id, name: m.name })
-                  }
-                >
-                  {m.name} ({m.width}×{m.height})
-                </button>
-              ))}
+              {monitors.map((m) => {
+                const isPinned =
+                  daemonStatus?.capture_target.kind === 'monitor' &&
+                  daemonStatus.capture_target.id === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`button ${isPinned ? 'button-primary' : ''}`}
+                    aria-pressed={isPinned}
+                    disabled={!daemonConnected}
+                    onClick={() =>
+                      void handlePinMonitor({ kind: 'monitor', id: m.id, name: m.name })
+                    }
+                  >
+                    {m.name} ({m.width}×{m.height} · {m.refresh_hz}Hz)
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -200,6 +214,7 @@ export const LiveBufferView: React.FC = () => {
             <div className="row" style={{ gap: 6 }}>
               <input
                 type="text"
+                aria-label="Live bookmark note"
                 className="text-input"
                 placeholder="Drop live bookmark note…"
                 value={liveBookmarkNote}

@@ -22,7 +22,8 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            // Allow configured clip output directory and app data dir in the scoped asset protocol.
+            // Allow configured clip output directory, app data dir, and existing indexed clip
+            // directories in the scoped asset protocol so external imported folders survive restarts.
             let state = app.state::<AppState>();
             let _ = app
                 .asset_protocol_scope()
@@ -31,6 +32,18 @@ pub fn run() {
                 let _ = app
                     .asset_protocol_scope()
                     .allow_directory(&cfg.output_dir, true);
+            }
+            if let Ok(db) = state.db().lock() {
+                if let Ok(clips) = db.list_clips(true) {
+                    let mut allowed = std::collections::HashSet::new();
+                    for c in clips {
+                        if let Some(parent) = std::path::Path::new(&c.file_path).parent() {
+                            if allowed.insert(parent.to_path_buf()) {
+                                let _ = app.asset_protocol_scope().allow_directory(parent, false);
+                            }
+                        }
+                    }
+                }
             }
 
             // Auto-start bundled headless daemon silently if it isn't already running.

@@ -84,8 +84,9 @@ jobs:
         shell: bash
         run: |
           rustup toolchain install 1.94.0 --profile minimal -c clippy,rustfmt
-          cargo +1.94.0 fmt --all -- --check
-          cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings
+          rustup default 1.94.0
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Rust tests
         shell: bash
@@ -101,6 +102,8 @@ jobs:
           else
             cp target/release/truongclips-daemon src-tauri/resources/bin/truongclips-daemon
             chmod +x src-tauri/resources/bin/truongclips-daemon
+            xattr -cr src-tauri/resources/bin/truongclips-daemon || true
+            codesign --force --sign - --entitlements src-tauri/Entitlements.plist src-tauri/resources/bin/truongclips-daemon
           fi
           ls -lh src-tauri/resources/bin/
 
@@ -115,6 +118,14 @@ jobs:
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then updater=true; else updater=false; fi
           npx tauri build --bundles "$BUNDLES" \
             --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$updater}}"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            if [ -d "target/release/bundle/macos/TruongClips.app" ]; then
+              app_bundle="target/release/bundle/macos/TruongClips.app"
+            else
+              app_bundle="src-tauri/target/release/bundle/macos/TruongClips.app"
+            fi
+            codesign --verify --deep --strict --verbose=2 "$app_bundle"
+          fi
 
       - name: Collect installers
         shell: bash

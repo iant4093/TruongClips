@@ -9,6 +9,7 @@ import {
   Scissors,
   Settings,
   Trash2,
+  X,
 } from 'lucide-react';
 import { EditorView } from './components/EditorView';
 import { ExportsAndStorageView } from './components/ExportsAndStorageView';
@@ -57,6 +58,7 @@ function formatStateLabel(state: string | undefined): string {
 export const App: React.FC = () => {
   const {
     activeView,
+    appInfo,
     daemonConnected,
     daemonStatus,
     macPermissions,
@@ -64,16 +66,49 @@ export const App: React.FC = () => {
     setActiveView,
     hydrate,
     refreshDaemon,
+    dismissToast,
     dismissMacPostUpdateModal,
+    pushToast,
   } = useStudioStore();
 
-  const isWin = isWindowsPlatform();
+  const isWin = isTauriRuntime() && (appInfo ? appInfo.platform === 'windows' : isWindowsPlatform());
 
   useEffect(() => {
     ensureWindowStateWatcher();
     document.documentElement.classList.toggle('tauri-frameless', isWin);
     void hydrate();
   }, [hydrate, isWin]);
+
+  // Cold-start retry + live daemon status polling (faster on Live Buffer view, paused when hidden)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const retryTimer = window.setTimeout(() => {
+      if (!useStudioStore.getState().daemonConnected) {
+        void refreshDaemon();
+      }
+    }, 900);
+
+    const intervalMs = activeView === 'live' ? 2000 : 6000;
+    const poll = window.setInterval(() => {
+      if (document.hidden) return;
+      void refreshDaemon();
+    }, intervalMs);
+
+    return () => {
+      window.clearTimeout(retryTimer);
+      window.clearInterval(poll);
+    };
+  }, [activeView, refreshDaemon]);
+
+  // Escape dismisses macOS TCC modal
+  useEffect(() => {
+    if (!macPermissions?.post_update_regrant_recommended) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') void dismissMacPostUpdateModal();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [macPermissions?.post_update_regrant_recommended, dismissMacPostUpdateModal]);
 
   const frameClass = `app-window-frame studio-shell ${isWin ? 'windows-caption' : 'native-titlebar'}`;
   const currentTitle = NAV_ITEMS.find((n) => n.id === activeView)?.label ?? 'Clips';
@@ -88,12 +123,12 @@ export const App: React.FC = () => {
             alt=""
             width={22}
             height={22}
-            style={{ borderRadius: 5 }}
+            style={{ borderRadius: 5, pointerEvents: 'none' }}
             onError={(e) => {
               e.currentTarget.style.display = 'none';
             }}
           />
-          <span>TruongClips</span>
+          <span style={{ pointerEvents: 'none' }}>TruongClips</span>
         </div>
 
         <nav className="sidebar-nav" aria-label="Primary">
@@ -102,6 +137,7 @@ export const App: React.FC = () => {
               key={id}
               type="button"
               className={`nav-item ${activeView === id ? 'is-active' : ''}`}
+              aria-current={activeView === id ? 'page' : undefined}
               onClick={() => setActiveView(id)}
             >
               <Icon size={15} />
@@ -153,6 +189,7 @@ export const App: React.FC = () => {
               className="button button-quiet"
               onClick={() => void refreshDaemon()}
               title="Refresh daemon status"
+              aria-label="Refresh daemon status"
             >
               <RefreshCw size={13} />
             </button>
@@ -172,22 +209,31 @@ export const App: React.FC = () => {
         </div>
       </div>
 
-      {/* macOS Post-Update Ad-Hoc TCC Re-Grant Modal */}
+      {/* macOS Post-Update / Fresh-Install Ad-Hoc TCC Re-Grant Modal */}
       {macPermissions?.post_update_regrant_recommended && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="tcc-modal-title"
+        >
           <div className="panel confirm-dialog">
-            <h3>Re-enable macOS Capture Permissions</h3>
+            <h3 id="tcc-modal-title">Re-enable macOS Capture Permissions</h3>
             <p>
-              TruongClips just updated. Because macOS release builds are ad-hoc signed, toggle{' '}
-              <strong>Screen Recording</strong> and <strong>System Audio Recording</strong> off and
-              back on in System Settings so instant replay keeps capturing smoothly.
+              Because macOS release builds are ad-hoc signed, ensure{' '}
+              <strong>Screen Recording</strong> and <strong>System Audio Recording</strong> are
+              enabled (or toggled off and back on after updating) in System Settings.
             </p>
             <div className="stack" style={{ gap: 8 }}>
               <button
                 type="button"
                 className="button"
                 onClick={() => {
-                  if (isTauriRuntime()) void openShellUrl(macPermissions.screen_settings_url);
+                  if (isTauriRuntime()) {
+                    void openShellUrl(macPermissions.screen_settings_url).catch((err) =>
+                      pushToast('error', String(err)),
+                    );
+                  }
                 }}
               >
                 <ExternalLink size={13} /> Open Screen Recording Settings
@@ -196,7 +242,11 @@ export const App: React.FC = () => {
                 type="button"
                 className="button"
                 onClick={() => {
-                  if (isTauriRuntime()) void openShellUrl(macPermissions.audio_settings_url);
+                  if (isTauriRuntime()) {
+                    void openShellUrl(macPermissions.audio_settings_url).catch((err) =>
+                      pushToast('error', String(err)),
+                    );
+                  }
                 }}
               >
                 <ExternalLink size={13} /> Open System Audio Recording Settings
@@ -228,7 +278,15 @@ export const App: React.FC = () => {
                     : ''
               }`}
             >
-              <span>{t.message}</span>
+              <span style={{ flex: 1 }}>{t.message}</span>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Dismiss notification"
+                onClick={() => dismissToast(t.id)}
+              >
+                <X size={12} />
+              </button>
             </div>
           ))}
         </div>

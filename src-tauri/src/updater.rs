@@ -5,6 +5,7 @@ use crate::state::AppState;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -20,7 +21,7 @@ pub trait UpdaterAppState: Send + Sync + 'static {
     fn try_lock_update(&self) -> Option<UpdateLockGuard>;
     fn enter_update_quiesce(&self) -> UpdateLockGuard;
     fn begin_shutdown(&self);
-    fn cancel_all_and_wait(&self, timeout: std::time::Duration);
+    fn cancel_all_and_wait(&self, timeout: Duration);
     fn data_dir(&self) -> &std::path::Path;
 }
 
@@ -84,7 +85,7 @@ pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, Strin
     }
 }
 
-/// Downloads, verifies signature, quiesces active daemon/exports, installs, and restarts the app.
+/// Downloads, verifies signature, shuts down active daemon cleanly, installs, and restarts the app.
 #[tauri::command]
 pub async fn install_native_update(
     app: AppHandle,
@@ -100,7 +101,7 @@ pub async fn install_native_update(
         .on_before_exit(move || {
             if let Some(st) = exit_handle.try_state::<AppState>() {
                 st.begin_shutdown();
-                st.cancel_all_and_wait(std::time::Duration::from_secs(3));
+                st.cancel_all_and_wait(Duration::from_secs(3));
             }
             exit_handle.cleanup_before_exit();
         })
@@ -115,9 +116,6 @@ pub async fn install_native_update(
         return Err("No update available.".to_string());
     };
 
-    let marker_path = state.data_dir().join("post_update_relaunch");
-    let marker_for_finish = marker_path.clone();
-
     let downloaded = Arc::new(AtomicU64::new(0));
     let last_emitted = Arc::new(AtomicU64::new(0));
     let progress_app = app.clone();
@@ -125,7 +123,7 @@ pub async fn install_native_update(
     let dl_counter = Arc::clone(&downloaded);
     let emit_counter = Arc::clone(&last_emitted);
 
-    let bytes = match update
+    let bytes = update
         .download(
             move |chunk_len, content_length| {
                 let total_dl =
@@ -146,7 +144,6 @@ pub async fn install_native_update(
                 }
             },
             move || {
-                let _ = std::fs::write(&marker_for_finish, "1");
                 let _ = finish_app.emit(
                     "desktop-update-progress",
                     serde_json::json!({
@@ -158,30 +155,57 @@ pub async fn install_native_update(
             },
         )
         .await
-    {
-        Ok(b) => b,
-        Err(e) => {
-            let _ = std::fs::remove_file(&marker_path);
-            return Err(format!("Failed to download update: {e}"));
-        }
-    };
+        .map_err(|e| format!("Failed to download update: {e}"))?;
 
-    // Quiesce daemon buffers and export jobs before swapping the bundle.
+    // Quiesce & cleanly shut down the daemon so ffmpeg and daemon binaries are never locked
+    // during bundle/installer replacement and old daemon processes never survive restart.
     let _quiesce_guard = state.enter_update_quiesce();
     let endpoint = state.ipc_endpoint().to_string();
-    let _ =
-        crate::ipc_client::send_request(&endpoint, &truongclips_core::IpcRequest::QuiesceForUpdate)
-            .await;
+    let _ = crate::ipc_client::send_request_with_timeout(
+        &endpoint,
+        &truongclips_core::IpcRequest::QuiesceForUpdate,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // Wait briefly for the daemon IPC listener to terminate cleanly before replacing files.
+    let ping = truongclips_core::IpcRequest::Ping {
+        client_version: env!("CARGO_PKG_VERSION").into(),
+    };
+    for _ in 0..10 {
+        if crate::ipc_client::send_request_with_timeout(
+            &endpoint,
+            &ping,
+            Duration::from_millis(300),
+        )
+        .await
+        .is_err()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 
     let cancel_app = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Some(st) = cancel_app.try_state::<AppState>() {
-            st.cancel_all_and_wait(std::time::Duration::from_secs(3));
+            st.begin_shutdown();
+            st.cancel_all_and_wait(Duration::from_secs(3));
         }
     })
     .await;
 
+    // Only write post_update_relaunch marker on macOS right before bundle swap.
+    #[cfg(target_os = "macos")]
+    let marker_path = {
+        let _ = std::fs::create_dir_all(state.data_dir());
+        let p = state.data_dir().join("post_update_relaunch");
+        let _ = std::fs::write(&p, "1");
+        p
+    };
+
     if let Err(e) = update.install(bytes) {
+        #[cfg(target_os = "macos")]
         let _ = std::fs::remove_file(&marker_path);
         return Err(format!("Failed to install update: {e}"));
     }

@@ -32,8 +32,13 @@ const ffprobeDest = join(targetDir, `ffprobe${ext}`);
 mkdirSync(targetDir, { recursive: true });
 
 if (existsSync(ffmpegDest) && existsSync(ffprobeDest) && !process.argv.includes('--force')) {
-  console.log(`[sidecars] Already staged: ${ffmpegDest} & ${ffprobeDest}`);
-  process.exit(0);
+  const ffSize = statSync(ffmpegDest).size;
+  const fpSize = statSync(ffprobeDest).size;
+  if (ffSize > 1024 * 1024 && fpSize > 1024 * 1024) {
+    console.log(`[sidecars] Already staged: ${ffmpegDest} & ${ffprobeDest}`);
+    process.exit(0);
+  }
+  console.log('[sidecars] Cached binary looks truncated/empty; re-downloading...');
 }
 
 mkdirSync(cacheDir, { recursive: true });
@@ -100,6 +105,11 @@ async function stageWindows() {
 }
 
 async function stageMacOs() {
+  if (process.arch !== 'arm64' && !process.env.TRUONGCLIPS_FFMPEG_MAC_URL) {
+    throw new Error(
+      `Unsupported macOS architecture '${process.arch}'. TruongClips macOS releases target Apple Silicon (arm64).`,
+    );
+  }
   // Static Apple Silicon (arm64) FFmpeg & FFprobe with VideoToolbox, AVFoundation, libx264, SVT-AV1.
   const ffmpegUrl =
     process.env.TRUONGCLIPS_FFMPEG_MAC_URL ||
@@ -129,7 +139,14 @@ async function stageMacOs() {
   copyFileSync(ffprobeSrc, ffprobeDest);
   chmodSync(ffmpegDest, 0o755);
   chmodSync(ffprobeDest, 0o755);
-  console.log(`[sidecars] Staged macOS arm64 binaries into ${targetDir}`);
+  try {
+    execFileSync('xattr', ['-cr', ffmpegDest, ffprobeDest], { stdio: 'inherit' });
+    execFileSync('codesign', ['--force', '--sign', '-', ffmpegDest], { stdio: 'inherit' });
+    execFileSync('codesign', ['--force', '--sign', '-', ffprobeDest], { stdio: 'inherit' });
+  } catch (err) {
+    console.warn(`[sidecars] Warning: ad-hoc codesign step skipped/failed: ${err.message}`);
+  }
+  console.log(`[sidecars] Staged & ad-hoc signed macOS arm64 binaries into ${targetDir}`);
 }
 
 try {

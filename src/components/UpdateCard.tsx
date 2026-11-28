@@ -44,13 +44,16 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let active = true;
     let unlisten: (() => void) | undefined;
     void listen<UpdateProgressPayload>('desktop-update-progress', (ev) => {
-      setProgress(ev.payload);
+      if (active) setProgress(ev.payload);
     }).then((fn) => {
-      unlisten = fn;
+      if (!active) fn();
+      else unlisten = fn;
     });
     return () => {
+      active = false;
       unlisten?.();
     };
   }, []);

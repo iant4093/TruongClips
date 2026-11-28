@@ -22,11 +22,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(target_os = "windows")]
 fn hidden_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
-    #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hidden_command(bin: &Path) -> Command {
+    Command::new(bin)
 }
 
 #[derive(Debug, Error)]
@@ -79,6 +84,7 @@ pub fn locate_binary(name: &str) -> Option<PathBuf> {
                 dir.join("bin").join(&exe_name),
                 dir.join("resources").join("bin").join(&exe_name),
                 dir.join("../Resources/bin").join(&exe_name),
+                dir.join("../Resources/resources/bin").join(&exe_name),
             ];
             for cand in candidates {
                 if cand.is_file() {

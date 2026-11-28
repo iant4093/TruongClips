@@ -66,6 +66,10 @@ pub struct MonitorSummary {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub offset_x: i32,
+    #[serde(default)]
+    pub offset_y: i32,
     pub refresh_hz: u32,
     pub is_primary: bool,
 }
@@ -172,14 +176,31 @@ pub fn default_ipc_endpoint() -> String {
 
     #[cfg(target_os = "windows")]
     {
-        r"\\.\pipe\truongclips-daemon-v1".to_string()
+        // Scope pipe name per Windows user to avoid Fast User Switching collisions.
+        let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in user.to_ascii_lowercase().as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!(r"\\.\pipe\truongclips-daemon-v1-{hash:016x}")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        crate::config::default_data_dir()
-            .join("truongclips-daemon-v1.sock")
-            .to_string_lossy()
-            .into_owned()
+        // Keep socket path well under macOS's 104-byte sockaddr_un.sun_path limit.
+        // std::env::temp_dir() on macOS resolves to the per-user 0o700 $TMPDIR (/var/folders/.../T/).
+        let short_path = std::env::temp_dir().join("truongclips-v1.sock");
+        if short_path.to_string_lossy().len() < 96 {
+            short_path.to_string_lossy().into_owned()
+        } else {
+            let uid = std::env::var("USER").unwrap_or_else(|_| "user".into());
+            let mut hash: u32 = 0x811c_9dc5;
+            for b in uid.as_bytes() {
+                hash ^= u32::from(*b);
+                hash = hash.wrapping_mul(0x0100_0193);
+            }
+            format!("/tmp/tc-{hash:08x}.sock")
+        }
     }
 }
 

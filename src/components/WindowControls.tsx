@@ -84,6 +84,7 @@ export const WindowsCaptionButtons: React.FC = () => {
   useEffect(() => {
     if (!isTauri()) return;
     ensureWindowStateWatcher();
+    setMaximized(sharedMaximized);
     listeners.add(setMaximized);
     return () => {
       listeners.delete(setMaximized);
@@ -102,6 +103,7 @@ export const WindowsCaptionButtons: React.FC = () => {
           await w.toggleMaximize();
           const m = await w.isMaximized();
           sharedMaximized = m;
+          document.documentElement.classList.toggle('is-maximized', m);
           setMaximized(m);
         })}
       >

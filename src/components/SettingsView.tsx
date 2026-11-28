@@ -1,13 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
-import { AlertTriangle, Download, ExternalLink, Save, Shield, Upload } from 'lucide-react';
+import { AlertTriangle, Download, ExternalLink, FolderOpen, Save, Shield, Upload } from 'lucide-react';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig, BufferMode } from '../types/ipc';
 import { UpdateCard } from './UpdateCard';
 
 export const SettingsView: React.FC = () => {
-  const { appInfo, config, macPermissions, saveConfig, pushToast } = useStudioStore();
+  const { appInfo, config, macPermissions, saveConfig, importConfig, pushToast } =
+    useStudioStore();
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [portableJson, setPortableJson] = useState('');
 
@@ -20,7 +21,16 @@ export const SettingsView: React.FC = () => {
     await saveConfig(draft);
   };
 
+  const handlePickOutputDir = async () => {
+    if (!draft || !api.isTauriRuntime()) return;
+    const chosen = await api.pickFolder('Select Clips Output Directory');
+    if (chosen) {
+      setDraft({ ...draft, output_dir: chosen });
+    }
+  };
+
   const handleExportPortable = async () => {
+    if (!api.isTauriRuntime()) return;
     try {
       const json = await api.exportPortableConfig();
       setPortableJson(json);
@@ -31,9 +41,9 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleImportPortable = async () => {
-    if (!portableJson.trim()) return;
+    if (!portableJson.trim() || !api.isTauriRuntime()) return;
     try {
-      const imported = await api.importPortableConfig(portableJson);
+      const imported = await importConfig(portableJson);
       setDraft(imported);
       pushToast('success', 'Imported portable configuration and synced to daemon.');
     } catch (err) {
@@ -44,6 +54,12 @@ export const SettingsView: React.FC = () => {
   const openMacSetting = (url: string) => {
     if (!api.isTauriRuntime()) return;
     void openShellUrl(url).catch((err) => pushToast('error', String(err)));
+  };
+
+  const clampInt = (raw: string, min: number, max: number, fallback: number): number => {
+    const n = Math.trunc(Number(raw));
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
   };
 
   return (
@@ -132,14 +148,39 @@ export const SettingsView: React.FC = () => {
               {draft?.output_dir ?? 'Default Videos/TruongClips'}
             </span>
           </div>
-          <span className="badge">NVIDIA Subfolders</span>
+          <button
+            type="button"
+            className="button"
+            disabled={!draft}
+            onClick={() => void handlePickOutputDir()}
+          >
+            <FolderOpen size={13} /> Choose Folder
+          </button>
         </div>
-        <div className="card-body">
+        <div className="card-body stack-md">
+          <label className="toggle-row" style={{ marginBottom: 0 }}>
+            <div>
+              <div>NVIDIA ShadowPlay Subfolders</div>
+              <div className="toggle-description">
+                Organize saved clips into per-game subfolders (e.g. Valorant/, Desktop/)
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle-switch"
+              disabled={!draft}
+              checked={draft?.nvidia_folder_structure ?? true}
+              onChange={(e) =>
+                draft && setDraft({ ...draft, nvidia_folder_structure: e.target.checked })
+              }
+            />
+          </label>
           <label className="settings-field" style={{ marginBottom: 0 }}>
             <span>Naming Template ({`{game}, {date}, {time}, {ms}, {tag}`})</span>
             <input
               type="text"
               className="text-input mono"
+              disabled={!draft}
               value={draft?.naming_template ?? '{game} {date} - {time}.{ms}.DVR.mp4'}
               onChange={(e) =>
                 draft && setDraft({ ...draft, naming_template: e.target.value })
@@ -170,6 +211,7 @@ export const SettingsView: React.FC = () => {
                   key={mode}
                   type="button"
                   className="button"
+                  disabled={!draft}
                   aria-pressed={(draft?.buffer.mode ?? 'ram_only') === mode}
                   onClick={() =>
                     draft && setDraft({ ...draft, buffer: { ...draft.buffer, mode } })
@@ -186,13 +228,20 @@ export const SettingsView: React.FC = () => {
               <span>Replay Duration (sec)</span>
               <input
                 type="number"
+                step={1}
+                min={5}
+                max={3600}
+                disabled={!draft}
                 className="text-input"
                 value={draft?.buffer.duration_secs ?? 120}
                 onChange={(e) =>
                   draft &&
                   setDraft({
                     ...draft,
-                    buffer: { ...draft.buffer, duration_secs: Number(e.target.value) },
+                    buffer: {
+                      ...draft.buffer,
+                      duration_secs: clampInt(e.target.value, 5, 3600, 120),
+                    },
                   })
                 }
               />
@@ -201,13 +250,20 @@ export const SettingsView: React.FC = () => {
               <span>RAM Cap (MB)</span>
               <input
                 type="number"
+                step={1}
+                min={256}
+                max={32768}
+                disabled={!draft}
                 className="text-input"
                 value={draft?.buffer.ram_cap_mb ?? 2048}
                 onChange={(e) =>
                   draft &&
                   setDraft({
                     ...draft,
-                    buffer: { ...draft.buffer, ram_cap_mb: Number(e.target.value) },
+                    buffer: {
+                      ...draft.buffer,
+                      ram_cap_mb: clampInt(e.target.value, 256, 32768, 2048),
+                    },
                   })
                 }
               />
@@ -216,18 +272,47 @@ export const SettingsView: React.FC = () => {
               <span>CQP Quality (lower = sharper)</span>
               <input
                 type="number"
+                step={1}
+                min={0}
+                max={51}
+                disabled={!draft}
                 className="text-input"
                 value={draft?.recording.cqp ?? 22}
                 onChange={(e) =>
                   draft &&
                   setDraft({
                     ...draft,
-                    recording: { ...draft.recording, cqp: Number(e.target.value) },
+                    recording: {
+                      ...draft.recording,
+                      cqp: clampInt(e.target.value, 0, 51, 22),
+                    },
                   })
                 }
               />
             </label>
           </div>
+
+          <label className="toggle-row" style={{ marginBottom: 0 }}>
+            <div>
+              <div>Start Headless Daemon on Login</div>
+              <div className="toggle-description">
+                Launches only the lightweight background recorder with a {draft?.daemon.startup_delay_secs ?? 20}s delay for USB/Bluetooth audio init
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle-switch"
+              disabled={!draft}
+              checked={draft?.daemon.autostart ?? true}
+              onChange={(e) =>
+                draft &&
+                setDraft({
+                  ...draft,
+                  daemon: { ...draft.daemon, autostart: e.target.checked },
+                })
+              }
+            />
+          </label>
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
@@ -239,6 +324,7 @@ export const SettingsView: React.FC = () => {
             <input
               type="checkbox"
               className="toggle-switch"
+              disabled={!draft}
               checked={draft?.audio.mic_soft_limiter ?? true}
               onChange={(e) =>
                 draft &&
@@ -260,6 +346,7 @@ export const SettingsView: React.FC = () => {
             <input
               type="checkbox"
               className="toggle-switch"
+              disabled={!draft}
               checked={draft?.daemon.sensitive_window_auto_pause ?? true}
               onChange={(e) =>
                 draft &&
@@ -307,6 +394,7 @@ export const SettingsView: React.FC = () => {
             <input
               type="checkbox"
               className="toggle-switch"
+              disabled={!draft}
               checked={draft?.ai.wake_word_enabled ?? false}
               onChange={(e) =>
                 draft &&
@@ -345,6 +433,7 @@ export const SettingsView: React.FC = () => {
             </button>
           </div>
           <textarea
+            aria-label="Portable configuration JSON"
             className="text-input mono"
             rows={4}
             placeholder="Exported portable JSON appears here, or paste a backup JSON to restore…"

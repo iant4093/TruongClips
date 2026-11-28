@@ -194,17 +194,22 @@ pub fn transcribe_clip_track(
     ];
     truongclips_media::run_ffmpeg(&extract_args)?;
 
-    let out = Command::new(whisper_bin)
-        .args([
-            "-m",
-            &model_path.to_string_lossy(),
-            "-f",
-            &wav_path.to_string_lossy(),
-            "-osrt",
-            "-of",
-            &out_prefix.to_string_lossy(),
-        ])
-        .output()?;
+    let mut cmd = Command::new(whisper_bin);
+    cmd.args([
+        "-m",
+        &model_path.to_string_lossy(),
+        "-f",
+        &wav_path.to_string_lossy(),
+        "-osrt",
+        "-of",
+        &out_prefix.to_string_lossy(),
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output()?;
 
     let _ = fs::remove_file(&wav_path);
     if !out.status.success() {

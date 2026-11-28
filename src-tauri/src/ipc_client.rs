@@ -4,7 +4,15 @@ use truongclips_core::{read_frame, write_frame, IpcRequest, IpcResponse};
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub async fn send_request(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse, String> {
-    tokio::time::timeout(IPC_TIMEOUT, send_inner(endpoint, request))
+    send_request_with_timeout(endpoint, request, IPC_TIMEOUT).await
+}
+
+pub async fn send_request_with_timeout(
+    endpoint: &str,
+    request: &IpcRequest,
+    timeout: Duration,
+) -> Result<IpcResponse, String> {
+    tokio::time::timeout(timeout, send_inner(endpoint, request))
         .await
         .map_err(|_| "Timed out waiting for truongclips-daemon over IPC.".to_string())?
 }

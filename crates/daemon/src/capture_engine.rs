@@ -9,8 +9,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
-use truongclips_core::{AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec};
+use truongclips_capture_traits::MonitorInfo;
+use truongclips_core::{AppConfig, EncoderBackend, GpuCapabilities, VideoCodec};
 use truongclips_media::{encoder_quality_args, ffmpeg_video_encoder_name, locate_binary};
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use truongclips_core::CaptureTarget;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -52,7 +56,12 @@ pub struct LiveCaptureSupervisor {
 }
 
 impl LiveCaptureSupervisor {
-    pub fn new(ring_dir: PathBuf, config: &AppConfig, gpu: &GpuCapabilities) -> Self {
+    pub fn new(
+        ring_dir: PathBuf,
+        config: &AppConfig,
+        gpu: &GpuCapabilities,
+        monitors: &[MonitorInfo],
+    ) -> Self {
         let _ = fs::create_dir_all(&ring_dir);
         let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         let max_duration_secs = config.buffer.duration_secs.max(15);
@@ -64,6 +73,7 @@ impl LiveCaptureSupervisor {
             max_duration_secs,
             config,
             gpu,
+            monitors,
         );
         Self {
             ring_dir,
@@ -89,7 +99,12 @@ impl LiveCaptureSupervisor {
         self.profiles.get(self.active_profile_idx)
     }
 
-    pub fn reconfigure(&mut self, config: &AppConfig, gpu: &GpuCapabilities) {
+    pub fn reconfigure(
+        &mut self,
+        config: &AppConfig,
+        gpu: &GpuCapabilities,
+        monitors: &[MonitorInfo],
+    ) {
         self.stop_ring_capture();
         self.clear_ring_segments();
         self.generation = self.generation.saturating_add(1);
@@ -102,6 +117,7 @@ impl LiveCaptureSupervisor {
             self.max_duration_secs,
             config,
             gpu,
+            monitors,
         );
         self.active_profile_idx = 0;
         self.consecutive_failures = 0;
@@ -133,11 +149,6 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    /// Called periodically (~1-2s) by the daemon watchdog:
-    /// - Ensures the capture process is alive when not paused
-    /// - Automatically falls back across GPU/CPU profiles if a driver/capture mode fails quickly
-    /// - Applies exponential backoff if all profiles fail (e.g., locked desktop / missing TCC)
-    /// - Prunes old rolling ring segments to stay within `max_duration_secs`
     pub fn tick(&mut self) {
         self.prune_old_segments();
 
@@ -161,7 +172,6 @@ impl LiveCaptureSupervisor {
                     self.child = None;
                     self.started_at = None;
 
-                    // Fast exit (< 6s) indicates unsupported capture/encoder mode -> advance fallback
                     if ran_for < Duration::from_secs(6) {
                         if self.active_profile_idx + 1 < self.profiles.len() {
                             self.active_profile_idx += 1;
@@ -171,7 +181,6 @@ impl LiveCaptureSupervisor {
                                 self.profiles[self.active_profile_idx].label
                             );
                         } else {
-                            // Exhausted all profiles: wrap back to 0 with exponential backoff
                             self.active_profile_idx = 0;
                             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                             let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
@@ -255,7 +264,6 @@ impl LiveCaptureSupervisor {
         self.started_at = None;
     }
 
-    /// Scans `ring_dir` and returns live segment statistics.
     pub fn ring_stats(&self) -> RingStats {
         let mut segs: Vec<(u64, PathBuf, u64)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.ring_dir) {
@@ -299,7 +307,6 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    /// Collects finalized segments currently ready to be remuxed without blocking the caller.
     pub fn collect_remux_segments(&self) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
         let stats = self.ring_stats();
         if stats.segments.is_empty() {
@@ -328,7 +335,6 @@ impl LiveCaptureSupervisor {
         Ok((self.ring_dir.clone(), non_empty, stats.buffered_secs))
     }
 
-    /// Remuxes the active rolling segments losslessly (`-c copy -movflags +faststart`) into `dest_mp4`.
     pub fn remux_ring_to_mp4(&self, dest_mp4: &Path) -> Result<usize, String> {
         let (ring_dir, segments, _) = self.collect_remux_segments()?;
         remux_segments_to_mp4(&ring_dir, &segments, dest_mp4)
@@ -340,6 +346,7 @@ impl LiveCaptureSupervisor {
         game_name: String,
         config: &AppConfig,
         gpu: &GpuCapabilities,
+        monitors: &[MonitorInfo],
     ) -> Result<(), String> {
         if self.session_child.is_some() {
             return Err("A full-session recording is already active.".into());
@@ -352,7 +359,7 @@ impl LiveCaptureSupervisor {
         }
 
         let temp_mkv = dest_mp4.with_extension("session.mkv");
-        let args = build_single_file_capture_args(&temp_mkv, config, gpu);
+        let args = build_single_file_capture_args(&temp_mkv, config, gpu, monitors);
 
         let mut cmd = Command::new(ffmpeg);
         cmd.args(&args)
@@ -369,12 +376,10 @@ impl LiveCaptureSupervisor {
         Ok(())
     }
 
-    /// Detaches the active full-session recording handle so it can be stopped & remuxed off-lock.
     pub fn take_session_recording(&mut self) -> Option<(Child, PathBuf, PathBuf, String)> {
         self.session_child.take()
     }
 
-    /// Stops an active full-session recording, remuxes `.mkv` -> `.mp4` (`+faststart`), and returns `(dest_mp4, game_name)`.
     pub fn stop_session_recording(&mut self) -> Result<Option<(PathBuf, String)>, String> {
         let Some(handle) = self.session_child.take() else {
             return Ok(None);
@@ -394,7 +399,6 @@ impl Drop for LiveCaptureSupervisor {
     }
 }
 
-/// Standalone remux helper designed to run inside `spawn_blocking` without holding daemon state locks.
 pub fn remux_segments_to_mp4(
     ring_dir: &Path,
     segments: &[PathBuf],
@@ -442,7 +446,6 @@ pub fn remux_segments_to_mp4(
     Ok(segments.len())
 }
 
-/// Finalizes a detached full-session recording handle (intended for `spawn_blocking`).
 pub fn finalize_session_recording(
     (mut child, temp_mkv, dest_mp4, game_name): (Child, PathBuf, PathBuf, String),
 ) -> Result<Option<(PathBuf, String)>, String> {
@@ -501,6 +504,7 @@ fn pick_preferred_codec(config: &AppConfig, gpu: &GpuCapabilities) -> VideoCodec
     VideoCodec::H264
 }
 
+#[cfg(target_os = "windows")]
 fn gdigrab_input_spec(target: &CaptureTarget) -> String {
     match target {
         CaptureTarget::Window { title, .. } if !title.trim().is_empty() => {
@@ -510,6 +514,93 @@ fn gdigrab_input_spec(target: &CaptureTarget) -> String {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn resolve_windows_monitor<'a>(
+    monitors: &'a [MonitorInfo],
+    target: &CaptureTarget,
+) -> Option<(usize, &'a MonitorInfo)> {
+    if let CaptureTarget::Monitor { id, .. } = target {
+        if let Some(hit) = monitors.iter().enumerate().find(|(_, m)| m.id == *id) {
+            return Some(hit);
+        }
+    }
+    monitors
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.is_primary)
+        .or_else(|| monitors.first().map(|m| (0, m)))
+}
+
+#[cfg(target_os = "macos")]
+fn probe_avfoundation_indices(target: &CaptureTarget) -> (String, Option<String>) {
+    let desired_screen_num: usize = match target {
+        CaptureTarget::Monitor { id, .. } => id
+            .strip_prefix("screen-")
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0),
+        _ => 0,
+    };
+
+    if let Some(ffmpeg) = locate_binary("ffmpeg") {
+        if let Ok(out) = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-f",
+                "avfoundation",
+                "-list_devices",
+                "true",
+                "-i",
+                "",
+            ])
+            .output()
+        {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut in_video = false;
+            let mut in_audio = false;
+            let mut first_screen: Option<String> = None;
+            let mut matched_screen: Option<String> = None;
+            let mut first_audio: Option<String> = None;
+            let target_label = format!("Capture screen {desired_screen_num}");
+
+            for line in stderr.lines() {
+                if line.contains("AVFoundation video devices:") {
+                    in_video = true;
+                    in_audio = false;
+                    continue;
+                }
+                if line.contains("AVFoundation audio devices:") {
+                    in_video = false;
+                    in_audio = true;
+                    continue;
+                }
+                // Parse `[N] Device Name` after `[AVFoundation ...]` prefix
+                if let Some(idx_start) = line.rfind('[') {
+                    if let Some(idx_rel_end) = line[idx_start + 1..].find(']') {
+                        let idx_str = line[idx_start + 1..idx_start + 1 + idx_rel_end].trim();
+                        if idx_str.chars().all(|c| c.is_ascii_digit()) && !idx_str.is_empty() {
+                            let rest = line[idx_start + 1 + idx_rel_end + 1..].trim();
+                            if in_video && rest.starts_with("Capture screen") {
+                                if first_screen.is_none() {
+                                    first_screen = Some(idx_str.to_string());
+                                }
+                                if rest == target_label {
+                                    matched_screen = Some(idx_str.to_string());
+                                }
+                            } else if in_audio && first_audio.is_none() {
+                                first_audio = Some(idx_str.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(screen) = matched_screen.or(first_screen) {
+                return (screen, first_audio);
+            }
+        }
+    }
+    ("1".to_string(), Some("0".to_string()))
+}
+
 fn build_capture_profiles(
     ring_dir: &Path,
     generation: u64,
@@ -517,6 +608,7 @@ fn build_capture_profiles(
     max_duration_secs: u32,
     config: &AppConfig,
     gpu: &GpuCapabilities,
+    monitors: &[MonitorInfo],
 ) -> Vec<CaptureProfile> {
     let fps = config.recording.fps.clamp(15, 240);
     let gop = fps * 2;
@@ -528,7 +620,6 @@ fn build_capture_profiles(
         .into_owned();
     let mut profiles = Vec::new();
 
-    // Optional synthetic testsrc2 + sine audio source for headless/locked-screen CI & E2E verification
     if std::env::var("TRUONGCLIPS_SYNTHETIC_CAPTURE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
@@ -661,20 +752,19 @@ fn build_capture_profiles(
             config.recording.capture_target,
             CaptureTarget::Window { .. }
         );
+        let selected_mon = resolve_windows_monitor(monitors, &config.recording.capture_target);
 
         if let Some(backend) = hw_backend {
             let enc = ffmpeg_video_encoder_name(backend, codec);
 
-            // Profile 1: DXGI Desktop Duplication (`ddagrab`) -> nv12 -> Hardware Encoder (skip if pinned to a specific window)
             if !is_window_target {
+                let output_idx = selected_mon.map_or(0, |(idx, _)| idx);
                 let dda_filter = if config.recording.gpu_downscale {
                     format!(
-                        "ddagrab=framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format=nv12"
+                        "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format=nv12"
                     )
                 } else {
-                    format!(
-                        "ddagrab=framerate={fps}:draw_mouse=1,hwdownload,format=bgra,format=nv12"
-                    )
+                    format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra,format=nv12")
                 };
                 let mut args = vec![
                     "-hide_banner".into(),
@@ -706,14 +796,13 @@ fn build_capture_profiles(
                     pattern.clone(),
                 ]);
                 profiles.push(CaptureProfile {
-                    label: format!("Windows DXGI ddagrab + {enc}"),
+                    label: format!("Windows DXGI ddagrab (monitor {output_idx}) + {enc}"),
                     backend,
                     codec,
                     args,
                 });
             }
 
-            // Profile 2: GDI capture -> Hardware Encoder
             let mut gdi_args = vec![
                 "-hide_banner".into(),
                 "-loglevel".into(),
@@ -726,12 +815,16 @@ fn build_capture_profiles(
                 "1".into(),
             ];
             if !is_window_target {
-                gdi_args.extend([
-                    "-offset_x".into(),
-                    "0".into(),
-                    "-offset_y".into(),
-                    "0".into(),
-                ]);
+                if let Some((_, m)) = selected_mon {
+                    gdi_args.extend([
+                        "-offset_x".into(),
+                        m.offset_x.to_string(),
+                        "-offset_y".into(),
+                        m.offset_y.to_string(),
+                        "-video_size".into(),
+                        format!("{}x{}", m.width.max(640), m.height.max(360)),
+                    ]);
+                }
             }
             gdi_args.extend([
                 "-i".into(),
@@ -769,7 +862,6 @@ fn build_capture_profiles(
             });
         }
 
-        // Profile 3: Universal CPU x264 ultrafast fallback (GT 1030, RX 6400, VMs, RDP)
         let mut x264_args = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -782,12 +874,16 @@ fn build_capture_profiles(
             "1".into(),
         ];
         if !is_window_target {
-            x264_args.extend([
-                "-offset_x".into(),
-                "0".into(),
-                "-offset_y".into(),
-                "0".into(),
-            ]);
+            if let Some((_, m)) = selected_mon {
+                x264_args.extend([
+                    "-offset_x".into(),
+                    m.offset_x.to_string(),
+                    "-offset_y".into(),
+                    m.offset_y.to_string(),
+                    "-video_size".into(),
+                    format!("{}x{}", m.width.max(640), m.height.max(360)),
+                ]);
+            }
         }
         x264_args.extend([
             "-i".into(),
@@ -828,64 +924,77 @@ fn build_capture_profiles(
 
     #[cfg(target_os = "macos")]
     {
+        let _ = monitors;
         let codec = pick_preferred_codec(config, gpu);
         let vt_enc = ffmpeg_video_encoder_name(EncoderBackend::VideoToolbox, codec);
-        let av_input = if config.audio.privacy_mode_active {
-            "1:none"
+        let target_w = config.recording.width.max(640) & !1;
+        let target_h = config.recording.height.max(360) & !1;
+        let scale_vf = if config.recording.gpu_downscale {
+            format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
         } else {
-            "1:0"
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
         };
-        let mut vt_args = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "warning".into(),
-            "-f".into(),
-            "avfoundation".into(),
-            "-framerate".into(),
-            fps.to_string(),
-            "-capture_cursor".into(),
-            "1".into(),
-            "-i".into(),
-            av_input.into(),
-            "-fps_mode".into(),
-            "cfr".into(),
-            "-r".into(),
-            fps.to_string(),
-            "-c:v".into(),
-            vt_enc.into(),
-        ];
-        vt_args.extend(encoder_quality_args(
-            EncoderBackend::VideoToolbox,
-            codec,
-            cqp,
-            true,
-        ));
-        if !config.audio.privacy_mode_active {
-            vt_args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
-        }
-        vt_args.extend([
-            "-g".into(),
-            gop.to_string(),
-            "-f".into(),
-            "segment".into(),
-            "-segment_time".into(),
-            segment_secs.to_string(),
-            "-segment_wrap".into(),
-            wrap_count.to_string(),
-            "-reset_timestamps".into(),
-            "1".into(),
-            "-segment_format".into(),
-            "matroska".into(),
-            pattern.clone(),
-        ]);
-        profiles.push(CaptureProfile {
-            label: format!("macOS AVFoundation + {vt_enc}"),
-            backend: EncoderBackend::VideoToolbox,
-            codec,
-            args: vt_args,
-        });
+        let (screen_idx, audio_idx) = probe_avfoundation_indices(&config.recording.capture_target);
 
-        // Video-only VideoToolbox fallback (in case mic TCC is denied)
+        if !config.audio.privacy_mode_active {
+            if let Some(ref a_idx) = audio_idx {
+                let av_input = format!("{screen_idx}:{a_idx}");
+                let mut vt_args = vec![
+                    "-hide_banner".into(),
+                    "-loglevel".into(),
+                    "warning".into(),
+                    "-f".into(),
+                    "avfoundation".into(),
+                    "-framerate".into(),
+                    fps.to_string(),
+                    "-capture_cursor".into(),
+                    "1".into(),
+                    "-i".into(),
+                    av_input,
+                    "-vf".into(),
+                    scale_vf.clone(),
+                    "-fps_mode".into(),
+                    "cfr".into(),
+                    "-r".into(),
+                    fps.to_string(),
+                    "-c:v".into(),
+                    vt_enc.into(),
+                ];
+                vt_args.extend(encoder_quality_args(
+                    EncoderBackend::VideoToolbox,
+                    codec,
+                    cqp,
+                    true,
+                ));
+                vt_args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                    "-g".into(),
+                    gop.to_string(),
+                    "-f".into(),
+                    "segment".into(),
+                    "-segment_time".into(),
+                    segment_secs.to_string(),
+                    "-segment_wrap".into(),
+                    wrap_count.to_string(),
+                    "-reset_timestamps".into(),
+                    "1".into(),
+                    "-segment_format".into(),
+                    "matroska".into(),
+                    pattern.clone(),
+                ]);
+                profiles.push(CaptureProfile {
+                    label: format!("macOS AVFoundation + {vt_enc}"),
+                    backend: EncoderBackend::VideoToolbox,
+                    codec,
+                    args: vt_args,
+                });
+            }
+        }
+
+        let av_video_only = format!("{screen_idx}:none");
         let mut vt_no_audio = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -897,7 +1006,9 @@ fn build_capture_profiles(
             "-capture_cursor".into(),
             "1".into(),
             "-i".into(),
-            "1:none".into(),
+            av_video_only.clone(),
+            "-vf".into(),
+            scale_vf.clone(),
             "-fps_mode".into(),
             "cfr".into(),
             "-r".into(),
@@ -948,13 +1059,13 @@ fn build_capture_profiles(
                 "-capture_cursor".into(),
                 "1".into(),
                 "-i".into(),
-                "1:none".into(),
+                av_video_only,
+                "-vf".into(),
+                scale_vf,
                 "-fps_mode".into(),
                 "cfr".into(),
                 "-r".into(),
                 fps.to_string(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
                 "-c:v".into(),
                 "libx264".into(),
                 "-preset".into(),
@@ -988,10 +1099,10 @@ fn build_capture_profiles(
             pattern,
             config,
             gpu,
+            monitors,
             pick_preferred_codec,
             ffmpeg_video_encoder_name,
             encoder_quality_args,
-            gdigrab_input_spec,
         );
     }
 
@@ -1002,6 +1113,7 @@ fn build_single_file_capture_args(
     dest_mkv: &Path,
     config: &AppConfig,
     gpu: &GpuCapabilities,
+    monitors: &[MonitorInfo],
 ) -> Vec<String> {
     let fps = config.recording.fps.clamp(15, 240);
     let gop = fps * 2;
@@ -1028,6 +1140,7 @@ fn build_single_file_capture_args(
             config.recording.capture_target,
             CaptureTarget::Window { .. }
         );
+        let selected_mon = resolve_windows_monitor(monitors, &config.recording.capture_target);
 
         let mut args = vec![
             "-y".into(),
@@ -1042,12 +1155,16 @@ fn build_single_file_capture_args(
             "1".into(),
         ];
         if !is_window_target {
-            args.extend([
-                "-offset_x".into(),
-                "0".into(),
-                "-offset_y".into(),
-                "0".into(),
-            ]);
+            if let Some((_, m)) = selected_mon {
+                args.extend([
+                    "-offset_x".into(),
+                    m.offset_x.to_string(),
+                    "-offset_y".into(),
+                    m.offset_y.to_string(),
+                    "-video_size".into(),
+                    format!("{}x{}", m.width.max(640), m.height.max(360)),
+                ]);
+            }
         }
         args.extend([
             "-i".into(),
@@ -1071,6 +1188,20 @@ fn build_single_file_capture_args(
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = monitors;
+        let target_w = config.recording.width.max(640) & !1;
+        let target_h = config.recording.height.max(360) & !1;
+        let scale_vf = if config.recording.gpu_downscale {
+            format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
+        } else {
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
+        };
+        let (screen_idx, audio_idx) = probe_avfoundation_indices(&config.recording.capture_target);
+        let av_input = match (config.audio.privacy_mode_active, audio_idx) {
+            (false, Some(a)) => format!("{screen_idx}:{a}"),
+            _ => format!("{screen_idx}:none"),
+        };
+        let include_audio = !av_input.ends_with(":none");
         let mut args = vec![
             "-y".into(),
             "-hide_banner".into(),
@@ -1083,7 +1214,9 @@ fn build_single_file_capture_args(
             "-capture_cursor".into(),
             "1".into(),
             "-i".into(),
-            "1:none".into(),
+            av_input,
+            "-vf".into(),
+            scale_vf,
             "-fps_mode".into(),
             "cfr".into(),
             "-r".into(),
@@ -1092,6 +1225,9 @@ fn build_single_file_capture_args(
             enc.into(),
         ];
         args.extend(encoder_quality_args(backend, codec, cqp, true));
+        if include_audio {
+            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+        }
         args.extend([
             "-g".into(),
             gop.to_string(),
@@ -1101,7 +1237,7 @@ fn build_single_file_capture_args(
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (fps, gop, cqp, enc, backend, codec, dest_mkv);
+        let _ = (fps, gop, cqp, enc, backend, codec, dest_mkv, monitors);
         Vec::new()
     }
 }

@@ -150,4 +150,44 @@ describe('TruongClips Studio Shell', () => {
       expect(screen.getByText('Re-enable macOS Capture Permissions')).toBeInTheDocument();
     });
   });
+
+  it('supports Zoom 16:9 slider, removable middle-cut chips, and Replace Original confirmation in Editor', async () => {
+    useStudioStore.setState({
+      activeView: 'editor',
+      selectedClipId: sampleClip.id,
+      clips: [sampleClip],
+    });
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('Zoom 16:9')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('Zoom 16:9'));
+    expect(screen.getByText(/Zoom Level/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Snip 2\.5s Dead Air/i }));
+    expect(screen.getByRole('button', { name: 'Remove cut 1' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove cut 1' }));
+    expect(screen.queryByRole('button', { name: 'Remove cut 1' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Replace Original/i }));
+    expect(screen.getByText('Replace Original Clip?')).toBeInTheDocument();
+  });
+
+  it('requires confirmation before emptying Trash and distinguishes unmatched library search', async () => {
+    useStudioStore.setState({
+      clips: [sampleClip],
+      trashedClips: [{ ...sampleClip, id: 'clip-trash', deleted_at: 1795723200 }],
+    });
+    render(<App />);
+    const search = screen.getByLabelText('Search clips, bookmarks, and captions');
+    fireEvent.change(search, { target: { value: 'zzzz-unmatched' } });
+    expect(screen.getByText('No matching clips')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Recently Deleted' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Empty Trash/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Empty Trash/i }));
+    expect(screen.getByText(/Empty 1 Clip\(s\) from Trash\?/i)).toBeInTheDocument();
+  });
 });
