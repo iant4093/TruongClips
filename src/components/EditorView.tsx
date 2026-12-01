@@ -92,6 +92,7 @@ function formatMs(ms: number): string {
 
 export const EditorView: React.FC = () => {
   const {
+    appInfo,
     clips,
     selectedClipId,
     whisperModels,
@@ -117,6 +118,8 @@ export const EditorView: React.FC = () => {
   );
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const activeClipIdRef = useRef<string | null>(clipId);
+  activeClipIdRef.current = clipId;
   const [currentMs, setCurrentMs] = useState(0);
   const [mediaDurationMs, setMediaDurationMs] = useState(0);
   const [mediaVersion, setMediaVersion] = useState(0);
@@ -503,6 +506,10 @@ export const EditorView: React.FC = () => {
     if (!out) return;
     setBusyAction('export');
     try {
+      // Flush any edited captions before burning subtitles into the exported clip
+      if (edit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
+        await api.saveTranscript(clip.id, captions);
+      }
       const job = await api.enqueueAndRunExport(clip.id, exportPreset, out, edit);
       if (job.status === 'paused') {
         pushToast('info', job.error_message ?? 'Export paused while a game is running.');
@@ -533,10 +540,13 @@ export const EditorView: React.FC = () => {
   };
 
   const handleGenerateCaptions = async () => {
+    const targetClipId = clip.id;
     setBusyAction('whisper');
     try {
-      const segs = await api.generateCaptions(clip.id, whisperTrackIdx, selectedWhisperModel);
-      setCaptions(segs);
+      const segs = await api.generateCaptions(targetClipId, whisperTrackIdx, selectedWhisperModel);
+      if (activeClipIdRef.current === targetClipId) {
+        setCaptions(segs);
+      }
       pushToast('success', `Generated ${segs.length} editable Whisper captions.`);
     } catch (err) {
       pushToast('error', String(err));
@@ -1124,6 +1134,7 @@ export const EditorView: React.FC = () => {
                 )}
                 <select
                   aria-label="Whisper model"
+                  disabled={busyAction === 'whisper-dl'}
                   className="text-input"
                   style={{ width: 135, minHeight: 28, padding: '2px 6px', fontSize: 12 }}
                   value={selectedWhisperModel}
@@ -1161,6 +1172,12 @@ export const EditorView: React.FC = () => {
               </div>
             </div>
 
+            {appInfo && appInfo.whisper_available === false && (
+              <div className="muted" style={{ fontSize: 11 }}>
+                Note: <code className="mono">whisper-cli</code> (from whisper.cpp) was not detected
+                on PATH or in bundled sidecars yet. Install it to run local transcription.
+              </div>
+            )}
             {captions.length === 0 ? (
               <div className="muted">
                 On-demand local Whisper transcription runs only when clicked. Captions are editable,
@@ -1169,7 +1186,7 @@ export const EditorView: React.FC = () => {
             ) : (
               <div className="stack">
                 {captions.map((seg, i) => (
-                  <div key={seg.id} className="row" style={{ gap: 6 }}>
+                  <div key={`${seg.id}-${i}`} className="row" style={{ gap: 6 }}>
                     <span className="badge tabular">{formatMs(seg.start_ms)}</span>
                     <input
                       type="text"

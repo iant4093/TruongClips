@@ -1,6 +1,8 @@
 //! OS-level global hotkey listener for the headless daemon (works inside fullscreen games
 //! with zero UI process running and zero injection/hooking).
 
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use truongclips_core::config::HotkeyConfig;
 
@@ -12,19 +14,25 @@ pub enum HotkeyAction {
     TogglePrivacyMode,
 }
 
-/// Handle to reload or shut down the OS global hotkey thread cleanly.
+/// Handle to reload or shut down the OS global hotkey thread cleanly (at-most-once shutdown
+/// prevents posting WM_QUIT to a recycled Win32 thread ID).
 #[derive(Default)]
 pub struct HotkeyController {
     #[cfg(target_os = "windows")]
     reload_tx: Option<std::sync::mpsc::Sender<Option<HotkeyConfig>>>,
     #[cfg(target_os = "windows")]
     thread_id: Option<u32>,
+    #[cfg(target_os = "windows")]
+    stopped: AtomicBool,
 }
 
 impl HotkeyController {
     pub fn reload(&self, config: HotkeyConfig) {
         #[cfg(target_os = "windows")]
         {
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
             if let (Some(tx), Some(tid)) = (&self.reload_tx, self.thread_id) {
                 let _ = tx.send(Some(config));
                 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -41,6 +49,9 @@ impl HotkeyController {
     pub fn shutdown(&self) {
         #[cfg(target_os = "windows")]
         {
+            if self.stopped.swap(true, Ordering::AcqRel) {
+                return;
+            }
             if let (Some(tx), Some(tid)) = (&self.reload_tx, self.thread_id) {
                 let _ = tx.send(None);
                 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -60,7 +71,7 @@ impl Drop for HotkeyController {
 /// Spawns a background global hotkey thread on Windows using Win32 `RegisterHotKey`.
 pub fn spawn_global_hotkeys(
     hotkeys: HotkeyConfig,
-    tx: mpsc::UnboundedSender<HotkeyAction>,
+    tx: mpsc::Sender<HotkeyAction>,
 ) -> HotkeyController {
     if cfg!(test)
         || std::env::var("TRUONGCLIPS_DISABLE_CAPTURE")
@@ -86,7 +97,6 @@ pub fn spawn_global_hotkeys(
                 GetMessageW, PeekMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY,
             };
 
-            // Ensure thread message queue exists before publishing tid for PostThreadMessageW.
             let mut init_msg = MSG::default();
             let _ = unsafe { PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE) };
             let _ = tid_tx.send(unsafe { GetCurrentThreadId() });
@@ -130,13 +140,16 @@ pub fn spawn_global_hotkeys(
             let mut registered = register_all(&hotkeys);
 
             let mut msg = MSG::default();
-            // Strictly > 0: GetMessageW returns 0 on WM_QUIT and -1 on error.
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                 if msg.message == WM_HOTKEY {
                     let id = msg.wParam.0 as i32;
                     if let Some(&(_, action)) = registered.iter().find(|(rid, _)| *rid == id) {
-                        if tx.send(action).is_err() {
-                            break;
+                        match tx.try_send(action) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                warn!("Dropping burst hotkey event {action:?} (queue full)");
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
                 } else if msg.message == WM_APP + 1 {
@@ -289,12 +302,10 @@ pub fn spawn_global_hotkeys(
                                 return None;
                             }
                         }
-                        // Never silently ignore unknown tokens (prevents hijacking bare keys!)
                         _ => return None,
                     }
                 }
                 let key = vk?;
-                // Require at least one modifier for non-function keys so typing isn't hijacked.
                 if mods == 0 && !is_fn_key {
                     return None;
                 }
@@ -306,6 +317,7 @@ pub fn spawn_global_hotkeys(
         HotkeyController {
             reload_tx: Some(reload_tx),
             thread_id,
+            stopped: AtomicBool::new(false),
         }
     }
 

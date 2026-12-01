@@ -236,6 +236,10 @@ impl Database {
     }
 
     fn migrate(&self) -> Result<(), DbError> {
+        // Fast read-only check so daemon/UI opens don't take a write lock when schema is current.
+        if self.schema_version().unwrap_or(0) >= 2 {
+            return Ok(());
+        }
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
         let res = (|| -> Result<(), DbError> {
             self.conn.execute_batch(

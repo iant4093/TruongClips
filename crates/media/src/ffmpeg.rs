@@ -946,8 +946,9 @@ pub fn atomic_write_verify_swap(
         }
     };
 
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut backup_os: OsString = original_path.as_os_str().to_os_string();
-    backup_os.push(".truongclips_bak");
+    backup_os.push(format!(".{}.{}.truongclips_bak", std::process::id(), seq));
     let backup_path = PathBuf::from(backup_os);
 
     if backup_path.exists() {
@@ -1190,17 +1191,75 @@ pub fn stitch_montage_clips(
     res
 }
 
+fn sanitize_srt_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Generates an `.srt` subtitle file from editable caption segments remapped onto kept post-cut
+/// intervals (`compute_kept_intervals_rel`) so captions stay synchronized even across middle cuts.
+pub fn render_srt_for_intervals(
+    segments: &[CaptionSegment],
+    trim_start_ms: i64,
+    kept_rel: &[(i64, i64)],
+) -> String {
+    let mut out = String::new();
+    let mut idx = 1usize;
+
+    for seg in segments {
+        let text = sanitize_srt_text(&seg.text);
+        if text.is_empty() {
+            continue;
+        }
+        let seg_start_rel = seg.start_ms.saturating_sub(trim_start_ms);
+        let seg_end_rel = seg.end_ms.saturating_sub(trim_start_ms);
+        if seg_end_rel <= 0 || seg_end_rel <= seg_start_rel {
+            continue;
+        }
+
+        let mut output_cursor_ms = 0i64;
+        for &(k_start, k_end) in kept_rel {
+            let k_dur = (k_end - k_start).max(0);
+            let ov_start = seg_start_rel.max(k_start);
+            let ov_end = seg_end_rel.min(k_end);
+            if ov_end > ov_start {
+                let mapped_start = output_cursor_ms + (ov_start - k_start);
+                let mapped_end = output_cursor_ms + (ov_end - k_start);
+                out.push_str(&format!(
+                    "{}\n{} --> {}\n{}\n\n",
+                    idx,
+                    format_srt_ts(mapped_start),
+                    format_srt_ts(mapped_end),
+                    text
+                ));
+                idx += 1;
+            }
+            output_cursor_ms = output_cursor_ms.saturating_add(k_dur);
+        }
+    }
+    out
+}
+
 /// Generates an `.srt` subtitle file from editable caption segments for FFmpeg burn-in.
 /// Optionally shifts timestamps backward by `trim_start_ms` when trimming a clip before burn-in.
 pub fn render_srt_shifted(segments: &[CaptionSegment], trim_start_ms: i64) -> String {
     let mut out = String::new();
     let mut idx = 1usize;
     for seg in segments {
-        let end_ms = seg.end_ms - trim_start_ms;
+        let text = sanitize_srt_text(&seg.text);
+        if text.is_empty() {
+            continue;
+        }
+        let end_ms = seg.end_ms.saturating_sub(trim_start_ms);
         if end_ms <= 0 {
             continue;
         }
-        let start_ms = (seg.start_ms - trim_start_ms).max(0);
+        let start_ms = seg.start_ms.saturating_sub(trim_start_ms).max(0);
         if end_ms <= start_ms {
             continue;
         }
@@ -1209,7 +1268,7 @@ pub fn render_srt_shifted(segments: &[CaptionSegment], trim_start_ms: i64) -> St
             idx,
             format_srt_ts(start_ms),
             format_srt_ts(end_ms),
-            seg.text.trim()
+            text
         ));
         idx += 1;
     }

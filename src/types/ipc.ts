@@ -67,6 +67,8 @@ export interface MonitorSummary {
   name: string;
   width: number;
   height: number;
+  offset_x?: number;
+  offset_y?: number;
   refresh_hz: number;
   is_primary: boolean;
 }
@@ -126,6 +128,7 @@ export interface AppInfo {
   releases_url: string;
   ffmpeg_available: boolean;
   ffprobe_available: boolean;
+  whisper_available?: boolean;
 }
 
 export interface DaemonConnectionResult {

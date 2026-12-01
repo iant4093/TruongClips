@@ -63,18 +63,12 @@ impl LiveCaptureSupervisor {
         monitors: &[MonitorInfo],
     ) -> Self {
         let _ = fs::create_dir_all(&ring_dir);
+        sweep_ring_dir(&ring_dir);
         let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         let max_duration_secs = config.buffer.duration_secs.max(15);
         let generation = 1;
-        let profiles = build_capture_profiles(
-            &ring_dir,
-            generation,
-            segment_secs,
-            max_duration_secs,
-            config,
-            gpu,
-            monitors,
-        );
+        let profiles =
+            build_capture_profiles(&ring_dir, generation, segment_secs, config, gpu, monitors);
         Self {
             ring_dir,
             segment_secs,
@@ -99,13 +93,34 @@ impl LiveCaptureSupervisor {
         self.profiles.get(self.active_profile_idx)
     }
 
+    /// Detaches the active ring-capture child so callers can stop it off-lock in `spawn_blocking`.
+    pub fn take_ring_child(&mut self) -> Option<Child> {
+        self.started_at = None;
+        self.child.take()
+    }
+
+    /// Checks whether an active full-session `ffmpeg` process exited unexpectedly on its own.
+    pub fn poll_session_exited(&mut self) -> Option<(PathBuf, PathBuf, String)> {
+        let exited = match self.session_child.as_mut() {
+            Some((child, _, _, _)) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            None => false,
+        };
+        if exited {
+            self.session_child
+                .take()
+                .map(|(_, temp_mkv, dest_mp4, game_name)| (temp_mkv, dest_mp4, game_name))
+        } else {
+            None
+        }
+    }
+
     pub fn reconfigure(
         &mut self,
         config: &AppConfig,
         gpu: &GpuCapabilities,
         monitors: &[MonitorInfo],
-    ) {
-        self.stop_ring_capture();
+    ) -> Option<Child> {
+        let prev = self.take_ring_child();
         self.clear_ring_segments();
         self.generation = self.generation.saturating_add(1);
         self.segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
@@ -114,7 +129,6 @@ impl LiveCaptureSupervisor {
             &self.ring_dir,
             self.generation,
             self.segment_secs,
-            self.max_duration_secs,
             config,
             gpu,
             monitors,
@@ -122,19 +136,21 @@ impl LiveCaptureSupervisor {
         self.active_profile_idx = 0;
         self.consecutive_failures = 0;
         self.next_retry_at = None;
+        prev
     }
 
-    pub fn set_paused(&mut self, paused: bool) {
+    pub fn set_paused(&mut self, paused: bool) -> Option<Child> {
         if self.paused == paused {
-            return;
+            return None;
         }
         self.paused = paused;
         if paused {
-            self.stop_ring_capture();
+            self.take_ring_child()
         } else {
             self.active_profile_idx = 0;
             self.consecutive_failures = 0;
             self.next_retry_at = None;
+            None
         }
     }
 
@@ -265,23 +281,24 @@ impl LiveCaptureSupervisor {
     }
 
     pub fn ring_stats(&self) -> RingStats {
-        let mut segs: Vec<(u64, PathBuf, u64)> = Vec::new();
+        let mut segs: Vec<(String, PathBuf, u64)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.ring_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("mkv") {
                     if let Ok(meta) = entry.metadata() {
-                        let mtime = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map_or(0, |d| d.as_millis() as u64);
-                        segs.push((mtime, path, meta.len()));
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        segs.push((name, path, meta.len()));
                     }
                 }
             }
         }
-        segs.sort_by_key(|(mtime, p, _)| (*mtime, p.clone()));
+        // Segment filenames are monotonic (`seg_g<gen>_<06d>.mkv`), immune to wall-clock skew.
+        segs.sort_by(|a, b| a.0.cmp(&b.0));
         let total_bytes: u64 = segs.iter().map(|(_, _, sz)| *sz).sum();
         let segments: Vec<PathBuf> = segs.into_iter().map(|(_, p, _)| p).collect();
         let count = segments.len();
@@ -307,7 +324,9 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    pub fn collect_remux_segments(&self) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
+    /// Stages finalized segments into a dedicated temp directory via hard-links (fallback copy)
+    /// so live pruning or profile reconfiguration cannot delete files while off-lock remux runs.
+    pub fn stage_remux_segments(&self) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
         let stats = self.ring_stats();
         if stats.segments.is_empty() {
             return Err("No captured ring-buffer segments available yet.".into());
@@ -319,10 +338,9 @@ impl LiveCaptureSupervisor {
             &stats.segments[..]
         };
 
-        let non_empty: Vec<PathBuf> = usable
+        let non_empty: Vec<&PathBuf> = usable
             .iter()
             .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 1024))
-            .cloned()
             .collect();
 
         if non_empty.is_empty() {
@@ -332,12 +350,32 @@ impl LiveCaptureSupervisor {
             );
         }
 
-        Ok((self.ring_dir.clone(), non_empty, stats.buffered_secs))
+        let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = self
+            .ring_dir
+            .join(format!("remux_stage_{}_{}", std::process::id(), seq));
+        fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+
+        let mut staged = Vec::with_capacity(non_empty.len());
+        for (i, seg) in non_empty.iter().enumerate() {
+            let dst = stage_dir.join(format!("seg_{i:06}.mkv"));
+            if fs::hard_link(seg, &dst).is_err() && fs::copy(seg, &dst).is_err() {
+                continue;
+            }
+            staged.push(dst);
+        }
+
+        if staged.is_empty() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err("Failed to stage ring-buffer segments for remux.".into());
+        }
+
+        Ok((stage_dir, staged, stats.buffered_secs))
     }
 
     pub fn remux_ring_to_mp4(&self, dest_mp4: &Path) -> Result<usize, String> {
-        let (ring_dir, segments, _) = self.collect_remux_segments()?;
-        remux_segments_to_mp4(&ring_dir, &segments, dest_mp4)
+        let (stage_dir, segments, _) = self.stage_remux_segments()?;
+        remux_staged_segments_to_mp4(&stage_dir, &segments, dest_mp4)
     }
 
     pub fn start_session_recording(
@@ -399,11 +437,44 @@ impl Drop for LiveCaptureSupervisor {
     }
 }
 
-pub fn remux_segments_to_mp4(
-    ring_dir: &Path,
+struct StageDirGuard(PathBuf);
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sweep_ring_dir(ring_dir: &Path) {
+    if let Ok(entries) = fs::read_dir(ring_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("remux_stage_"))
+                {
+                    let _ = fs::remove_dir_all(p);
+                }
+            } else if matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("mkv") | Some("txt")
+            ) {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+pub fn stop_child_blocking(mut child: Child) {
+    graceful_stop_ffmpeg(&mut child);
+}
+
+pub fn remux_staged_segments_to_mp4(
+    stage_dir: &Path,
     segments: &[PathBuf],
     dest_mp4: &Path,
 ) -> Result<usize, String> {
+    let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
     if segments.is_empty() {
         return Err("No captured ring-buffer segments available yet.".into());
     }
@@ -411,8 +482,7 @@ pub fn remux_segments_to_mp4(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let manifest_path = ring_dir.join(format!("remux_concat_{}_{}.txt", std::process::id(), seq));
+    let manifest_path = stage_dir.join("concat.txt");
     let mut content = String::new();
     for seg in segments {
         let escaped = seg
@@ -440,17 +510,15 @@ pub fn remux_segments_to_mp4(
         dest_mp4.to_string_lossy().into_owned(),
     ];
 
-    let res = truongclips_media::run_ffmpeg(&args);
-    let _ = fs::remove_file(&manifest_path);
-    res.map_err(|e| e.to_string())?;
+    truongclips_media::run_ffmpeg(&args).map_err(|e| e.to_string())?;
     Ok(segments.len())
 }
 
-pub fn finalize_session_recording(
-    (mut child, temp_mkv, dest_mp4, game_name): (Child, PathBuf, PathBuf, String),
+pub fn salvage_session_mkv(
+    temp_mkv: PathBuf,
+    dest_mp4: PathBuf,
+    game_name: String,
 ) -> Result<Option<(PathBuf, String)>, String> {
-    graceful_stop_ffmpeg(&mut child);
-
     if temp_mkv.is_file() && fs::metadata(&temp_mkv).is_ok_and(|m| m.len() > 1024) {
         let args = vec![
             "-y".into(),
@@ -470,6 +538,13 @@ pub fn finalize_session_recording(
     }
     let _ = fs::remove_file(&temp_mkv);
     Ok(None)
+}
+
+pub fn finalize_session_recording(
+    (mut child, temp_mkv, dest_mp4, game_name): (Child, PathBuf, PathBuf, String),
+) -> Result<Option<(PathBuf, String)>, String> {
+    graceful_stop_ffmpeg(&mut child);
+    salvage_session_mkv(temp_mkv, dest_mp4, game_name)
 }
 
 fn graceful_stop_ffmpeg(child: &mut Child) {
@@ -605,7 +680,6 @@ fn build_capture_profiles(
     ring_dir: &Path,
     generation: u64,
     segment_secs: u32,
-    max_duration_secs: u32,
     config: &AppConfig,
     gpu: &GpuCapabilities,
     monitors: &[MonitorInfo],
@@ -613,7 +687,6 @@ fn build_capture_profiles(
     let fps = config.recording.fps.clamp(15, 240);
     let gop = fps * 2;
     let cqp = config.recording.cqp.clamp(14, 38);
-    let wrap_count = ((max_duration_secs / segment_secs.max(1)).max(4) + 6).min(1000);
     let pattern = ring_dir
         .join(format!("seg_g{generation}_%06d.mkv"))
         .to_string_lossy()
@@ -666,8 +739,6 @@ fn build_capture_profiles(
                 "segment".into(),
                 "-segment_time".into(),
                 segment_secs.to_string(),
-                "-segment_wrap".into(),
-                wrap_count.to_string(),
                 "-reset_timestamps".into(),
                 "1".into(),
                 "-segment_format".into(),
@@ -720,8 +791,6 @@ fn build_capture_profiles(
                 "segment".into(),
                 "-segment_time".into(),
                 segment_secs.to_string(),
-                "-segment_wrap".into(),
-                wrap_count.to_string(),
                 "-reset_timestamps".into(),
                 "1".into(),
                 "-segment_format".into(),
@@ -787,8 +856,6 @@ fn build_capture_profiles(
                     "segment".into(),
                     "-segment_time".into(),
                     segment_secs.to_string(),
-                    "-segment_wrap".into(),
-                    wrap_count.to_string(),
                     "-reset_timestamps".into(),
                     "1".into(),
                     "-segment_format".into(),
@@ -846,8 +913,6 @@ fn build_capture_profiles(
                 "segment".into(),
                 "-segment_time".into(),
                 segment_secs.to_string(),
-                "-segment_wrap".into(),
-                wrap_count.to_string(),
                 "-reset_timestamps".into(),
                 "1".into(),
                 "-segment_format".into(),
@@ -906,8 +971,6 @@ fn build_capture_profiles(
             "segment".into(),
             "-segment_time".into(),
             segment_secs.to_string(),
-            "-segment_wrap".into(),
-            wrap_count.to_string(),
             "-reset_timestamps".into(),
             "1".into(),
             "-segment_format".into(),
@@ -977,8 +1040,6 @@ fn build_capture_profiles(
                     "segment".into(),
                     "-segment_time".into(),
                     segment_secs.to_string(),
-                    "-segment_wrap".into(),
-                    wrap_count.to_string(),
                     "-reset_timestamps".into(),
                     "1".into(),
                     "-segment_format".into(),
@@ -1029,8 +1090,6 @@ fn build_capture_profiles(
             "segment".into(),
             "-segment_time".into(),
             segment_secs.to_string(),
-            "-segment_wrap".into(),
-            wrap_count.to_string(),
             "-reset_timestamps".into(),
             "1".into(),
             "-segment_format".into(),
@@ -1078,8 +1137,6 @@ fn build_capture_profiles(
                 "segment".into(),
                 "-segment_time".into(),
                 segment_secs.to_string(),
-                "-segment_wrap".into(),
-                wrap_count.to_string(),
                 "-reset_timestamps".into(),
                 "1".into(),
                 "-segment_format".into(),
@@ -1095,7 +1152,6 @@ fn build_capture_profiles(
             fps,
             gop,
             cqp,
-            wrap_count,
             pattern,
             config,
             gpu,

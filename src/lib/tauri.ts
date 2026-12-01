@@ -59,6 +59,7 @@ export async function getAppInfo(): Promise<AppInfo> {
       releases_url: 'https://github.com/iant4093/TruongClips/releases',
       ffmpeg_available: false,
       ffprobe_available: false,
+      whisper_available: false,
     };
   }
   return invoke<AppInfo>('get_app_info');

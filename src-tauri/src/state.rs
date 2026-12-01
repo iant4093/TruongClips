@@ -1,9 +1,24 @@
 use crate::updater::{UpdateLockGuard, UpdaterAppState};
+use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use truongclips_core::config::{default_config_path, default_data_dir, default_db_path};
-use truongclips_core::{default_ipc_endpoint, Database};
+use truongclips_core::{default_ipc_endpoint, AppConfig, Database};
+
+pub struct ResourceLockGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for ResourceLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
 
 pub struct AppState {
     data_dir: PathBuf,
@@ -11,9 +26,42 @@ pub struct AppState {
     ipc_endpoint: String,
     db: Mutex<Database>,
     config_lock: Mutex<()>,
+    daemon_start_lock: tokio::sync::Mutex<()>,
+    active_clip_ops: Arc<Mutex<HashSet<String>>>,
+    active_model_downloads: Arc<Mutex<HashSet<String>>>,
     update_lock: Arc<AtomicBool>,
     quiescing: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
+}
+
+fn sweep_stale_temp_artifacts(data_dir: &Path) {
+    for sub in ["whisper_work", "montage_work", "previews", "chimes"] {
+        let dir = data_dir.join(sub);
+        if dir.is_dir() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+    // Remove orphaned burn_*.srt files
+    if let Ok(entries) = fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("burn_") && name.ends_with(".srt") {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+    // Remove orphaned .part model downloads
+    let models_dir = data_dir.join("models");
+    if let Ok(entries) = fs::read_dir(&models_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("part") {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -28,10 +76,15 @@ impl AppState {
             )
         })?;
 
-        // Crash-recovery housekeeping: mark any interrupted export jobs as failed and purge >30d trash.
+        let cfg = AppConfig::load_or_default(&config_path).unwrap_or_default();
+        let retention_days = i64::from(cfg.trash_retention_days.clamp(1, 365));
+
+        // Crash-recovery housekeeping: mark interrupted export jobs as failed, purge expired trash,
+        // and sweep stale temporary working files from previous runs.
         let now = chrono::Utc::now().timestamp();
         let _ = db.reset_stuck_export_jobs(now);
-        let _ = db.purge_expired_trash(now - 30 * 86_400);
+        let _ = db.purge_expired_trash(now - retention_days * 86_400);
+        sweep_stale_temp_artifacts(&data_dir);
 
         Ok(Self {
             data_dir,
@@ -39,6 +92,9 @@ impl AppState {
             ipc_endpoint: default_ipc_endpoint(),
             db: Mutex::new(db),
             config_lock: Mutex::new(()),
+            daemon_start_lock: tokio::sync::Mutex::new(()),
+            active_clip_ops: Arc::new(Mutex::new(HashSet::new())),
+            active_model_downloads: Arc::new(Mutex::new(HashSet::new())),
             update_lock: Arc::new(AtomicBool::new(false)),
             quiescing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -59,6 +115,42 @@ impl AppState {
 
     pub fn config_lock(&self) -> &Mutex<()> {
         &self.config_lock
+    }
+
+    pub fn daemon_start_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.daemon_start_lock
+    }
+
+    pub fn is_quiescing_or_shutting_down(&self) -> bool {
+        self.quiescing.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn try_lock_clip_op(&self, clip_id: &str) -> Result<ResourceLockGuard, String> {
+        let mut set = self
+            .active_clip_ops
+            .lock()
+            .map_err(|_| "Clip operation lock poisoned".to_string())?;
+        if !set.insert(clip_id.to_string()) {
+            return Err("Another file operation is already running on this clip.".into());
+        }
+        Ok(ResourceLockGuard {
+            set: Arc::clone(&self.active_clip_ops),
+            key: clip_id.to_string(),
+        })
+    }
+
+    pub fn try_lock_model_download(&self, model_id: &str) -> Result<ResourceLockGuard, String> {
+        let mut set = self
+            .active_model_downloads
+            .lock()
+            .map_err(|_| "Model download lock poisoned".to_string())?;
+        if !set.insert(model_id.to_string()) {
+            return Err(format!("Model '{model_id}' is already downloading."));
+        }
+        Ok(ResourceLockGuard {
+            set: Arc::clone(&self.active_model_downloads),
+            key: model_id.to_string(),
+        })
     }
 }
 

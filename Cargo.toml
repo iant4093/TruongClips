@@ -16,7 +16,6 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
 license = "GPL-3.0-only"
-repository = "https://github.com/iant4093/TruongClips"
 
 [workspace.dependencies]
 anyhow = "1.0"

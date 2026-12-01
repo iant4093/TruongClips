@@ -37,9 +37,9 @@ TruongClips is a local-first, zero-subscription replacement for NVIDIA Instant R
 **Library, Non-Destructive Editor & Local AI**
 
 - Local SQLite (WAL + FTS5) clip library with Session Grouping, Collections, Friend/Squad tagging, Volume UUID drive matching, and Recently Deleted trash
-- Embedded `libmpv` playback with live multi-track mixing and non-destructive trim, middle-cut, sync nudge, bookmarks, crop presets, and lossless Smart Cut
+- Built-in HTML5 `<video>` studio playback with live volume preview, FFmpeg multi-track audio mixing, non-destructive trim, middle-cut, sync nudge, bookmarks, crop presets, and atomic lossless Smart Cut
 - Fast background export queue (auto-pauses when a game launches) with Discord 10/25/50 MB presets and HDR-to-SDR tonemapping
-- Optional on-demand offline Whisper captions (`whisper-rs`) and opt-in offline voice-activated clipping
+- Optional on-demand offline Whisper captions (downloads GGML models locally; uses `whisper-cli` from `whisper.cpp`) and Quick Montage Stitcher
 
 ## Install
 
@@ -68,18 +68,21 @@ Installed copies can check for updates from **Settings › Updates**, inspect re
 
 ## Build locally
 
-Requires **Node 20+ / 22+**, **Rust 1.90 or newer** (CI pins clippy/rustfmt to 1.94.0) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
+Requires **Node 20+ / 22+**, **Rust 1.90 or newer** (CI runs on Rust 1.94.0) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
 
 ```bash
 npm install
 
-# Run the headless stub daemon in one terminal
+# Stage bundled FFmpeg & FFprobe sidecars once
+node scripts/fetch-sidecars.mjs
+
+# Run the headless capture daemon in one terminal
 cargo run -p truongclips-daemon
 
 # Desktop app with hot reload
 npm run app:dev
 
-# Release build: builds installers, signs updates, writes latest.json
+# Release build: compiles daemon, stages sidecars, builds signed installers & writes latest.json
 npm run app:build
 ```
 
@@ -111,9 +114,9 @@ cargo test --workspace --locked
 │   ├── platform-win/       Windows WGC/DXGI, GPU encoders, WASAPI loopback, Win32 integration
 │   ├── platform-mac/       macOS ScreenCaptureKit, VideoToolbox, Core Audio Process Taps
 │   ├── media/              Ring buffers, CFR muxer, FFmpeg export, waveform & sprite gen
-│   ├── ai-local/           On-demand whisper-rs captions and offline wake-word detector
-│   └── daemon/             Headless background daemon (truongclips-daemon)
-├── src-tauri/              Tauri 2 desktop host (IPC client, libmpv bridge, updater, capabilities)
+│   ├── ai-local/           On-demand Whisper GGML downloader, whisper-cli transcription & SRT parser
+│   └── daemon/             Headless background capture daemon (truongclips-daemon)
+├── src-tauri/              Tauri 2 desktop host (IPC client, FFmpeg/SQLite commands, updater, capabilities)
 ├── tests/                  Vitest unit and component tests
 ├── scripts/                Release and sidecar staging scripts
 ├── docs/screenshots/       README screenshots

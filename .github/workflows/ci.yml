@@ -61,8 +61,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # v1
         with:
+          toolchain: "1.94.0"
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -83,8 +84,6 @@ jobs:
         # Runs on both OSes so platform-specific cfg(windows) / cfg(target_os = "macos") code is linted.
         shell: bash
         run: |
-          rustup toolchain install 1.94.0 --profile minimal -c clippy,rustfmt
-          rustup default 1.94.0
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -111,13 +110,14 @@ jobs:
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VERSION: ${{ steps.version.outputs.version }}
           BUNDLES: ${{ matrix.bundles }}
         run: |
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then updater=true; else updater=false; fi
           npx tauri build --bundles "$BUNDLES" \
-            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$updater}}"
+            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$updater}}" \
+            -- --locked
           if [ "$RUNNER_OS" = "macOS" ]; then
             if [ -d "target/release/bundle/macos/TruongClips.app" ]; then
               app_bundle="target/release/bundle/macos/TruongClips.app"
@@ -130,6 +130,7 @@ jobs:
       - name: Collect installers
         shell: bash
         run: |
+          shopt -s nullglob
           mkdir -p release-assets
           if [ -d "target/release/bundle" ]; then
             b=target/release/bundle
@@ -137,13 +138,22 @@ jobs:
             b=src-tauri/target/release/bundle
           fi
           if [ "$RUNNER_OS" = "macOS" ]; then
-            cp "$b"/dmg/*.dmg release-assets/TruongClips-macOS.dmg
+            dmgs=("$b"/dmg/*.dmg)
+            if [ "${#dmgs[@]}" -ne 1 ]; then
+              echo "Expected 1 macOS DMG, found ${#dmgs[@]}" >&2
+              exit 1
+            fi
+            cp "${dmgs[0]}" release-assets/TruongClips-macOS.dmg
             if [ -f "$b/macos/TruongClips.app.tar.gz.sig" ]; then
               cp "$b/macos/TruongClips.app.tar.gz" release-assets/TruongClips-macOS.app.tar.gz
               cp "$b/macos/TruongClips.app.tar.gz.sig" release-assets/TruongClips-macOS.app.tar.gz.sig
             fi
           else
             installers=("$b"/nsis/*-setup.exe)
+            if [ "${#installers[@]}" -ne 1 ]; then
+              echo "Expected 1 Windows NSIS installer, found ${#installers[@]}" >&2
+              exit 1
+            fi
             setup="${installers[0]}"
             cp "$setup" release-assets/TruongClips-Windows-Setup.exe
             if [ -f "$setup.sig" ]; then cp "$setup.sig" release-assets/TruongClips-Windows-Setup.exe.sig; fi
@@ -232,8 +242,9 @@ jobs:
             const manifest = { version: v, notes, pub_date: new Date().toISOString(), platforms };
             fs.writeFileSync("release-assets/latest.json", JSON.stringify(manifest, null, 2));
           NODE
-          rm -f release-assets/*.sig
-          (cd release-assets && sha256sum -- * > SHA256SUMS)
+          rm -f release-assets/*.sig release-assets/SHA256SUMS
+          (cd release-assets && sha256sum -- *) > SHA256SUMS
+          mv SHA256SUMS release-assets/SHA256SUMS
           ls -la release-assets
 
       - name: Publish GitHub release

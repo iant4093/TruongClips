@@ -233,7 +233,10 @@ export const LiveBufferView: React.FC = () => {
               {audioDevices.map((d) => (
                 <div key={d.id} className="row-between muted">
                   <span>{d.name}</span>
-                  <span className="badge">{d.is_input ? 'Input' : 'Loopback'}</span>
+                  <div className="row" style={{ gap: 4 }}>
+                    {d.is_bluetooth_hfp && <span className="badge badge-warn">BT HFP</span>}
+                    <span className="badge">{d.is_input ? 'Input' : 'Loopback'}</span>
+                  </div>
                 </div>
               ))}
             </div>

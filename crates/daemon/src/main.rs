@@ -63,6 +63,20 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    #[cfg(unix)]
+    {
+        let term_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+                info!("received Unix SIGTERM shutdown signal");
+                let _ = term_tx.send(true);
+            }
+        });
+    }
+
     #[cfg(target_os = "windows")]
     {
         let logoff_tx = shutdown_tx.clone();

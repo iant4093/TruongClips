@@ -1,24 +1,30 @@
 //! On-demand offline AI services:
 //! - Whisper (`whisper.cpp` GGML models) on-demand model downloader, catalog, transcription & SRT parsing
-//! - Opt-in offline wake-word ("Clip that") detector with Bluetooth HFP headset safeguard
+//! - Opt-in offline wake-word ("Clip that") guard with cooldown debouncing and word-boundary matching
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use truongclips_core::CaptionSegment;
 use truongclips_media::locate_binary;
 
 pub const DEFAULT_WHISPER_MODEL: &str = "small.en";
+static WORK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum AiError {
-    #[error("Whisper runtime (`whisper-cli`) not found in bundled sidecars or PATH.")]
+    #[error(
+        "Whisper runtime (`whisper-cli`) not found. Install `whisper-cli` from whisper.cpp releases onto PATH or into TruongClips's resources/bin folder."
+    )]
     RuntimeNotFound,
-    #[error("Whisper model `{0}` is not downloaded yet. Click Download Model first.")]
+    #[error("Whisper model `{0}` is not downloaded yet. Click Download first.")]
     ModelNotDownloaded(String),
     #[error("Unknown Whisper model identifier: {0}")]
     UnknownModel(String),
@@ -43,6 +49,21 @@ pub struct WhisperModelSpec {
     pub installed: bool,
 }
 
+fn min_expected_model_bytes(size_mb: u32) -> u64 {
+    // At least 50% of nominal MB size (protects against 2 KB HTML captive-portal or truncated files)
+    u64::from(size_mb.max(1)) * 512 * 1024
+}
+
+fn has_valid_ggml_magic(prefix: &[u8]) -> bool {
+    if prefix.len() < 4 {
+        return false;
+    }
+    matches!(
+        &prefix[..4],
+        b"lmgg" | b"ggml" | b"tjgg" | b"fmgg" | b"GGUF"
+    )
+}
+
 pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSpec> {
     let mut list = vec![
         WhisperModelSpec {
@@ -50,7 +71,8 @@ pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSp
             label: "Tiny (English, fastest)".into(),
             size_mb: 75,
             filename: "ggml-tiny.en.bin".into(),
-            download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin".into(),
+            download_url:
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin".into(),
             multilingual: false,
             installed: false,
         },
@@ -59,7 +81,8 @@ pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSp
             label: "Base (Multilingual, balanced)".into(),
             size_mb: 142,
             filename: "ggml-base.bin".into(),
-            download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin".into(),
+            download_url:
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin".into(),
             multilingual: true,
             installed: false,
         },
@@ -68,7 +91,9 @@ pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSp
             label: "Small (English, recommended)".into(),
             size_mb: 466,
             filename: "ggml-small.en.bin".into(),
-            download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin".into(),
+            download_url:
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin"
+                    .into(),
             multilingual: false,
             installed: false,
         },
@@ -84,7 +109,10 @@ pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSp
     ];
     if let Some(dir) = models_dir {
         for m in &mut list {
-            m.installed = dir.join(&m.filename).is_file();
+            let path = dir.join(&m.filename);
+            m.installed = fs::metadata(&path)
+                .map(|meta| meta.is_file() && meta.len() >= min_expected_model_bytes(m.size_mb))
+                .unwrap_or(false);
         }
     }
     list
@@ -98,7 +126,32 @@ pub fn resolve_model_path(models_dir: &Path, model_id: &str) -> Result<PathBuf, 
     Ok(models_dir.join(spec.filename))
 }
 
-/// Streams a Whisper GGML model from Hugging Face into `<models_dir>` using an atomic `.part` swap.
+struct TempFileGuard(Option<PathBuf>);
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Streams a Whisper GGML model from Hugging Face into `<models_dir>` using HTTPS-only,
+/// connect/read timeouts, GGML header & length validation, `sync_all`, and atomic rename.
 pub async fn download_whisper_model<F>(
     models_dir: &Path,
     model_id: &str,
@@ -112,15 +165,29 @@ where
         .find(|m| m.id == model_id)
         .ok_or_else(|| AiError::UnknownModel(model_id.to_string()))?;
 
-    fs::create_dir_all(models_dir)?;
+    tokio::fs::create_dir_all(models_dir).await?;
     let dest = models_dir.join(&spec.filename);
-    if dest.is_file() {
-        return Ok(dest);
+    if let Ok(meta) = tokio::fs::metadata(&dest).await {
+        if meta.is_file() && meta.len() >= min_expected_model_bytes(spec.size_mb) {
+            return Ok(dest);
+        }
     }
 
-    let part_path = models_dir.join(format!("{}.part", spec.filename));
+    let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part_path = models_dir.join(format!(
+        "{}.{}.{}.part",
+        spec.filename,
+        std::process::id(),
+        seq
+    ));
+    let mut part_guard = TempFileGuard::new(part_path.clone());
+
     let client = reqwest::Client::builder()
         .user_agent("TruongClips/0.1")
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|e| AiError::DownloadFailed(e.to_string()))?;
 
@@ -134,29 +201,71 @@ where
     }
 
     let total = resp.content_length();
+    let min_bytes = min_expected_model_bytes(spec.size_mb);
+    if let Some(len) = total {
+        if len < min_bytes {
+            return Err(AiError::DownloadFailed(format!(
+                "Server returned unexpectedly small model ({len} bytes); aborting."
+            )));
+        }
+    }
+
     let mut file = tokio::fs::File::create(&part_path).await?;
     let mut stream = resp.bytes_stream();
     let mut downloaded = 0u64;
     let mut last_reported = 0u64;
+    let mut last_emit = Instant::now();
+    let mut header_buf = Vec::with_capacity(4);
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| AiError::DownloadFailed(e.to_string()))?;
+        if header_buf.len() < 4 {
+            let need = 4 - header_buf.len();
+            header_buf.extend_from_slice(&bytes[..bytes.len().min(need)]);
+            if header_buf.len() == 4 && !has_valid_ggml_magic(&header_buf) {
+                return Err(AiError::DownloadFailed(
+                    "Downloaded file does not have a valid GGML Whisper model header.".into(),
+                ));
+            }
+        }
         file.write_all(&bytes).await?;
         downloaded += bytes.len() as u64;
-        if downloaded.saturating_sub(last_reported) >= 512 * 1024 {
+        if downloaded.saturating_sub(last_reported) >= 512 * 1024
+            && last_emit.elapsed() >= Duration::from_millis(100)
+        {
             last_reported = downloaded;
+            last_emit = Instant::now();
             on_progress(downloaded, total);
         }
     }
     file.flush().await?;
+    file.sync_all().await?;
     drop(file);
-    on_progress(downloaded, total);
 
-    fs::rename(&part_path, &dest)?;
+    if downloaded < min_bytes || !has_valid_ggml_magic(&header_buf) {
+        return Err(AiError::DownloadFailed(format!(
+            "Incomplete or invalid model download ({downloaded} bytes)."
+        )));
+    }
+    if let Some(expected) = total {
+        if downloaded != expected {
+            return Err(AiError::DownloadFailed(format!(
+                "Truncated download: received {downloaded} of {expected} bytes."
+            )));
+        }
+    }
+
+    on_progress(downloaded, total);
+    if tokio::fs::rename(&part_path, &dest).await.is_err() {
+        let _ = tokio::fs::remove_file(&dest).await;
+        tokio::fs::rename(&part_path, &dest).await?;
+    }
+    part_guard.disarm();
     Ok(dest)
 }
 
-/// Runs on-demand offline Whisper transcription on a clip's audio track (e.g. Mic or Discord).
+/// Runs on-demand offline Whisper transcription on a clip's audio track (e.g. Mic or Discord)
+/// inside an isolated per-invocation temporary directory cleaned automatically on drop.
 pub fn transcribe_clip_track(
     clip_path: &Path,
     track_index: u32,
@@ -168,13 +277,17 @@ pub fn transcribe_clip_track(
     if !model_path.is_file() {
         return Err(AiError::ModelNotDownloaded(model_id.to_string()));
     }
-    let whisper_bin = locate_binary("whisper-cli")
-        .or_else(|| locate_binary("whisper"))
-        .ok_or(AiError::RuntimeNotFound)?;
+    // Strictly locate `whisper-cli` (whisper.cpp); do not fall back to OpenAI's Python `whisper` CLI.
+    let whisper_bin = locate_binary("whisper-cli").ok_or(AiError::RuntimeNotFound)?;
 
     fs::create_dir_all(work_dir)?;
-    let wav_path = work_dir.join("whisper_input_16k.wav");
-    let out_prefix = work_dir.join("whisper_out");
+    let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let run_dir = work_dir.join(format!("whisper_run_{}_{}", std::process::id(), seq));
+    fs::create_dir_all(&run_dir)?;
+    let _dir_guard = TempDirGuard(run_dir.clone());
+
+    let wav_path = run_dir.join("input_16k.wav");
+    let out_prefix = run_dir.join("captions_out");
 
     let extract_args = vec![
         "-y".into(),
@@ -194,16 +307,21 @@ pub fn transcribe_clip_track(
     ];
     truongclips_media::run_ffmpeg(&extract_args)?;
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(1, 4))
+        .unwrap_or(2)
+        .to_string();
+
     let mut cmd = Command::new(whisper_bin);
-    cmd.args([
-        "-m",
-        &model_path.to_string_lossy(),
-        "-f",
-        &wav_path.to_string_lossy(),
-        "-osrt",
-        "-of",
-        &out_prefix.to_string_lossy(),
-    ]);
+    cmd.arg("-m")
+        .arg(&model_path)
+        .arg("-f")
+        .arg(&wav_path)
+        .arg("-t")
+        .arg(&threads)
+        .arg("-osrt")
+        .arg("-of")
+        .arg(&out_prefix);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -211,45 +329,81 @@ pub fn transcribe_clip_track(
     }
     let out = cmd.output()?;
 
-    let _ = fs::remove_file(&wav_path);
     if !out.status.success() {
-        return Err(AiError::ExecutionFailed(
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ));
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            stderr
+        };
+        return Err(AiError::ExecutionFailed(detail));
     }
 
-    let srt_path = out_prefix.with_extension("srt");
+    let mut srt_os: OsString = out_prefix.as_os_str().to_os_string();
+    srt_os.push(".srt");
+    let srt_path = PathBuf::from(srt_os);
     let raw_srt = fs::read_to_string(&srt_path)?;
-    let _ = fs::remove_file(&srt_path);
     Ok(parse_srt_segments(&raw_srt))
 }
 
 /// Parses standard `.srt` subtitle output into structured editable `CaptionSegment` records.
+/// Handles UTF-8 BOM, CRLF/CR/LF line endings, whitespace-only blank lines, trailing SRT positioning
+/// metadata, and 1–3 digit fractional timestamps.
 pub fn parse_srt_segments(srt: &str) -> Vec<CaptionSegment> {
+    let cleaned = srt.trim_start_matches('\u{FEFF}');
+    let normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
+
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(trimmed);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
     let mut segments = Vec::new();
-    let normalized = srt.replace("\r\n", "\n");
-    for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.len() < 3 {
+    for lines in blocks {
+        if lines.len() < 2 {
             continue;
         }
-        let id = lines[0]
-            .parse::<u32>()
-            .unwrap_or((segments.len() + 1) as u32);
-        let Some((start_str, end_str)) = lines[1].split_once("-->") else {
+        // Support both numbered cues (`1\n00:00:01,000 --> ...`) and headerless timestamp cues.
+        let (id, ts_idx) = if lines[0].contains("-->") {
+            ((segments.len() + 1) as u32, 0usize)
+        } else {
+            if lines.len() < 3 {
+                continue;
+            }
+            let parsed_id = lines[0]
+                .parse::<u32>()
+                .unwrap_or((segments.len() + 1) as u32);
+            (parsed_id, 1usize)
+        };
+
+        let Some((start_str, end_raw)) = lines[ts_idx].split_once("-->") else {
             continue;
         };
+        let end_token = end_raw.split_whitespace().next().unwrap_or("");
         let Some(start_ms) = parse_srt_ts(start_str.trim()) else {
             continue;
         };
-        let Some(end_ms) = parse_srt_ts(end_str.trim()) else {
+        let Some(end_ms) = parse_srt_ts(end_token) else {
             continue;
         };
-        let text = lines[2..].join(" ");
+        if end_ms <= start_ms {
+            continue;
+        }
+        let text = lines[ts_idx + 1..].join(" ").trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
         segments.push(CaptionSegment {
             id,
             start_ms,
@@ -261,47 +415,110 @@ pub fn parse_srt_segments(srt: &str) -> Vec<CaptionSegment> {
 }
 
 fn parse_srt_ts(ts: &str) -> Option<i64> {
-    let (hms, ms_str) = ts.split_once(',').or_else(|| ts.split_once('.'))?;
+    let (hms, frac) = ts.split_once(',').or_else(|| ts.split_once('.'))?;
+    if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let mut parts = hms.split(':');
-    let h: i64 = parts.next()?.parse().ok()?;
-    let m: i64 = parts.next()?.parse().ok()?;
-    let s: i64 = parts.next()?.parse().ok()?;
-    let ms: i64 = ms_str.parse().ok()?;
-    Some(((h * 3600) + (m * 60) + s) * 1000 + ms)
+    let h_str = parts.next()?;
+    let m_str = parts.next()?;
+    let s_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+        || !s_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let h: i64 = h_str.parse().ok()?;
+    let m: i64 = m_str.parse().ok()?;
+    let s: i64 = s_str.parse().ok()?;
+    if !(0..60).contains(&m) || !(0..60).contains(&s) {
+        return None;
+    }
+    let raw_frac: i64 = frac.parse().ok()?;
+    let ms = match frac.len() {
+        1 => raw_frac * 100,
+        2 => raw_frac * 10,
+        3 => raw_frac,
+        _ => return None,
+    };
+    h.checked_mul(3_600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(s)?
+        .checked_mul(1_000)?
+        .checked_add(ms)
 }
 
-/// Opt-in offline wake-word trigger coordinator ("Clip that") with cooldown debouncing.
+/// Opt-in offline wake-word trigger coordinator ("Clip that") with cooldown debouncing
+/// and word-boundary matching.
 #[derive(Debug, Clone)]
 pub struct WakeWordGuard {
-    pub phrase: String,
+    phrase: String,
     pub enabled: bool,
     pub cooldown_ms: i64,
-    last_trigger_ms: i64,
+    last_trigger_ms: Option<i64>,
 }
 
 impl WakeWordGuard {
     pub fn new(phrase: impl Into<String>, enabled: bool) -> Self {
         Self {
-            phrase: phrase.into().to_ascii_lowercase(),
+            phrase: phrase.into().trim().to_lowercase(),
             enabled,
             cooldown_ms: 4_000,
-            last_trigger_ms: -10_000,
+            last_trigger_ms: None,
         }
     }
 
+    pub fn phrase(&self) -> &str {
+        &self.phrase
+    }
+
+    pub fn set_phrase(&mut self, phrase: impl Into<String>) {
+        self.phrase = phrase.into().trim().to_lowercase();
+    }
+
     pub fn check_utterance(&mut self, utterance: &str, now_ms: i64) -> bool {
-        if !self.enabled {
+        if !self.enabled || self.phrase.is_empty() {
             return false;
         }
-        if now_ms.saturating_sub(self.last_trigger_ms) < self.cooldown_ms {
-            return false;
+        if let Some(last) = self.last_trigger_ms {
+            if now_ms >= last && now_ms.saturating_sub(last) < self.cooldown_ms {
+                return false;
+            }
         }
-        if utterance.to_ascii_lowercase().contains(&self.phrase) {
-            self.last_trigger_ms = now_ms;
+        if contains_word_phrase(&utterance.to_lowercase(), &self.phrase) {
+            self.last_trigger_ms = Some(now_ms);
             return true;
         }
         false
     }
+}
+
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs_start = start + pos;
+        let abs_end = abs_start + needle.len();
+        let left_ok = haystack[..abs_start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[abs_end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs_start + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -310,22 +527,33 @@ mod tests {
 
     #[test]
     fn parses_srt_into_editable_caption_segments() {
-        let srt = "1\n00:00:01,250 --> 00:00:03,800\nNice clutch!\n\n2\n00:00:04,000 --> 00:00:06,100\nClip that!\n";
+        let srt = "\u{FEFF}1\r\n00:00:01,25 --> 00:00:03,800 X1:100 Y1:50\r\nNice clutch!\r\n   \r\n2\n00:00:04.5 --> 00:00:06.100\nClip that!\n";
         let segs = parse_srt_segments(srt);
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].start_ms, 1250);
         assert_eq!(segs[0].end_ms, 3800);
         assert_eq!(segs[0].text, "Nice clutch!");
+        assert_eq!(segs[1].start_ms, 4500);
         assert_eq!(segs[1].text, "Clip that!");
     }
 
     #[test]
-    fn wake_word_respects_opt_in_and_cooldown() {
+    fn rejects_malformed_or_inverted_srt_timestamps() {
+        let bad = "1\n00:99:00,000 --> 00:00:05,000\nBad minute\n\n2\n00:00:05,000 --> 00:00:03,000\nInverted\n\n3\n-00:00:01,000 --> 00:00:02,000\nNegative\n";
+        assert!(parse_srt_segments(bad).is_empty());
+    }
+
+    #[test]
+    fn wake_word_respects_opt_in_word_boundaries_and_cooldown() {
         let mut ww = WakeWordGuard::new("Clip that", false);
-        assert!(!ww.check_utterance("yo clip that!", 1000));
+        assert!(!ww.check_utterance("yo clip that!", 0));
         ww.enabled = true;
-        assert!(ww.check_utterance("yo clip that!", 1000));
+        assert!(!ww.check_utterance("unclip thatcher", 0));
+        assert!(ww.check_utterance("yo clip that!", 0));
         assert!(!ww.check_utterance("clip that again", 2500));
         assert!(ww.check_utterance("clip that now", 6000));
+
+        let mut empty = WakeWordGuard::new("   ", true);
+        assert!(!empty.check_utterance("anything", 0));
     }
 }

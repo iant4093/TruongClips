@@ -1,26 +1,29 @@
 #!/usr/bin/env node
 // scripts/fetch-sidecars.mjs
-// Downloads and verifies pinned FFmpeg & FFprobe binaries into src-tauri/resources/bin/
+// Downloads and verifies FFmpeg & FFprobe binaries into src-tauri/resources/bin/
 // so TruongClips works with zero Homebrew/Winget setup on Windows x64 and macOS Apple Silicon.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
+  createReadStream,
   createWriteStream,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   rmSync,
   statSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const targetDir = join(root, 'src-tauri', 'resources', 'bin');
-const cacheDir = join(root, '.scratch', 'sidecar-cache');
 
 const isWin = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
@@ -41,12 +44,19 @@ if (existsSync(ffmpegDest) && existsSync(ffprobeDest) && !process.argv.includes(
   console.log('[sidecars] Cached binary looks truncated/empty; re-downloading...');
 }
 
-mkdirSync(cacheDir, { recursive: true });
+const cacheDir = mkdtempSync(join(tmpdir(), 'truongclips-sidecars-'));
 
-async function downloadFile(url, destPath) {
+async function sha256File(filePath) {
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(filePath), hash);
+  return hash.digest('hex');
+}
+
+async function downloadFile(url, destPath, expectedSha256) {
   console.log(`[sidecars] Downloading ${url} ...`);
   const res = await fetch(url, {
     redirect: 'follow',
+    signal: AbortSignal.timeout(120_000),
     headers: { 'User-Agent': 'TruongClips-SidecarFetcher/1.0' },
   });
   if (!res.ok || !res.body) {
@@ -54,7 +64,13 @@ async function downloadFile(url, destPath) {
   }
   await pipeline(res.body, createWriteStream(destPath));
   const sizeMb = (statSync(destPath).size / (1024 * 1024)).toFixed(1);
-  console.log(`[sidecars] Downloaded ${destPath} (${sizeMb} MB)`);
+  const digest = await sha256File(destPath);
+  console.log(`[sidecars] Downloaded ${destPath} (${sizeMb} MB, sha256=${digest})`);
+  if (expectedSha256 && digest.toLowerCase() !== expectedSha256.trim().toLowerCase()) {
+    throw new Error(
+      `SHA-256 mismatch for ${url}: expected ${expectedSha256.trim()}, got ${digest}`,
+    );
+  }
 }
 
 function findFileRecursive(dir, targetName) {
@@ -71,15 +87,15 @@ function findFileRecursive(dir, targetName) {
 }
 
 async function stageWindows() {
-  // BtbN GPL shared/static release build includes NVENC, AMF, QSV, ddagrab, libx264, libsvtav1.
+  // BtbN GPL release branch 7.1 build includes NVENC, AMF, QSV, ddagrab, libx264, libsvtav1.
   const url =
     process.env.TRUONGCLIPS_FFMPEG_WIN_URL ||
-    'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';
+    'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-7.1.zip';
+  const expectedSha = process.env.TRUONGCLIPS_FFMPEG_WIN_SHA256 || '';
   const zipPath = join(cacheDir, 'ffmpeg-win64.zip');
   const extractDir = join(cacheDir, 'win-extract');
 
-  await downloadFile(url, zipPath);
-  if (existsSync(extractDir)) rmSync(extractDir, { recursive: true, force: true });
+  await downloadFile(url, zipPath, expectedSha);
   mkdirSync(extractDir, { recursive: true });
 
   console.log('[sidecars] Extracting Windows FFmpeg archive...');
@@ -88,7 +104,7 @@ async function stageWindows() {
     [
       '-NoProfile',
       '-Command',
-      `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+      `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
     ],
     { stdio: 'inherit' },
   );
@@ -105,25 +121,28 @@ async function stageWindows() {
 }
 
 async function stageMacOs() {
-  if (process.arch !== 'arm64' && !process.env.TRUONGCLIPS_FFMPEG_MAC_URL) {
+  const customFfmpeg = process.env.TRUONGCLIPS_FFMPEG_MAC_URL;
+  const customFfprobe = process.env.TRUONGCLIPS_FFPROBE_MAC_URL;
+  if (process.arch !== 'arm64' && !(customFfmpeg && customFfprobe)) {
     throw new Error(
-      `Unsupported macOS architecture '${process.arch}'. TruongClips macOS releases target Apple Silicon (arm64).`,
+      `Unsupported macOS architecture '${process.arch}'. Provide both TRUONGCLIPS_FFMPEG_MAC_URL and TRUONGCLIPS_FFPROBE_MAC_URL or build on Apple Silicon (arm64).`,
     );
   }
   // Static Apple Silicon (arm64) FFmpeg & FFprobe with VideoToolbox, AVFoundation, libx264, SVT-AV1.
   const ffmpegUrl =
-    process.env.TRUONGCLIPS_FFMPEG_MAC_URL ||
-    'https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip';
+    customFfmpeg || 'https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip';
   const ffprobeUrl =
-    process.env.TRUONGCLIPS_FFPROBE_MAC_URL ||
+    customFfprobe ||
     'https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip';
 
   const ffZip = join(cacheDir, 'ffmpeg-mac.zip');
   const fpZip = join(cacheDir, 'ffprobe-mac.zip');
   const extractDir = join(cacheDir, 'mac-extract');
 
-  await Promise.all([downloadFile(ffmpegUrl, ffZip), downloadFile(ffprobeUrl, fpZip)]);
-  if (existsSync(extractDir)) rmSync(extractDir, { recursive: true, force: true });
+  await Promise.all([
+    downloadFile(ffmpegUrl, ffZip, process.env.TRUONGCLIPS_FFMPEG_MAC_SHA256 || ''),
+    downloadFile(ffprobeUrl, fpZip, process.env.TRUONGCLIPS_FFPROBE_MAC_SHA256 || ''),
+  ]);
   mkdirSync(extractDir, { recursive: true });
 
   execFileSync('unzip', ['-o', ffZip, '-d', extractDir], { stdio: 'inherit' });
@@ -141,11 +160,12 @@ async function stageMacOs() {
   chmodSync(ffprobeDest, 0o755);
   try {
     execFileSync('xattr', ['-cr', ffmpegDest, ffprobeDest], { stdio: 'inherit' });
-    execFileSync('codesign', ['--force', '--sign', '-', ffmpegDest], { stdio: 'inherit' });
-    execFileSync('codesign', ['--force', '--sign', '-', ffprobeDest], { stdio: 'inherit' });
   } catch (err) {
-    console.warn(`[sidecars] Warning: ad-hoc codesign step skipped/failed: ${err.message}`);
+    console.warn(`[sidecars] Warning: xattr -cr skipped: ${err.message}`);
   }
+  // Ad-hoc signing is mandatory on Apple Silicon; fail loudly if codesign errors.
+  execFileSync('codesign', ['--force', '--sign', '-', ffmpegDest], { stdio: 'inherit' });
+  execFileSync('codesign', ['--force', '--sign', '-', ffprobeDest], { stdio: 'inherit' });
   console.log(`[sidecars] Staged & ad-hoc signed macOS arm64 binaries into ${targetDir}`);
 }
 
@@ -155,14 +175,16 @@ try {
   } else if (isMac) {
     await stageMacOs();
   } else {
-    console.log(`[sidecars] Skipping automatic download on unsupported platform: ${process.platform}`);
+    console.log(
+      `[sidecars] Skipping automatic download on unsupported platform: ${process.platform}`,
+    );
     process.exit(0);
   }
-  // Smoke-check staged binaries
-  const ver = execFileSync(ffmpegDest, ['-version'], { encoding: 'utf8' }).split('\n')[0];
-  console.log(`[sidecars] Verified: ${ver}`);
+  const ffVer = execFileSync(ffmpegDest, ['-version'], { encoding: 'utf8' }).split('\n')[0];
+  const fpVer = execFileSync(ffprobeDest, ['-version'], { encoding: 'utf8' }).split('\n')[0];
+  console.log(`[sidecars] Verified: ${ffVer}`);
+  console.log(`[sidecars] Verified: ${fpVer}`);
 } finally {
-  // Keep repo clean
   if (existsSync(cacheDir)) {
     rmSync(cacheDir, { recursive: true, force: true });
   }

@@ -29,6 +29,7 @@ pub struct AppInfo {
     pub releases_url: String,
     pub ffmpeg_available: bool,
     pub ffprobe_available: bool,
+    pub whisper_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,15 +55,16 @@ pub struct ImportFolderResult {
 }
 
 #[tauri::command]
-pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
+pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
     AppInfo {
         name: "TruongClips".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: app.package_info().version.to_string(),
         platform: PlatformKind::current(),
         ipc_endpoint: state.ipc_endpoint().to_string(),
         releases_url: "https://github.com/iant4093/TruongClips/releases".into(),
         ffmpeg_available: truongclips_media::locate_binary("ffmpeg").is_some(),
         ffprobe_available: truongclips_media::locate_binary("ffprobe").is_some(),
+        whisper_available: truongclips_media::locate_binary("whisper-cli").is_some(),
     }
 }
 
@@ -176,6 +178,10 @@ pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; cannot start daemon right now.".into());
+    }
+    let _start_guard = state.daemon_start_lock().lock().await;
     let ping = IpcRequest::Ping {
         client_version: env!("CARGO_PKG_VERSION").into(),
     };
@@ -185,7 +191,10 @@ pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> 
         return Ok(format!("Daemon is already running (PID {pid})."));
     }
 
-    let msg = spawn_daemon_if_offline(state.ipc_endpoint())?;
+    let ep = state.ipc_endpoint().to_string();
+    let msg = tokio::task::spawn_blocking(move || spawn_daemon_if_offline(&ep))
+        .await
+        .map_err(|e| e.to_string())??;
     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
     Ok(msg)
 }
@@ -260,8 +269,12 @@ pub async fn trigger_save_replay(
     state: State<'_, AppState>,
     tag: Option<String>,
 ) -> Result<String, String> {
-    match ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::TriggerSaveReplay { tag })
-        .await?
+    match ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::TriggerSaveReplay { tag },
+        std::time::Duration::from_secs(60),
+    )
+    .await?
     {
         IpcResponse::Ack { message } => Ok(message),
         IpcResponse::Error { message, .. } => Err(message),
@@ -271,7 +284,13 @@ pub async fn trigger_save_replay(
 
 #[tauri::command]
 pub async fn toggle_recording(state: State<'_, AppState>) -> Result<String, String> {
-    match ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::ToggleRecording).await? {
+    match ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::ToggleRecording,
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    {
         IpcResponse::Ack { message } => Ok(message),
         IpcResponse::Error { message, .. } => Err(message),
         other => Err(format!("Unexpected IPC response: {other:?}")),
@@ -331,29 +350,37 @@ pub async fn set_capture_target(
 
 #[tauri::command]
 pub async fn list_monitors(state: State<'_, AppState>) -> Result<Vec<MonitorSummary>, String> {
-    if let Ok(IpcResponse::Monitors { items }) =
-        ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::ListMonitors).await
+    if let Ok(IpcResponse::Monitors { items }) = ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::ListMonitors,
+        std::time::Duration::from_secs(10),
+    )
+    .await
     {
         return Ok(items);
     }
-    let det = platform_detector();
-    det.list_monitors()
-        .map(|items| {
-            items
-                .into_iter()
-                .map(|m| MonitorSummary {
-                    id: m.id,
-                    name: m.name,
-                    width: m.width,
-                    height: m.height,
-                    offset_x: m.offset_x,
-                    offset_y: m.offset_y,
-                    refresh_hz: m.refresh_hz,
-                    is_primary: m.is_primary,
-                })
-                .collect()
-        })
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(|| {
+        let det = platform_detector();
+        det.list_monitors()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|m| MonitorSummary {
+                        id: m.id,
+                        name: m.name,
+                        width: m.width,
+                        height: m.height,
+                        offset_x: m.offset_x,
+                        offset_y: m.offset_y,
+                        refresh_hz: m.refresh_hz,
+                        is_primary: m.is_primary,
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -441,7 +468,13 @@ pub async fn stop_competing_recorder(
 
 #[tauri::command]
 pub async fn create_live_snapshot(state: State<'_, AppState>) -> Result<LiveBufferInfo, String> {
-    match ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::CreateLiveSnapshot).await? {
+    match ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::CreateLiveSnapshot,
+        std::time::Duration::from_secs(30),
+    )
+    .await?
+    {
         IpcResponse::LiveBuffer(info) => Ok(info),
         IpcResponse::Error { message, .. } => Err(message),
         other => Err(format!("Unexpected IPC response: {other:?}")),
@@ -464,6 +497,10 @@ pub fn dismiss_post_update_marker(state: State<'_, AppState>) -> Result<(), Stri
 
 #[tauri::command]
 pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let _lock = state
+        .config_lock()
+        .lock()
+        .map_err(|_| "Config mutex poisoned".to_string())?;
     AppConfig::load_or_default(state.config_path()).map_err(|e| e.to_string())
 }
 
@@ -512,6 +549,10 @@ pub async fn update_config(
 
 #[tauri::command]
 pub fn export_portable_config(state: State<'_, AppState>) -> Result<String, String> {
+    let _lock = state
+        .config_lock()
+        .lock()
+        .map_err(|_| "Config mutex poisoned".to_string())?;
     let cfg = AppConfig::load_or_default(state.config_path()).map_err(|e| e.to_string())?;
     cfg.export_portable_json().map_err(|e| e.to_string())
 }
@@ -1032,6 +1073,10 @@ pub async fn replace_original_lossless_trim(
     edit: ClipEditPayload,
     smart_cut: bool,
 ) -> Result<String, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; trim replacement canceled.".into());
+    }
+    let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let clip = {
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
         db.get_clip(&clip_id)
@@ -1108,6 +1153,10 @@ pub async fn enqueue_and_run_export(
     output_path: String,
     edit: ClipEditPayload,
 ) -> Result<ExportJobRecord, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; export canceled.".into());
+    }
+    let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let out_path = validate_output_path(&output_path, allowed_exts_for_preset(preset))?;
     let now = Utc::now().timestamp();
     let (clip, job, cfg) = {
@@ -1152,14 +1201,29 @@ pub async fn enqueue_and_run_export(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    // Optional SRT temp file if burn_captions is enabled (shifted by trim_start_ms)
+    // Optional SRT temp file if burn_captions is enabled (remapped across trim & middle cuts;
+    // DB lock released BEFORE disk I/O).
     let mut srt_temp: Option<PathBuf> = None;
     if edit.burn_captions {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        if let Ok(Some(tr)) = db.get_transcript(&clip_id) {
+        let transcript_opt = {
+            let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.get_transcript(&clip_id).ok().flatten()
+        };
+        if let Some(tr) = transcript_opt {
             if let Ok(segs) = serde_json::from_str::<Vec<CaptionSegment>>(&tr.segments_json) {
+                let trim_start = edit.trim_start_ms.max(0);
+                let raw_end = edit
+                    .trim_end_ms
+                    .unwrap_or(clip.duration_ms)
+                    .min(clip.duration_ms.max(trim_start + 200))
+                    .max(trim_start + 200);
+                let kept_rel = truongclips_media::compute_kept_intervals_rel(
+                    trim_start,
+                    raw_end,
+                    &edit.middle_cuts,
+                );
                 let rendered =
-                    truongclips_media::render_srt_shifted(&segs, edit.trim_start_ms.max(0));
+                    truongclips_media::render_srt_for_intervals(&segs, trim_start, &kept_rel);
                 if !rendered.is_empty() {
                     let p = state.data_dir().join(format!("burn_{}.srt", job.id));
                     fs::write(&p, rendered).map_err(|e| e.to_string())?;
@@ -1280,6 +1344,9 @@ pub async fn stitch_montage(
     clip_ids: Vec<String>,
     output_path: String,
 ) -> Result<String, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; montage stitch canceled.".into());
+    }
     let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"])?;
     let paths: Vec<PathBuf> = {
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
@@ -1293,23 +1360,24 @@ pub async fn stitch_montage(
     };
     let work_dir = state.data_dir().join("montage_work");
     let out_for_task = out_pb.clone();
-    tokio::task::spawn_blocking(move || {
-        truongclips_media::stitch_montage_clips(&paths, &out_for_task, &work_dir)
+    let (probed, size, drive_uuid) = tokio::task::spawn_blocking(move || {
+        truongclips_media::stitch_montage_clips(&paths, &out_for_task, &work_dir)?;
+        let probed = truongclips_media::probe_clip(&out_for_task).ok();
+        let size = fs::metadata(&out_for_task).map_or(0, |m| m.len() as i64);
+        let drive_uuid = platform_detector()
+            .resolve_volume_for_path(&out_for_task)
+            .ok()
+            .flatten()
+            .map(|v| v.drive_uuid);
+        Ok::<_, truongclips_media::MediaError>((probed, size, drive_uuid))
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
 
-    // Index the stitched montage directly into the SQLite clip library
-    let probed = truongclips_media::probe_clip(&out_pb).ok();
-    let size = fs::metadata(&out_pb).map_or(0, |m| m.len() as i64);
     let new_clip = NewClip {
         file_path: output_path.clone(),
-        drive_uuid: platform_detector()
-            .resolve_volume_for_path(&out_pb)
-            .ok()
-            .flatten()
-            .map(|v| v.drive_uuid),
+        drive_uuid,
         game_name: "Montage".into(),
         session_id: Some("montages".into()),
         created_at: Utc::now().timestamp(),
@@ -1345,6 +1413,10 @@ pub async fn download_whisper_model(
     state: State<'_, AppState>,
     model_id: String,
 ) -> Result<String, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; download canceled.".into());
+    }
+    let _dl_guard = state.try_lock_model_download(&model_id)?;
     let models_dir = state.data_dir().join("models");
     let emit_app = app.clone();
     let emit_id = model_id.clone();
@@ -1401,6 +1473,9 @@ pub async fn generate_captions(
     track_index: u32,
     model_id: String,
 ) -> Result<Vec<CaptionSegment>, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; transcription canceled.".into());
+    }
     let clip = {
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
         db.get_clip(&clip_id)
@@ -1410,7 +1485,7 @@ pub async fn generate_captions(
 
     let models_dir = state.data_dir().join("models");
     let work_dir = state.data_dir().join("whisper_work");
-    let clip_path = PathBuf::from(&clip.file_path);
+    let clip_path = validate_media_input_path(&clip.file_path)?;
 
     let segments = tokio::task::spawn_blocking(move || {
         transcribe_clip_track(&clip_path, track_index, &models_dir, &model_id, &work_dir)

@@ -7,8 +7,9 @@ import type { AppConfig, BufferMode } from '../types/ipc';
 import { UpdateCard } from './UpdateCard';
 
 export const SettingsView: React.FC = () => {
-  const { appInfo, config, macPermissions, saveConfig, importConfig, pushToast } =
+  const { appInfo, config, audioDevices, macPermissions, saveConfig, importConfig, pushToast } =
     useStudioStore();
+  const hasBluetoothHfp = audioDevices.some((d) => d.is_bluetooth_hfp);
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [portableJson, setPortableJson] = useState('');
 
@@ -99,6 +100,9 @@ export const SettingsView: React.FC = () => {
             </span>
             <span className={`badge ${appInfo?.ffprobe_available ? 'badge-ok' : 'badge-warn'}`}>
               ffprobe: {appInfo?.ffprobe_available ? 'Ready' : 'Not Staged'}
+            </span>
+            <span className={`badge ${appInfo?.whisper_available ? 'badge-ok' : 'badge-info'}`}>
+              whisper-cli: {appInfo?.whisper_available ? 'Ready' : 'Optional'}
             </span>
           </div>
         </div>
@@ -385,10 +389,10 @@ export const SettingsView: React.FC = () => {
         <div className="card-body stack-md">
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Offline Voice-Activated Clipping (&ldquo;Clip that&rdquo;)</div>
+              <div>Offline Voice-Activated Clipping (&ldquo;Clip that&rdquo;) — Experimental</div>
               <div className="toggle-description">
-                Opt-in offline listener. Note: keeping a Bluetooth headset mic open forces low-bitrate
-                HFP call mode.
+                Opt-in preference saved for offline voice-trigger support. Note: keeping a Bluetooth
+                headset mic open forces low-bitrate HFP call mode.
               </div>
             </div>
             <input
@@ -405,11 +409,13 @@ export const SettingsView: React.FC = () => {
               }
             />
           </label>
-          {draft?.ai.wake_word_enabled && (
+          {(draft?.ai.wake_word_enabled || hasBluetoothHfp) && (
             <div className="warn-banner" style={{ marginBottom: 0 }}>
               <span className="row" style={{ gap: 6 }}>
-                <AlertTriangle size={14} /> Recommended only with wired/USB microphones (avoid
-                Bluetooth HFP headsets).
+                <AlertTriangle size={14} />{' '}
+                {hasBluetoothHfp
+                  ? 'Bluetooth HFP microphone detected — avoid keeping it open continuously to preserve A2DP game audio quality.'
+                  : 'Recommended only with wired/USB microphones (avoid Bluetooth HFP headsets).'}
               </span>
             </div>
           )}

@@ -22,9 +22,16 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
     {
         use tokio::net::windows::named_pipe::ClientOptions;
 
-        let mut client = ClientOptions::new()
-            .open(endpoint)
-            .map_err(|err| format!("Daemon offline ({endpoint}): {err}"))?;
+        // Retry transiently when ERROR_PIPE_BUSY (231) occurs while the server recycles pipe instances.
+        let mut client = loop {
+            match ClientOptions::new().open(endpoint) {
+                Ok(c) => break c,
+                Err(err) if err.raw_os_error() == Some(231) => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                Err(err) => return Err(format!("Daemon offline ({endpoint}): {err}")),
+            }
+        };
         write_frame(&mut client, request)
             .await
             .map_err(|err| format!("IPC write failed: {err}"))?;
