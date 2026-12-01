@@ -109,6 +109,7 @@ fn real_ffmpeg_end_to_end_pipeline() {
         &src_clip,
         &discord_out,
         info.duration_ms,
+        info.tracks.len(),
         &edit,
         ExportPreset::Discord10Mb,
         &[EncoderBackend::X264],
@@ -132,6 +133,7 @@ fn real_ffmpeg_end_to_end_pipeline() {
         &src_clip,
         &sdr_out,
         info.duration_ms,
+        info.tracks.len(),
         &hdr_edit,
         ExportPreset::OriginalQuality,
         &[EncoderBackend::X264],
@@ -155,6 +157,7 @@ fn real_ffmpeg_end_to_end_pipeline() {
             &src_clip,
             &out,
             info.duration_ms,
+            info.tracks.len(),
             &ClipEditPayload::default(),
             preset,
             &[EncoderBackend::X264],
@@ -210,6 +213,7 @@ fn real_ffmpeg_end_to_end_pipeline() {
         &replace_target,
         &trim_tmp,
         info.duration_ms,
+        info.tracks.len(),
         &trim_edit,
         ExportPreset::LosslessSmartCut,
         &[EncoderBackend::X264],
@@ -221,4 +225,63 @@ fn real_ffmpeg_end_to_end_pipeline() {
     run_ffmpeg(&trim_plan.args).expect("smart cut trim");
     let swapped = atomic_write_verify_swap(&replace_target, &trim_tmp).expect("atomic swap");
     assert!(swapped.duration_ms >= 1000 && swapped.duration_ms <= 2200);
+
+    // 10. Video-only clip (0 audio streams, matching Windows capture) with middle cuts & export
+    let video_only = dir.path().join("video_only.mp4");
+    let vo_gen: Vec<String> = vec![
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x360:rate=30:duration=3",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        &video_only.to_string_lossy(),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    run_ffmpeg(&vo_gen).expect("generate video-only clip");
+    let vo_info = probe_clip(&video_only).expect("probe video-only");
+    assert_eq!(vo_info.tracks.len(), 0);
+
+    let vo_out = dir.path().join("video_only_export.mp4");
+    let vo_edit = ClipEditPayload {
+        trim_start_ms: 0,
+        trim_end_ms: Some(2800),
+        middle_cuts: vec![TimeRangeMs {
+            start_ms: 800,
+            end_ms: 1600,
+        }],
+        tracks: vec![TrackEditSettings {
+            track_index: 0,
+            volume: 1.0,
+            muted: false,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let vo_plan = build_export_plan(
+        &video_only,
+        &vo_out,
+        vo_info.duration_ms,
+        vo_info.tracks.len(),
+        &vo_edit,
+        ExportPreset::Discord10Mb,
+        &[EncoderBackend::X264],
+        &[VideoCodec::H264],
+        true,
+        None,
+        false,
+    );
+    run_ffmpeg(&vo_plan.args).expect("video-only middle-cut export must succeed");
+    let vo_out_info = probe_clip(&vo_out).expect("probe video-only export");
+    assert_eq!(vo_out_info.tracks.len(), 0);
+    assert!(vo_out_info.duration_ms >= 1500 && vo_out_info.duration_ms <= 2400);
 }

@@ -306,6 +306,16 @@ fn sanitize_finite(v: f32, fallback: f32) -> f32 {
     }
 }
 
+fn supports_mp4_faststart(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("mp4" | "mov" | "m4v" | "m4a") | None
+    )
+}
+
 /// Builds a complete FFmpeg argument vector for non-destructive edits, presets, tonemapping,
 /// multi-track audio mixing, middle cuts, captions burn-in, and metadata stripping.
 #[allow(clippy::too_many_arguments)]
@@ -313,6 +323,7 @@ pub fn build_export_plan(
     input_path: &Path,
     output_path: &Path,
     clip_duration_ms: i64,
+    input_audio_tracks: usize,
     edit: &ClipEditPayload,
     preset: ExportPreset,
     available_backends: &[EncoderBackend],
@@ -365,64 +376,102 @@ pub fn build_export_plan(
         args.extend(["-map_metadata".into(), "-1".into()]);
     }
 
-    let audio_graph = build_audio_filtergraph(edit, seek_ms, effective_duration_secs);
+    let audio_graph =
+        build_audio_filtergraph(edit, seek_ms, effective_duration_secs, input_audio_tracks);
 
-    // Audio-only soundboard exports (respect track mixing, mutes, spot mutes, sync, fades, loudnorm)
+    // Audio-only soundboard exports (respect track mixing, mutes, spot mutes, sync, fades, loudnorm, and middle cuts)
     match preset {
-        ExportPreset::AudioMp3 => {
+        ExportPreset::AudioMp3 | ExportPreset::AudioWav => {
             args.push("-vn".into());
-            match audio_graph {
-                AudioGraphResult::Filter(af) => {
-                    args.extend(["-filter_complex".into(), af, "-map".into(), "[aout]".into()]);
+            if has_middle_cuts {
+                if matches!(audio_graph, AudioGraphResult::MuteAll) {
+                    args.extend([
+                        "-t".into(),
+                        format!("{effective_duration_secs:.3}"),
+                        "-af".into(),
+                        "volume=0".into(),
+                    ]);
+                } else {
+                    let mut fc_parts: Vec<String> = Vec::new();
+                    let audio_src_label = match audio_graph {
+                        AudioGraphResult::Filter(af) => {
+                            fc_parts.push(af);
+                            "[aout]".to_string()
+                        }
+                        AudioGraphResult::Passthrough => "[0:a:0]".to_string(),
+                        AudioGraphResult::MuteAll => unreachable!(),
+                    };
+                    let mut concat_inputs = String::new();
+                    for (i, (s_ms, e_ms)) in kept_rel.iter().enumerate() {
+                        let s = (*s_ms as f64) / 1000.0;
+                        let e = (*e_ms as f64) / 1000.0;
+                        fc_parts.push(format!(
+                            "{audio_src_label}atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[aseg{i}]"
+                        ));
+                        concat_inputs.push_str(&format!("[aseg{i}]"));
+                    }
+                    fc_parts.push(format!(
+                        "{concat_inputs}concat=n={}:v=0:a=1[acat]",
+                        kept_rel.len()
+                    ));
+                    args.extend([
+                        "-filter_complex".into(),
+                        fc_parts.join(";"),
+                        "-map".into(),
+                        "[acat]".into(),
+                    ]);
+                    if preview_3s_only {
+                        args.extend(["-t".into(), format!("{effective_duration_secs:.3}")]);
+                    }
                 }
-                AudioGraphResult::MuteAll => {
-                    args.extend(["-af".into(), "volume=0".into()]);
+            } else {
+                match audio_graph {
+                    AudioGraphResult::Filter(af) => {
+                        args.extend(["-filter_complex".into(), af, "-map".into(), "[aout]".into()]);
+                    }
+                    AudioGraphResult::MuteAll => {
+                        args.extend(["-af".into(), "volume=0".into()]);
+                    }
+                    AudioGraphResult::Passthrough => {}
                 }
-                AudioGraphResult::Passthrough => {}
             }
-            args.extend([
-                "-c:a".into(),
-                "libmp3lame".into(),
-                "-b:a".into(),
-                "192k".into(),
-                output_path.to_string_lossy().into_owned(),
-            ]);
-            return ExportPlan {
-                args,
-                selected_encoder: "libmp3lame".into(),
-                target_video_kbps: None,
-            };
-        }
-        ExportPreset::AudioWav => {
-            args.push("-vn".into());
-            match audio_graph {
-                AudioGraphResult::Filter(af) => {
-                    args.extend(["-filter_complex".into(), af, "-map".into(), "[aout]".into()]);
-                }
-                AudioGraphResult::MuteAll => {
-                    args.extend(["-af".into(), "volume=0".into()]);
-                }
-                AudioGraphResult::Passthrough => {}
+
+            if preset == ExportPreset::AudioMp3 {
+                args.extend([
+                    "-c:a".into(),
+                    "libmp3lame".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                    output_path.to_string_lossy().into_owned(),
+                ]);
+                return ExportPlan {
+                    args,
+                    selected_encoder: "libmp3lame".into(),
+                    target_video_kbps: None,
+                };
+            } else {
+                args.extend([
+                    "-c:a".into(),
+                    "pcm_s16le".into(),
+                    output_path.to_string_lossy().into_owned(),
+                ]);
+                return ExportPlan {
+                    args,
+                    selected_encoder: "pcm_s16le".into(),
+                    target_video_kbps: None,
+                };
             }
-            args.extend([
-                "-c:a".into(),
-                "pcm_s16le".into(),
-                output_path.to_string_lossy().into_owned(),
-            ]);
-            return ExportPlan {
-                args,
-                selected_encoder: "pcm_s16le".into(),
-                target_video_kbps: None,
-            };
         }
         ExportPreset::LosslessKeyframeCopy => {
-            args.extend([
-                "-c".into(),
-                "copy".into(),
-                "-movflags".into(),
-                "+faststart".into(),
-                output_path.to_string_lossy().into_owned(),
-            ]);
+            if has_middle_cuts {
+                // Stream-copy cannot run middle-cut filters; still bound to [trim_start, trim_end].
+                args.extend(["-t".into(), format!("{span_secs:.3}")]);
+            }
+            args.extend(["-c".into(), "copy".into()]);
+            if supports_mp4_faststart(output_path) {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+            args.push(output_path.to_string_lossy().into_owned());
             return ExportPlan {
                 args,
                 selected_encoder: "copy".into(),
@@ -657,11 +706,10 @@ pub fn build_export_plan(
         _ => {}
     }
 
-    args.extend([
-        "-movflags".into(),
-        "+faststart".into(),
-        output_path.to_string_lossy().into_owned(),
-    ]);
+    if supports_mp4_faststart(output_path) {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.push(output_path.to_string_lossy().into_owned());
 
     ExportPlan {
         args,
@@ -674,12 +722,28 @@ fn build_audio_filtergraph(
     edit: &ClipEditPayload,
     trim_start_ms: i64,
     duration_secs: f64,
+    input_audio_tracks: usize,
 ) -> AudioGraphResult {
+    // Video-only clips (e.g. Windows screen capture or macOS privacy-mode capture) have 0 audio
+    // streams; emitting MuteAll ensures `-an` and `concat=...:a=0` without referencing `[0:a:0]`.
+    if input_audio_tracks == 0 {
+        return AudioGraphResult::MuteAll;
+    }
+
     if edit.tracks.is_empty() {
         return AudioGraphResult::Passthrough;
     }
 
-    let active_tracks: Vec<_> = edit.tracks.iter().filter(|t| !t.muted).collect();
+    let valid_tracks: Vec<_> = edit
+        .tracks
+        .iter()
+        .filter(|t| (t.track_index as usize) < input_audio_tracks)
+        .collect();
+    if valid_tracks.is_empty() {
+        return AudioGraphResult::Passthrough;
+    }
+
+    let active_tracks: Vec<_> = valid_tracks.into_iter().filter(|t| !t.muted).collect();
     if active_tracks.is_empty() {
         return AudioGraphResult::MuteAll;
     }
@@ -1324,6 +1388,7 @@ mod tests {
             Path::new("in.mp4"),
             Path::new("out.mp4"),
             30_000,
+            2,
             &edit,
             ExportPreset::Discord10Mb,
             &[EncoderBackend::Nvenc],
@@ -1347,6 +1412,7 @@ mod tests {
             Path::new("in.mp4"),
             Path::new("out.mp4"),
             10_000,
+            1,
             &ClipEditPayload::default(),
             ExportPreset::OriginalQuality,
             &[EncoderBackend::Nvenc],
@@ -1374,6 +1440,7 @@ mod tests {
             Path::new("in.mp4"),
             Path::new("out.mp4"),
             10_000,
+            1,
             &edit,
             ExportPreset::OriginalQuality,
             &[EncoderBackend::X264],
@@ -1400,6 +1467,7 @@ mod tests {
             Path::new("in.mp4"),
             Path::new("out.mp4"),
             10_000,
+            1,
             &edit,
             ExportPreset::OriginalQuality,
             &[EncoderBackend::X264],
@@ -1409,6 +1477,87 @@ mod tests {
             false,
         );
         assert!(plan.args.iter().any(|a| a.contains("concat=n=2:v=1:a=1")));
+    }
+
+    #[test]
+    fn video_only_clip_omits_audio_streams_even_with_middle_cuts_and_stale_track_edits() {
+        let edit = ClipEditPayload {
+            trim_start_ms: 0,
+            trim_end_ms: Some(10_000),
+            middle_cuts: vec![TimeRangeMs {
+                start_ms: 2_000,
+                end_ms: 4_000,
+            }],
+            tracks: vec![TrackEditSettings {
+                track_index: 0,
+                volume: 1.0,
+                muted: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plan = build_export_plan(
+            Path::new("video_only.mp4"),
+            Path::new("out.mp4"),
+            10_000,
+            0,
+            &edit,
+            ExportPreset::Discord10Mb,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            None,
+            false,
+        );
+        assert!(plan.args.iter().any(|a| a == "-an"));
+        assert!(plan.args.iter().any(|a| a.contains("concat=n=2:v=1:a=0")));
+        assert!(!plan.args.iter().any(|a| a.contains("[0:a:")));
+    }
+
+    #[test]
+    fn audio_exports_and_keyframe_copy_bound_duration_when_middle_cuts_present() {
+        let edit = ClipEditPayload {
+            trim_start_ms: 1_000,
+            trim_end_ms: Some(9_000),
+            middle_cuts: vec![TimeRangeMs {
+                start_ms: 3_000,
+                end_ms: 5_000,
+            }],
+            ..Default::default()
+        };
+        let mp3_plan = build_export_plan(
+            Path::new("in.mp4"),
+            Path::new("out.mp3"),
+            10_000,
+            1,
+            &edit,
+            ExportPreset::AudioMp3,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            None,
+            false,
+        );
+        assert!(mp3_plan
+            .args
+            .iter()
+            .any(|a| a.contains("concat=n=2:v=0:a=1[acat]")));
+
+        let copy_plan = build_export_plan(
+            Path::new("in.mkv"),
+            Path::new("out.mkv"),
+            10_000,
+            1,
+            &edit,
+            ExportPreset::LosslessKeyframeCopy,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            None,
+            false,
+        );
+        assert!(copy_plan.args.iter().any(|a| a == "-t"));
+        assert!(!copy_plan.args.iter().any(|a| a == "-movflags"));
     }
 
     #[test]

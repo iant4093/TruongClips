@@ -47,13 +47,27 @@ pub fn run() {
             }
 
             // Auto-start bundled headless daemon silently if it isn't already running.
-            let endpoint = truongclips_core::default_ipc_endpoint();
+            let startup_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let Some(st) = startup_app.try_state::<AppState>() else {
+                    return;
+                };
+                if st.is_quiescing_or_shutting_down() {
+                    return;
+                }
+                let _start_guard = st.daemon_start_lock().lock().await;
+                if st.is_quiescing_or_shutting_down() {
+                    return;
+                }
+                let endpoint = st.ipc_endpoint().to_string();
                 let ping = truongclips_core::IpcRequest::Ping {
                     client_version: env!("CARGO_PKG_VERSION").into(),
                 };
                 if ipc_client::send_request(&endpoint, &ping).await.is_err() {
-                    let _ = commands::spawn_daemon_if_offline(&endpoint);
+                    let ep = endpoint.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || commands::spawn_daemon_if_offline(&ep))
+                            .await;
                 }
             });
 

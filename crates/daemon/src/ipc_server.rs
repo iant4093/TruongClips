@@ -1,6 +1,6 @@
 use crate::capture_engine::{
-    finalize_session_recording, remux_staged_segments_to_mp4, salvage_session_mkv,
-    stop_child_blocking, LiveCaptureSupervisor,
+    finalize_session_recording, probe_capture_devices, remux_staged_segments_to_mp4,
+    salvage_session_mkv, stop_child_blocking, LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
@@ -295,11 +295,19 @@ impl DaemonState {
         }
     }
 
-    fn start_full_session_recording(&mut self) -> IpcResponse {
+    fn start_full_session_recording(&mut self, preprobed: &PreprobedCaptureDevices) -> IpcResponse {
         if self.session_finalizing {
             return IpcResponse::Error {
                 code: "session_busy".into(),
                 message: "Previous full-session recording is still finalizing; try again shortly."
+                    .into(),
+            };
+        }
+        if self.low_disk_paused {
+            self.play_chime(ChimeKind::Warning);
+            return IpcResponse::Error {
+                code: "low_disk".into(),
+                message: "Low-disk safety brake is active. Free up space on the recording drive before starting a full-session recording."
                     .into(),
             };
         }
@@ -322,6 +330,7 @@ impl DaemonState {
                 &self.config,
                 &self.gpu,
                 &self.monitors_cached,
+                preprobed,
             ) {
                 self.play_chime(ChimeKind::Warning);
                 return IpcResponse::Error {
@@ -643,12 +652,16 @@ async fn dispatch_request(
             let loaded = tokio::task::spawn_blocking(move || {
                 let cfg = AppConfig::load_or_default(&cfg_path);
                 let mons = platform_detector().list_monitors().unwrap_or_default();
-                (cfg, mons)
+                let preprobed = cfg
+                    .as_ref()
+                    .map(|c| probe_capture_devices(&c.recording.capture_target))
+                    .unwrap_or_default();
+                (cfg, mons, preprobed)
             })
             .await;
-            let Ok((Ok(cfg), mons)) = loaded else {
+            let Ok((Ok(cfg), mons, preprobed)) = loaded else {
                 let msg = match loaded {
-                    Ok((Err(e), _)) => e.to_string(),
+                    Ok((Err(e), _, _)) => e.to_string(),
                     Err(e) => e.to_string(),
                     _ => "Config reload failed".into(),
                 };
@@ -671,7 +684,9 @@ async fn dispatch_request(
                 }
                 let gpu = guard.gpu.clone();
                 let mons_cached = guard.monitors_cached.clone();
-                let prev = guard.capture.reconfigure(&cfg, &gpu, &mons_cached);
+                let prev = guard
+                    .capture
+                    .reconfigure(&cfg, &gpu, &mons_cached, &preprobed);
                 guard.config = cfg;
                 prev
             };
@@ -686,6 +701,10 @@ async fn dispatch_request(
             )
         }
         IpcRequest::SetPrivacyMode { enabled } => {
+            let target = state.read().await.capture_target.clone();
+            let preprobed = tokio::task::spawn_blocking(move || probe_capture_devices(&target))
+                .await
+                .unwrap_or_default();
             let prev_child = {
                 let mut guard = state.write().await;
                 guard.privacy_mode = enabled;
@@ -693,7 +712,7 @@ async fn dispatch_request(
                 let cfg = guard.config.clone();
                 let gpu = guard.gpu.clone();
                 let mons = guard.monitors_cached.clone();
-                guard.capture.reconfigure(&cfg, &gpu, &mons)
+                guard.capture.reconfigure(&cfg, &gpu, &mons, &preprobed)
             };
             if let Some(child) = prev_child {
                 let _ = tokio::task::spawn_blocking(move || stop_child_blocking(child)).await;
@@ -710,8 +729,11 @@ async fn dispatch_request(
             )
         }
         IpcRequest::SetCaptureTarget { target } => {
-            let mons = tokio::task::spawn_blocking(|| {
-                platform_detector().list_monitors().unwrap_or_default()
+            let probe_target = target.clone();
+            let (mons, preprobed) = tokio::task::spawn_blocking(move || {
+                let mons = platform_detector().list_monitors().unwrap_or_default();
+                let preprobed = probe_capture_devices(&probe_target);
+                (mons, preprobed)
             })
             .await
             .unwrap_or_default();
@@ -723,7 +745,7 @@ async fn dispatch_request(
                 let cfg = guard.config.clone();
                 let gpu = guard.gpu.clone();
                 let cached = guard.monitors_cached.clone();
-                guard.capture.reconfigure(&cfg, &gpu, &cached)
+                guard.capture.reconfigure(&cfg, &gpu, &cached, &preprobed)
             };
             if let Some(child) = prev_child {
                 let _ = tokio::task::spawn_blocking(move || stop_child_blocking(child)).await;
@@ -944,6 +966,21 @@ async fn dispatch_request(
             }
         }
         IpcRequest::ToggleRecording => {
+            let (already_recording, target) = {
+                let guard = state.read().await;
+                (
+                    guard.recorder_state == RecorderState::RecordingSession,
+                    guard.capture_target.clone(),
+                )
+            };
+            let preprobed = if !already_recording {
+                tokio::task::spawn_blocking(move || probe_capture_devices(&target))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                PreprobedCaptureDevices::default()
+            };
+
             let stop_payload = {
                 let mut guard = state.write().await;
                 if guard.recorder_state == RecorderState::RecordingSession {
@@ -964,7 +1001,7 @@ async fn dispatch_request(
                         bookmarks,
                     ))
                 } else {
-                    return (guard.start_full_session_recording(), false);
+                    return (guard.start_full_session_recording(&preprobed), false);
                 }
             };
 

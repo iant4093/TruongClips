@@ -30,24 +30,14 @@ import type {
 } from '../types/ipc';
 
 function parseClipTracks(tracksJson: string | undefined): ClipTrackMeta[] {
-  if (tracksJson) {
-    try {
-      const parsed = JSON.parse(tracksJson) as ClipTrackMeta[];
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    } catch {
-      // fallback
-    }
+  if (!tracksJson) return [];
+  try {
+    const parsed = JSON.parse(tracksJson) as ClipTrackMeta[];
+    if (Array.isArray(parsed)) return parsed;
+  } catch {
+    // malformed metadata falls back to video-only so exports never reference missing audio streams
   }
-  return [
-    {
-      index: 0,
-      role: 'game',
-      label: 'Game Audio',
-      codec: 'aac',
-      sample_rate_hz: 48000,
-      channels: 2,
-    },
-  ];
+  return [];
 }
 
 function defaultEdit(durationMs: number, tracks: ClipTrackMeta[]): ClipEditPayload {
@@ -222,11 +212,15 @@ export const EditorView: React.FC = () => {
             hdr_to_sdr?: boolean;
             burn_captions?: boolean;
           };
+          const validIdxSet = new Set(parsedTracks.map((t) => t.index));
+          const filteredTracks = (parsedTrackCfg.tracks ?? base.tracks).filter((t) =>
+            validIdxSet.has(t.track_index),
+          );
           setEdit({
             trim_start_ms: savedEdit.trim_start_ms,
             trim_end_ms: savedEdit.trim_end_ms,
             middle_cuts: JSON.parse(savedEdit.middle_cuts_json),
-            tracks: parsedTrackCfg.tracks ?? base.tracks,
+            tracks: filteredTracks.length > 0 || parsedTracks.length === 0 ? filteredTracks : base.tracks,
             crop: JSON.parse(savedEdit.crop_json),
             auto_normalize_lufs: parsedTrackCfg.auto_normalize_lufs ?? null,
             ducking: parsedTrackCfg.ducking ?? base.ducking,
@@ -259,7 +253,10 @@ export const EditorView: React.FC = () => {
 
   // Decoupled slow FFmpeg waveform extraction with cancellation guard
   useEffect(() => {
-    if (!clipId || !clipFilePath) return;
+    if (!clipId || !clipFilePath || tracks.length === 0) {
+      setWaveform([]);
+      return;
+    }
     let cancelled = false;
     setWaveform([]);
     if (!api.isTauriRuntime()) return;
@@ -276,7 +273,14 @@ export const EditorView: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [clipId, clipFilePath, mediaVersion]);
+  }, [clipId, clipFilePath, mediaVersion, tracks.length]);
+
+  // If user switches to a video-only clip while an audio-only preset is selected, reset preset safely
+  useEffect(() => {
+    if (tracks.length === 0 && (exportPreset === 'audio_mp3' || exportPreset === 'audio_wav')) {
+      setExportPreset('discord10_mb');
+    }
+  }, [tracks.length, exportPreset]);
 
   const maxDurationMs = Math.max(clipDurationMs, mediaDurationMs, 1000);
   const rawTrimEnd = edit.trim_end_ms ?? maxDurationMs;
@@ -810,10 +814,14 @@ export const EditorView: React.FC = () => {
           <div className="card-body stack-md">
             <div className="row-between">
               <strong>Multi-Track Audio Mixer</strong>
-              <label className="row muted" style={{ gap: 6, cursor: 'pointer' }}>
+              <label
+                className="row muted"
+                style={{ gap: 6, cursor: tracks.length > 0 ? 'pointer' : 'not-allowed' }}
+              >
                 <input
                   type="checkbox"
-                  checked={edit.auto_normalize_lufs !== null}
+                  disabled={tracks.length === 0}
+                  checked={tracks.length > 0 && edit.auto_normalize_lufs !== null}
                   onChange={(e) =>
                     setEdit((prev) => ({
                       ...prev,
@@ -824,6 +832,13 @@ export const EditorView: React.FC = () => {
                 Normalize -14 LUFS
               </label>
             </div>
+
+            {tracks.length === 0 && (
+              <div className="panel muted" style={{ padding: 10, background: '#1c1c1c', fontSize: 12 }}>
+                No audio tracks detected in this clip (video-only capture). Video trimming, crops,
+                Discord exports, and GIF/WebP exports remain fully available.
+              </div>
+            )}
 
             {edit.tracks.map((trk) => {
               const meta = tracks.find((t) => t.index === trk.track_index);
@@ -1036,17 +1051,23 @@ export const EditorView: React.FC = () => {
                     ['audio_mp3', 'MP3'],
                     ['audio_wav', 'WAV'],
                   ] as Array<[ExportPreset, string]>
-                ).map(([id, label]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    className="button"
-                    aria-pressed={exportPreset === id}
-                    onClick={() => setExportPreset(id)}
-                  >
-                    {label}
-                  </button>
-                ))}
+                ).map(([id, label]) => {
+                  const audioOnly = id === 'audio_mp3' || id === 'audio_wav';
+                  const presetDisabled = audioOnly && tracks.length === 0;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className="button"
+                      disabled={presetDisabled}
+                      title={presetDisabled ? 'Requires at least one audio track' : undefined}
+                      aria-pressed={exportPreset === id}
+                      onClick={() => setExportPreset(id)}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -1163,7 +1184,8 @@ export const EditorView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-primary"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || tracks.length === 0}
+                  title={tracks.length === 0 ? 'Clip has no audio tracks to transcribe' : undefined}
                   onClick={() => void handleGenerateCaptions()}
                 >
                   <Sparkles size={13} />{' '}
@@ -1171,6 +1193,12 @@ export const EditorView: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {tracks.length === 0 && (
+              <div className="muted" style={{ fontSize: 11 }}>
+                Caption transcription requires at least one audio track.
+              </div>
+            )}
 
             {appInfo && appInfo.whisper_available === false && (
               <div className="muted" style={{ fontSize: 11 }}>

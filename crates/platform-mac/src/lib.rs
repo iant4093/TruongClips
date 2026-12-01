@@ -442,9 +442,8 @@ impl AppDetector for MacAppDetector {
                                     for d in displays {
                                         let name =
                                             d["_name"].as_str().unwrap_or("Display").to_string();
-                                        let is_primary = d["spdisplays_main"].as_str()
-                                            == Some("spdisplays_yes")
-                                            || idx == 0;
+                                        let is_primary =
+                                            d["spdisplays_main"].as_str() == Some("spdisplays_yes");
                                         let res_str = d["_spdisplays_pixels"]
                                             .as_str()
                                             .or_else(|| d["_spdisplays_resolution"].as_str())
@@ -467,6 +466,10 @@ impl AppDetector for MacAppDetector {
                                         idx += 1;
                                     }
                                 }
+                            }
+                            if !monitors.is_empty() && !monitors.iter().any(|m| m.is_primary) {
+                                monitors[0].is_primary = true;
+                                monitors[0].name = format!("{} (Primary)", monitors[0].name);
                             }
                         }
                     }

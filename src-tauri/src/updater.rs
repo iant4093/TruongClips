@@ -189,7 +189,6 @@ pub async fn install_native_update(
     let cancel_app = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Some(st) = cancel_app.try_state::<AppState>() {
-            st.begin_shutdown();
             st.cancel_all_and_wait(Duration::from_secs(3));
         }
     })
@@ -210,5 +209,7 @@ pub async fn install_native_update(
         return Err(format!("Failed to install update: {e}"));
     }
 
+    // Only mark permanent shutdown once installation succeeded and we are restarting.
+    state.begin_shutdown();
     app.restart();
 }

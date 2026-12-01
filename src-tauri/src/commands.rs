@@ -299,9 +299,10 @@ pub async fn toggle_recording(state: State<'_, AppState>) -> Result<String, Stri
 
 #[tauri::command]
 pub async fn set_privacy_mode(state: State<'_, AppState>, enabled: bool) -> Result<String, String> {
-    match ipc_client::send_request(
+    match ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
         &IpcRequest::SetPrivacyMode { enabled },
+        std::time::Duration::from_secs(10),
     )
     .await?
     {
@@ -336,9 +337,10 @@ pub async fn set_capture_target(
     state: State<'_, AppState>,
     target: CaptureTarget,
 ) -> Result<String, String> {
-    match ipc_client::send_request(
+    match ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
         &IpcRequest::SetCaptureTarget { target },
+        std::time::Duration::from_secs(10),
     )
     .await?
     {
@@ -425,19 +427,23 @@ pub async fn detect_competing_recorders(
     {
         return Ok(items);
     }
-    let det = platform_detector();
-    det.detect_competing_recorders()
-        .map(|items| {
-            items
-                .into_iter()
-                .map(|r| CompetingRecorderSummary {
-                    name: r.name,
-                    process_name: r.process_name,
-                    pid: r.pid,
-                })
-                .collect()
-        })
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(|| {
+        let det = platform_detector();
+        det.detect_competing_recorders()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|r| CompetingRecorderSummary {
+                        name: r.name,
+                        process_name: r.process_name,
+                        pid: r.pid,
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -455,9 +461,13 @@ pub async fn stop_competing_recorder(
     }
     #[cfg(target_os = "windows")]
     {
-        truongclips_platform_win::WinAppDetector::stop_competing_recorder(pid)
-            .map_err(|e| e.to_string())?;
-        Ok(format!("Stopped competing recorder (PID {pid})."))
+        tokio::task::spawn_blocking(move || {
+            truongclips_platform_win::WinAppDetector::stop_competing_recorder(pid)
+                .map_err(|e| e.to_string())?;
+            Ok::<String, String>(format!("Stopped competing recorder (PID {pid})."))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -505,22 +515,29 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 }
 
 fn sync_daemon_autostart(config: &AppConfig) {
-    if let Some(daemon_bin) = truongclips_media::locate_binary("truongclips-daemon") {
-        #[cfg(target_os = "windows")]
-        let _ = truongclips_platform_win::configure_hkcu_daemon_autostart(
-            config.daemon.autostart,
-            &daemon_bin,
-            config.daemon.startup_delay_secs,
-        );
-        #[cfg(target_os = "macos")]
-        let _ = truongclips_platform_mac::configure_launch_agent_autostart(
-            config.daemon.autostart,
-            &daemon_bin,
-            config.daemon.startup_delay_secs,
-        );
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let _ = (config, daemon_bin);
-    }
+    let daemon_bin = if config.daemon.autostart {
+        let Some(bin) = truongclips_media::locate_binary("truongclips-daemon") else {
+            return;
+        };
+        bin
+    } else {
+        // Removal does not need the daemon binary to exist on disk.
+        PathBuf::new()
+    };
+    #[cfg(target_os = "windows")]
+    let _ = truongclips_platform_win::configure_hkcu_daemon_autostart(
+        config.daemon.autostart,
+        &daemon_bin,
+        config.daemon.startup_delay_secs,
+    );
+    #[cfg(target_os = "macos")]
+    let _ = truongclips_platform_mac::configure_launch_agent_autostart(
+        config.daemon.autostart,
+        &daemon_bin,
+        config.daemon.startup_delay_secs,
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = (config, daemon_bin);
 }
 
 #[tauri::command]
@@ -543,7 +560,12 @@ pub async fn update_config(
     let _ = app
         .asset_protocol_scope()
         .allow_directory(&config.output_dir, true);
-    let _ = ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::ReloadConfig).await;
+    let _ = ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::ReloadConfig,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
     Ok(config)
 }
 
@@ -573,10 +595,16 @@ pub async fn import_portable_config(
         cfg.save_atomic(state.config_path())
             .map_err(|e| e.to_string())?;
     }
+    sync_daemon_autostart(&cfg);
     let _ = app
         .asset_protocol_scope()
         .allow_directory(&cfg.output_dir, true);
-    let _ = ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::ReloadConfig).await;
+    let _ = ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::ReloadConfig,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
     Ok(cfg)
 }
 
@@ -1066,6 +1094,18 @@ pub async fn grab_frame(
     Ok(output_path)
 }
 
+async fn resolve_clip_audio_tracks(clip: &ClipRecord) -> usize {
+    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&clip.tracks_json) {
+        return arr.len();
+    }
+    let path = PathBuf::from(&clip.file_path);
+    tokio::task::spawn_blocking(move || {
+        truongclips_media::probe_clip(&path).map_or(0, |p| p.tracks.len())
+    })
+    .await
+    .unwrap_or(0)
+}
+
 #[tauri::command]
 pub async fn replace_original_lossless_trim(
     state: State<'_, AppState>,
@@ -1085,21 +1125,35 @@ pub async fn replace_original_lossless_trim(
     };
 
     let orig = PathBuf::from(&clip.file_path);
+    let ext = orig
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mp4" | "mov" | "mkv") {
+        return Err(
+            "In-place trim replacement is only supported for MP4, MOV, and MKV clips. Use Export Clip for this container format."
+                .into(),
+        );
+    }
+
     static TRIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = TRIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_os = orig.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.{}.trimmed.tmp.mp4", std::process::id(), seq));
+    tmp_os.push(format!(".{}.{}.trimmed.tmp.{ext}", std::process::id(), seq));
     let tmp = PathBuf::from(tmp_os);
     let preset = if smart_cut {
         ExportPreset::LosslessSmartCut
     } else {
         ExportPreset::LosslessKeyframeCopy
     };
+    let input_audio_tracks = resolve_clip_audio_tracks(&clip).await;
     let (backends, codecs) = local_gpu_caps();
     let plan = truongclips_media::build_export_plan(
         &orig,
         &tmp,
         clip.duration_ms,
+        input_audio_tracks,
         &edit,
         preset,
         &backends,
@@ -1233,10 +1287,24 @@ pub async fn enqueue_and_run_export(
         }
     }
 
+    let input_audio_tracks = resolve_clip_audio_tracks(&clip).await;
+    if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
+    {
+        if let Some(srt) = srt_temp {
+            let _ = fs::remove_file(srt);
+        }
+        let msg = "This clip has no audio tracks to export as MP3/WAV.".to_string();
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        let _ =
+            db.update_export_job_status(&job.id, "failed", 0.0, Some(&msg), Utc::now().timestamp());
+        return Err(msg);
+    }
+
     let plan = truongclips_media::build_export_plan(
         &input_path,
         &out_path,
         clip.duration_ms,
+        input_audio_tracks,
         &edit,
         preset,
         &backends,
@@ -1315,6 +1383,11 @@ pub async fn preview_export_sample(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Clip not found".to_string())?
     };
+    let input_audio_tracks = resolve_clip_audio_tracks(&clip).await;
+    if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
+    {
+        return Err("This clip has no audio tracks to preview as MP3/WAV.".into());
+    }
     let preview_dir = state.data_dir().join("previews");
     let _ = fs::create_dir_all(&preview_dir);
     let out_path = preview_dir.join(format!("sample_{clip_id}.mp4"));
@@ -1323,6 +1396,7 @@ pub async fn preview_export_sample(
         Path::new(&clip.file_path),
         &out_path,
         clip.duration_ms,
+        input_audio_tracks,
         &edit,
         preset,
         &backends,
@@ -1340,6 +1414,7 @@ pub async fn preview_export_sample(
 
 #[tauri::command]
 pub async fn stitch_montage(
+    app: AppHandle,
     state: State<'_, AppState>,
     clip_ids: Vec<String>,
     output_path: String,
@@ -1374,6 +1449,10 @@ pub async fn stitch_montage(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+
+    if let Some(parent) = out_pb.parent() {
+        let _ = app.asset_protocol_scope().allow_directory(parent, false);
+    }
 
     let new_clip = NewClip {
         file_path: output_path.clone(),

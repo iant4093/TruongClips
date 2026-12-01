@@ -10,11 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use truongclips_capture_traits::MonitorInfo;
-use truongclips_core::{AppConfig, EncoderBackend, GpuCapabilities, VideoCodec};
+use truongclips_core::{AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec};
 use truongclips_media::{encoder_quality_args, ffmpeg_video_encoder_name, locate_binary};
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-use truongclips_core::CaptureTarget;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -23,6 +20,29 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Pre-probed platform capture devices so callers can enumerate devices off-lock
+/// inside `spawn_blocking` before acquiring the daemon state write lock.
+#[derive(Debug, Clone, Default)]
+pub struct PreprobedCaptureDevices {
+    #[cfg(target_os = "macos")]
+    avfoundation: Option<(String, Option<String>)>,
+}
+
+/// Probes platform capture device indices (AVFoundation on macOS; no-op elsewhere).
+pub fn probe_capture_devices(target: &CaptureTarget) -> PreprobedCaptureDevices {
+    #[cfg(target_os = "macos")]
+    {
+        PreprobedCaptureDevices {
+            avfoundation: Some(probe_avfoundation_indices(target)),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target;
+        PreprobedCaptureDevices::default()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CaptureProfile {
@@ -67,8 +87,16 @@ impl LiveCaptureSupervisor {
         let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         let max_duration_secs = config.buffer.duration_secs.max(15);
         let generation = 1;
-        let profiles =
-            build_capture_profiles(&ring_dir, generation, segment_secs, config, gpu, monitors);
+        let preprobed = probe_capture_devices(&config.recording.capture_target);
+        let profiles = build_capture_profiles(
+            &ring_dir,
+            generation,
+            segment_secs,
+            config,
+            gpu,
+            monitors,
+            &preprobed,
+        );
         Self {
             ring_dir,
             segment_secs,
@@ -119,9 +147,11 @@ impl LiveCaptureSupervisor {
         config: &AppConfig,
         gpu: &GpuCapabilities,
         monitors: &[MonitorInfo],
+        preprobed: &PreprobedCaptureDevices,
     ) -> Option<Child> {
         let prev = self.take_ring_child();
-        self.clear_ring_segments();
+        // Bump generation immediately so `ring_stats()` ignores segments from the dying child;
+        // stale previous-generation files are safely swept by `prune_old_segments()` once handles close.
         self.generation = self.generation.saturating_add(1);
         self.segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         self.max_duration_secs = config.buffer.duration_secs.max(15);
@@ -132,6 +162,7 @@ impl LiveCaptureSupervisor {
             config,
             gpu,
             monitors,
+            preprobed,
         );
         self.active_profile_idx = 0;
         self.consecutive_failures = 0;
@@ -280,24 +311,30 @@ impl LiveCaptureSupervisor {
         self.started_at = None;
     }
 
+    fn current_generation_prefix(&self) -> String {
+        format!("seg_g{:06}_", self.generation)
+    }
+
     pub fn ring_stats(&self) -> RingStats {
+        let gen_prefix = self.current_generation_prefix();
         let mut segs: Vec<(String, PathBuf, u64)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.ring_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("mkv") {
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !name.starts_with(&gen_prefix) {
+                        continue;
+                    }
                     if let Ok(meta) = entry.metadata() {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        segs.push((name, path, meta.len()));
+                        segs.push((name.to_string(), path, meta.len()));
                     }
                 }
             }
         }
-        // Segment filenames are monotonic (`seg_g<gen>_<06d>.mkv`), immune to wall-clock skew.
+        // Segment filenames are monotonic (`seg_g<06d>_<06d>.mkv`), immune to wall-clock skew.
         segs.sort_by(|a, b| a.0.cmp(&b.0));
         let total_bytes: u64 = segs.iter().map(|(_, _, sz)| *sz).sum();
         let segments: Vec<PathBuf> = segs.into_iter().map(|(_, p, _)| p).collect();
@@ -314,6 +351,23 @@ impl LiveCaptureSupervisor {
     }
 
     fn prune_old_segments(&self) {
+        let gen_prefix = self.current_generation_prefix();
+        // Best-effort cleanup of stale segments from prior generations once old FFmpeg exits.
+        if let Ok(entries) = fs::read_dir(&self.ring_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("mkv") {
+                    let matches_current = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&gen_prefix));
+                    if !matches_current {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+
         let stats = self.ring_stats();
         let max_keep = ((self.max_duration_secs / self.segment_secs).max(2) + 2) as usize;
         if stats.segments.len() > max_keep {
@@ -385,6 +439,7 @@ impl LiveCaptureSupervisor {
         config: &AppConfig,
         gpu: &GpuCapabilities,
         monitors: &[MonitorInfo],
+        preprobed: &PreprobedCaptureDevices,
     ) -> Result<(), String> {
         if self.session_child.is_some() {
             return Err("A full-session recording is already active.".into());
@@ -397,7 +452,7 @@ impl LiveCaptureSupervisor {
         }
 
         let temp_mkv = dest_mp4.with_extension("session.mkv");
-        let args = build_single_file_capture_args(&temp_mkv, config, gpu, monitors);
+        let args = build_single_file_capture_args(&temp_mkv, config, gpu, monitors, preprobed);
 
         let mut cmd = Command::new(ffmpeg);
         cmd.args(&args)
@@ -683,12 +738,15 @@ fn build_capture_profiles(
     config: &AppConfig,
     gpu: &GpuCapabilities,
     monitors: &[MonitorInfo],
+    preprobed: &PreprobedCaptureDevices,
 ) -> Vec<CaptureProfile> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = preprobed;
     let fps = config.recording.fps.clamp(15, 240);
     let gop = fps * 2;
     let cqp = config.recording.cqp.clamp(14, 38);
     let pattern = ring_dir
-        .join(format!("seg_g{generation}_%06d.mkv"))
+        .join(format!("seg_g{generation:06}_%06d.mkv"))
         .to_string_lossy()
         .into_owned();
     let mut profiles = Vec::new();
@@ -997,7 +1055,10 @@ fn build_capture_profiles(
         } else {
             "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
         };
-        let (screen_idx, audio_idx) = probe_avfoundation_indices(&config.recording.capture_target);
+        let (screen_idx, audio_idx) = preprobed
+            .avfoundation
+            .clone()
+            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target));
 
         if !config.audio.privacy_mode_active {
             if let Some(ref a_idx) = audio_idx {
@@ -1170,7 +1231,10 @@ fn build_single_file_capture_args(
     config: &AppConfig,
     gpu: &GpuCapabilities,
     monitors: &[MonitorInfo],
+    preprobed: &PreprobedCaptureDevices,
 ) -> Vec<String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = preprobed;
     let fps = config.recording.fps.clamp(15, 240);
     let gop = fps * 2;
     let cqp = config.recording.cqp.clamp(14, 38);
@@ -1252,7 +1316,10 @@ fn build_single_file_capture_args(
         } else {
             "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
         };
-        let (screen_idx, audio_idx) = probe_avfoundation_indices(&config.recording.capture_target);
+        let (screen_idx, audio_idx) = preprobed
+            .avfoundation
+            .clone()
+            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target));
         let av_input = match (config.audio.privacy_mode_active, audio_idx) {
             (false, Some(a)) => format!("{screen_idx}:{a}"),
             _ => format!("{screen_idx}:none"),
