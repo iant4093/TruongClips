@@ -87,15 +87,30 @@ function findFileRecursive(dir, targetName) {
 }
 
 async function stageWindows() {
-  // BtbN GPL release branch 7.1 build includes NVENC, AMF, QSV, ddagrab, libx264, libsvtav1.
-  const url =
-    process.env.TRUONGCLIPS_FFMPEG_WIN_URL ||
-    'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-7.1.zip';
+  // BtbN GPL builds include NVENC, AMF, QSV, ddagrab, libx264, and libsvtav1.
+  // Prefer the current stable release branch and fall back to master-latest if BtbN rotates tags.
+  const urls = process.env.TRUONGCLIPS_FFMPEG_WIN_URL
+    ? [process.env.TRUONGCLIPS_FFMPEG_WIN_URL]
+    : [
+        'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip',
+        'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip',
+      ];
   const expectedSha = process.env.TRUONGCLIPS_FFMPEG_WIN_SHA256 || '';
   const zipPath = join(cacheDir, 'ffmpeg-win64.zip');
   const extractDir = join(cacheDir, 'win-extract');
 
-  await downloadFile(url, zipPath, expectedSha);
+  let lastErr;
+  for (const url of urls) {
+    try {
+      await downloadFile(url, zipPath, expectedSha);
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[sidecars] Failed to fetch ${url}: ${err.message}`);
+    }
+  }
+  if (lastErr) throw lastErr;
   mkdirSync(extractDir, { recursive: true });
 
   console.log('[sidecars] Extracting Windows FFmpeg archive...');
