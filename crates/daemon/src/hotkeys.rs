@@ -2,7 +2,9 @@
 //! with zero UI process running and zero injection/hooking).
 
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use truongclips_core::config::HotkeyConfig;
 
@@ -22,7 +24,7 @@ pub struct HotkeyController {
     #[cfg(target_os = "windows")]
     reload_tx: Option<std::sync::mpsc::Sender<Option<HotkeyConfig>>>,
     #[cfg(target_os = "windows")]
-    thread_id: Option<u32>,
+    thread_id: Arc<AtomicU32>,
     #[cfg(target_os = "windows")]
     handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     #[cfg(target_os = "windows")]
@@ -44,11 +46,14 @@ impl HotkeyController {
             if !handle_alive {
                 return;
             }
-            if let (Some(tx), Some(tid)) = (&self.reload_tx, self.thread_id) {
-                let _ = tx.send(Some(config));
-                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
-                let _ = unsafe { PostThreadMessageW(tid, WM_APP + 1, WPARAM(0), LPARAM(0)) };
+            let tid = self.thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                if let Some(tx) = &self.reload_tx {
+                    let _ = tx.send(Some(config));
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
+                    let _ = unsafe { PostThreadMessageW(tid, WM_APP + 1, WPARAM(0), LPARAM(0)) };
+                }
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -65,17 +70,41 @@ impl HotkeyController {
             }
             let join_handle = self.handle.lock().ok().and_then(|mut g| g.take());
             if let Some(handle) = join_handle {
-                if !handle.is_finished() {
-                    if let (Some(tx), Some(tid)) = (&self.reload_tx, self.thread_id) {
-                        let _ = tx.send(None);
-                        use windows::Win32::Foundation::{LPARAM, WPARAM};
-                        use windows::Win32::UI::WindowsAndMessaging::{
-                            PostThreadMessageW, WM_QUIT,
-                        };
-                        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                if handle.is_finished() {
+                    let _ = handle.join();
+                    return;
+                }
+                if let Some(tx) = &self.reload_tx {
+                    let _ = tx.send(None);
+                }
+                // Wait briefly for the OS thread to publish its Win32 TID if still starting up.
+                let mut tid = self.thread_id.load(Ordering::Acquire);
+                for _ in 0..25 {
+                    if tid != 0 || handle.is_finished() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    tid = self.thread_id.load(Ordering::Acquire);
+                }
+                let mut posted = false;
+                if tid != 0 && !handle.is_finished() {
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+                    for _ in 0..10 {
+                        if unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
+                        {
+                            posted = true;
+                            break;
+                        }
+                        if handle.is_finished() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                 }
-                let _ = handle.join();
+                if posted || handle.is_finished() {
+                    let _ = handle.join();
+                }
             }
         }
     }
@@ -104,6 +133,8 @@ pub fn spawn_global_hotkeys(
     {
         let (reload_tx, reload_rx) = std::sync::mpsc::channel::<Option<HotkeyConfig>>();
         let (tid_tx, tid_rx) = std::sync::mpsc::sync_channel::<u32>(1);
+        let shared_tid = Arc::new(AtomicU32::new(0));
+        let thread_tid = Arc::clone(&shared_tid);
 
         let join_handle = std::thread::spawn(move || {
             use tracing::{info, warn};
@@ -118,7 +149,9 @@ pub fn spawn_global_hotkeys(
 
             let mut init_msg = MSG::default();
             let _ = unsafe { PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE) };
-            let _ = tid_tx.send(unsafe { GetCurrentThreadId() });
+            let tid = unsafe { GetCurrentThreadId() };
+            thread_tid.store(tid, Ordering::Release);
+            let _ = tid_tx.send(tid);
 
             fn register_all(cfg: &HotkeyConfig) -> Vec<(i32, HotkeyAction)> {
                 let bindings: &[(i32, &str, HotkeyAction)] = &[
@@ -289,10 +322,10 @@ pub fn spawn_global_hotkeys(
             }
         });
 
-        let thread_id = tid_rx.recv_timeout(std::time::Duration::from_secs(2)).ok();
+        let _ = tid_rx.recv_timeout(std::time::Duration::from_secs(2));
         HotkeyController {
             reload_tx: Some(reload_tx),
-            thread_id,
+            thread_id: shared_tid,
             handle: std::sync::Mutex::new(Some(join_handle)),
             stopped: AtomicBool::new(false),
         }

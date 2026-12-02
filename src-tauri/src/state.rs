@@ -5,7 +5,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use truongclips_core::config::{default_config_path, default_data_dir, default_db_path};
-use truongclips_core::{default_ipc_endpoint, AppConfig, Database};
+use truongclips_core::{default_ipc_endpoint, AppConfig, Database, GpuCapabilities};
+
+fn probe_local_gpu_caps() -> GpuCapabilities {
+    #[cfg(target_os = "windows")]
+    {
+        truongclips_platform_win::probe_gpu_capabilities()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        truongclips_platform_mac::probe_gpu_capabilities()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        truongclips_platform_win::probe_gpu_capabilities()
+    }
+}
 
 pub struct ResourceLockGuard {
     set: Arc<Mutex<HashSet<String>>>,
@@ -24,14 +39,17 @@ pub struct AppState {
     data_dir: PathBuf,
     config_path: PathBuf,
     ipc_endpoint: String,
+    gpu_caps: GpuCapabilities,
     db: Mutex<Database>,
     config_lock: Mutex<()>,
+    autostart_lock: Mutex<()>,
     daemon_start_lock: tokio::sync::Mutex<()>,
     active_clip_ops: Arc<Mutex<HashSet<String>>>,
     active_model_downloads: Arc<Mutex<HashSet<String>>>,
     update_lock: Arc<AtomicBool>,
     quiescing: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 fn sweep_stale_temp_artifacts(data_dir: &Path) {
@@ -78,6 +96,18 @@ fn sweep_stale_temp_artifacts(data_dir: &Path) {
             }
         }
     }
+    // Remove orphaned live_snapshots temp files (*.tmp.*.mp4)
+    let snaps_dir = data_dir.join("live_snapshots");
+    if let Ok(entries) = fs::read_dir(&snaps_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.contains(".tmp.") && name.ends_with(".mp4") {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -116,19 +146,23 @@ impl AppState {
             }
         }
         sweep_stale_temp_artifacts(&data_dir);
+        let gpu_caps = probe_local_gpu_caps();
 
         Ok(Self {
             data_dir,
             config_path,
             ipc_endpoint: default_ipc_endpoint(),
+            gpu_caps,
             db: Mutex::new(db),
             config_lock: Mutex::new(()),
+            autostart_lock: Mutex::new(()),
             daemon_start_lock: tokio::sync::Mutex::new(()),
             active_clip_ops: Arc::new(Mutex::new(HashSet::new())),
             active_model_downloads: Arc::new(Mutex::new(HashSet::new())),
             update_lock: Arc::new(AtomicBool::new(false)),
             quiescing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -140,6 +174,10 @@ impl AppState {
         &self.ipc_endpoint
     }
 
+    pub fn gpu_caps(&self) -> &GpuCapabilities {
+        &self.gpu_caps
+    }
+
     pub fn db(&self) -> &Mutex<Database> {
         &self.db
     }
@@ -148,8 +186,16 @@ impl AppState {
         &self.config_lock
     }
 
+    pub fn autostart_lock(&self) -> &Mutex<()> {
+        &self.autostart_lock
+    }
+
     pub fn daemon_start_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.daemon_start_lock
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
     }
 
     pub fn is_quiescing_or_shutting_down(&self) -> bool {
@@ -191,11 +237,16 @@ impl UpdaterAppState for AppState {
     }
 
     fn enter_update_quiesce(&self) -> UpdateLockGuard {
-        UpdateLockGuard::set_scoped(&self.quiescing)
+        UpdateLockGuard::set_scoped_with_cancel(
+            &self.quiescing,
+            &self.cancel_flag,
+            &self.shutting_down,
+        )
     }
 
     fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.cancel_flag.store(true, Ordering::SeqCst);
     }
 
     fn cancel_all_and_wait(&self, timeout: std::time::Duration) {

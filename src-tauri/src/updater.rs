@@ -27,6 +27,7 @@ pub trait UpdaterAppState: Send + Sync + 'static {
 
 pub struct UpdateLockGuard {
     flag: Arc<AtomicBool>,
+    cancel_flag: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
 }
 
 impl UpdateLockGuard {
@@ -35,13 +36,20 @@ impl UpdateLockGuard {
             .ok()
             .map(|_| Self {
                 flag: Arc::clone(flag),
+                cancel_flag: None,
             })
     }
 
-    pub fn set_scoped(flag: &Arc<AtomicBool>) -> Self {
+    pub fn set_scoped_with_cancel(
+        flag: &Arc<AtomicBool>,
+        cancel_flag: &Arc<AtomicBool>,
+        shutting_down: &Arc<AtomicBool>,
+    ) -> Self {
         flag.store(true, Ordering::SeqCst);
+        cancel_flag.store(true, Ordering::SeqCst);
         Self {
             flag: Arc::clone(flag),
+            cancel_flag: Some((Arc::clone(cancel_flag), Arc::clone(shutting_down))),
         }
     }
 }
@@ -49,6 +57,74 @@ impl UpdateLockGuard {
 impl Drop for UpdateLockGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
+        if let Some((ref cancel, ref shutting_down)) = self.cancel_flag {
+            if !shutting_down.load(Ordering::Acquire) {
+                cancel.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_OBJECT_0: u32 = 0;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                desired_access: u32,
+                inherit_handle: i32,
+                process_id: u32,
+            ) -> *mut c_void;
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+        }
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let res = unsafe { WaitForSingleObject(handle, ms) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        res == WAIT_OBJECT_0
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let Ok(ip) = i32::try_from(pid) else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let rc = unsafe { kill(ip, 0) };
+            if rc == -1 {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                // ESRCH (3) on macOS/Linux means the process no longer exists.
+                if errno == Some(3) {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = timeout;
+        true
     }
 }
 
@@ -167,29 +243,51 @@ pub async fn install_native_update(
     let _quiesce_guard = state.enter_update_quiesce();
     let _daemon_guard = state.daemon_start_lock().lock().await;
     let endpoint = state.ipc_endpoint().to_string();
-    let _ = crate::ipc_client::send_request_with_timeout(
-        &endpoint,
-        &truongclips_core::IpcRequest::QuiesceForUpdate,
-        Duration::from_secs(10),
-    )
-    .await;
-
-    // Wait briefly for the daemon IPC listener to terminate cleanly before replacing files.
     let ping = truongclips_core::IpcRequest::Ping {
         client_version: env!("CARGO_PKG_VERSION").into(),
     };
-    for _ in 0..10 {
-        if crate::ipc_client::send_request_with_timeout(
+    let daemon_pid = match crate::ipc_client::send_request_with_timeout(
+        &endpoint,
+        &ping,
+        Duration::from_secs(2),
+    )
+    .await
+    {
+        Ok(truongclips_core::IpcResponse::Pong { pid, .. }) => Some(pid),
+        _ => None,
+    };
+
+    if let Some(pid) = daemon_pid {
+        let quiesce_res = crate::ipc_client::send_request_with_timeout(
             &endpoint,
-            &ping,
-            Duration::from_millis(300),
+            &truongclips_core::IpcRequest::QuiesceForUpdate,
+            Duration::from_secs(25),
         )
-        .await
-        .is_err()
-        {
-            break;
+        .await;
+        if let Err(err) = quiesce_res {
+            // Even if the IPC reply timed out while finalizing, wait briefly on PID exit before failing.
+            let exited = tokio::task::spawn_blocking(move || {
+                wait_for_process_exit(pid, Duration::from_secs(10))
+            })
+            .await
+            .unwrap_or(false);
+            if !exited {
+                return Err(format!(
+                    "Background daemon (PID {pid}) did not stop cleanly before update ({err}). Stop any active recording and try again."
+                ));
+            }
+        } else {
+            let exited = tokio::task::spawn_blocking(move || {
+                wait_for_process_exit(pid, Duration::from_secs(10))
+            })
+            .await
+            .unwrap_or(false);
+            if !exited {
+                return Err(format!(
+                    "Background daemon (PID {pid}) is still running after quiesce. Stop any active recording and try again."
+                ));
+            }
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     let cancel_app = app.clone();

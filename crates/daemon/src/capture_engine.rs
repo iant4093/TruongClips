@@ -120,17 +120,36 @@ impl LiveCaptureSupervisor {
     }
 
     /// Checks whether an active full-session `ffmpeg` process exited unexpectedly on its own.
-    pub fn poll_session_exited(&mut self) -> Option<(PathBuf, PathBuf, String)> {
-        let exited = match self.session_child.as_mut() {
-            Some((child, _, _, _)) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
-            None => false,
+    /// If `try_wait()` fails fatally, returns `Some(child)` so the caller kills/reaps it off-lock
+    /// before salvaging `temp_mkv`.
+    pub fn poll_session_exited(&mut self) -> Option<(Option<Child>, PathBuf, PathBuf, String)> {
+        enum PollState {
+            Running,
+            ExitedCleanly,
+            FatalError,
+        }
+        let state = match self.session_child.as_mut() {
+            Some((child, _, _, _)) => match child.try_wait() {
+                Ok(Some(_)) => PollState::ExitedCleanly,
+                Ok(None) => PollState::Running,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => PollState::Running,
+                Err(_) => PollState::FatalError,
+            },
+            None => PollState::Running,
         };
-        if exited {
-            self.session_child
+        match state {
+            PollState::Running => None,
+            PollState::ExitedCleanly => self
+                .session_child
                 .take()
-                .map(|(_, temp_mkv, dest_mp4, game_name)| (temp_mkv, dest_mp4, game_name))
-        } else {
-            None
+                .map(|(_, temp_mkv, dest_mp4, game_name)| (None, temp_mkv, dest_mp4, game_name)),
+            PollState::FatalError => {
+                self.session_child
+                    .take()
+                    .map(|(child, temp_mkv, dest_mp4, game_name)| {
+                        (Some(child), temp_mkv, dest_mp4, game_name)
+                    })
+            }
         }
     }
 
@@ -180,13 +199,14 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) -> Option<Child> {
         self.prune_old_segments();
 
         if self.paused || capture_disabled_by_env() {
-            return;
+            return None;
         }
 
+        let mut orphaned_child: Option<Child> = None;
         if let Some(ref mut child) = self.child {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -233,10 +253,13 @@ impl LiveCaptureSupervisor {
                     {
                         self.consecutive_failures = 0;
                     }
-                    return;
+                    return None;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    return None;
                 }
                 Err(_) => {
-                    self.child = None;
+                    orphaned_child = self.child.take();
                     self.started_at = None;
                 }
             }
@@ -244,12 +267,13 @@ impl LiveCaptureSupervisor {
 
         if let Some(retry_at) = self.next_retry_at {
             if Instant::now() < retry_at {
-                return;
+                return orphaned_child;
             }
             self.next_retry_at = None;
         }
 
         self.spawn_ring_capture();
+        orphaned_child
     }
 
     fn spawn_ring_capture(&mut self) {
@@ -374,62 +398,22 @@ impl LiveCaptureSupervisor {
         }
     }
 
+    /// Captures lightweight metadata so segment scanning and hard-link/copy staging can run
+    /// completely off-lock inside `spawn_blocking`.
+    pub fn remux_snapshot(&self) -> RemuxSnapshot {
+        RemuxSnapshot {
+            ring_dir: self.ring_dir.clone(),
+            generation: self.generation,
+            segment_secs: self.segment_secs,
+            max_duration_secs: self.max_duration_secs,
+            is_capturing: self.child.is_some(),
+        }
+    }
+
     /// Stages finalized segments into a dedicated temp directory via hard-links (fallback copy)
     /// so live pruning or profile reconfiguration cannot delete files while off-lock remux runs.
     pub fn stage_remux_segments(&self) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
-        let stats = self.ring_stats();
-        if stats.segments.is_empty() {
-            return Err("No captured ring-buffer segments available yet.".into());
-        }
-
-        // While live capture is actively running, the newest segment is still open for writing
-        // by FFmpeg; never hard-link or remux an unfinalized live MKV.
-        let usable: &[PathBuf] = if self.child.is_some() {
-            if stats.segments.len() < 2 {
-                return Err(
-                    "Waiting for the first finalized ring-buffer segment. Try again in 2–5 seconds."
-                        .into(),
-                );
-            }
-            &stats.segments[..stats.segments.len() - 1]
-        } else {
-            &stats.segments[..]
-        };
-
-        let non_empty: Vec<&PathBuf> = usable
-            .iter()
-            .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 1024))
-            .collect();
-
-        if non_empty.is_empty() {
-            return Err(
-                "Ring-buffer segments are still initializing (< 1 KB). Wait 2–3 seconds and try again."
-                    .into(),
-            );
-        }
-
-        let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_dir = self
-            .ring_dir
-            .join(format!("remux_stage_{}_{}", std::process::id(), seq));
-        fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
-
-        let mut staged = Vec::with_capacity(non_empty.len());
-        for (i, seg) in non_empty.iter().enumerate() {
-            let dst = stage_dir.join(format!("seg_{i:06}.mkv"));
-            if fs::hard_link(seg, &dst).is_err() {
-                if let Err(err) = fs::copy(seg, &dst) {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    return Err(format!(
-                        "Failed to stage ring-buffer segment {} for remux: {err}",
-                        seg.display()
-                    ));
-                }
-            }
-            staged.push(dst);
-        }
-
-        Ok((stage_dir, staged, stats.buffered_secs))
+        stage_remux_segments_off_lock(&self.remux_snapshot())
     }
 
     pub fn remux_ring_to_mp4(&self, dest_mp4: &Path) -> Result<usize, String> {
@@ -495,6 +479,91 @@ impl Drop for LiveCaptureSupervisor {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemuxSnapshot {
+    pub ring_dir: PathBuf,
+    pub generation: u64,
+    pub segment_secs: u32,
+    pub max_duration_secs: u32,
+    pub is_capturing: bool,
+}
+
+/// Scans `ring_dir` for finalized segments matching `snap.generation` and stages them into a
+/// dedicated temp directory via hard-links (fallback copy), safe to invoke inside `spawn_blocking`.
+pub fn stage_remux_segments_off_lock(
+    snap: &RemuxSnapshot,
+) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
+    let gen_prefix = format!("seg_g{:06}_", snap.generation);
+    let mut segs: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&snap.ring_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("mkv") {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with(&gen_prefix) {
+                        segs.push((name.to_string(), path));
+                    }
+                }
+            }
+        }
+    }
+    segs.sort_by(|a, b| a.0.cmp(&b.0));
+    let segments: Vec<PathBuf> = segs.into_iter().map(|(_, p)| p).collect();
+    let buffered_secs =
+        (segments.len() as f32 * snap.segment_secs as f32).min(snap.max_duration_secs as f32);
+
+    if segments.is_empty() {
+        return Err("No captured ring-buffer segments available yet.".into());
+    }
+
+    let usable: &[PathBuf] = if snap.is_capturing {
+        if segments.len() < 2 {
+            return Err(
+                "Waiting for the first finalized ring-buffer segment. Try again in 2–5 seconds."
+                    .into(),
+            );
+        }
+        &segments[..segments.len() - 1]
+    } else {
+        &segments[..]
+    };
+
+    let non_empty: Vec<&PathBuf> = usable
+        .iter()
+        .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 1024))
+        .collect();
+
+    if non_empty.is_empty() {
+        return Err(
+            "Ring-buffer segments are still initializing (< 1 KB). Wait 2–3 seconds and try again."
+                .into(),
+        );
+    }
+
+    let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = snap
+        .ring_dir
+        .join(format!("remux_stage_{}_{}", std::process::id(), seq));
+    fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+
+    let mut staged = Vec::with_capacity(non_empty.len());
+    for (i, seg) in non_empty.iter().enumerate() {
+        let dst = stage_dir.join(format!("seg_{i:06}.mkv"));
+        if fs::hard_link(seg, &dst).is_err() {
+            if let Err(err) = fs::copy(seg, &dst) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(format!(
+                    "Failed to stage ring-buffer segment {} for remux: {err}",
+                    seg.display()
+                ));
+            }
+        }
+        staged.push(dst);
+    }
+
+    Ok((stage_dir, staged, buffered_secs))
 }
 
 struct StageDirGuard(PathBuf);

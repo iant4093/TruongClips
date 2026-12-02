@@ -1,13 +1,14 @@
 use crate::capture_engine::{
     finalize_session_recording, probe_capture_devices, remux_staged_segments_to_mp4,
-    salvage_session_mkv, stop_child_blocking, LiveCaptureSupervisor, PreprobedCaptureDevices,
+    salvage_session_mkv, stage_remux_segments_off_lock, stop_child_blocking, LiveCaptureSupervisor,
+    PreprobedCaptureDevices,
 };
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
 use chrono::Local;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -42,10 +43,55 @@ struct WatcherProbeResult {
     slow_poll: Option<(bool, Vec<CompetingRecorderSummary>)>,
 }
 
+struct JobGuard(Arc<AtomicUsize>);
+impl JobGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct AtomicFlagGuard(Arc<AtomicBool>);
+impl AtomicFlagGuard {
+    fn acquire(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(Arc::clone(flag))
+    }
+}
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 struct WatcherSideEffects {
     ring_child_to_stop: Option<Child>,
+    orphaned_ring_child: Option<Child>,
+    sleep_guard_to_drop: Option<SleepGuard>,
     session_to_finalize: Option<(Child, PathBuf, PathBuf, String)>,
-    crashed_session_to_salvage: Option<(PathBuf, PathBuf, String)>,
+    crashed_session_to_salvage: Option<(Option<Child>, PathBuf, PathBuf, String)>,
     bookmarks: Vec<PendingBookmark>,
     saved_at: Instant,
     meta: (u32, u32, u32, u64, u32),
@@ -57,9 +103,11 @@ pub struct DaemonState {
     config_path: PathBuf,
     config: AppConfig,
     recorder_state: RecorderState,
+    shutting_down: bool,
     sensitive_paused: bool,
     low_disk_paused: bool,
-    session_finalizing: bool,
+    session_finalizing: Arc<AtomicBool>,
+    in_flight_jobs: Arc<AtomicUsize>,
     on_battery_cached: bool,
     last_slow_poll: Option<Instant>,
     monitors_cached: Vec<MonitorInfo>,
@@ -100,9 +148,11 @@ impl DaemonState {
             config_path,
             config,
             recorder_state: RecorderState::Buffering,
+            shutting_down: false,
             sensitive_paused: false,
             low_disk_paused: false,
-            session_finalizing: false,
+            session_finalizing: Arc::new(AtomicBool::new(false)),
+            in_flight_jobs: Arc::new(AtomicUsize::new(0)),
             on_battery_cached: false,
             last_slow_poll: None,
             monitors_cached,
@@ -129,6 +179,8 @@ impl DaemonState {
     fn apply_watcher_probe(&mut self, probe: WatcherProbeResult) -> WatcherSideEffects {
         let mut effects = WatcherSideEffects {
             ring_child_to_stop: None,
+            orphaned_ring_child: None,
+            sleep_guard_to_drop: None,
             session_to_finalize: None,
             crashed_session_to_salvage: None,
             bookmarks: Vec::new(),
@@ -141,6 +193,9 @@ impl DaemonState {
                 self.cfr_pacer.target_fps(),
             ),
         };
+        if self.shutting_down {
+            return effects;
+        }
 
         // 1. Foreground app & Sensitive-Window Auto-Pause + Post-Exit Buffer Grace Period
         if let Some(fg) = probe.fg {
@@ -203,7 +258,7 @@ impl DaemonState {
             if let Some(salvage) = self.capture.poll_session_exited() {
                 warn!("Full-session recording worker exited unexpectedly; recovering state.");
                 self.recorder_state = RecorderState::Buffering;
-                self.sleep_guard = None;
+                effects.sleep_guard_to_drop = self.sleep_guard.take();
                 self.play_chime(ChimeKind::Warning);
                 effects.bookmarks = self.pending_bookmarks.drain(..).collect();
                 effects.saved_at = Instant::now();
@@ -222,7 +277,9 @@ impl DaemonState {
                     effects.bookmarks = self.pending_bookmarks.drain(..).collect();
                     effects.saved_at = Instant::now();
                 }
-                self.sleep_guard = None;
+                if effects.sleep_guard_to_drop.is_none() {
+                    effects.sleep_guard_to_drop = self.sleep_guard.take();
+                }
             }
             self.recorder_state = RecorderState::PausedLowDisk;
         } else if self.sensitive_paused {
@@ -242,7 +299,7 @@ impl DaemonState {
             .retain(|b| b.dropped_at.elapsed() <= max_bm_age);
 
         // 7. Advance live capture supervisor & prune rolling ring segments
-        self.capture.tick();
+        effects.orphaned_ring_child = self.capture.tick();
 
         effects
     }
@@ -306,7 +363,13 @@ impl DaemonState {
     }
 
     fn start_full_session_recording(&mut self, preprobed: &PreprobedCaptureDevices) -> IpcResponse {
-        if self.session_finalizing {
+        if self.shutting_down {
+            return IpcResponse::Error {
+                code: "shutting_down".into(),
+                message: "Daemon is shutting down or updating.".into(),
+            };
+        }
+        if self.session_finalizing.load(Ordering::Acquire) {
             return IpcResponse::Error {
                 code: "session_busy".into(),
                 message: "Previous full-session recording is still finalizing; try again shortly."
@@ -486,12 +549,20 @@ fn index_saved_clip_detached(
 }
 
 async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
-    let (output_dir, do_slow_poll) = {
+    let (output_dir, do_slow_poll, in_flight, session_fin) = {
         let guard = state.read().await;
+        if guard.shutting_down {
+            return;
+        }
         let slow = guard
             .last_slow_poll
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
-        (guard.config.output_dir.clone(), slow)
+        (
+            guard.config.output_dir.clone(),
+            slow,
+            Arc::clone(&guard.in_flight_jobs),
+            Arc::clone(&guard.session_finalizing),
+        )
     };
 
     // Execute all potentially blocking OS probes off the Tokio runtime and without holding any lock!
@@ -529,16 +600,36 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
 
     let effects = {
         let mut guard = state.write().await;
+        if guard.shutting_down {
+            return;
+        }
         guard.apply_watcher_probe(probe)
     };
 
-    // Stop detached FFmpeg children or salvage crashed recordings off-lock.
-    if let Some(child) = effects.ring_child_to_stop {
-        let _ = tokio::task::spawn_blocking(move || stop_child_blocking(child)).await;
+    // Stop detached FFmpeg children, drop SleepGuard, or finalize/salvage recordings off-lock.
+    if effects.ring_child_to_stop.is_some()
+        || effects.orphaned_ring_child.is_some()
+        || effects.sleep_guard_to_drop.is_some()
+    {
+        let c1 = effects.ring_child_to_stop;
+        let c2 = effects.orphaned_ring_child;
+        let sg = effects.sleep_guard_to_drop;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(child) = c1 {
+                stop_child_blocking(child);
+            }
+            if let Some(child) = c2 {
+                stop_child_blocking(child);
+            }
+            drop(sg);
+        })
+        .await;
     }
     let mut bookmarks_opt = Some(effects.bookmarks);
     let saved_at = effects.saved_at;
     if let Some(session_handle) = effects.session_to_finalize {
+        let _job = JobGuard::acquire(&in_flight);
+        let _fin = AtomicFlagGuard::acquire(&session_fin);
         let (w, h, fps, dropped, target_fps) = effects.meta;
         let bms = bookmarks_opt.take().unwrap_or_default();
         let _ = tokio::task::spawn_blocking(move || {
@@ -550,10 +641,15 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         })
         .await;
     }
-    if let Some((temp_mkv, dest_mp4, game)) = effects.crashed_session_to_salvage {
+    if let Some((fatal_child, temp_mkv, dest_mp4, game)) = effects.crashed_session_to_salvage {
+        let _job = JobGuard::acquire(&in_flight);
+        let _fin = AtomicFlagGuard::acquire(&session_fin);
         let (w, h, fps, dropped, target_fps) = effects.meta;
         let bms = bookmarks_opt.take().unwrap_or_default();
         let _ = tokio::task::spawn_blocking(move || {
+            if let Some(child) = fatal_child {
+                stop_child_blocking(child);
+            }
             if let Ok(Some((dest, g))) = salvage_session_mkv(temp_mkv, dest_mp4, game) {
                 index_saved_clip_detached(&dest, &g, w, h, fps, dropped, target_fps, bms, saved_at);
             }
@@ -725,6 +821,15 @@ async fn dispatch_request(
             };
             let prev_child = {
                 let mut guard = state.write().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "Daemon is shutting down or updating.".into(),
+                        },
+                        false,
+                    );
+                }
                 guard.privacy_mode = cfg.audio.privacy_mode_active;
                 guard.capture_target = cfg.recording.capture_target.clone();
                 guard.cfr_pacer = CfrPacer::new(cfg.recording.fps);
@@ -757,6 +862,15 @@ async fn dispatch_request(
                 .unwrap_or_default();
             let prev_child = {
                 let mut guard = state.write().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "Daemon is shutting down or updating.".into(),
+                        },
+                        false,
+                    );
+                }
                 guard.privacy_mode = enabled;
                 guard.config.audio.privacy_mode_active = enabled;
                 let cfg = guard.config.clone();
@@ -789,6 +903,15 @@ async fn dispatch_request(
             .unwrap_or_default();
             let prev_child = {
                 let mut guard = state.write().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "Daemon is shutting down or updating.".into(),
+                        },
+                        false,
+                    );
+                }
                 guard.capture_target = target.clone();
                 guard.config.recording.capture_target = target;
                 guard.monitors_cached = mons;
@@ -854,65 +977,86 @@ async fn dispatch_request(
         }
         IpcRequest::TriggerSaveReplay { tag } => {
             let saved_at = Instant::now();
-            let prep = {
-                let mut guard = state.write().await;
-                // Stage finalized segments BEFORE draining pending_bookmarks so bookmarks are never lost on error!
-                match guard.capture.stage_remux_segments() {
-                    Ok((stage_dir, segments, _)) => {
-                        guard.saved_replay_count += 1;
-                        let game = guard
-                            .active_game
-                            .clone()
-                            .unwrap_or_else(|| "Desktop".to_string());
-                        let mut ctx = NamingContext::new(&game, Local::now());
-                        ctx.tag = tag;
-                        let dest = deduplicate_dest_path(render_clip_path(
-                            &guard.config.output_dir,
-                            guard.config.nvidia_folder_structure,
-                            &guard.config.naming_template,
-                            &ctx,
-                        ));
-                        let bookmarks: Vec<PendingBookmark> =
-                            guard.pending_bookmarks.drain(..).collect();
-                        Ok((
-                            stage_dir,
-                            segments,
-                            dest,
-                            game,
-                            guard.config.recording.width,
-                            guard.config.recording.height,
-                            guard.config.recording.fps,
-                            guard.cfr_pacer.dropped_frames(),
-                            guard.cfr_pacer.target_fps(),
-                            bookmarks,
-                        ))
-                    }
-                    Err(err) => Err(err),
+            let (snap, in_flight) = {
+                let guard = state.read().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "Daemon is shutting down or updating.".into(),
+                        },
+                        false,
+                    );
+                }
+                (
+                    guard.capture.remux_snapshot(),
+                    Arc::clone(&guard.in_flight_jobs),
+                )
+            };
+            let _job = JobGuard::acquire(&in_flight);
+
+            // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
+            let staged_res =
+                tokio::task::spawn_blocking(move || stage_remux_segments_off_lock(&snap)).await;
+            let (stage_dir, segments) = match staged_res {
+                Ok(Ok((dir, segs, _))) => (dir, segs),
+                Ok(Err(err)) => {
+                    state.read().await.play_chime(ChimeKind::Warning);
+                    return (
+                        IpcResponse::Error {
+                            code: "save_replay_failed".into(),
+                            message: err,
+                        },
+                        false,
+                    );
+                }
+                Err(err) => {
+                    state.read().await.play_chime(ChimeKind::Warning);
+                    return (
+                        IpcResponse::Error {
+                            code: "save_replay_failed".into(),
+                            message: err.to_string(),
+                        },
+                        false,
+                    );
                 }
             };
 
-            let (stage_dir, segments, dest, game, w, h, fps, dropped, target_fps, bookmarks) =
-                match prep {
-                    Ok(v) => v,
-                    Err(err) => {
-                        state.read().await.play_chime(ChimeKind::Warning);
-                        return (
-                            IpcResponse::Error {
-                                code: "save_replay_failed".into(),
-                                message: err,
-                            },
-                            false,
-                        );
-                    }
-                };
+            let (raw_dest, game, w, h, fps, dropped, target_fps, bookmarks) = {
+                let mut guard = state.write().await;
+                guard.saved_replay_count += 1;
+                let game = guard
+                    .active_game
+                    .clone()
+                    .unwrap_or_else(|| "Desktop".to_string());
+                let mut ctx = NamingContext::new(&game, Local::now());
+                ctx.tag = tag;
+                let raw_dest = render_clip_path(
+                    &guard.config.output_dir,
+                    guard.config.nvidia_folder_structure,
+                    &guard.config.naming_template,
+                    &ctx,
+                );
+                let bookmarks: Vec<PendingBookmark> = guard.pending_bookmarks.drain(..).collect();
+                (
+                    raw_dest,
+                    game,
+                    guard.config.recording.width,
+                    guard.config.recording.height,
+                    guard.config.recording.fps,
+                    guard.cfr_pacer.dropped_frames(),
+                    guard.cfr_pacer.target_fps(),
+                    bookmarks,
+                )
+            };
 
-            let dest_for_task = dest.clone();
             let game_for_task = game.clone();
             let bookmarks_backup = bookmarks.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let count = remux_staged_segments_to_mp4(&stage_dir, &segments, &dest_for_task)?;
+                let dest = deduplicate_dest_path(raw_dest);
+                let count = remux_staged_segments_to_mp4(&stage_dir, &segments, &dest)?;
                 index_saved_clip_detached(
-                    &dest_for_task,
+                    &dest,
                     &game_for_task,
                     w,
                     h,
@@ -922,12 +1066,12 @@ async fn dispatch_request(
                     bookmarks,
                     saved_at,
                 );
-                Ok::<usize, String>(count)
+                Ok::<(PathBuf, usize), String>((dest, count))
             })
             .await;
 
             match res {
-                Ok(Ok(seg_count)) => {
+                Ok(Ok((dest, seg_count))) => {
                     state.read().await.play_chime(ChimeKind::ReplaySaved);
                     (
                         IpcResponse::Ack {
@@ -979,26 +1123,29 @@ async fn dispatch_request(
             }
         }
         IpcRequest::CreateLiveSnapshot => {
-            let prep = {
+            let (snap_dir, snap, stats, in_flight) = {
                 let guard = state.read().await;
-                let snap_dir = guard.data_dir.join("live_snapshots");
-                let segs_res = guard.capture.stage_remux_segments();
-                let stats = guard.capture.ring_stats();
-                (snap_dir, segs_res, stats)
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::LiveBuffer(LiveBufferInfo {
+                            available: false,
+                            snapshot_path: None,
+                            buffered_secs: 0.0,
+                            packet_count: 0,
+                        }),
+                        false,
+                    );
+                }
+                (
+                    guard.data_dir.join("live_snapshots"),
+                    guard.capture.remux_snapshot(),
+                    guard.capture.ring_stats(),
+                    Arc::clone(&guard.in_flight_jobs),
+                )
             };
-            let (snap_dir, segs_res, stats) = prep;
-            let Ok((stage_dir, segments, buffered_secs)) = segs_res else {
-                return (
-                    IpcResponse::LiveBuffer(LiveBufferInfo {
-                        available: false,
-                        snapshot_path: None,
-                        buffered_secs: stats.buffered_secs,
-                        packet_count: stats.segment_count,
-                    }),
-                    false,
-                );
-            };
+            let _job = JobGuard::acquire(&in_flight);
             let res = tokio::task::spawn_blocking(move || {
+                let (stage_dir, segments, buffered_secs) = stage_remux_segments_off_lock(&snap)?;
                 let _ = std::fs::create_dir_all(&snap_dir);
                 let snap_path = snap_dir.join("live_buffer_latest.mp4");
                 let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1007,20 +1154,19 @@ async fn dispatch_request(
                     std::process::id(),
                     seq
                 ));
+                let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
                 let count = remux_staged_segments_to_mp4(&stage_dir, &segments, &tmp_path)?;
                 if std::fs::rename(&tmp_path, &snap_path).is_err() {
                     let _ = std::fs::remove_file(&snap_path);
-                    std::fs::rename(&tmp_path, &snap_path).map_err(|e| {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        e.to_string()
-                    })?;
+                    std::fs::rename(&tmp_path, &snap_path).map_err(|e| e.to_string())?;
                 }
-                Ok::<(PathBuf, usize), String>((snap_path, count))
+                tmp_guard.disarm();
+                Ok::<(PathBuf, usize, f32), String>((snap_path, count, buffered_secs))
             })
             .await;
 
             match res {
-                Ok(Ok((snap_path, count))) => (
+                Ok(Ok((snap_path, count, buffered_secs))) => (
                     IpcResponse::LiveBuffer(LiveBufferInfo {
                         available: true,
                         snapshot_path: Some(snap_path.to_string_lossy().into_owned()),
@@ -1041,11 +1187,22 @@ async fn dispatch_request(
             }
         }
         IpcRequest::ToggleRecording => {
-            let (already_recording, target) = {
+            let (already_recording, target, in_flight, session_fin) = {
                 let guard = state.read().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "Daemon is shutting down or updating.".into(),
+                        },
+                        false,
+                    );
+                }
                 (
                     guard.recorder_state == RecorderState::RecordingSession,
                     guard.capture_target.clone(),
+                    Arc::clone(&guard.in_flight_jobs),
+                    Arc::clone(&guard.session_finalizing),
                 )
             };
             let preprobed = if !already_recording {
@@ -1056,11 +1213,22 @@ async fn dispatch_request(
                 PreprobedCaptureDevices::default()
             };
 
+            let _job = JobGuard::acquire(&in_flight);
+            let mut _fin_guard: Option<AtomicFlagGuard> = None;
             let stop_payload = {
                 let mut guard = state.write().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "Daemon is shutting down or updating.".into(),
+                        },
+                        false,
+                    );
+                }
                 if guard.recorder_state == RecorderState::RecordingSession {
                     guard.recorder_state = RecorderState::Buffering;
-                    guard.session_finalizing = true;
+                    _fin_guard = Some(AtomicFlagGuard::acquire(&session_fin));
                     let handle = guard.capture.take_session_recording();
                     let sleep_guard = guard.sleep_guard.take();
                     let bookmarks: Vec<PendingBookmark> =
@@ -1128,17 +1296,27 @@ async fn dispatch_request(
                 }
             };
 
-            state.write().await.session_finalizing = false;
             (resp, false)
         }
         IpcRequest::QuiesceForUpdate | IpcRequest::Shutdown => {
             let is_update = matches!(request, IpcRequest::QuiesceForUpdate);
             let saved_at = Instant::now();
-            let (ring_child, session_handle, bookmarks, meta) = {
+            let (
+                ring_child,
+                session_handle,
+                sleep_guard,
+                hk_controller,
+                bookmarks,
+                meta,
+                in_flight,
+            ) = {
                 let mut guard = state.write().await;
+                guard.shutting_down = true;
                 guard.recorder_state = RecorderState::Idle;
                 let rc = guard.capture.set_paused(true);
                 let sh = guard.capture.take_session_recording();
+                let sg = guard.sleep_guard.take();
+                let hk = guard.hotkey_controller.take();
                 let bms: Vec<PendingBookmark> = if sh.is_some() {
                     guard.pending_bookmarks.drain(..).collect()
                 } else {
@@ -1151,13 +1329,13 @@ async fn dispatch_request(
                     guard.cfr_pacer.dropped_frames(),
                     guard.cfr_pacer.target_fps(),
                 );
-                guard.sleep_guard = None;
-                if let Some(ref hk) = guard.hotkey_controller {
-                    hk.shutdown();
-                }
-                (rc, sh, bms, meta)
+                let inflight = Arc::clone(&guard.in_flight_jobs);
+                (rc, sh, sg, hk, bms, meta, inflight)
             };
             let _ = tokio::task::spawn_blocking(move || {
+                if let Some(hk) = hk_controller {
+                    hk.shutdown();
+                }
                 if let Some(c) = ring_child {
                     stop_child_blocking(c);
                 }
@@ -1169,8 +1347,15 @@ async fn dispatch_request(
                         );
                     }
                 }
+                drop(sleep_guard);
             })
             .await;
+
+            // Wait for any other in-flight remux/finalize/salvage tasks to drain cleanly before Ack.
+            let drain_deadline = Instant::now() + Duration::from_secs(15);
+            while in_flight.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             (
                 IpcResponse::Ack {
                     message: if is_update {
@@ -1266,24 +1451,28 @@ async fn handle_connection<S>(
     }
 }
 
-pub async fn run_ipc_server(
-    endpoint: String,
+async fn init_daemon_runtime(
     config_path: Option<PathBuf>,
-    shutdown_tx: watch::Sender<bool>,
-) -> anyhow::Result<()> {
-    let mut initial_state = DaemonState::new(config_path.unwrap_or_else(default_config_path));
+    shutdown_tx: &watch::Sender<bool>,
+) -> anyhow::Result<(
+    Arc<RwLock<DaemonState>>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let cfg_path = config_path.unwrap_or_else(default_config_path);
+    let mut initial_state = tokio::task::spawn_blocking(move || DaemonState::new(cfg_path))
+        .await
+        .map_err(|e| anyhow::anyhow!("Daemon initialization panicked: {e}"))?;
     let hotkeys_cfg = initial_state.config.hotkeys.clone();
     let (hk_tx, mut hk_rx) = mpsc::channel(16);
     let hk_controller = spawn_global_hotkeys(hotkeys_cfg, hk_tx);
     initial_state.set_hotkey_controller(hk_controller);
 
     let state = Arc::new(RwLock::new(initial_state));
-    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
-    let mut shutdown_rx = shutdown_tx.subscribe();
 
     let hk_state = Arc::clone(&state);
     let mut hk_shutdown = shutdown_tx.subscribe();
-    tokio::spawn(async move {
+    let hk_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = hk_shutdown.changed() => {
@@ -1302,6 +1491,9 @@ pub async fn run_ipc_server(
                         HotkeyAction::TogglePrivacyMode => {
                             let next_enabled = {
                                 let mut guard = hk_state.write().await;
+                                if guard.shutting_down {
+                                    continue;
+                                }
                                 guard.privacy_mode = !guard.privacy_mode;
                                 guard.privacy_mode
                             };
@@ -1318,7 +1510,7 @@ pub async fn run_ipc_server(
     // Background capture supervisor & off-lock OS watcher
     let watcher_state = Arc::clone(&state);
     let mut watcher_shutdown = shutdown_tx.subscribe();
-    tokio::spawn(async move {
+    let watcher_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_millis(500),
             Duration::from_secs(2),
@@ -1338,7 +1530,76 @@ pub async fn run_ipc_server(
         }
     });
 
-    info!("truongclips-daemon IPC listening on {endpoint}");
+    Ok((state, hk_task, watcher_task))
+}
+
+async fn finalize_daemon_shutdown(
+    state: &Arc<RwLock<DaemonState>>,
+    shutdown_tx: &watch::Sender<bool>,
+    hk_task: tokio::task::JoinHandle<()>,
+    watcher_task: tokio::task::JoinHandle<()>,
+) {
+    let _ = shutdown_tx.send(true);
+    let saved_at = Instant::now();
+    let (ring_child, session_handle, sleep_guard, hk_controller, bookmarks, meta, in_flight) = {
+        let mut guard = state.write().await;
+        guard.shutting_down = true;
+        guard.recorder_state = RecorderState::Idle;
+        let rc = guard.capture.set_paused(true);
+        let sh = guard.capture.take_session_recording();
+        let sg = guard.sleep_guard.take();
+        let hk = guard.hotkey_controller.take();
+        let bms: Vec<PendingBookmark> = if sh.is_some() {
+            guard.pending_bookmarks.drain(..).collect()
+        } else {
+            Vec::new()
+        };
+        let meta = (
+            guard.config.recording.width,
+            guard.config.recording.height,
+            guard.config.recording.fps,
+            guard.cfr_pacer.dropped_frames(),
+            guard.cfr_pacer.target_fps(),
+        );
+        let inflight = Arc::clone(&guard.in_flight_jobs);
+        (rc, sh, sg, hk, bms, meta, inflight)
+    };
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), hk_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), watcher_task).await;
+
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(hk) = hk_controller {
+            hk.shutdown();
+        }
+        if let Some(c) = ring_child {
+            stop_child_blocking(c);
+        }
+        if let Some(sh) = session_handle {
+            let (w, h, fps, dropped, target_fps) = meta;
+            if let Ok(Some((dest, game))) = finalize_session_recording(sh) {
+                index_saved_clip_detached(
+                    &dest, &game, w, h, fps, dropped, target_fps, bookmarks, saved_at,
+                );
+            }
+        }
+        drop(sleep_guard);
+    })
+    .await;
+
+    let drain_deadline = Instant::now() + Duration::from_secs(15);
+    while in_flight.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub async fn run_ipc_server(
+    endpoint: String,
+    config_path: Option<PathBuf>,
+    shutdown_tx: watch::Sender<bool>,
+) -> anyhow::Result<()> {
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
+    let mut shutdown_rx = shutdown_tx.subscribe();
 
     #[cfg(target_os = "windows")]
     {
@@ -1499,7 +1760,10 @@ pub async fn run_ipc_server(
             }
         }
 
+        // Acquire single-instance Named Pipe FIRST before initializing capture/ring_dir/hotkeys.
         let mut server = create_secure_named_pipe(&endpoint, true)?;
+        let (state, hk_task, watcher_task) = init_daemon_runtime(config_path, &shutdown_tx).await?;
+        info!("truongclips-daemon IPC listening on {endpoint}");
 
         let mut fatal_err: Option<anyhow::Error> = None;
         loop {
@@ -1534,6 +1798,7 @@ pub async fn run_ipc_server(
                         }
                         Err(err) => {
                             warn!("Transient Named Pipe connect error: {err}; recreating pipe instance");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                             match create_secure_named_pipe(&endpoint, false) {
                                 Ok(next) => server = next,
                                 Err(recreate_err) => {
@@ -1547,12 +1812,7 @@ pub async fn run_ipc_server(
                 }
             }
         }
-        let mut guard = state.write().await;
-        guard.sleep_guard = None;
-        if let Some(ref hk) = guard.hotkey_controller {
-            hk.shutdown();
-        }
-        guard.capture.shutdown();
+        finalize_daemon_shutdown(&state, &shutdown_tx, hk_task, watcher_task).await;
         if let Some(err) = fatal_err {
             return Err(err);
         }
@@ -1596,6 +1856,7 @@ pub async fn run_ipc_server(
             let _ = std::fs::remove_file(&sock_path);
         }
 
+        // Bind single-instance Unix socket FIRST before initializing capture/ring_dir/hotkeys.
         let listener = UnixListener::bind(&sock_path)?;
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
         let expected_uid = std::fs::symlink_metadata(&sock_path)?.uid();
@@ -1606,6 +1867,16 @@ pub async fn run_ipc_server(
                 anyhow::bail!("IPC socket parent directory is not owned by current user");
             }
         }
+
+        let (state, hk_task, watcher_task) =
+            match init_daemon_runtime(config_path, &shutdown_tx).await {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&sock_path);
+                    return Err(err);
+                }
+            };
+        info!("truongclips-daemon IPC listening on {endpoint}");
 
         loop {
             tokio::select! {
@@ -1638,14 +1909,13 @@ pub async fn run_ipc_server(
                         }
                         Err(err) => {
                             warn!("Transient Unix socket accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
                 }
             }
         }
-        let mut guard = state.write().await;
-        guard.sleep_guard = None;
-        guard.capture.shutdown();
+        finalize_daemon_shutdown(&state, &shutdown_tx, hk_task, watcher_task).await;
         let _ = std::fs::remove_file(&sock_path);
         Ok(())
     }

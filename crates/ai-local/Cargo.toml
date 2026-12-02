@@ -9,6 +9,7 @@ license.workspace = true
 futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 serde.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
 tokio.workspace = true
 truongclips-core.workspace = true

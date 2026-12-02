@@ -23,7 +23,7 @@ A native macOS and Windows instant replay recorder, clip library, and non-destru
 
 TruongClips is a local-first, zero-subscription replacement for NVIDIA Instant Replay (ShadowPlay), AMD ReLive, and macOS screen recorders. It splits capture from UI: a lightweight headless Rust daemon (`truongclips-daemon`) runs quietly in the background (~15–20 MB RAM, near-0% idle CPU) while the Tauri 2 + React 19 studio interface (`truongclips`) launches strictly on demand when browsing, editing, or exporting clips.
 
-100% anti-cheat safe by design — TruongClips uses strictly user-mode OS capture APIs (Windows Graphics Capture / DXGI on Windows, ScreenCaptureKit on macOS) and OS-native audio splitting (WASAPI Application Loopback and Core Audio Process Taps) with zero DLL injection, zero DirectX/Vulkan hooking, zero kernel drivers, and zero in-game overlays.
+100% anti-cheat safe by design — TruongClips uses strictly user-mode OS screen capture (DXGI Desktop Duplication `ddagrab` with GDI fallback on Windows, AVFoundation on macOS) and standard OS audio APIs (WASAPI / Core Audio device enumeration) with zero DLL injection, zero DirectX/Vulkan hooking, zero kernel drivers, and zero in-game overlays.
 
 ## Features
 
@@ -32,7 +32,7 @@ TruongClips is a local-first, zero-subscription replacement for NVIDIA Instant R
 - Zero-bloat headless Rust daemon with RAM-only or crash-safe disk ring buffers and Low-Disk Safety Brake
 - Hardware encoding across NVIDIA (NVENC), AMD (AMF), Intel (QSV/oneVPL), and Apple Silicon (VideoToolbox) with automatic CPU fallback
 - True Constant Frame Rate (CFR) `.mp4` output, GPU downscaling, and NVIDIA-compatible folder/naming templates
-- Multi-track per-app audio isolation (Game, Voice/Discord, Music, Mic) with mic soft limiter and Audio-Only Privacy Mode
+- Multi-track audio mixing & non-destructive track editing (volume, mute, sync nudge, spot-mute, ducking, -14 LUFS normalization) with Audio-Only Privacy Mode and mic soft limiter
 
 **Library, Non-Destructive Editor & Local AI**
 
@@ -86,7 +86,7 @@ npm run app:dev
 npm run app:build
 ```
 
-`app:build` signs updates with `~/.tauri/truongclips.key` or `$TAURI_SIGNING_PRIVATE_KEY`. Generate a key once with `npx tauri signer generate -w ~/.tauri/truongclips.key`. Without it, use `npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'` for an unsigned local build.
+`app:build` signs updates with `~/.tauri/truongclips.key` or `$TAURI_SIGNING_PRIVATE_KEY`. Generate a key once with `npx tauri signer generate -w ~/.tauri/truongclips.key`. Without it, run `npm run app:build -- --unsigned` for a complete unsigned local build with the bundled daemon and sidecars.
 
 ## Tests
 
@@ -111,15 +111,14 @@ cargo test --workspace --locked
 ├── crates/
 │   ├── core/               Shared types, SQLite WAL/FTS5 schema, config, naming templates, IPC protocol
 │   ├── capture-traits/     OS-agnostic capture, audio, encoder, and app-detector traits
-│   ├── platform-win/       Windows WGC/DXGI, GPU encoders, WASAPI loopback, Win32 integration
-│   ├── platform-mac/       macOS ScreenCaptureKit, VideoToolbox, Core Audio Process Taps
+│   ├── platform-win/       Windows DXGI GPU probing, WASAPI device enumeration, Win32 integration
+│   ├── platform-mac/       macOS VideoToolbox probing, Core Audio enumeration, TCC & LaunchAgent
 │   ├── media/              Ring buffers, CFR muxer, FFmpeg export, waveform & sprite gen
 │   ├── ai-local/           On-demand Whisper GGML downloader, whisper-cli transcription & SRT parser
 │   └── daemon/             Headless background capture daemon (truongclips-daemon)
 ├── src-tauri/              Tauri 2 desktop host (IPC client, FFmpeg/SQLite commands, updater, capabilities)
 ├── tests/                  Vitest unit and component tests
 ├── scripts/                Release and sidecar staging scripts
-├── docs/screenshots/       README screenshots
 ├── public/                 App icon (app-icon.png)
 ├── .github/                CI/release workflow and Dependabot
 ├── index.html              Main desktop window entry

@@ -18,6 +18,9 @@ use truongclips_media::{
 #[test]
 fn real_ffmpeg_end_to_end_pipeline() {
     if locate_binary("ffmpeg").is_none() || locate_binary("ffprobe").is_none() {
+        if std::env::var_os("CI").is_some() {
+            panic!("CI requires ffmpeg/ffprobe sidecars to be staged before running ffmpeg_e2e");
+        }
         eprintln!("Skipping real_ffmpeg_end_to_end_pipeline: ffmpeg/ffprobe not staged");
         return;
     }

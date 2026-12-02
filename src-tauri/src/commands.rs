@@ -15,9 +15,9 @@ use truongclips_capture_traits::AppDetector;
 use truongclips_core::{
     normalize_clip_path, AppConfig, AudioDeviceSummary, BookmarkRecord, CaptionSegment,
     CaptureTarget, ClipEditPayload, ClipEditRecord, ClipRecord, CollectionRecord,
-    CompetingRecorderSummary, DaemonStatus, EncoderBackend, ExportJobRecord, ExportPreset,
-    IpcRequest, IpcResponse, LibrarySearchHit, LiveBufferInfo, MacPermissionStatus, MonitorSummary,
-    NewClip, PlatformKind, StorageBreakdownEntry, TagRecord, TranscriptRecord, VideoCodec,
+    CompetingRecorderSummary, DaemonStatus, ExportJobRecord, ExportPreset, IpcRequest, IpcResponse,
+    LibrarySearchHit, LiveBufferInfo, MacPermissionStatus, MonitorSummary, NewClip, PlatformKind,
+    StorageBreakdownEntry, TagRecord, TranscriptRecord,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -238,9 +238,18 @@ pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        // Reap the spawned daemon child on a lightweight detached thread so it never becomes a
+        // `<defunct>` zombie if it exits (e.g., during QuiesceForUpdate) while the UI stays open.
+        std::thread::spawn(move || {
+            let mut c = child;
+            let _ = c.wait();
+        });
+    }
     Ok(format!(
-        "Started truongclips-daemon (PID {}) from {}",
-        child.id(),
+        "Started truongclips-daemon (PID {pid}) from {}",
         bin.display()
     ))
 }
@@ -621,16 +630,28 @@ pub async fn update_config(
     config: AppConfig,
 ) -> Result<AppConfig, String> {
     config.validate().map_err(|e| e.to_string())?;
-    {
-        let _lock = state
-            .config_lock()
+    let save_app = app.clone();
+    let cfg_to_save = config.clone();
+    tokio::task::spawn_blocking(move || {
+        let st = save_app.state::<AppState>();
+        {
+            let _lock = st
+                .config_lock()
+                .lock()
+                .map_err(|_| "Config mutex poisoned".to_string())?;
+            cfg_to_save
+                .save_atomic(st.config_path())
+                .map_err(|e| e.to_string())?;
+        }
+        let _auto_lock = st
+            .autostart_lock()
             .lock()
-            .map_err(|_| "Config mutex poisoned".to_string())?;
-        config
-            .save_atomic(state.config_path())
-            .map_err(|e| e.to_string())?;
-    }
-    sync_daemon_autostart(&config);
+            .map_err(|_| "Autostart mutex poisoned".to_string())?;
+        sync_daemon_autostart(&cfg_to_save);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let _ = app
         .asset_protocol_scope()
         .allow_directory(&config.output_dir, true);
@@ -659,23 +680,28 @@ pub async fn import_portable_config(
     state: State<'_, AppState>,
     raw_json: String,
 ) -> Result<AppConfig, String> {
-    let mut cfg = AppConfig::import_portable_json(&raw_json).map_err(|e| e.to_string())?;
-    {
-        let _lock = state
+    let save_app = app.clone();
+    let cfg = tokio::task::spawn_blocking(move || {
+        let mut cfg = AppConfig::import_portable_json(&raw_json).map_err(|e| e.to_string())?;
+        let st = save_app.state::<AppState>();
+        let _lock = st
             .config_lock()
             .lock()
             .map_err(|_| "Config mutex poisoned".to_string())?;
         // Preserve machine-local/security-sensitive fields rather than letting pasted portable
         // JSON redirect output_dir (e.g. SMB/root), silently enable OS autostart, or pin foreign windows.
-        if let Ok(existing) = AppConfig::load_or_default(state.config_path()) {
+        if let Ok(existing) = AppConfig::load_or_default(st.config_path()) {
             cfg.output_dir = existing.output_dir;
             cfg.daemon.autostart = existing.daemon.autostart;
         }
         cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         cfg.validate().map_err(|e| e.to_string())?;
-        cfg.save_atomic(state.config_path())
+        cfg.save_atomic(st.config_path())
             .map_err(|e| e.to_string())?;
-    }
+        Ok::<AppConfig, String>(cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let _ = app
         .asset_protocol_scope()
         .allow_directory(&cfg.output_dir, true);
@@ -717,6 +743,9 @@ pub async fn import_folder(
     state: State<'_, AppState>,
     folder_path: String,
 ) -> Result<ImportFolderResult, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; folder import canceled.".into());
+    }
     let raw_pb = PathBuf::from(folder_path.trim());
     if folder_path.trim().is_empty()
         || folder_path.chars().any(|c| c.is_control())
@@ -800,14 +829,18 @@ pub async fn import_folder(
     }
 
     let scanned = probed_clips.len();
-    let imported = {
-        let db = state
+    let db_app = app.clone();
+    let imported = tokio::task::spawn_blocking(move || {
+        let st = db_app.state::<AppState>();
+        let db = st
             .db()
             .lock()
             .map_err(|_| "Database mutex poisoned".to_string())?;
         db.insert_clips_batch(&probed_clips)
-            .map_err(|e| e.to_string())?
-    };
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let skipped_existing = scanned.saturating_sub(imported);
 
     Ok(ImportFolderResult {
@@ -1317,7 +1350,7 @@ pub async fn replace_original_lossless_trim(
         ExportPreset::LosslessKeyframeCopy
     };
     let input_audio_tracks = resolve_clip_audio_tracks(&clip).await;
-    let (backends, codecs) = local_gpu_caps();
+    let caps = state.gpu_caps();
     let plan = truongclips_media::build_export_plan(
         &orig,
         &tmp,
@@ -1325,8 +1358,8 @@ pub async fn replace_original_lossless_trim(
         input_audio_tracks,
         &edit,
         preset,
-        &backends,
-        &codecs,
+        &caps.available_backends,
+        &caps.supported_codecs,
         false,
         None,
         false,
@@ -1334,8 +1367,13 @@ pub async fn replace_original_lossless_trim(
 
     let orig_for_swap = orig.clone();
     let tmp_for_swap = tmp.clone();
+    let cancel_flag = state.cancel_flag();
     let probed = tokio::task::spawn_blocking(move || {
-        if let Err(err) = truongclips_media::run_ffmpeg(&plan.args) {
+        if let Err(err) = truongclips_media::run_ffmpeg_cancellable(
+            &plan.args,
+            std::time::Duration::from_secs(30 * 60),
+            Some(&cancel_flag),
+        ) {
             let _ = fs::remove_file(&tmp_for_swap);
             return Err(err);
         }
@@ -1442,7 +1480,7 @@ pub async fn enqueue_and_run_export(
         }
     }
 
-    let (backends, codecs) = local_gpu_caps();
+    let caps = state.gpu_caps();
     let input_path = match validate_media_input_path(&clip.file_path) {
         Ok(p) => p,
         Err(err) => {
@@ -1458,10 +1496,23 @@ pub async fn enqueue_and_run_export(
         }
     }
 
-    // Optional SRT temp file if burn_captions is enabled (remapped across trim & middle cuts;
-    // DB lock released BEFORE disk I/O).
-    let mut srt_temp: Option<PathBuf> = None;
-    if edit.burn_captions {
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    // Optional SRT temp file if burn_captions is enabled on a video-reencoding preset
+    // (remapped across trim & bounded middle cuts; DB lock released BEFORE disk I/O).
+    let can_burn_subs = !matches!(
+        preset,
+        ExportPreset::AudioMp3 | ExportPreset::AudioWav | ExportPreset::LosslessKeyframeCopy
+    );
+    let mut srt_temp_guard = TempFileGuard(None);
+    if edit.burn_captions && can_burn_subs {
         let transcript_opt = {
             let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
             db.get_transcript(&clip_id).ok().flatten()
@@ -1474,10 +1525,11 @@ pub async fn enqueue_and_run_export(
                     .unwrap_or(clip.duration_ms)
                     .min(clip.duration_ms.max(trim_start.saturating_add(200)))
                     .max(trim_start.saturating_add(200));
+                let bounded_cuts = &edit.middle_cuts[..edit.middle_cuts.len().min(64)];
                 let kept_rel = truongclips_media::compute_kept_intervals_rel(
                     trim_start,
                     raw_end,
-                    &edit.middle_cuts,
+                    bounded_cuts,
                 );
                 let rendered =
                     truongclips_media::render_srt_for_intervals(&segs, trim_start, &kept_rel);
@@ -1488,7 +1540,7 @@ pub async fn enqueue_and_run_export(
                         mark_job_failed(&msg);
                         return Err(msg);
                     }
-                    srt_temp = Some(p);
+                    srt_temp_guard.0 = Some(p);
                 }
             }
         }
@@ -1497,9 +1549,6 @@ pub async fn enqueue_and_run_export(
     let input_audio_tracks = resolve_clip_audio_tracks(&clip).await;
     if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
     {
-        if let Some(srt) = srt_temp {
-            let _ = fs::remove_file(srt);
-        }
         let msg = "This clip has no audio tracks to export as MP3/WAV.".to_string();
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
         let _ =
@@ -1514,10 +1563,10 @@ pub async fn enqueue_and_run_export(
         input_audio_tracks,
         &edit,
         preset,
-        &backends,
-        &codecs,
+        &caps.available_backends,
+        &caps.supported_codecs,
         cfg.export.strip_metadata_on_share,
-        srt_temp.as_deref(),
+        srt_temp_guard.0.as_deref(),
         false,
     );
 
@@ -1526,12 +1575,17 @@ pub async fn enqueue_and_run_export(
         let _ = db.update_export_job_status(&job.id, "running", 15.0, None, Utc::now().timestamp());
     }
 
-    let join_res =
-        tokio::task::spawn_blocking(move || truongclips_media::run_ffmpeg(&plan.args)).await;
+    let cancel_flag = state.cancel_flag();
+    let join_res = tokio::task::spawn_blocking(move || {
+        truongclips_media::run_ffmpeg_cancellable(
+            &plan.args,
+            std::time::Duration::from_secs(30 * 60),
+            Some(&cancel_flag),
+        )
+    })
+    .await;
 
-    if let Some(srt) = srt_temp {
-        let _ = fs::remove_file(srt);
-    }
+    drop(srt_temp_guard);
 
     let updated_at = Utc::now().timestamp();
     let res = match join_res {
@@ -1584,6 +1638,10 @@ pub async fn preview_export_sample(
     preset: ExportPreset,
     edit: ClipEditPayload,
 ) -> Result<String, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; preview canceled.".into());
+    }
+    let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let clip = {
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
         db.get_clip(&clip_id)
@@ -1598,26 +1656,57 @@ pub async fn preview_export_sample(
     }
     let preview_dir = state.data_dir().join("previews");
     let _ = fs::create_dir_all(&preview_dir);
-    let out_path = preview_dir.join(format!("sample_{clip_id}.mp4"));
-    let (backends, codecs) = local_gpu_caps();
+    let safe_id: String = clip_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let final_path = preview_dir.join(format!("sample_{safe_id}.mp4"));
+    static PREVIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = preview_dir.join(format!(
+        "sample_{safe_id}.{}.{}.tmp.mp4",
+        std::process::id(),
+        seq
+    ));
+    let caps = state.gpu_caps();
     let plan = truongclips_media::build_export_plan(
         &input_path,
-        &out_path,
+        &tmp_path,
         clip.duration_ms,
         input_audio_tracks,
         &edit,
         preset,
-        &backends,
-        &codecs,
+        &caps.available_backends,
+        &caps.supported_codecs,
         true,
         None,
         true,
     );
-    tokio::task::spawn_blocking(move || truongclips_media::run_ffmpeg(&plan.args))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    Ok(out_path.to_string_lossy().into_owned())
+    let cancel_flag = state.cancel_flag();
+    let tmp_for_task = tmp_path.clone();
+    let final_for_task = final_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = truongclips_media::run_ffmpeg_cancellable(
+            &plan.args,
+            std::time::Duration::from_secs(120),
+            Some(&cancel_flag),
+        );
+        if let Err(err) = res {
+            let _ = fs::remove_file(&tmp_for_task);
+            return Err(err.to_string());
+        }
+        if fs::rename(&tmp_for_task, &final_for_task).is_err() {
+            let _ = fs::remove_file(&final_for_task);
+            if let Err(err) = fs::rename(&tmp_for_task, &final_for_task) {
+                let _ = fs::remove_file(&tmp_for_task);
+                return Err(err.to_string());
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(final_path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -1629,6 +1718,14 @@ pub async fn stitch_montage(
 ) -> Result<String, String> {
     if state.is_quiescing_or_shutting_down() {
         return Err("App is updating or shutting down; montage stitch canceled.".into());
+    }
+    // Acquire per-clip operation locks in deterministic sorted order to prevent delete/replace races.
+    let mut sorted_unique_ids = clip_ids.clone();
+    sorted_unique_ids.sort();
+    sorted_unique_ids.dedup();
+    let mut _clip_guards = Vec::with_capacity(sorted_unique_ids.len());
+    for id in &sorted_unique_ids {
+        _clip_guards.push(state.try_lock_clip_op(id)?);
     }
     let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"])?;
     let raw_paths: Vec<String> = {
@@ -1712,16 +1809,22 @@ pub async fn download_whisper_model(
     let models_dir = state.data_dir().join("models");
     let emit_app = app.clone();
     let emit_id = model_id.clone();
-    let dest = dl_whisper_model(&models_dir, &model_id, move |downloaded, total| {
-        let _ = emit_app.emit(
-            "whisper-download-progress",
-            serde_json::json!({
-                "model_id": emit_id,
-                "downloaded": downloaded,
-                "total": total,
-            }),
-        );
-    })
+    let cancel_flag = state.cancel_flag();
+    let dest = dl_whisper_model(
+        &models_dir,
+        &model_id,
+        Some(&cancel_flag),
+        move |downloaded, total| {
+            let _ = emit_app.emit(
+                "whisper-download-progress",
+                serde_json::json!({
+                    "model_id": emit_id,
+                    "downloaded": downloaded,
+                    "total": total,
+                }),
+            );
+        },
+    )
     .await
     .map_err(|e| e.to_string())?;
     Ok(dest.to_string_lossy().into_owned())
@@ -1768,6 +1871,7 @@ pub async fn generate_captions(
     if state.is_quiescing_or_shutting_down() {
         return Err("App is updating or shutting down; transcription canceled.".into());
     }
+    let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let clip = {
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
         db.get_clip(&clip_id)
@@ -1775,16 +1879,38 @@ pub async fn generate_captions(
             .ok_or_else(|| "Clip not found".to_string())?
     };
 
+    let audio_tracks = resolve_clip_audio_tracks(&clip).await;
+    if audio_tracks == 0 {
+        return Err("This clip has no audio tracks to transcribe.".into());
+    }
+    if track_index as usize >= audio_tracks {
+        return Err(format!(
+            "Audio track index {track_index} is out of range (clip has {audio_tracks} audio track(s))."
+        ));
+    }
+
     let models_dir = state.data_dir().join("models");
     let work_dir = state.data_dir().join("whisper_work");
     let clip_path = validate_media_input_path(&clip.file_path)?;
+    let cancel_flag = state.cancel_flag();
 
     let segments = tokio::task::spawn_blocking(move || {
-        transcribe_clip_track(&clip_path, track_index, &models_dir, &model_id, &work_dir)
+        transcribe_clip_track(
+            &clip_path,
+            track_index,
+            &models_dir,
+            &model_id,
+            &work_dir,
+            Some(&cancel_flag),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; transcription discarded.".into());
+    }
 
     let full_text = segments
         .iter()
@@ -1815,14 +1941,4 @@ fn platform_detector() -> Box<dyn AppDetector> {
     {
         Box::new(truongclips_platform_win::WinAppDetector::new())
     }
-}
-
-fn local_gpu_caps() -> (Vec<EncoderBackend>, Vec<VideoCodec>) {
-    #[cfg(target_os = "windows")]
-    let caps = truongclips_platform_win::probe_gpu_capabilities();
-    #[cfg(target_os = "macos")]
-    let caps = truongclips_platform_mac::probe_gpu_capabilities();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let caps = truongclips_platform_win::probe_gpu_capabilities();
-    (caps.available_backends, caps.supported_codecs)
 }

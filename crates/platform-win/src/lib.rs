@@ -159,10 +159,15 @@ pub fn probe_stub_capabilities() -> GpuCapabilities {
     probe_gpu_capabilities()
 }
 
-/// Plays a synthesized PCM WAV chime directly from memory on Windows (zero external files).
+/// Plays a synthesized PCM WAV chime directly from memory on Windows (zero external files)
+/// via a single bounded worker thread (capacity 4) so rapid events cannot spawn unbounded threads.
 pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
     #[cfg(target_os = "windows")]
     {
+        use std::sync::mpsc::SyncSender;
+        use std::sync::OnceLock;
+        static CHIME_TX: OnceLock<SyncSender<Vec<u8>>> = OnceLock::new();
+
         if wav_bytes.len() < 44 || &wav_bytes[..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
             return;
         }
@@ -173,18 +178,27 @@ pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
         {
             return;
         }
-        std::thread::spawn(move || {
-            use windows::core::PCWSTR;
-            use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
-            // SND_SYNC keeps `wav_bytes` alive on this background thread until playback finishes.
-            let _ = unsafe {
-                PlaySoundW(
-                    PCWSTR(wav_bytes.as_ptr() as *const u16),
-                    None,
-                    SND_MEMORY | SND_SYNC | SND_NODEFAULT,
-                )
-            };
+        let tx = CHIME_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+            std::thread::spawn(move || {
+                use windows::core::PCWSTR;
+                use windows::Win32::Media::Audio::{
+                    PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC,
+                };
+                while let Ok(buf) = rx.recv() {
+                    // SND_SYNC keeps `buf` alive on this dedicated worker thread until playback finishes.
+                    let _ = unsafe {
+                        PlaySoundW(
+                            PCWSTR(buf.as_ptr() as *const u16),
+                            None,
+                            SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+                        )
+                    };
+                }
+            });
+            tx
         });
+        let _ = tx.try_send(wav_bytes);
     }
     #[cfg(not(target_os = "windows"))]
     {

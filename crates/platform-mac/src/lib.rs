@@ -71,35 +71,46 @@ pub fn probe_stub_capabilities() -> GpuCapabilities {
     probe_gpu_capabilities()
 }
 
-/// Plays a synthesized PCM WAV chime asynchronously on macOS via `/usr/bin/afplay`.
+/// Plays a synthesized PCM WAV chime asynchronously on macOS via `/usr/bin/afplay`
+/// through a single bounded worker thread (capacity 4) so rapid events cannot spawn unbounded processes.
 pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
     #[cfg(target_os = "macos")]
     {
         use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::mpsc::SyncSender;
+        use std::sync::OnceLock;
         static CHIME_COUNTER: AtomicU64 = AtomicU64::new(1);
+        static CHIME_TX: OnceLock<SyncSender<Vec<u8>>> = OnceLock::new();
 
-        if wav_bytes.len() < 44 || &wav_bytes[..4] != b"RIFF" {
+        if wav_bytes.len() < 44 || &wav_bytes[..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
             return;
         }
-        std::thread::spawn(move || {
-            let dir = truongclips_core::config::default_data_dir().join("chimes");
-            let base_dir = if std::fs::create_dir_all(&dir).is_ok() {
-                dir
-            } else {
-                std::env::temp_dir()
-            };
-            let seq = CHIME_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp = base_dir.join(format!("chime_{}_{}.wav", std::process::id(), seq));
-            if std::fs::write(&tmp, &wav_bytes).is_ok() {
-                let _ = std::process::Command::new("/usr/bin/afplay")
-                    .arg(&tmp)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-                let _ = std::fs::remove_file(&tmp);
-            }
+        let tx = CHIME_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+            std::thread::spawn(move || {
+                while let Ok(buf) = rx.recv() {
+                    let dir = truongclips_core::config::default_data_dir().join("chimes");
+                    let base_dir = if std::fs::create_dir_all(&dir).is_ok() {
+                        dir
+                    } else {
+                        std::env::temp_dir()
+                    };
+                    let seq = CHIME_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    let tmp = base_dir.join(format!("chime_{}_{}.wav", std::process::id(), seq));
+                    if std::fs::write(&tmp, &buf).is_ok() {
+                        let _ = std::process::Command::new("/usr/bin/afplay")
+                            .arg(&tmp)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            });
+            tx
         });
+        let _ = tx.try_send(wav_bytes);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -282,9 +293,13 @@ pub fn configure_launch_agent_autostart(
             std::fs::create_dir_all(&agents_dir)
                 .map_err(|e| CaptureError::Backend(format!("LaunchAgents mkdir failed: {e}")))?;
             let content = render_launch_agent_plist(&canonical, delay_secs);
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static PLIST_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = PLIST_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_path = agents_dir.join(format!(
-                ".com.truong.clips.daemon.{}.tmp",
-                std::process::id()
+                ".com.truong.clips.daemon.{}.{}.tmp",
+                std::process::id(),
+                seq
             ));
             std::fs::write(&tmp_path, content)
                 .map_err(|e| CaptureError::Backend(format!("Write LaunchAgent failed: {e}")))?;

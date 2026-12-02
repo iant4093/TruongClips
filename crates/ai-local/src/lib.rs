@@ -4,16 +4,17 @@
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use truongclips_core::CaptionSegment;
-use truongclips_media::locate_binary;
+use truongclips_media::{locate_binary, run_binary_cancellable, run_ffmpeg_cancellable};
 
 pub const DEFAULT_WHISPER_MODEL: &str = "small.en";
 static WORK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -54,6 +55,18 @@ fn min_expected_model_bytes(size_mb: u32) -> u64 {
     u64::from(size_mb.max(1)) * 512 * 1024
 }
 
+fn expected_model_sha256(model_id: &str) -> Option<&'static str> {
+    match model_id {
+        "tiny.en" => Some("921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"),
+        "base" => Some("60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"),
+        "small.en" => Some("c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d"),
+        "large-v3-turbo-q5_0" => {
+            Some("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2")
+        }
+        _ => None,
+    }
+}
+
 fn has_valid_ggml_magic(prefix: &[u8]) -> bool {
     if prefix.len() < 4 {
         return false;
@@ -62,6 +75,29 @@ fn has_valid_ggml_magic(prefix: &[u8]) -> bool {
         &prefix[..4],
         b"lmgg" | b"ggml" | b"tjgg" | b"fmgg" | b"GGUF"
     )
+}
+
+fn is_valid_installed_model(path: &Path, spec: &WhisperModelSpec) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < min_expected_model_bytes(spec.size_mb) {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut prefix = [0u8; 4];
+    f.read_exact(&mut prefix).is_ok() && has_valid_ggml_magic(&prefix)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
 }
 
 pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSpec> {
@@ -110,9 +146,7 @@ pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSp
     if let Some(dir) = models_dir {
         for m in &mut list {
             let path = dir.join(&m.filename);
-            m.installed = fs::metadata(&path)
-                .map(|meta| meta.is_file() && meta.len() >= min_expected_model_bytes(m.size_mb))
-                .unwrap_or(false);
+            m.installed = is_valid_installed_model(&path, m);
         }
     }
     list
@@ -151,10 +185,12 @@ impl Drop for TempDirGuard {
 }
 
 /// Streams a Whisper GGML model from Hugging Face into `<models_dir>` using HTTPS-only,
-/// connect/read timeouts, GGML header & length validation, `sync_all`, and atomic rename.
+/// connect/read timeouts, GGML header + SHA-256 verification, cooperative cancellation,
+/// `sync_all`, and atomic rename.
 pub async fn download_whisper_model<F>(
     models_dir: &Path,
     model_id: &str,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<PathBuf, AiError>
 where
@@ -165,12 +201,15 @@ where
         .find(|m| m.id == model_id)
         .ok_or_else(|| AiError::UnknownModel(model_id.to_string()))?;
 
+    let is_canceled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_canceled() {
+        return Err(AiError::DownloadFailed("Download canceled".into()));
+    }
+
     tokio::fs::create_dir_all(models_dir).await?;
     let dest = models_dir.join(&spec.filename);
-    if let Ok(meta) = tokio::fs::metadata(&dest).await {
-        if meta.is_file() && meta.len() >= min_expected_model_bytes(spec.size_mb) {
-            return Ok(dest);
-        }
+    if is_valid_installed_model(&dest, &spec) {
+        return Ok(dest);
     }
 
     let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -194,8 +233,10 @@ where
             let host = attempt.url().host_str().unwrap_or("").to_ascii_lowercase();
             let allowed = host == "huggingface.co"
                 || host.ends_with(".huggingface.co")
+                || host == "hf.co"
                 || host.ends_with(".hf.co")
-                || host.ends_with(".amazonaws.com");
+                || host.ends_with(".cloudfront.net")
+                || (host.contains(".s3.") && host.ends_with(".amazonaws.com"));
             if allowed && attempt.url().scheme() == "https" {
                 attempt.follow()
             } else {
@@ -231,8 +272,12 @@ where
     let mut last_reported = 0u64;
     let mut last_emit = Instant::now();
     let mut header_buf = Vec::with_capacity(4);
+    let mut hasher = Sha256::new();
 
     while let Some(chunk) = stream.next().await {
+        if is_canceled() {
+            return Err(AiError::DownloadFailed("Download canceled".into()));
+        }
         let bytes = chunk.map_err(|e| AiError::DownloadFailed(e.to_string()))?;
         downloaded = downloaded.saturating_add(bytes.len() as u64);
         if downloaded > max_bytes {
@@ -249,6 +294,7 @@ where
                 ));
             }
         }
+        hasher.update(&bytes);
         file.write_all(&bytes).await?;
         if downloaded.saturating_sub(last_reported) >= 512 * 1024
             && last_emit.elapsed() >= Duration::from_millis(100)
@@ -257,6 +303,9 @@ where
             last_emit = Instant::now();
             on_progress(downloaded, total);
         }
+    }
+    if is_canceled() {
+        return Err(AiError::DownloadFailed("Download canceled".into()));
     }
     file.flush().await?;
     file.sync_all().await?;
@@ -274,14 +323,33 @@ where
             )));
         }
     }
+    if let Some(expected_sha) = expected_model_sha256(&spec.id) {
+        let actual_sha = hex_lower(&hasher.finalize());
+        if actual_sha != expected_sha {
+            return Err(AiError::DownloadFailed(format!(
+                "SHA-256 integrity mismatch for '{}': expected {expected_sha}, got {actual_sha}",
+                spec.id
+            )));
+        }
+    }
 
     on_progress(downloaded, total);
-    if tokio::fs::rename(&part_path, &dest).await.is_err() {
-        let _ = tokio::fs::remove_file(&dest).await;
-        tokio::fs::rename(&part_path, &dest).await?;
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..6u32 {
+        match tokio::fs::rename(&part_path, &dest).await {
+            Ok(()) => {
+                part_guard.disarm();
+                return Ok(dest);
+            }
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt + 1))).await;
+            }
+        }
     }
-    part_guard.disarm();
-    Ok(dest)
+    Err(AiError::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::other("Failed to finalize downloaded Whisper model")
+    })))
 }
 
 /// Runs on-demand offline Whisper transcription on a clip's audio track (e.g. Mic or Discord)
@@ -292,9 +360,14 @@ pub fn transcribe_clip_track(
     models_dir: &Path,
     model_id: &str,
     work_dir: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<CaptionSegment>, AiError> {
-    let model_path = resolve_model_path(models_dir, model_id)?;
-    if !model_path.is_file() {
+    let spec = available_whisper_models(None)
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| AiError::UnknownModel(model_id.to_string()))?;
+    let model_path = models_dir.join(&spec.filename);
+    if !is_valid_installed_model(&model_path, &spec) {
         return Err(AiError::ModelNotDownloaded(model_id.to_string()));
     }
     // Strictly locate `whisper-cli` (whisper.cpp); do not fall back to OpenAI's Python `whisper` CLI.
@@ -311,6 +384,7 @@ pub fn transcribe_clip_track(
 
     let extract_args = vec![
         "-y".into(),
+        "-nostats".into(),
         "-v".into(),
         "error".into(),
         "-i".into(),
@@ -325,36 +399,42 @@ pub fn transcribe_clip_track(
         "pcm_s16le".into(),
         wav_path.to_string_lossy().into_owned(),
     ];
-    truongclips_media::run_ffmpeg(&extract_args)?;
+    run_ffmpeg_cancellable(&extract_args, Duration::from_secs(120), cancel)?;
 
     let threads = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(1, 4))
         .unwrap_or(2)
         .to_string();
+    let lang = if spec.multilingual { "auto" } else { "en" };
 
-    let mut cmd = Command::new(whisper_bin);
-    cmd.arg("-m")
-        .arg(&model_path)
-        .arg("-f")
-        .arg(&wav_path)
-        .arg("-t")
-        .arg(&threads)
-        .arg("-osrt")
-        .arg("-of")
-        .arg(&out_prefix);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output()?;
+    let whisper_args: Vec<OsString> = vec![
+        OsString::from("-m"),
+        model_path.as_os_str().to_os_string(),
+        OsString::from("-f"),
+        wav_path.as_os_str().to_os_string(),
+        OsString::from("-l"),
+        OsString::from(lang),
+        OsString::from("-t"),
+        OsString::from(&threads),
+        OsString::from("-osrt"),
+        OsString::from("-of"),
+        out_prefix.as_os_str().to_os_string(),
+    ];
+    let (status, stdout, stderr) = run_binary_cancellable(
+        &whisper_bin,
+        &whisper_args,
+        Duration::from_secs(15 * 60),
+        cancel,
+        64 * 1024,
+        64 * 1024,
+    )?;
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let detail = if stderr.is_empty() {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
+        let detail = if stderr_str.is_empty() {
+            String::from_utf8_lossy(&stdout).trim().to_string()
         } else {
-            stderr
+            stderr_str
         };
         return Err(AiError::ExecutionFailed(detail));
     }
@@ -362,7 +442,8 @@ pub fn transcribe_clip_track(
     let mut srt_os: OsString = out_prefix.as_os_str().to_os_string();
     srt_os.push(".srt");
     let srt_path = PathBuf::from(srt_os);
-    let raw_srt = fs::read_to_string(&srt_path)?;
+    let raw_bytes = fs::read(&srt_path)?;
+    let raw_srt = String::from_utf8_lossy(&raw_bytes);
     Ok(parse_srt_segments(&raw_srt))
 }
 
@@ -420,7 +501,7 @@ pub fn parse_srt_segments(srt: &str) -> Vec<CaptionSegment> {
         if end_ms <= start_ms {
             continue;
         }
-        let text = lines[ts_idx + 1..].join(" ").trim().to_string();
+        let text = strip_srt_markup(&lines[ts_idx + 1..].join(" "));
         if text.is_empty() {
             continue;
         }
@@ -472,11 +553,71 @@ fn parse_srt_ts(ts: &str) -> Option<i64> {
         .checked_add(ms)
 }
 
+fn strip_srt_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' && i + 1 < chars.len() && chars[i + 1] == '\\' {
+            if let Some(close) = chars[i + 2..].iter().position(|&c| c == '}') {
+                i += close + 3;
+                continue;
+            }
+        } else if chars[i] == '<' {
+            if let Some(close) = chars[i + 1..].iter().position(|&c| c == '>') {
+                let inner: String = chars[i + 1..i + 1 + close].iter().collect();
+                let trimmed = inner.trim();
+                let is_html_tag = !trimmed.is_empty()
+                    && trimmed.len() <= 64
+                    && trimmed
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c == '/' || c.is_ascii_alphabetic());
+                if is_html_tag {
+                    i += close + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn tokenize_words(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = input.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        let lower = ch.to_lowercase();
+        if ch.is_alphanumeric() {
+            for lc in lower {
+                current.push(lc);
+            }
+        } else if matches!(ch, '\'' | '\u{2019}' | '-')
+            && !current.is_empty()
+            && chars
+                .get(idx + 1)
+                .is_some_and(|next| next.is_alphanumeric())
+        {
+            current.push(if ch == '\u{2019}' { '\'' } else { ch });
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 /// Opt-in offline wake-word trigger coordinator ("Clip that") with cooldown debouncing
-/// and word-boundary matching.
+/// and token-level word-boundary matching.
 #[derive(Debug, Clone)]
 pub struct WakeWordGuard {
     phrase: String,
+    phrase_tokens: Vec<String>,
     pub enabled: bool,
     pub cooldown_ms: i64,
     last_trigger_ms: Option<i64>,
@@ -484,8 +625,12 @@ pub struct WakeWordGuard {
 
 impl WakeWordGuard {
     pub fn new(phrase: impl Into<String>, enabled: bool) -> Self {
+        let raw = phrase.into();
+        let phrase_tokens = tokenize_words(&raw);
+        let normalized = phrase_tokens.join(" ");
         Self {
-            phrase: phrase.into().trim().to_lowercase(),
+            phrase: normalized,
+            phrase_tokens,
             enabled,
             cooldown_ms: 4_000,
             last_trigger_ms: None,
@@ -497,11 +642,25 @@ impl WakeWordGuard {
     }
 
     pub fn set_phrase(&mut self, phrase: impl Into<String>) {
-        self.phrase = phrase.into().trim().to_lowercase();
+        let raw = phrase.into();
+        self.phrase_tokens = tokenize_words(&raw);
+        self.phrase = self.phrase_tokens.join(" ");
+        self.last_trigger_ms = None;
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.last_trigger_ms = None;
+        }
+    }
+
+    pub fn reset_cooldown(&mut self) {
+        self.last_trigger_ms = None;
     }
 
     pub fn check_utterance(&mut self, utterance: &str, now_ms: i64) -> bool {
-        if !self.enabled || self.phrase.is_empty() {
+        if !self.enabled || self.phrase_tokens.is_empty() {
             return false;
         }
         if let Some(last) = self.last_trigger_ms {
@@ -509,36 +668,17 @@ impl WakeWordGuard {
                 return false;
             }
         }
-        if contains_word_phrase(&utterance.to_lowercase(), &self.phrase) {
+        let words = tokenize_words(utterance);
+        let matched = words.len() >= self.phrase_tokens.len()
+            && words
+                .windows(self.phrase_tokens.len())
+                .any(|w| w == self.phrase_tokens.as_slice());
+        if matched {
             self.last_trigger_ms = Some(now_ms);
             return true;
         }
         false
     }
-}
-
-fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(needle) {
-        let abs_start = start + pos;
-        let abs_end = abs_start + needle.len();
-        let left_ok = haystack[..abs_start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let right_ok = haystack[abs_end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs_start + 1;
-        while start < haystack.len() && !haystack.is_char_boundary(start) {
-            start += 1;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -547,13 +687,13 @@ mod tests {
 
     #[test]
     fn parses_srt_into_editable_caption_segments() {
-        let srt = "\u{FEFF}1\r\n00:00:01,25 --> 00:00:03,800 X1:100 Y1:50\r\nNice clutch!\r\n   \r\n2\n00:00:04.5 --> 00:00:06.100\nClip that!\n";
+        let srt = "\u{FEFF}1\r\n00:00:01,25 --> 00:00:03,800 X1:100 Y1:50\r\n<i>{\\an8}Nice clutch!</i>\r\n   \r\n2\n00:00:04.5 --> 00:00:06.100\n<b>  </b>\n\n3\n00:00:06.2 --> 00:00:08.000\nClip that!\n";
         let segs = parse_srt_segments(srt);
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].start_ms, 1250);
         assert_eq!(segs[0].end_ms, 3800);
         assert_eq!(segs[0].text, "Nice clutch!");
-        assert_eq!(segs[1].start_ms, 4500);
+        assert_eq!(segs[1].start_ms, 6200);
         assert_eq!(segs[1].text, "Clip that!");
     }
 
@@ -565,15 +705,21 @@ mod tests {
 
     #[test]
     fn wake_word_respects_opt_in_word_boundaries_and_cooldown() {
-        let mut ww = WakeWordGuard::new("Clip that", false);
+        let mut ww = WakeWordGuard::new("Clip   that", false);
         assert!(!ww.check_utterance("yo clip that!", 0));
-        ww.enabled = true;
+        ww.set_enabled(true);
         assert!(!ww.check_utterance("unclip thatcher", 0));
-        assert!(ww.check_utterance("yo clip that!", 0));
+        assert!(!ww.check_utterance("clip that's crazy", 0));
+        assert!(!ww.check_utterance("un-clip that", 0));
+        assert!(ww.check_utterance("yo, Clip, that!", 0));
         assert!(!ww.check_utterance("clip that again", 2500));
-        assert!(ww.check_utterance("clip that now", 6000));
+        assert!(ww.check_utterance("clip  that now", 6000));
 
-        let mut empty = WakeWordGuard::new("   ", true);
-        assert!(!empty.check_utterance("anything", 0));
+        // Changing phrase clears stale cooldown immediately
+        ww.set_phrase("Save replay");
+        assert!(ww.check_utterance("Save replay!", 6100));
+
+        let mut punct_only = WakeWordGuard::new("!!!", true);
+        assert!(!punct_only.check_utterance("anything !!!", 0));
     }
 }

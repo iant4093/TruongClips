@@ -169,7 +169,7 @@ pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
         .filter_map(|word| {
             let cleaned: String = word.chars().filter(|c| !c.is_control()).collect();
             let trimmed = cleaned.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
                 return None;
             }
             let escaped = trimmed.replace('"', "\"\"");
@@ -600,21 +600,21 @@ impl Database {
             if inserted == 0 {
                 return Ok(None);
             }
-            for (ts_ms, note, source, created_at) in bookmarks {
+            for (ts_ms, note, source, _created_at) in bookmarks {
                 let safe_source = if source == "voice" { "voice" } else { "manual" };
                 let bm_id = Uuid::new_v4().to_string();
                 self.conn.execute(
-                    "INSERT INTO bookmarks (id, clip_id, timestamp_ms, note, source, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        bm_id,
-                        clip_id,
-                        (*ts_ms).max(0),
-                        note,
-                        safe_source,
-                        created_at
-                    ],
+                    "INSERT INTO bookmarks (id, clip_id, timestamp_ms, note, source)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![bm_id, clip_id, (*ts_ms).max(0), note, safe_source],
                 )?;
+                if !note.trim().is_empty() {
+                    self.conn.execute(
+                        "INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
+                         VALUES (?1, 'bookmark', ?2, ?3)",
+                        params![clip_id, bm_id, note],
+                    )?;
+                }
             }
             self.get_clip(&clip_id)
         })();
@@ -760,14 +760,21 @@ impl Database {
                 "DELETE FROM clip_edits WHERE clip_id = ?1",
                 params![clip_id],
             )?;
-            // Pre-trim transcripts and bookmarks beyond the new duration are invalidated on rewrite.
+            // Pre-trim transcripts and bookmarks beyond the new duration are invalidated on rewrite,
+            // while surviving bookmarks retain both their rows and their FTS5 search entries.
             self.conn.execute(
                 "DELETE FROM transcripts WHERE clip_id = ?1",
                 params![clip_id],
             )?;
             self.conn.execute(
-                "DELETE FROM transcripts_fts WHERE clip_id = ?1",
+                "DELETE FROM transcripts_fts WHERE clip_id = ?1 AND source_kind = 'transcript'",
                 params![clip_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM transcripts_fts
+                 WHERE source_kind = 'bookmark'
+                   AND source_id IN (SELECT id FROM bookmarks WHERE clip_id = ?1 AND timestamp_ms > ?2)",
+                params![clip_id, safe_dur],
             )?;
             self.conn.execute(
                 "DELETE FROM bookmarks WHERE clip_id = ?1 AND timestamp_ms > ?2",
@@ -1858,5 +1865,63 @@ mod tests {
         assert_eq!(db.list_trashed_clips().expect("trashed").len(), 1);
         assert!(db.restore_clip(&clip.id).expect("restore"));
         assert_eq!(db.list_clips(false).expect("restored").len(), 1);
+    }
+
+    #[test]
+    fn insert_clip_with_bookmarks_indexes_fts_and_replace_preserves_surviving_bookmarks() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let clip = db
+            .insert_clip_with_bookmarks(
+                &NewClip {
+                    file_path: "C:\\Clips\\Valorant\\bm_test.mp4".into(),
+                    drive_uuid: None,
+                    game_name: "Valorant".into(),
+                    session_id: None,
+                    created_at: 1_795_724_000,
+                    duration_ms: 20_000,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60.0,
+                    codec: "h264".into(),
+                    is_hdr: false,
+                    file_size_bytes: 5_000_000,
+                    tracks_json: "[]".into(),
+                    health_json: "{}".into(),
+                },
+                &[
+                    (
+                        2_000,
+                        "early ace clutch".into(),
+                        "manual".into(),
+                        1_795_724_000,
+                    ),
+                    (
+                        15_000,
+                        "late whiff moment".into(),
+                        "voice".into(),
+                        1_795_724_000,
+                    ),
+                ],
+            )
+            .expect("insert_clip_with_bookmarks")
+            .expect("clip inserted");
+
+        // Standalone punctuation in query must not zero out FTS5 hits
+        let hits = db.search_fts("early - clutch", 10).expect("fts punct");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].clip_id, clip.id);
+
+        // Replacing clip with shorter duration (10s) prunes the 15s bookmark & its FTS entry,
+        // while keeping the 2s bookmark searchable in FTS5!
+        assert!(db
+            .update_clip_after_replace(
+                &clip.id, 10_000, 1920, 1080, 60.0, "h264", false, 2_500_000, "[]"
+            )
+            .expect("replace"));
+        let surviving_bms = db.list_bookmarks(&clip.id).expect("bms");
+        assert_eq!(surviving_bms.len(), 1);
+        assert_eq!(surviving_bms[0].note, "early ace clutch");
+        assert_eq!(db.search_fts("early", 10).expect("fts early").len(), 1);
+        assert!(db.search_fts("whiff", 10).expect("fts whiff").is_empty());
     }
 }

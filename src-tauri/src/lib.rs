@@ -68,9 +68,23 @@ pub fn run() {
                 };
                 if ipc_client::send_request(&endpoint, &ping).await.is_err() {
                     let ep = endpoint.clone();
-                    let _ =
+                    let spawned =
                         tokio::task::spawn_blocking(move || commands::spawn_daemon_if_offline(&ep))
-                            .await;
+                            .await
+                            .is_ok_and(|r| r.is_ok());
+                    if spawned {
+                        // Hold `daemon_start_lock` until IPC comes up (bounded 2s) so an immediate
+                        // `start_daemon` command cannot spawn a duplicate daemon.
+                        for _ in 0..20 {
+                            if st.is_quiescing_or_shutting_down() {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            if ipc_client::send_request(&endpoint, &ping).await.is_ok() {
+                                break;
+                            }
+                        }
+                    }
                 }
             });
 
@@ -158,6 +172,14 @@ pub fn run() {
             commands::save_transcript,
             commands::generate_captions,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running TruongClips");
+        .build(tauri::generate_context!())
+        .expect("error while building TruongClips")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    st.begin_shutdown();
+                    st.cancel_all_and_wait(std::time::Duration::from_secs(3));
+                }
+            }
+        });
 }

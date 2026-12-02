@@ -5,9 +5,11 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use truongclips_core::{
     AudioCodec, AudioTrackRole, CaptionSegment, ClipEditPayload, ClipTrackMeta, CropPreset,
@@ -48,6 +50,118 @@ pub enum MediaError {
     Json(#[from] serde_json::Error),
     #[error("Invalid clip or export parameters: {0}")]
     InvalidInput(String),
+    #[error("Media operation canceled")]
+    Cancelled,
+    #[error("Media command timed out after {0}s")]
+    TimedOut(u64),
+}
+
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Executes an external binary with bounded stdout/stderr capture, timeout, and cooperative
+/// cancellation (killing and reaping the child process if timed out or canceled).
+pub fn run_binary_cancellable(
+    bin: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError> {
+    let mut cmd = hidden_command(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(if max_stdout > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(if max_stderr > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+
+    let mut child = cmd.spawn()?;
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|s| std::thread::spawn(move || read_bounded(s, max_stdout)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || read_bounded(s, max_stderr)));
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(flag) = cancel {
+            if flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(MediaError::Cancelled);
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(MediaError::TimedOut(timeout.as_secs().max(1)));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(MediaError::Io(e));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok((status, stdout, stderr))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,12 +209,21 @@ pub fn locate_binary(name: &str) -> Option<PathBuf> {
         }
     }
 
-    // Check dev workspace resources folder in debug/test builds only.
+    // Check dev workspace resources folder in debug/test builds only (resolving from CARGO_MANIFEST_DIR
+    // as well as CWD so `cargo test` and `tauri dev` always locate staged sidecars).
     #[cfg(debug_assertions)]
     {
-        let dev_cand = PathBuf::from("src-tauri/resources/bin").join(&exe_name);
-        if dev_cand.is_file() {
-            return Some(dev_cand);
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dev_candidates = [
+            workspace_root
+                .join("src-tauri/resources/bin")
+                .join(&exe_name),
+            PathBuf::from("src-tauri/resources/bin").join(&exe_name),
+        ];
+        for cand in dev_candidates {
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
 
@@ -149,7 +272,13 @@ pub fn locate_bundled_daemon() -> Option<PathBuf> {
 
     #[cfg(debug_assertions)]
     {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let dev_candidates = [
+            workspace_root.join("target/debug").join(exe_name),
+            workspace_root.join("target/release").join(exe_name),
+            workspace_root
+                .join("src-tauri/resources/bin")
+                .join(exe_name),
             PathBuf::from("target/debug").join(exe_name),
             PathBuf::from("target/release").join(exe_name),
             PathBuf::from("src-tauri/resources/bin").join(exe_name),
@@ -397,7 +526,13 @@ pub fn build_export_plan(
     captions_srt_path: Option<&Path>,
     preview_3s_only: bool,
 ) -> ExportPlan {
-    let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into()];
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-v".into(),
+        "error".into(),
+    ];
 
     let trim_start_ms = edit.trim_start_ms.max(0);
     let min_end_ms = trim_start_ms.saturating_add(200);
@@ -1105,26 +1240,32 @@ fn parse_hms_duration_secs(raw: &str) -> Option<f64> {
 /// Probes a video file using `ffprobe` to extract dimensions, FPS, codec, HDR flag, and audio tracks.
 pub fn probe_clip(path: &Path) -> Result<ProbedClipInfo, MediaError> {
     let ffprobe = locate_binary("ffprobe").ok_or(MediaError::FfprobeNotFound)?;
-    let output = hidden_command(&ffprobe)
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .output()?;
+    let args: Vec<OsString> = vec![
+        OsString::from("-v"),
+        OsString::from("quiet"),
+        OsString::from("-print_format"),
+        OsString::from("json"),
+        OsString::from("-show_format"),
+        OsString::from("-show_streams"),
+        path.as_os_str().to_os_string(),
+    ];
+    let (status, stdout, stderr) = run_binary_cancellable(
+        &ffprobe,
+        &args,
+        Duration::from_secs(30),
+        None,
+        8 * 1024 * 1024,
+        64 * 1024,
+    )?;
 
-    if !output.status.success() {
+    if !status.success() {
         return Err(MediaError::CommandFailed {
-            status: output.status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            status: status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         });
     }
 
-    let val: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let val: serde_json::Value = serde_json::from_slice(&stdout)?;
     let file_size_bytes = fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
 
     let mut duration_secs = val["format"]["duration"]
@@ -1233,17 +1374,29 @@ pub fn probe_clip(path: &Path) -> Result<ProbedClipInfo, MediaError> {
     })
 }
 
-/// Runs an FFmpeg command synchronously (designed to run inside `spawn_blocking`).
-pub fn run_ffmpeg(args: &[String]) -> Result<(), MediaError> {
+/// Runs an FFmpeg command synchronously with a bounded stderr capture, timeout, and optional
+/// cooperative cancellation flag (designed to run inside `spawn_blocking`).
+pub fn run_ffmpeg_cancellable(
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MediaError> {
     let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
-    let out = hidden_command(&ffmpeg).args(args).output()?;
-    if !out.status.success() {
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let (status, _stdout, stderr) =
+        run_binary_cancellable(&ffmpeg, &os_args, timeout, cancel, 0, 64 * 1024)?;
+    if !status.success() {
         return Err(MediaError::CommandFailed {
-            status: out.status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            status: status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         });
     }
     Ok(())
+}
+
+/// Runs an FFmpeg command synchronously with a 30-minute safety timeout (designed to run inside `spawn_blocking`).
+pub fn run_ffmpeg(args: &[String]) -> Result<(), MediaError> {
+    run_ffmpeg_cancellable(args, Duration::from_secs(30 * 60), None)
 }
 
 /// Atomic write-verify-swap replacement for "Replace Original with Lossless Trim" & Idle Archive Compression.
@@ -1318,55 +1471,168 @@ pub fn atomic_write_verify_swap(
     Ok(probed)
 }
 
-/// Extracts normalized audio waveform peaks (0.0..=1.0) for a given track via FFmpeg PCM pipe.
+/// Extracts normalized audio waveform peaks (0.0..=1.0) for a given track via streaming FFmpeg PCM pipe
+/// using O(1) memory (bounded coalescing sub-buckets, 128 MiB PCM cap, 60s timeout).
 pub fn extract_waveform_peaks(
     input_path: &Path,
     track_index: u32,
     bucket_count: usize,
 ) -> Result<Vec<f32>, MediaError> {
     let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
-    let out = hidden_command(&ffmpeg)
-        .args([
-            "-v",
-            "error",
-            "-i",
-            &input_path.to_string_lossy(),
-            "-map",
-            &format!("0:a:{track_index}"),
-            "-ac",
-            "1",
-            "-ar",
-            "4000",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ])
-        .output()?;
+    let buckets = bucket_count.clamp(16, 1024);
 
-    if !out.status.success() {
+    let mut cmd = hidden_command(&ffmpeg);
+    cmd.args([
+        "-v",
+        "error",
+        "-nostats",
+        "-i",
+        &input_path.to_string_lossy(),
+        "-map",
+        &format!("0:a:{track_index}"),
+        "-ac",
+        "1",
+        "-ar",
+        "4000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        MediaError::InvalidInput("Failed to capture FFmpeg waveform stdout pipe".into())
+    })?;
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|s| std::thread::spawn(move || read_bounded(s, 64 * 1024)));
+
+    // Stream PCM samples into a fixed-capacity coalescing peak buffer (max 4096 floats = 16 KB RAM)
+    const MAX_CELLS: usize = 4096;
+    const MAX_PCM_BYTES: usize = 128 * 1024 * 1024;
+    let start = Instant::now();
+    let timeout = Duration::from_secs(60);
+
+    let mut cells: Vec<f32> = Vec::with_capacity(MAX_CELLS);
+    let mut stride: usize = 1;
+    let mut cur_max: f32 = 0.0;
+    let mut cur_count: usize = 0;
+    let mut leftover_byte: Option<u8> = None;
+    let mut total_bytes: usize = 0;
+    let mut buf = [0u8; 16384];
+    let mut hit_cap_or_timeout = false;
+
+    loop {
+        if start.elapsed() >= timeout {
+            hit_cap_or_timeout = true;
+            let _ = child.kill();
+            break;
+        }
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n);
+                let mut i = 0;
+                if let Some(prev) = leftover_byte.take() {
+                    let val = i16::from_le_bytes([prev, buf[0]]).unsigned_abs() as f32 / 32768.0;
+                    cur_max = cur_max.max(val);
+                    cur_count += 1;
+                    if cur_count >= stride {
+                        cells.push(cur_max);
+                        cur_max = 0.0;
+                        cur_count = 0;
+                        if cells.len() >= MAX_CELLS {
+                            let mut merged = Vec::with_capacity(MAX_CELLS / 2);
+                            for pair in cells.chunks(2) {
+                                let p = if pair.len() == 2 {
+                                    pair[0].max(pair[1])
+                                } else {
+                                    pair[0]
+                                };
+                                merged.push(p);
+                            }
+                            cells = merged;
+                            stride = stride.saturating_mul(2);
+                        }
+                    }
+                    i = 1;
+                }
+                while i + 1 < n {
+                    let val =
+                        i16::from_le_bytes([buf[i], buf[i + 1]]).unsigned_abs() as f32 / 32768.0;
+                    cur_max = cur_max.max(val);
+                    cur_count += 1;
+                    if cur_count >= stride {
+                        cells.push(cur_max);
+                        cur_max = 0.0;
+                        cur_count = 0;
+                        if cells.len() >= MAX_CELLS {
+                            let mut merged = Vec::with_capacity(MAX_CELLS / 2);
+                            for pair in cells.chunks(2) {
+                                let p = if pair.len() == 2 {
+                                    pair[0].max(pair[1])
+                                } else {
+                                    pair[0]
+                                };
+                                merged.push(p);
+                            }
+                            cells = merged;
+                            stride = stride.saturating_mul(2);
+                        }
+                    }
+                    i += 2;
+                }
+                if i < n {
+                    leftover_byte = Some(buf[i]);
+                }
+                if total_bytes >= MAX_PCM_BYTES {
+                    hit_cap_or_timeout = true;
+                    let _ = child.kill();
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    drop(stdout);
+
+    if cur_count > 0 {
+        cells.push(cur_max);
+    }
+
+    let status = child.wait()?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !hit_cap_or_timeout && !status.success() {
         return Err(MediaError::CommandFailed {
-            status: out.status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            status: status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         });
     }
 
-    let sample_count = out.stdout.len() / 2;
-    let buckets = bucket_count.clamp(16, 1024);
-    if sample_count == 0 {
+    if cells.is_empty() {
         return Ok(vec![0.0; buckets]);
     }
 
+    let cell_count = cells.len();
     let mut peaks = Vec::with_capacity(buckets);
     for b in 0..buckets {
-        let start = (b * sample_count) / buckets;
-        let end = (((b + 1) * sample_count) / buckets)
-            .max(start + 1)
-            .min(sample_count);
+        let s = (b * cell_count) / buckets;
+        let e = (((b + 1) * cell_count) / buckets)
+            .max(s + 1)
+            .min(cell_count);
         let mut max_amp = 0.0f32;
-        for i in start..end {
-            let lo = out.stdout[i * 2];
-            let hi = out.stdout[i * 2 + 1];
-            let val = i16::from_le_bytes([lo, hi]).unsigned_abs() as f32 / 32768.0;
+        for &val in &cells[s..e] {
             if val > max_amp {
                 max_amp = val;
             }
@@ -1613,24 +1879,37 @@ pub fn stitch_montage_clips(
 }
 
 fn sanitize_srt_text(raw: &str) -> String {
-    raw.replace("\r\n", "\n")
-        .replace('\r', "\n")
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
         .lines()
-        .map(str::trim)
+        .map(|line| {
+            let cleaned: String = line
+                .chars()
+                .filter(|&c| !c.is_control())
+                .map(|c| match c {
+                    '{' => '(',
+                    '}' => ')',
+                    '<' => '[',
+                    '>' => ']',
+                    other => other,
+                })
+                .collect();
+            cleaned.replace("-->", "->").trim().to_string()
+        })
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 /// Generates an `.srt` subtitle file from editable caption segments remapped onto kept post-cut
-/// intervals (`compute_kept_intervals_rel`) so captions stay synchronized even across middle cuts.
+/// intervals (`compute_kept_intervals_rel`) so captions stay synchronized and monotonically ordered
+/// even across overlapping segments and middle cuts.
 pub fn render_srt_for_intervals(
     segments: &[CaptionSegment],
     trim_start_ms: i64,
     kept_rel: &[(i64, i64)],
 ) -> String {
-    let mut out = String::new();
-    let mut idx = 1usize;
+    let mut cues: Vec<(i64, i64, String)> = Vec::new();
 
     for seg in segments {
         let text = sanitize_srt_text(&seg.text);
@@ -1645,23 +1924,32 @@ pub fn render_srt_for_intervals(
 
         let mut output_cursor_ms = 0i64;
         for &(k_start, k_end) in kept_rel {
-            let k_dur = (k_end - k_start).max(0);
+            let k_dur = k_end.saturating_sub(k_start).max(0);
             let ov_start = seg_start_rel.max(k_start);
             let ov_end = seg_end_rel.min(k_end);
             if ov_end > ov_start {
-                let mapped_start = output_cursor_ms + (ov_start - k_start);
-                let mapped_end = output_cursor_ms + (ov_end - k_start);
-                out.push_str(&format!(
-                    "{}\n{} --> {}\n{}\n\n",
-                    idx,
-                    format_srt_ts(mapped_start),
-                    format_srt_ts(mapped_end),
-                    text
-                ));
-                idx += 1;
+                let mapped_start =
+                    output_cursor_ms.saturating_add(ov_start.saturating_sub(k_start));
+                let mapped_end = output_cursor_ms.saturating_add(ov_end.saturating_sub(k_start));
+                if mapped_end > mapped_start {
+                    cues.push((mapped_start, mapped_end, text.clone()));
+                }
             }
             output_cursor_ms = output_cursor_ms.saturating_add(k_dur);
         }
+    }
+
+    cues.sort_by_key(|(start, end, _)| (*start, *end));
+
+    let mut out = String::new();
+    for (idx, (mapped_start, mapped_end, text)) in cues.into_iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_srt_ts(mapped_start),
+            format_srt_ts(mapped_end),
+            text
+        ));
     }
     out
 }
@@ -1998,5 +2286,45 @@ mod tests {
         );
         assert_eq!(fs::read(&orig).expect("read"), b"original-good-bytes");
         assert!(!next.exists(), "temp file must be cleaned up on rejection");
+    }
+
+    #[test]
+    fn render_srt_for_intervals_sorts_overlapping_cues_and_neutralizes_markup() {
+        let segs = vec![
+            CaptionSegment {
+                id: 1,
+                start_ms: 1_000,
+                end_ms: 8_000,
+                text: "{\\fs200}<b>Span</b> --> cue\0".into(),
+            },
+            CaptionSegment {
+                id: 2,
+                start_ms: 2_000,
+                end_ms: 3_000,
+                text: "Inner cue".into(),
+            },
+        ];
+        // Cut 4s..6s out of 0..10s -> kept intervals: (0, 4000), (6000, 10000)
+        let kept = compute_kept_intervals_rel(
+            0,
+            10_000,
+            &[TimeRangeMs {
+                start_ms: 4_000,
+                end_ms: 6_000,
+            }],
+        );
+        let srt = render_srt_for_intervals(&segs, 0, &kept);
+        assert!(!srt.contains("{\\fs200}"));
+        assert!(!srt.contains("<b>"));
+        assert!(!srt.contains('\0'));
+        // Cue 1 starts at 1s, Cue 2 starts at 2s (before Cue 1's post-cut piece at 4s)
+        let pos_inner = srt.find("Inner cue").expect("inner cue");
+        let pos_post_cut = srt
+            .find("00:00:04,000 --> 00:00:06,000")
+            .expect("post cut cue");
+        assert!(
+            pos_inner < pos_post_cut,
+            "cues must be monotonically sorted:\n{srt}"
+        );
     }
 }
