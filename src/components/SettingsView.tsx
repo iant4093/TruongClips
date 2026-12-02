@@ -361,7 +361,7 @@ export const SettingsView: React.FC = () => {
               type="checkbox"
               className="toggle-switch"
               disabled={!draft}
-              checked={draft?.daemon.autostart ?? true}
+              checked={draft?.daemon.autostart ?? false}
               onChange={(e) =>
                 draft &&
                 setDraft({
@@ -439,7 +439,7 @@ export const SettingsView: React.FC = () => {
         {appInfo?.platform === 'mac_os' && (
           <div className="card-body muted" style={{ fontSize: 12 }}>
             OS-wide global hotkeys are currently supported on Windows. On macOS, trigger Save
-            Replay and Recording from the menu bar icon or Studio UI.
+            Replay and Recording from the Studio UI.
           </div>
         )}
       </div>

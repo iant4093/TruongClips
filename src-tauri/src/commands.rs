@@ -1225,7 +1225,8 @@ fn ensure_known_media_path(state: &AppState, canonical: &Path) -> Result<(), Str
     // Allow live buffer snapshots inside `data_dir/live_snapshots`
     let snap_dir = state.data_dir().join("live_snapshots");
     if let Ok(canon_snap) = fs::canonicalize(&snap_dir) {
-        if canonical.starts_with(&canon_snap) {
+        let norm_snap = strip_win_verbatim_prefix(&canon_snap);
+        if canonical.starts_with(&norm_snap) {
             return Ok(());
         }
     }

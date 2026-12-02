@@ -159,9 +159,21 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
     {
         use tokio::net::UnixStream;
 
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+
         let mut client = UnixStream::connect(endpoint)
             .await
             .map_err(|err| format!("Daemon offline ({endpoint}): {err}"))?;
+        let expected_uid = unsafe { geteuid() };
+        let peer_ok = client
+            .peer_cred()
+            .map(|cred| cred.uid() == expected_uid)
+            .unwrap_or(false);
+        if !peer_ok {
+            return Err("Refusing IPC connection: daemon socket peer UID mismatch.".into());
+        }
         write_frame(&mut client, request)
             .await
             .map_err(|err| format!("IPC write failed: {err}"))?;
