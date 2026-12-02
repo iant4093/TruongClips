@@ -17,8 +17,18 @@ impl Default for MicSoftLimiter {
 
 impl MicSoftLimiter {
     pub fn new(threshold_db: f32, ceiling_db: f32) -> Self {
-        let ceiling = db_to_linear(ceiling_db).clamp(0.02, 0.99);
-        let threshold = db_to_linear(threshold_db).clamp(0.0, ceiling - 0.01);
+        let safe_ceiling_db = if ceiling_db.is_finite() {
+            ceiling_db
+        } else {
+            -0.5
+        };
+        let safe_threshold_db = if threshold_db.is_finite() {
+            threshold_db
+        } else {
+            -3.0
+        };
+        let ceiling = db_to_linear(safe_ceiling_db).clamp(0.02, 0.99);
+        let threshold = db_to_linear(safe_threshold_db).clamp(0.0, ceiling - 0.01);
         Self { threshold, ceiling }
     }
 

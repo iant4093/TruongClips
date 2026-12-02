@@ -241,14 +241,73 @@ impl Default for AppConfig {
     }
 }
 
+fn is_unc_or_network_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\") || s.starts_with("//") {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(p)) = path.components().next() {
+            if matches!(p.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_bare_filesystem_root(path: &Path) -> bool {
+    let has_normal = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)));
+    !has_normal
+}
+
+fn validate_hotkey_field(label: &str, binding: &str) -> Result<(), ConfigError> {
+    let trimmed = binding.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(ConfigError::Validation(format!(
+            "Hotkey '{label}' must be 1..=64 printable characters."
+        )));
+    }
+    Ok(())
+}
+
 impl AppConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.schema_version == 0 || self.schema_version > CONFIG_SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedVersion(self.schema_version));
         }
-        if self.recording.width < 320 || self.recording.height < 240 {
+        let out_str = self.output_dir.to_string_lossy();
+        if out_str.trim().is_empty()
+            || out_str.chars().any(|c| c.is_control())
+            || !self.output_dir.is_absolute()
+            || self
+                .output_dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || is_unc_or_network_path(&self.output_dir)
+            || is_bare_filesystem_root(&self.output_dir)
+        {
             return Err(ConfigError::Validation(
-                "Recording resolution must be at least 320x240.".into(),
+                "Output directory must be an absolute local non-root path without '..' or network UNC prefixes."
+                    .into(),
+            ));
+        }
+        if self.trash_retention_days == 0 || self.trash_retention_days > 365 {
+            return Err(ConfigError::Validation(
+                "Trash retention must be between 1 and 365 days.".into(),
+            ));
+        }
+        if self.recording.width < 320
+            || self.recording.height < 240
+            || self.recording.width > 7680
+            || self.recording.height > 4320
+        {
+            return Err(ConfigError::Validation(
+                "Recording resolution must be between 320x240 and 7680x4320.".into(),
             ));
         }
         if self.recording.fps == 0 || self.recording.fps > 240 {
@@ -261,24 +320,76 @@ impl AppConfig {
                 "CQP quality must be between 0 and 51.".into(),
             ));
         }
-        if self.buffer.duration_secs < 5 {
+        if self.recording.codec_preference.is_empty() {
             return Err(ConfigError::Validation(
-                "Replay buffer duration must be at least 5 seconds.".into(),
+                "Codec preference list cannot be empty.".into(),
             ));
         }
-        if self.export.discord_default_target_mb == 0 {
+        if let CaptureTarget::Window { ref title, .. } = self.recording.capture_target {
+            if title.len() > 256 || title.chars().any(|c| c.is_control()) {
+                return Err(ConfigError::Validation(
+                    "Capture window title must be <= 256 printable characters.".into(),
+                ));
+            }
+        }
+        if self.buffer.duration_secs < 5 || self.buffer.duration_secs > 3600 {
             return Err(ConfigError::Validation(
-                "Discord target size must be at least 1 MB.".into(),
+                "Replay buffer duration must be between 5 and 3600 seconds.".into(),
             ));
         }
-        if self.naming_template.contains("..")
-            || self.naming_template.contains('/')
-            || self.naming_template.contains('\\')
+        if self.buffer.disk_segment_secs < 2 || self.buffer.disk_segment_secs > 15 {
+            return Err(ConfigError::Validation(
+                "Disk segment duration must be between 2 and 15 seconds.".into(),
+            ));
+        }
+        if self.buffer.ram_cap_mb < 64 || self.buffer.ram_cap_mb > 32_768 {
+            return Err(ConfigError::Validation(
+                "RAM buffer cap must be between 64 MB and 32768 MB.".into(),
+            ));
+        }
+        if self.buffer.low_disk_threshold_gb == 0 || self.buffer.low_disk_threshold_gb > 1024 {
+            return Err(ConfigError::Validation(
+                "Low-disk safety threshold must be between 1 GB and 1024 GB.".into(),
+            ));
+        }
+        if self.buffer.post_exit_grace_secs > 600 {
+            return Err(ConfigError::Validation(
+                "Post-exit grace period must be at most 600 seconds.".into(),
+            ));
+        }
+        if self.audio.bitrate_kbps < 64 || self.audio.bitrate_kbps > 512 {
+            return Err(ConfigError::Validation(
+                "Audio bitrate must be between 64 and 512 kbps.".into(),
+            ));
+        }
+        if self.daemon.startup_delay_secs > 120 {
+            return Err(ConfigError::Validation(
+                "Daemon startup delay must be at most 120 seconds.".into(),
+            ));
+        }
+        if self.export.discord_default_target_mb == 0 || self.export.discord_default_target_mb > 500
         {
             return Err(ConfigError::Validation(
-                "Naming template cannot contain path separators or '..'.".into(),
+                "Discord target size must be between 1 MB and 500 MB.".into(),
             ));
         }
+        let tpl = self.naming_template.trim();
+        if tpl.is_empty()
+            || tpl.len() > 160
+            || tpl.contains("..")
+            || tpl.contains('/')
+            || tpl.contains('\\')
+            || tpl.chars().any(|c| c.is_control())
+        {
+            return Err(ConfigError::Validation(
+                "Naming template must be 1..=160 printable chars without path separators or '..'."
+                    .into(),
+            ));
+        }
+        validate_hotkey_field("save_replay", &self.hotkeys.save_replay)?;
+        validate_hotkey_field("toggle_recording", &self.hotkeys.toggle_recording)?;
+        validate_hotkey_field("drop_bookmark", &self.hotkeys.drop_bookmark)?;
+        validate_hotkey_field("toggle_privacy_mode", &self.hotkeys.toggle_privacy_mode)?;
         Ok(())
     }
 
@@ -288,9 +399,7 @@ impl AppConfig {
         }
         let raw = fs::read_to_string(path)?;
         let cfg: Self = serde_json::from_str(&raw)?;
-        if cfg.schema_version > CONFIG_SCHEMA_VERSION {
-            return Err(ConfigError::UnsupportedVersion(cfg.schema_version));
-        }
+        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -332,28 +441,37 @@ impl AppConfig {
 fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        // Try standard rename first (succeeds if dst does not exist); if dst exists on Windows,
-        // swap via sibling backup so dst is never unlinked without an immediate rollback path.
-        if !dst.exists() {
-            return fs::rename(src, dst);
-        }
-        let backup = dst.with_extension(format!("json.bak.{}", std::process::id()));
-        let _ = fs::remove_file(&backup);
-        fs::rename(dst, &backup)?;
-        match fs::rename(src, dst) {
-            Ok(()) => {
-                let _ = fs::remove_file(&backup);
-                Ok(())
-            }
-            Err(err) => {
-                let _ = fs::rename(&backup, dst);
+        // Rust's `std::fs::rename` on Windows uses `SetFileInformationByHandle(FileRenameInfo)`
+        // with `ReplaceIfExists = TRUE`, replacing `dst` in-place without an unlinked gap window.
+        // Retry briefly on transient sharing/AV-scanner lock contention.
+        let mut last_err = None;
+        for attempt in 0..6u64 {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
                 Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33)) =>
+                {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+                Err(err) => return Err(err),
             }
         }
+        Err(last_err
+            .unwrap_or_else(|| std::io::Error::other("Atomic config rename failed after retries")))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        fs::rename(src, dst)
+        fs::rename(src, dst)?;
+        if let Some(parent) = dst.parent() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
     }
 }
 

@@ -187,7 +187,21 @@ where
         .https_only(true)
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects while downloading Whisper model");
+            }
+            let host = attempt.url().host_str().unwrap_or("").to_ascii_lowercase();
+            let allowed = host == "huggingface.co"
+                || host.ends_with(".huggingface.co")
+                || host.ends_with(".hf.co")
+                || host.ends_with(".amazonaws.com");
+            if allowed && attempt.url().scheme() == "https" {
+                attempt.follow()
+            } else {
+                attempt.error("Blocked redirect to untrusted host during Whisper download")
+            }
+        }))
         .build()
         .map_err(|e| AiError::DownloadFailed(e.to_string()))?;
 
@@ -202,10 +216,11 @@ where
 
     let total = resp.content_length();
     let min_bytes = min_expected_model_bytes(spec.size_mb);
+    let max_bytes = u64::from(spec.size_mb.max(32)) * 2 * 1024 * 1024;
     if let Some(len) = total {
-        if len < min_bytes {
+        if len < min_bytes || len > max_bytes {
             return Err(AiError::DownloadFailed(format!(
-                "Server returned unexpectedly small model ({len} bytes); aborting."
+                "Server returned unexpected model size ({len} bytes); aborting."
             )));
         }
     }
@@ -219,6 +234,12 @@ where
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| AiError::DownloadFailed(e.to_string()))?;
+        downloaded = downloaded.saturating_add(bytes.len() as u64);
+        if downloaded > max_bytes {
+            return Err(AiError::DownloadFailed(format!(
+                "Model download exceeded maximum allowed size ({max_bytes} bytes); aborting."
+            )));
+        }
         if header_buf.len() < 4 {
             let need = 4 - header_buf.len();
             header_buf.extend_from_slice(&bytes[..bytes.len().min(need)]);
@@ -229,7 +250,6 @@ where
             }
         }
         file.write_all(&bytes).await?;
-        downloaded += bytes.len() as u64;
         if downloaded.saturating_sub(last_reported) >= 512 * 1024
             && last_emit.elapsed() >= Duration::from_millis(100)
         {

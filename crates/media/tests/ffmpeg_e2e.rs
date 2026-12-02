@@ -284,4 +284,50 @@ fn real_ffmpeg_end_to_end_pipeline() {
     let vo_out_info = probe_clip(&vo_out).expect("probe video-only export");
     assert_eq!(vo_out_info.tracks.len(), 0);
     assert!(vo_out_info.duration_ms >= 1500 && vo_out_info.duration_ms <= 2400);
+
+    // 11. Multi-track audio clip with middle cuts + track mixing + post-concat fade + apostrophe SRT path
+    let apos_dir = dir.path().join("O'Brien");
+    fs::create_dir_all(&apos_dir).expect("apos dir");
+    let srt_path = apos_dir.join("burn_test.srt");
+    fs::write(
+        &srt_path,
+        "1\n00:00:00,100 --> 00:00:01,500\nClean shot!\n\n",
+    )
+    .expect("write srt");
+    let mc_audio_out = dir.path().join("multitrack_middlecut_subs.mp4");
+    let mut mc_edit = edit.clone();
+    mc_edit.middle_cuts = vec![TimeRangeMs {
+        start_ms: 900,
+        end_ms: 1500,
+    }];
+    mc_edit.burn_captions = true;
+    let mc_plan = build_export_plan(
+        &src_clip,
+        &mc_audio_out,
+        info.duration_ms,
+        info.tracks.len(),
+        &mc_edit,
+        ExportPreset::Discord10Mb,
+        &[EncoderBackend::X264],
+        &[VideoCodec::H264],
+        true,
+        Some(&srt_path),
+        false,
+    );
+    run_ffmpeg(&mc_plan.args).expect("middle-cut multi-track export with apostrophe SRT path");
+    let mc_info = probe_clip(&mc_audio_out).expect("probe mc export");
+    assert_eq!(mc_info.tracks.len(), 1);
+    assert!(mc_info.duration_ms >= 1300 && mc_info.duration_ms <= 2200);
+
+    // 12. Mixed montage (audio clip + video-only clip of different resolution) preserves audio via anullsrc
+    let mixed_montage = dir.path().join("mixed_montage.mp4");
+    stitch_montage_clips(
+        &[src_clip.clone(), video_only.clone()],
+        &mixed_montage,
+        &dir.path().join("mixed_work"),
+    )
+    .expect("mixed audio + video-only montage");
+    let mixed_info = probe_clip(&mixed_montage).expect("probe mixed montage");
+    assert_eq!(mixed_info.tracks.len(), 1);
+    assert!(mixed_info.duration_ms >= 5200);
 }

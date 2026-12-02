@@ -15,7 +15,7 @@ pub use ipc::{
     IpcResponse, LiveBufferInfo, MonitorSummary, RecorderState, IPC_PROTOCOL_VERSION,
     MAX_IPC_FRAME_BYTES,
 };
-pub use naming::{render_clip_path, sanitize_filename_segment, NamingContext};
+pub use naming::{normalize_clip_path, render_clip_path, sanitize_filename_segment, NamingContext};
 pub use types::{
     AudioCodec, AudioTrackRole, BufferMode, CaptionSegment, CaptureTarget, ClipEditPayload,
     ClipHealth, ClipTrackMeta, CropPreset, CropSettings, DuckingSettings, EncoderBackend,

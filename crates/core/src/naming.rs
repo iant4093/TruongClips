@@ -27,6 +27,21 @@ impl NamingContext {
     }
 }
 
+/// Strips Windows extended-length (`\\?\`) verbatim prefixes and canonicalizes existing paths
+/// so SQLite `file_path` records remain consistent across daemon, importer, and montage writes.
+pub fn normalize_clip_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('/', "\\")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw.into_owned()
+    }
+}
+
 /// Sanitizes an arbitrary game name or filename segment so it is safe on both Windows NTFS and macOS APFS.
 pub fn sanitize_filename_segment(input: &str) -> String {
     let cleaned: String = input
@@ -38,17 +53,13 @@ pub fn sanitize_filename_segment(input: &str) -> String {
         })
         .collect();
 
-    let trimmed = cleaned
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .trim();
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if trimmed.is_empty() {
         return "Desktop".to_string();
     }
 
     let capped: String = trimmed.chars().take(MAX_SEGMENT_CHARS).collect();
-    let capped = capped.trim().trim_end_matches('.').trim();
+    let capped = capped.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if capped.is_empty() {
         return "Desktop".to_string();
     }
@@ -71,7 +82,19 @@ pub fn render_clip_path(
     template: &str,
     ctx: &NamingContext,
 ) -> PathBuf {
-    let game = sanitize_filename_segment(&ctx.game_name);
+    let game_full = sanitize_filename_segment(&ctx.game_name);
+    // Cap game name to 64 chars so timestamps and `.ext` are never pushed past `MAX_SEGMENT_CHARS`.
+    let game: String = game_full
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .trim_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_string();
+    let game = if game.is_empty() {
+        "Desktop".to_string()
+    } else {
+        game
+    };
     let date = ctx.timestamp.format("%Y.%m.%d").to_string();
     let time = ctx.timestamp.format("%H.%M.%S").to_string();
     let ms = format!("{:02}", ctx.timestamp.timestamp_subsec_millis() / 10);
@@ -83,7 +106,12 @@ pub fn render_clip_path(
         .as_deref()
         .map(sanitize_filename_segment)
         .unwrap_or_default();
-    let ext = sanitize_filename_segment(&ctx.ext).to_ascii_lowercase();
+    let ext_raw = ctx.ext.trim().trim_start_matches('.');
+    let ext = if ext_raw.is_empty() {
+        "mp4".to_string()
+    } else {
+        sanitize_filename_segment(ext_raw).to_ascii_lowercase()
+    };
 
     let rendered = template
         .replace("{game}", &game)
@@ -96,13 +124,22 @@ pub fn render_clip_path(
         .replace("{tag}", &tag)
         .replace("{ext}", &ext);
 
-    let file_name = sanitize_filename_segment(&rendered);
     let expected_suffix = format!(".{ext}");
-    let final_file_name = if file_name.to_ascii_lowercase().ends_with(&expected_suffix) {
-        file_name
-    } else {
-        format!("{file_name}.{ext}")
-    };
+    let stripped = rendered
+        .trim()
+        .strip_suffix(&expected_suffix)
+        .or_else(|| {
+            let lower = rendered.trim().to_ascii_lowercase();
+            if lower.ends_with(&expected_suffix) {
+                let end = rendered.trim().len() - expected_suffix.len();
+                rendered.trim().get(..end)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(rendered.trim());
+    let stem = sanitize_filename_segment(stripped);
+    let final_file_name = format!("{stem}{expected_suffix}");
 
     if nvidia_folder_structure {
         base_dir.join(&game).join(final_file_name)

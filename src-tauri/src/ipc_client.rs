@@ -22,9 +22,16 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
     {
         use tokio::net::windows::named_pipe::ClientOptions;
 
+        // Limit pipe server impersonation to SECURITY_IDENTIFICATION (never SECURITY_IMPERSONATION).
+        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
         // Retry transiently when ERROR_PIPE_BUSY (231) occurs while the server recycles pipe instances.
         let mut client = loop {
-            match ClientOptions::new().open(endpoint) {
+            match ClientOptions::new()
+                .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                .open(endpoint)
+            {
                 Ok(c) => break c,
                 Err(err) if err.raw_os_error() == Some(231) => {
                     tokio::time::sleep(Duration::from_millis(15)).await;

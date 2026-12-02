@@ -11,8 +11,8 @@ pub use ffmpeg::{
     atomic_write_verify_swap, build_export_plan, calculate_target_video_kbps,
     choose_export_encoder, compute_kept_intervals_rel, encoder_quality_args, extract_frame_grab,
     extract_waveform_peaks, ffmpeg_video_encoder_name, generate_hover_sprite_sheet, locate_binary,
-    probe_clip, render_srt, render_srt_for_intervals, render_srt_shifted, run_ffmpeg,
-    stitch_montage_clips, ExportPlan, MediaError, ProbedClipInfo,
+    locate_bundled_daemon, probe_clip, render_srt, render_srt_for_intervals, render_srt_shifted,
+    run_ffmpeg, stitch_montage_clips, ExportPlan, MediaError, ProbedClipInfo,
 };
 pub use ring_buffer::RamRingBuffer;
 

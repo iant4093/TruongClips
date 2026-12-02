@@ -79,11 +79,26 @@ impl AppState {
         let cfg = AppConfig::load_or_default(&config_path).unwrap_or_default();
         let retention_days = i64::from(cfg.trash_retention_days.clamp(1, 365));
 
-        // Crash-recovery housekeeping: mark interrupted export jobs as failed, purge expired trash,
-        // and sweep stale temporary working files from previous runs.
+        // Crash-recovery housekeeping: mark interrupted export jobs as failed, purge expired trash
+        // (unlinking expired files strictly inside TruongClips's own `output_dir`), and sweep stale temps.
         let now = chrono::Utc::now().timestamp();
         let _ = db.reset_stuck_export_jobs(now);
-        let _ = db.purge_expired_trash(now - retention_days * 86_400);
+        if let Ok(expired) = db.purge_expired_trash(now - retention_days * 86_400) {
+            if let Ok(canonical_out) = fs::canonicalize(&cfg.output_dir) {
+                for clip in expired {
+                    let p = Path::new(&clip.file_path);
+                    if let Ok(meta) = fs::symlink_metadata(p) {
+                        if meta.is_file() && !meta.file_type().is_symlink() {
+                            if let Ok(canon_clip) = fs::canonicalize(p) {
+                                if canon_clip.starts_with(&canonical_out) {
+                                    let _ = fs::remove_file(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         sweep_stale_temp_artifacts(&data_dir);
 
         Ok(Self {

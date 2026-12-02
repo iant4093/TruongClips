@@ -16,8 +16,8 @@ use tracing::{info, warn};
 use truongclips_capture_traits::{AppDetector, ForegroundApp, MonitorInfo, VolumeInfo};
 use truongclips_core::config::{default_config_path, default_data_dir, default_db_path};
 use truongclips_core::{
-    read_frame, render_clip_path, write_frame, AppConfig, AudioDeviceSummary, BufferStatus,
-    CaptureTarget, CompetingRecorderSummary, DaemonStatus, Database, GpuCapabilities,
+    normalize_clip_path, read_frame, render_clip_path, write_frame, AppConfig, AudioDeviceSummary,
+    BufferStatus, CaptureTarget, CompetingRecorderSummary, DaemonStatus, Database, GpuCapabilities,
     HealthSnapshot, IpcRequest, IpcResponse, LiveBufferInfo, MacPermissionStatus, MonitorSummary,
     NamingContext, NewClip, PlatformKind, RecorderState, IPC_PROTOCOL_VERSION,
 };
@@ -46,6 +46,8 @@ struct WatcherSideEffects {
     ring_child_to_stop: Option<Child>,
     session_to_finalize: Option<(Child, PathBuf, PathBuf, String)>,
     crashed_session_to_salvage: Option<(PathBuf, PathBuf, String)>,
+    bookmarks: Vec<PendingBookmark>,
+    saved_at: Instant,
     meta: (u32, u32, u32, u64, u32),
 }
 
@@ -129,6 +131,8 @@ impl DaemonState {
             ring_child_to_stop: None,
             session_to_finalize: None,
             crashed_session_to_salvage: None,
+            bookmarks: Vec::new(),
+            saved_at: Instant::now(),
             meta: (
                 self.config.recording.width,
                 self.config.recording.height,
@@ -201,6 +205,8 @@ impl DaemonState {
                 self.recorder_state = RecorderState::Buffering;
                 self.sleep_guard = None;
                 self.play_chime(ChimeKind::Warning);
+                effects.bookmarks = self.pending_bookmarks.drain(..).collect();
+                effects.saved_at = Instant::now();
                 effects.crashed_session_to_salvage = Some(salvage);
             }
         }
@@ -212,6 +218,10 @@ impl DaemonState {
         if self.low_disk_paused {
             if self.recorder_state == RecorderState::RecordingSession {
                 effects.session_to_finalize = self.capture.take_session_recording();
+                if effects.session_to_finalize.is_some() {
+                    effects.bookmarks = self.pending_bookmarks.drain(..).collect();
+                    effects.saved_at = Instant::now();
+                }
                 self.sleep_guard = None;
             }
             self.recorder_state = RecorderState::PausedLowDisk;
@@ -351,8 +361,13 @@ impl DaemonState {
     }
 }
 
+fn path_occupied(path: &std::path::Path) -> bool {
+    // Use symlink_metadata so even dangling symlinks are treated as occupied (never overwritten).
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 fn deduplicate_dest_path(mut path: PathBuf) -> PathBuf {
-    if !path.exists() {
+    if !path_occupied(&path) {
         return path;
     }
     let stem = path
@@ -367,10 +382,16 @@ fn deduplicate_dest_path(mut path: PathBuf) -> PathBuf {
         .to_string();
     for idx in 1..=999 {
         path.set_file_name(format!("{stem}_{idx}.{ext}"));
-        if !path.exists() {
+        if !path_occupied(&path) {
             return path;
         }
     }
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    path.set_file_name(format!("{stem}_{}_{}.{ext}", nanos, seq));
     path
 }
 
@@ -384,10 +405,8 @@ fn index_saved_clip_detached(
     dropped_frames: u64,
     target_fps: u32,
     bookmarks: Vec<PendingBookmark>,
+    saved_at: Instant,
 ) {
-    let Ok(db) = Database::open(&default_db_path()) else {
-        return;
-    };
     let detector = platform_detector();
     let drive_uuid = detector
         .resolve_volume_for_path(path)
@@ -398,12 +417,13 @@ fn index_saved_clip_detached(
     let probed = truongclips_media::probe_clip(path).ok();
     let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
     let duration_ms = probed.as_ref().map_or(0, |p| p.duration_ms);
+    let now_ts = Local::now().timestamp();
     let new_clip = NewClip {
-        file_path: path.to_string_lossy().into_owned(),
+        file_path: normalize_clip_path(path),
         drive_uuid,
         game_name: game_name.to_string(),
         session_id: Some(format!("session-{}", Local::now().format("%Y%m%d"))),
-        created_at: Local::now().timestamp(),
+        created_at: now_ts,
         duration_ms,
         width: probed.as_ref().map_or(default_width as i32, |p| p.width),
         height: probed.as_ref().map_or(default_height as i32, |p| p.height),
@@ -424,19 +444,43 @@ fn index_saved_clip_detached(
         .to_string(),
     };
 
-    if let Ok(Some(clip)) = db.insert_clip_ignore_duplicate(&new_clip) {
-        let now = Instant::now();
-        for bm in bookmarks {
-            let age_ms = now.saturating_duration_since(bm.dropped_at).as_millis() as i64;
-            if duration_ms > 0 && age_ms > duration_ms {
-                continue;
+    let mut bm_rows: Vec<(i64, String, String, i64)> = Vec::new();
+    for bm in bookmarks {
+        let age_ms = saved_at
+            .saturating_duration_since(bm.dropped_at)
+            .as_millis() as i64;
+        if duration_ms > 0 && age_ms > duration_ms {
+            continue;
+        }
+        let ts_ms = if duration_ms > 0 {
+            (duration_ms - age_ms).max(0)
+        } else {
+            0
+        };
+        let safe_source = if bm.source == "voice" {
+            "voice".to_string()
+        } else {
+            "manual".to_string()
+        };
+        bm_rows.push((ts_ms, bm.note, safe_source, now_ts));
+    }
+
+    let db_path = default_db_path();
+    for attempt in 0..4u64 {
+        match Database::open(&db_path)
+            .and_then(|db| db.insert_clip_with_bookmarks(&new_clip, &bm_rows))
+        {
+            Ok(_) => return,
+            Err(err) => {
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
+                } else {
+                    warn!(
+                        "Failed to index saved clip '{}' in SQLite after retries: {err}",
+                        path.display()
+                    );
+                }
             }
-            let ts_ms = if duration_ms > 0 {
-                (duration_ms - age_ms).max(0)
-            } else {
-                0
-            };
-            let _ = db.add_bookmark(&clip.id, ts_ms, &bm.note, &bm.source);
         }
     }
 }
@@ -492,20 +536,26 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
     if let Some(child) = effects.ring_child_to_stop {
         let _ = tokio::task::spawn_blocking(move || stop_child_blocking(child)).await;
     }
+    let mut bookmarks_opt = Some(effects.bookmarks);
+    let saved_at = effects.saved_at;
     if let Some(session_handle) = effects.session_to_finalize {
         let (w, h, fps, dropped, target_fps) = effects.meta;
+        let bms = bookmarks_opt.take().unwrap_or_default();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(Some((dest, game))) = finalize_session_recording(session_handle) {
-                index_saved_clip_detached(&dest, &game, w, h, fps, dropped, target_fps, Vec::new());
+                index_saved_clip_detached(
+                    &dest, &game, w, h, fps, dropped, target_fps, bms, saved_at,
+                );
             }
         })
         .await;
     }
     if let Some((temp_mkv, dest_mp4, game)) = effects.crashed_session_to_salvage {
         let (w, h, fps, dropped, target_fps) = effects.meta;
+        let bms = bookmarks_opt.take().unwrap_or_default();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(Some((dest, g))) = salvage_session_mkv(temp_mkv, dest_mp4, game) {
-                index_saved_clip_detached(&dest, &g, w, h, fps, dropped, target_fps, Vec::new());
+                index_saved_clip_detached(&dest, &g, w, h, fps, dropped, target_fps, bms, saved_at);
             }
         })
         .await;
@@ -761,13 +811,18 @@ async fn dispatch_request(
             let mut guard = state.write().await;
             let offset_secs = guard.capture.ring_stats().buffered_secs;
             let trimmed_note: String = note.chars().take(MAX_BOOKMARK_NOTE_CHARS).collect();
+            let safe_source = if source == "voice" {
+                "voice".to_string()
+            } else {
+                "manual".to_string()
+            };
             if guard.pending_bookmarks.len() >= MAX_PENDING_BOOKMARKS {
                 guard.pending_bookmarks.remove(0);
             }
             guard.pending_bookmarks.push(PendingBookmark {
                 dropped_at: Instant::now(),
                 note: trimmed_note.clone(),
-                source,
+                source: safe_source,
             });
             guard.play_chime(ChimeKind::BookmarkDropped);
             (
@@ -798,6 +853,7 @@ async fn dispatch_request(
             )
         }
         IpcRequest::TriggerSaveReplay { tag } => {
+            let saved_at = Instant::now();
             let prep = {
                 let mut guard = state.write().await;
                 // Stage finalized segments BEFORE draining pending_bookmarks so bookmarks are never lost on error!
@@ -852,6 +908,7 @@ async fn dispatch_request(
 
             let dest_for_task = dest.clone();
             let game_for_task = game.clone();
+            let bookmarks_backup = bookmarks.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let count = remux_staged_segments_to_mp4(&stage_dir, &segments, &dest_for_task)?;
                 index_saved_clip_detached(
@@ -863,6 +920,7 @@ async fn dispatch_request(
                     dropped,
                     target_fps,
                     bookmarks,
+                    saved_at,
                 );
                 Ok::<usize, String>(count)
             })
@@ -882,7 +940,16 @@ async fn dispatch_request(
                     )
                 }
                 Ok(Err(err)) => {
-                    state.read().await.play_chime(ChimeKind::Warning);
+                    // Restore drained bookmarks if remux failed so user doesn't lose them.
+                    {
+                        let mut guard = state.write().await;
+                        for bm in bookmarks_backup {
+                            if guard.pending_bookmarks.len() < MAX_PENDING_BOOKMARKS {
+                                guard.pending_bookmarks.push(bm);
+                            }
+                        }
+                        guard.play_chime(ChimeKind::Warning);
+                    }
                     (
                         IpcResponse::Error {
                             code: "save_replay_failed".into(),
@@ -892,7 +959,15 @@ async fn dispatch_request(
                     )
                 }
                 Err(err) => {
-                    state.read().await.play_chime(ChimeKind::Warning);
+                    {
+                        let mut guard = state.write().await;
+                        for bm in bookmarks_backup {
+                            if guard.pending_bookmarks.len() < MAX_PENDING_BOOKMARKS {
+                                guard.pending_bookmarks.push(bm);
+                            }
+                        }
+                        guard.play_chime(ChimeKind::Warning);
+                    }
                     (
                         IpcResponse::Error {
                             code: "save_replay_failed".into(),
@@ -1005,6 +1080,7 @@ async fn dispatch_request(
                 }
             };
 
+            let saved_at = Instant::now();
             let resp = if let Some((
                 Some(handle),
                 sleep_guard,
@@ -1021,7 +1097,7 @@ async fn dispatch_request(
                     let out = finalize_session_recording(handle)?;
                     if let Some((ref dest, ref game)) = out {
                         index_saved_clip_detached(
-                            dest, game, w, h, fps, dropped, target_fps, bookmarks,
+                            dest, game, w, h, fps, dropped, target_fps, bookmarks, saved_at,
                         );
                     }
                     Ok::<Option<(PathBuf, String)>, String>(out)
@@ -1057,23 +1133,41 @@ async fn dispatch_request(
         }
         IpcRequest::QuiesceForUpdate | IpcRequest::Shutdown => {
             let is_update = matches!(request, IpcRequest::QuiesceForUpdate);
-            let (ring_child, session_handle) = {
+            let saved_at = Instant::now();
+            let (ring_child, session_handle, bookmarks, meta) = {
                 let mut guard = state.write().await;
                 guard.recorder_state = RecorderState::Idle;
                 let rc = guard.capture.set_paused(true);
                 let sh = guard.capture.take_session_recording();
+                let bms: Vec<PendingBookmark> = if sh.is_some() {
+                    guard.pending_bookmarks.drain(..).collect()
+                } else {
+                    Vec::new()
+                };
+                let meta = (
+                    guard.config.recording.width,
+                    guard.config.recording.height,
+                    guard.config.recording.fps,
+                    guard.cfr_pacer.dropped_frames(),
+                    guard.cfr_pacer.target_fps(),
+                );
                 guard.sleep_guard = None;
                 if let Some(ref hk) = guard.hotkey_controller {
                     hk.shutdown();
                 }
-                (rc, sh)
+                (rc, sh, bms, meta)
             };
             let _ = tokio::task::spawn_blocking(move || {
                 if let Some(c) = ring_child {
                     stop_child_blocking(c);
                 }
                 if let Some(sh) = session_handle {
-                    let _ = finalize_session_recording(sh);
+                    let (w, h, fps, dropped, target_fps) = meta;
+                    if let Ok(Some((dest, game))) = finalize_session_recording(sh) {
+                        index_saved_clip_detached(
+                            &dest, &game, w, h, fps, dropped, target_fps, bookmarks, saved_at,
+                        );
+                    }
                 }
             })
             .await;
@@ -1248,12 +1342,79 @@ pub async fn run_ipc_server(
 
     #[cfg(target_os = "windows")]
     {
-        use tokio::net::windows::named_pipe::ServerOptions;
+        use std::ffi::c_void;
+        use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
-        let mut server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(&endpoint)?;
+        #[repr(C)]
+        struct WinSecurityAttributes {
+            n_length: u32,
+            lp_security_descriptor: *mut c_void,
+            b_inherit_handle: i32,
+        }
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_sd: *const u16,
+                string_sd_revision: u32,
+                security_descriptor: *mut *mut c_void,
+                security_descriptor_size: *mut u32,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+        }
+
+        struct OwnedSecurityDescriptor(*mut c_void);
+        impl Drop for OwnedSecurityDescriptor {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        LocalFree(self.0);
+                    }
+                }
+            }
+        }
+
+        fn create_secure_named_pipe(
+            endpoint: &str,
+            first_instance: bool,
+        ) -> std::io::Result<NamedPipeServer> {
+            // Restrict pipe access strictly to Owner Rights (current user) + SYSTEM;
+            // explicitly excludes Everyone and ANONYMOUS LOGON from opening read handles.
+            const SDDL_REVISION_1: u32 = 1;
+            let sddl: Vec<u16> = "D:(A;;GA;;;OW)(A;;GA;;;SY)\0".encode_utf16().collect();
+            let mut sd_ptr: *mut c_void = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd_ptr,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || sd_ptr.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _sd_guard = OwnedSecurityDescriptor(sd_ptr);
+            let mut sa = WinSecurityAttributes {
+                n_length: std::mem::size_of::<WinSecurityAttributes>() as u32,
+                lp_security_descriptor: sd_ptr,
+                b_inherit_handle: 0,
+            };
+            let mut opts = ServerOptions::new();
+            opts.first_pipe_instance(first_instance)
+                .reject_remote_clients(true);
+            unsafe {
+                opts.create_with_security_attributes_raw(
+                    endpoint,
+                    (&mut sa as *mut WinSecurityAttributes).cast::<c_void>(),
+                )
+            }
+        }
+
+        let mut server = create_secure_named_pipe(&endpoint, true)?;
 
         let mut fatal_err: Option<anyhow::Error> = None;
         loop {
@@ -1267,10 +1428,7 @@ pub async fn run_ipc_server(
                     match res {
                         Ok(()) => {
                             let connected = server;
-                            match ServerOptions::new()
-                                .reject_remote_clients(true)
-                                .create(&endpoint)
-                            {
+                            match create_secure_named_pipe(&endpoint, false) {
                                 Ok(next) => server = next,
                                 Err(err) => {
                                     fatal_err = Some(err.into());
@@ -1291,10 +1449,7 @@ pub async fn run_ipc_server(
                         }
                         Err(err) => {
                             warn!("Transient Named Pipe connect error: {err}; recreating pipe instance");
-                            match ServerOptions::new()
-                                .reject_remote_clients(true)
-                                .create(&endpoint)
-                            {
+                            match create_secure_named_pipe(&endpoint, false) {
                                 Ok(next) => server = next,
                                 Err(recreate_err) => {
                                     fatal_err = Some(recreate_err.into());
@@ -1320,21 +1475,42 @@ pub async fn run_ipc_server(
 
     #[cfg(not(target_os = "windows"))]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         use tokio::net::{UnixListener, UnixStream};
 
         let sock_path = PathBuf::from(&endpoint);
-        if sock_path.exists() {
+        if let Some(parent) = sock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+                let parent_meta = std::fs::symlink_metadata(parent)?;
+                if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                    anyhow::bail!(
+                        "IPC socket parent directory is not a safe directory: {}",
+                        parent.display()
+                    );
+                }
+                // Enforce private 0o700 permissions on our dedicated per-user IPC directory.
+                if parent != std::path::Path::new("/tmp")
+                    && parent != std::path::Path::new("/var/tmp")
+                {
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+        }
+
+        if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("Refusing to bind IPC socket over symlink: {endpoint}");
+            }
             if UnixStream::connect(&sock_path).await.is_ok() {
                 anyhow::bail!("Another truongclips-daemon is already listening on {endpoint}");
             }
             let _ = std::fs::remove_file(&sock_path);
         }
-        if let Some(parent) = sock_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+
         let listener = UnixListener::bind(&sock_path)?;
-        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+        let expected_uid = std::fs::symlink_metadata(&sock_path)?.uid();
 
         loop {
             tokio::select! {
@@ -1346,6 +1522,14 @@ pub async fn run_ipc_server(
                 res = listener.accept() => {
                     match res {
                         Ok((stream, _)) => {
+                            let peer_ok = stream
+                                .peer_cred()
+                                .map(|cred| cred.uid() == expected_uid)
+                                .unwrap_or(false);
+                            if !peer_ok {
+                                warn!("Rejected IPC client with mismatched Unix peer UID");
+                                continue;
+                            }
                             if let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() {
                                 let state_clone = Arc::clone(&state);
                                 let tx_clone = shutdown_tx.clone();

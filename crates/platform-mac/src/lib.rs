@@ -244,6 +244,11 @@ pub fn configure_launch_agent_autostart(
             let canonical = std::fs::canonicalize(daemon_binary).map_err(|e| {
                 CaptureError::Backend(format!("Daemon binary missing for LaunchAgent: {e}"))
             })?;
+            if canonical.file_name().and_then(|n| n.to_str()) != Some("truongclips-daemon") {
+                return Err(CaptureError::Backend(
+                    "Refusing to register unexpected binary name in LaunchAgent".into(),
+                ));
+            }
             std::fs::create_dir_all(&agents_dir)
                 .map_err(|e| CaptureError::Backend(format!("LaunchAgents mkdir failed: {e}")))?;
             let content = render_launch_agent_plist(&canonical, delay_secs);
@@ -512,7 +517,7 @@ impl AppDetector for MacAppDetector {
             }
 
             let available_bytes = std::process::Command::new("/bin/df")
-                .args(["-k"])
+                .args(["-k", "--"])
                 .arg(probe_path)
                 .output()
                 .ok()

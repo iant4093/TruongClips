@@ -13,11 +13,11 @@ use truongclips_ai_local::{
 };
 use truongclips_capture_traits::AppDetector;
 use truongclips_core::{
-    AppConfig, AudioDeviceSummary, BookmarkRecord, CaptionSegment, CaptureTarget, ClipEditPayload,
-    ClipEditRecord, ClipRecord, CollectionRecord, CompetingRecorderSummary, DaemonStatus,
-    EncoderBackend, ExportJobRecord, ExportPreset, IpcRequest, IpcResponse, LibrarySearchHit,
-    LiveBufferInfo, MacPermissionStatus, MonitorSummary, NewClip, PlatformKind,
-    StorageBreakdownEntry, TagRecord, TranscriptRecord, VideoCodec,
+    normalize_clip_path, AppConfig, AudioDeviceSummary, BookmarkRecord, CaptionSegment,
+    CaptureTarget, ClipEditPayload, ClipEditRecord, ClipRecord, CollectionRecord,
+    CompetingRecorderSummary, DaemonStatus, EncoderBackend, ExportJobRecord, ExportPreset,
+    IpcRequest, IpcResponse, LibrarySearchHit, LiveBufferInfo, MacPermissionStatus, MonitorSummary,
+    NewClip, PlatformKind, StorageBreakdownEntry, TagRecord, TranscriptRecord, VideoCodec,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,9 +68,60 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
     }
 }
 
+fn is_unc_or_network_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\") || s.starts_with("//") {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::Prefix;
+        if let Some(Component::Prefix(p)) = path.components().next() {
+            if matches!(p.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_bare_filesystem_root(path: &Path) -> bool {
+    !path.components().any(|c| matches!(c, Component::Normal(_)))
+}
+
+fn verify_no_symlink_ancestors(path: &Path) -> Result<(), String> {
+    let mut current = PathBuf::new();
+    for comp in path.components() {
+        current.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&current) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to traverse or modify symlink/junction path: {}",
+                    current.display()
+                ));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(format!(
+                        "Refusing to traverse or modify Windows reparse point/junction: {}",
+                        current.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_media_input_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains('\0') {
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control()) {
         return Err("Invalid media file path.".into());
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -82,6 +133,10 @@ fn validate_media_input_path(raw: &str) -> Result<PathBuf, String> {
         }
     }
     let pb = PathBuf::from(trimmed);
+    if is_unc_or_network_path(&pb) {
+        return Err("Network/UNC media paths are not allowed.".into());
+    }
+    verify_no_symlink_ancestors(&pb)?;
     let canonical = fs::canonicalize(&pb)
         .map_err(|e| format!("Media file does not exist or is inaccessible: {e}"))?;
     if !canonical.is_file() {
@@ -92,12 +147,15 @@ fn validate_media_input_path(raw: &str) -> Result<PathBuf, String> {
 
 fn validate_output_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains('\0') {
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control()) {
         return Err("Invalid output path.".into());
     }
     let pb = PathBuf::from(trimmed);
     if !pb.is_absolute() {
         return Err("Output path must be an absolute path.".into());
+    }
+    if is_unc_or_network_path(&pb) || is_bare_filesystem_root(&pb) {
+        return Err("Output path must be a local non-root path.".into());
     }
     if pb.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Output path must not contain parent directory traversal ('..').".into());
@@ -113,6 +171,7 @@ fn validate_output_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, Str
             allowed_exts.join(", ")
         ));
     }
+    verify_no_symlink_ancestors(&pb)?;
     Ok(pb)
 }
 
@@ -126,7 +185,7 @@ fn allowed_exts_for_preset(preset: ExportPreset) -> &'static [&'static str] {
     }
 }
 
-/// Locates the bundled or dev `truongclips-daemon` binary and launches it detached if offline.
+/// Locates the bundled or dev `truongclips-daemon` binary (never PATH) and launches it detached if offline.
 pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
     let exe_name = if cfg!(target_os = "windows") {
         "truongclips-daemon.exe"
@@ -134,24 +193,9 @@ pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
         "truongclips-daemon"
     };
 
-    let daemon_bin = truongclips_media::locate_binary("truongclips-daemon").or_else(|| {
-        #[cfg(debug_assertions)]
-        {
-            let dev_debug = PathBuf::from("target/debug").join(exe_name);
-            if dev_debug.is_file() {
-                return Some(dev_debug);
-            }
-            let dev_release = PathBuf::from("target/release").join(exe_name);
-            if dev_release.is_file() {
-                return Some(dev_release);
-            }
-        }
-        None
-    });
-
-    let Some(bin) = daemon_bin else {
+    let Some(bin) = truongclips_media::locate_bundled_daemon() else {
         return Err(format!(
-            "Could not locate {exe_name}. Build with `cargo build -p truongclips-daemon` or install the full package."
+            "Could not locate bundled {exe_name}. Build with `cargo build -p truongclips-daemon` or install the full package."
         ));
     };
 
@@ -516,7 +560,7 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 
 fn sync_daemon_autostart(config: &AppConfig) {
     let daemon_bin = if config.daemon.autostart {
-        let Some(bin) = truongclips_media::locate_binary("truongclips-daemon") else {
+        let Some(bin) = truongclips_media::locate_bundled_daemon() else {
             return;
         };
         bin
@@ -585,17 +629,23 @@ pub async fn import_portable_config(
     state: State<'_, AppState>,
     raw_json: String,
 ) -> Result<AppConfig, String> {
-    let cfg = AppConfig::import_portable_json(&raw_json).map_err(|e| e.to_string())?;
-    cfg.validate().map_err(|e| e.to_string())?;
+    let mut cfg = AppConfig::import_portable_json(&raw_json).map_err(|e| e.to_string())?;
     {
         let _lock = state
             .config_lock()
             .lock()
             .map_err(|_| "Config mutex poisoned".to_string())?;
+        // Preserve machine-local/security-sensitive fields rather than letting pasted portable
+        // JSON redirect output_dir (e.g. SMB/root), silently enable OS autostart, or pin foreign windows.
+        if let Ok(existing) = AppConfig::load_or_default(state.config_path()) {
+            cfg.output_dir = existing.output_dir;
+            cfg.daemon.autostart = existing.daemon.autostart;
+        }
+        cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
+        cfg.validate().map_err(|e| e.to_string())?;
         cfg.save_atomic(state.config_path())
             .map_err(|e| e.to_string())?;
     }
-    sync_daemon_autostart(&cfg);
     let _ = app
         .asset_protocol_scope()
         .allow_directory(&cfg.output_dir, true);
@@ -646,14 +696,20 @@ pub async fn import_folder(
     state: State<'_, AppState>,
     folder_path: String,
 ) -> Result<ImportFolderResult, String> {
-    let canonical = fs::canonicalize(&folder_path)
-        .map_err(|_| format!("Folder does not exist: {folder_path}"))?;
-    let root = strip_win_verbatim_prefix(&canonical);
-    if !root.is_dir() {
-        return Err(format!("Path is not a folder: {folder_path}"));
+    let raw_pb = PathBuf::from(folder_path.trim());
+    if folder_path.trim().is_empty()
+        || folder_path.chars().any(|c| c.is_control())
+        || is_unc_or_network_path(&raw_pb)
+        || is_bare_filesystem_root(&raw_pb)
+    {
+        return Err("Refusing to import a network UNC path or bare filesystem root.".into());
     }
-
-    let _ = app.asset_protocol_scope().allow_directory(&root, true);
+    let canonical =
+        fs::canonicalize(&raw_pb).map_err(|_| format!("Folder does not exist: {folder_path}"))?;
+    let root = strip_win_verbatim_prefix(&canonical);
+    if !root.is_dir() || is_bare_filesystem_root(&root) {
+        return Err(format!("Path is not an importable folder: {folder_path}"));
+    }
 
     let probed_clips = tokio::task::spawn_blocking(move || {
         let video_files = collect_video_files(&root);
@@ -682,7 +738,7 @@ pub async fn import_folder(
                 .map_or_else(|| Utc::now().timestamp(), |d| d.as_secs() as i64);
 
             results.push(NewClip {
-                file_path: path.to_string_lossy().into_owned(),
+                file_path: normalize_clip_path(&path),
                 drive_uuid,
                 game_name,
                 session_id: Some(format!("import-{}", created_at / 14_400)),
@@ -699,9 +755,7 @@ pub async fn import_folder(
                 tracks_json: probed
                     .as_ref()
                     .and_then(|p| serde_json::to_string(&p.tracks).ok())
-                    .unwrap_or_else(|| {
-                        r#"[{"index":0,"role":"game","label":"Game","codec":"aac","sample_rate_hz":48000,"channels":2}]"#.into()
-                    }),
+                    .unwrap_or_else(|| "[]".into()),
                 health_json: r#"{"dropped_frames":0,"avg_fps":60.0,"warnings":[]}"#.into(),
             });
         }
@@ -710,22 +764,26 @@ pub async fn import_folder(
     .await
     .map_err(|e| e.to_string())?;
 
-    let scanned = probed_clips.len();
-    let mut imported = 0usize;
-    let mut skipped_existing = 0usize;
-    let db = state
-        .db()
-        .lock()
-        .map_err(|_| "Database mutex poisoned".to_string())?;
-    for new_clip in &probed_clips {
-        match db
-            .insert_clip_ignore_duplicate(new_clip)
-            .map_err(|e| e.to_string())?
-        {
-            Some(_) => imported += 1,
-            None => skipped_existing += 1,
+    // Only grant asset protocol scope to directories that actually contain discovered video files.
+    let mut allowed_dirs = std::collections::HashSet::new();
+    for clip in &probed_clips {
+        if let Some(parent) = Path::new(&clip.file_path).parent() {
+            if allowed_dirs.insert(parent.to_path_buf()) {
+                let _ = app.asset_protocol_scope().allow_directory(parent, false);
+            }
         }
     }
+
+    let scanned = probed_clips.len();
+    let imported = {
+        let db = state
+            .db()
+            .lock()
+            .map_err(|_| "Database mutex poisoned".to_string())?;
+        db.insert_clips_batch(&probed_clips)
+            .map_err(|e| e.to_string())?
+    };
+    let skipped_existing = scanned.saturating_sub(imported);
 
     Ok(ImportFolderResult {
         scanned,
@@ -735,13 +793,21 @@ pub async fn import_folder(
 }
 
 fn collect_video_files(root: &Path) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 8;
+    const MAX_FILES: usize = 5_000;
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= MAX_FILES {
+            break;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if out.len() >= MAX_FILES {
+                break;
+            }
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -750,8 +816,9 @@ fn collect_video_files(root: &Path) -> Vec<PathBuf> {
             }
             let path = entry.path();
             if ft.is_dir() {
-                if path.file_name().and_then(|n| n.to_str()) != Some(".trash") {
-                    stack.push(path);
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if depth < MAX_DEPTH && !name.starts_with('.') {
+                    stack.push((path, depth + 1));
                 }
             } else if ft.is_file() {
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -806,6 +873,24 @@ pub fn restore_clip(state: State<'_, AppState>, clip_id: String) -> Result<bool,
 }
 
 fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
+    if is_unc_or_network_path(path) {
+        return Err(format!(
+            "Refusing to delete network path: {}",
+            path.display()
+        ));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm") {
+        return Err(format!(
+            "Refusing to delete non-media file: {}",
+            path.display()
+        ));
+    }
+    verify_no_symlink_ancestors(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(format!(
             "Refusing to delete symlink target: {}",
@@ -820,31 +905,37 @@ fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn permanently_delete_clip(
+pub async fn permanently_delete_clip(
     state: State<'_, AppState>,
     clip_id: String,
     delete_file_on_disk: Option<bool>,
 ) -> Result<bool, String> {
-    let file_to_delete = if delete_file_on_disk.unwrap_or(false) {
+    let _clip_guard = state.try_lock_clip_op(&clip_id)?;
+    let delete_disk = delete_file_on_disk.unwrap_or(false);
+
+    // Atomically verify `deleted_at IS NOT NULL`, delete DB row + FTS, and confirm no other row
+    // shares the same file path before unlinking on disk (eliminates restore_clip TOCTOU race).
+    let deleted = {
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        db.get_clip(&clip_id)
+        db.permanently_delete_trashed_clip(&clip_id)
             .map_err(|e| e.to_string())?
-            .map(|c| PathBuf::from(c.file_path))
-    } else {
-        None
     };
 
-    if let Some(p) = file_to_delete {
-        remove_regular_file_if_exists(&p)?;
-    }
+    let Some((clip, safe_to_unlink)) = deleted else {
+        return Ok(false);
+    };
 
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    db.permanently_delete_clip(&clip_id)
-        .map_err(|e| e.to_string())
+    if delete_disk && safe_to_unlink {
+        let p = PathBuf::from(clip.file_path);
+        tokio::task::spawn_blocking(move || remove_regular_file_if_exists(&p))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    Ok(true)
 }
 
 #[tauri::command]
-pub fn empty_trash(
+pub async fn empty_trash(
     state: State<'_, AppState>,
     delete_files_on_disk: Option<bool>,
 ) -> Result<usize, String> {
@@ -854,31 +945,42 @@ pub fn empty_trash(
     };
 
     let delete_disk = delete_files_on_disk.unwrap_or(false);
-    let mut deleted_ids = Vec::with_capacity(trashed.len());
+    let mut removed = 0usize;
     let mut errors = Vec::new();
     for clip in trashed {
-        if delete_disk {
-            if let Err(err) = remove_regular_file_if_exists(Path::new(&clip.file_path)) {
-                errors.push(err);
-                continue;
+        let Ok(_clip_guard) = state.try_lock_clip_op(&clip.id) else {
+            errors.push(format!(
+                "Clip '{}' is busy with an active export or edit; skipped.",
+                clip.game_name
+            ));
+            continue;
+        };
+        let deleted = {
+            let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            match db.permanently_delete_trashed_clip(&clip.id) {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(e.to_string());
+                    continue;
+                }
             }
-        }
-        deleted_ids.push(clip.id);
-    }
-
-    let mut removed = 0usize;
-    {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        for id in deleted_ids {
-            if db.permanently_delete_clip(&id).map_err(|e| e.to_string())? {
-                removed += 1;
+        };
+        if let Some((row, safe_to_unlink)) = deleted {
+            removed += 1;
+            if delete_disk && safe_to_unlink {
+                let p = PathBuf::from(row.file_path);
+                match tokio::task::spawn_blocking(move || remove_regular_file_if_exists(&p)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => errors.push(err),
+                    Err(err) => errors.push(err.to_string()),
+                }
             }
         }
     }
 
     if !errors.is_empty() {
         return Err(format!(
-            "Removed {removed} clips, but {} disk deletion(s) failed: {}",
+            "Removed {removed} clips, but {} item(s) had errors: {}",
             errors.len(),
             errors[0]
         ));
@@ -1061,13 +1163,44 @@ pub fn delete_bookmark(state: State<'_, AppState>, bookmark_id: String) -> Resul
     db.delete_bookmark(&bookmark_id).map_err(|e| e.to_string())
 }
 
+fn ensure_known_media_path(state: &AppState, canonical: &Path) -> Result<(), String> {
+    // Allow live buffer snapshots inside `data_dir/live_snapshots`
+    let snap_dir = state.data_dir().join("live_snapshots");
+    if let Ok(canon_snap) = fs::canonicalize(&snap_dir) {
+        if canonical.starts_with(&canon_snap) {
+            return Ok(());
+        }
+    }
+    let norm = normalize_clip_path(canonical);
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    let clips = db.list_clips(true).map_err(|e| e.to_string())?;
+    let matches = clips.iter().any(|c| {
+        let candidate = normalize_clip_path(Path::new(&c.file_path));
+        if cfg!(target_os = "windows") {
+            candidate.eq_ignore_ascii_case(&norm)
+        } else {
+            candidate == norm
+        }
+    });
+    if matches {
+        Ok(())
+    } else {
+        Err(
+            "Refusing to read media path that is not an indexed library clip or live snapshot."
+                .into(),
+        )
+    }
+}
+
 #[tauri::command]
 pub async fn extract_waveform(
+    state: State<'_, AppState>,
     file_path: String,
     track_index: u32,
     buckets: Option<usize>,
 ) -> Result<Vec<f32>, String> {
     let p = validate_media_input_path(&file_path)?;
+    ensure_known_media_path(&state, &p)?;
     let count = buckets.unwrap_or(160);
     tokio::task::spawn_blocking(move || {
         truongclips_media::extract_waveform_peaks(&p, track_index, count)
@@ -1079,11 +1212,13 @@ pub async fn extract_waveform(
 
 #[tauri::command]
 pub async fn grab_frame(
+    state: State<'_, AppState>,
     file_path: String,
     timestamp_ms: i64,
     output_path: String,
 ) -> Result<String, String> {
     let input = validate_media_input_path(&file_path)?;
+    ensure_known_media_path(&state, &input)?;
     let output = validate_output_path(&output_path, &["png", "webp", "jpg", "jpeg"])?;
     tokio::task::spawn_blocking(move || {
         truongclips_media::extract_frame_grab(&input, timestamp_ms, &output)
@@ -1124,7 +1259,7 @@ pub async fn replace_original_lossless_trim(
             .ok_or_else(|| "Clip not found".to_string())?
     };
 
-    let orig = PathBuf::from(&clip.file_path);
+    let orig = validate_media_input_path(&clip.file_path)?;
     let ext = orig
         .extension()
         .and_then(|e| e.to_str())
@@ -1139,8 +1274,17 @@ pub async fn replace_original_lossless_trim(
 
     static TRIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = TRIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let mut tmp_os = orig.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.{}.trimmed.tmp.{ext}", std::process::id(), seq));
+    tmp_os.push(format!(
+        ".{}.{}.{}.trimmed.tmp.{ext}",
+        std::process::id(),
+        seq,
+        nanos
+    ));
     let tmp = PathBuf::from(tmp_os);
     let preset = if smart_cut {
         ExportPreset::LosslessSmartCut
@@ -1179,12 +1323,18 @@ pub async fn replace_original_lossless_trim(
     })?
     .map_err(|e| e.to_string())?;
 
+    let tracks_json = serde_json::to_string(&probed.tracks).unwrap_or_else(|_| "[]".into());
     let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
     db.update_clip_after_replace(
         &clip_id,
         probed.duration_ms,
-        probed.file_size_bytes,
+        probed.width,
+        probed.height,
+        probed.fps,
         &probed.codec,
+        probed.is_hdr,
+        probed.file_size_bytes,
+        &tracks_json,
     )
     .map_err(|e| format!("Clip replaced on disk, but failed to update database: {e}"))?;
     Ok(format!(
@@ -1213,17 +1363,35 @@ pub async fn enqueue_and_run_export(
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let out_path = validate_output_path(&output_path, allowed_exts_for_preset(preset))?;
     let now = Utc::now().timestamp();
-    let (clip, job, cfg) = {
+    let cfg = {
+        let _cfg_lock = state
+            .config_lock()
+            .lock()
+            .map_err(|_| "Config mutex poisoned".to_string())?;
+        AppConfig::load_or_default(state.config_path()).unwrap_or_default()
+    };
+    let (clip, job) = {
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
         let clip = db
             .get_clip(&clip_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Clip not found".to_string())?;
         let job = db
-            .enqueue_export_job(&clip_id, preset.as_str(), &output_path, now)
+            .enqueue_export_job(&clip_id, preset.as_str(), &out_path.to_string_lossy(), now)
             .map_err(|e| e.to_string())?;
-        let cfg = AppConfig::load_or_default(state.config_path()).unwrap_or_default();
-        (clip, job, cfg)
+        (clip, job)
+    };
+
+    let mark_job_failed = |msg: &str| {
+        if let Ok(db) = state.db().lock() {
+            let _ = db.update_export_job_status(
+                &job.id,
+                "failed",
+                0.0,
+                Some(msg),
+                Utc::now().timestamp(),
+            );
+        }
     };
 
     // Pause background export if a fullscreen game is currently active
@@ -1250,9 +1418,19 @@ pub async fn enqueue_and_run_export(
     }
 
     let (backends, codecs) = local_gpu_caps();
-    let input_path = PathBuf::from(&clip.file_path);
+    let input_path = match validate_media_input_path(&clip.file_path) {
+        Ok(p) => p,
+        Err(err) => {
+            mark_job_failed(&err);
+            return Err(err);
+        }
+    };
     if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if let Err(err) = fs::create_dir_all(parent) {
+            let msg = err.to_string();
+            mark_job_failed(&msg);
+            return Err(msg);
+        }
     }
 
     // Optional SRT temp file if burn_captions is enabled (remapped across trim & middle cuts;
@@ -1269,8 +1447,8 @@ pub async fn enqueue_and_run_export(
                 let raw_end = edit
                     .trim_end_ms
                     .unwrap_or(clip.duration_ms)
-                    .min(clip.duration_ms.max(trim_start + 200))
-                    .max(trim_start + 200);
+                    .min(clip.duration_ms.max(trim_start.saturating_add(200)))
+                    .max(trim_start.saturating_add(200));
                 let kept_rel = truongclips_media::compute_kept_intervals_rel(
                     trim_start,
                     raw_end,
@@ -1280,7 +1458,11 @@ pub async fn enqueue_and_run_export(
                     truongclips_media::render_srt_for_intervals(&segs, trim_start, &kept_rel);
                 if !rendered.is_empty() {
                     let p = state.data_dir().join(format!("burn_{}.srt", job.id));
-                    fs::write(&p, rendered).map_err(|e| e.to_string())?;
+                    if let Err(err) = fs::write(&p, rendered) {
+                        let msg = err.to_string();
+                        mark_job_failed(&msg);
+                        return Err(msg);
+                    }
                     srt_temp = Some(p);
                 }
             }
@@ -1383,6 +1565,7 @@ pub async fn preview_export_sample(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Clip not found".to_string())?
     };
+    let input_path = validate_media_input_path(&clip.file_path)?;
     let input_audio_tracks = resolve_clip_audio_tracks(&clip).await;
     if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
     {
@@ -1393,7 +1576,7 @@ pub async fn preview_export_sample(
     let out_path = preview_dir.join(format!("sample_{clip_id}.mp4"));
     let (backends, codecs) = local_gpu_caps();
     let plan = truongclips_media::build_export_plan(
-        Path::new(&clip.file_path),
+        &input_path,
         &out_path,
         clip.duration_ms,
         input_audio_tracks,
@@ -1423,16 +1606,20 @@ pub async fn stitch_montage(
         return Err("App is updating or shutting down; montage stitch canceled.".into());
     }
     let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"])?;
-    let paths: Vec<PathBuf> = {
+    let raw_paths: Vec<String> = {
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
         let mut out = Vec::new();
         for id in &clip_ids {
             if let Some(clip) = db.get_clip(id).map_err(|e| e.to_string())? {
-                out.push(PathBuf::from(clip.file_path));
+                out.push(clip.file_path);
             }
         }
         out
     };
+    let mut paths = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        paths.push(validate_media_input_path(&raw)?);
+    }
     let work_dir = state.data_dir().join("montage_work");
     let out_for_task = out_pb.clone();
     let (probed, size, drive_uuid) = tokio::task::spawn_blocking(move || {
@@ -1454,8 +1641,9 @@ pub async fn stitch_montage(
         let _ = app.asset_protocol_scope().allow_directory(parent, false);
     }
 
+    let normalized_out = normalize_clip_path(&out_pb);
     let new_clip = NewClip {
-        file_path: output_path.clone(),
+        file_path: normalized_out.clone(),
         drive_uuid,
         game_name: "Montage".into(),
         session_id: Some("montages".into()),
@@ -1476,8 +1664,8 @@ pub async fn stitch_montage(
         health_json: r#"{"dropped_frames":0,"avg_fps":60.0,"warnings":[]}"#.into(),
     };
     let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    let _ = db.insert_clip_ignore_duplicate(&new_clip);
-    Ok(output_path)
+    let _ = db.upsert_clip_by_path(&new_clip);
+    Ok(normalized_out)
 }
 
 #[tauri::command]

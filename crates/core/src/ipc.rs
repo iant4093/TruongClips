@@ -187,19 +187,36 @@ pub fn default_ipc_endpoint() -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        // Keep socket path well under macOS's 104-byte sockaddr_un.sun_path limit.
-        // std::env::temp_dir() on macOS resolves to the per-user 0o700 $TMPDIR (/var/folders/.../T/).
-        let short_path = std::env::temp_dir().join("truongclips-v1.sock");
-        if short_path.to_string_lossy().len() < 96 {
-            short_path.to_string_lossy().into_owned()
-        } else {
-            let uid = std::env::var("USER").unwrap_or_else(|_| "user".into());
-            let mut hash: u32 = 0x811c_9dc5;
-            for b in uid.as_bytes() {
-                hash ^= u32::from(*b);
-                hash = hash.wrapping_mul(0x0100_0193);
+        // Place the socket inside a private per-user 0o700 directory (never directly in shared /tmp)
+        // while staying well under macOS's 104-byte sockaddr_un.sun_path limit.
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+        let mut hash: u32 = 0x811c_9dc5;
+        for b in user.as_bytes() {
+            hash ^= u32::from(*b);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                let p = std::path::PathBuf::from(trimmed)
+                    .join("truongclips")
+                    .join("v1.sock");
+                if p.to_string_lossy().len() < 96 {
+                    return p.to_string_lossy().into_owned();
+                }
             }
-            format!("/tmp/tc-{hash:08x}.sock")
+        }
+
+        // On macOS, std::env::temp_dir() resolves to per-user 0o700 $TMPDIR (/var/folders/.../T/).
+        // Nest inside a dedicated `tc-<hash>` dir so the server can enforce strict 0o700 ownership.
+        let candidate = std::env::temp_dir()
+            .join(format!("tc-{hash:08x}"))
+            .join("v1.sock");
+        if candidate.to_string_lossy().len() < 96 {
+            candidate.to_string_lossy().into_owned()
+        } else {
+            format!("/tmp/tc-{hash:08x}/v1.sock")
         }
     }
 }

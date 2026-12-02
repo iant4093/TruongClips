@@ -91,8 +91,8 @@ impl DiskRingBuffer {
         }
         found.sort_by_key(|(idx, _, _)| *idx);
         for (idx, path, size) in found {
-            self.next_index = self.next_index.max(idx + 1);
-            self.total_bytes += size;
+            self.next_index = self.next_index.max(idx.saturating_add(1));
+            self.total_bytes = self.total_bytes.saturating_add(size);
             self.segments.push_back(DiskSegment {
                 index: idx,
                 path,
@@ -133,11 +133,16 @@ impl DiskRingBuffer {
         duration_secs: f32,
     ) -> Result<(), DiskBufferError> {
         let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        self.total_bytes += size_bytes;
+        let safe_dur = if duration_secs.is_finite() {
+            duration_secs.max(0.0)
+        } else {
+            0.0
+        };
+        self.total_bytes = self.total_bytes.saturating_add(size_bytes);
         self.segments.push_back(DiskSegment {
             index,
             path,
-            duration_secs,
+            duration_secs: safe_dur,
             size_bytes,
         });
         self.prune_old_segments();
@@ -170,11 +175,14 @@ impl DiskRingBuffer {
     pub fn write_concat_manifest(&self, dest: &Path) -> Result<usize, DiskBufferError> {
         let mut lines = String::new();
         for seg in &self.segments {
-            let escaped = seg
-                .path
-                .to_string_lossy()
-                .replace('\\', "/")
-                .replace('\'', "'\\''");
+            let raw = seg.path.to_string_lossy();
+            if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
+                return Err(DiskBufferError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Segment path contains unsupported control characters",
+                )));
+            }
+            let escaped = raw.replace('\\', "/").replace('\'', "'\\''");
             lines.push_str(&format!("file '{escaped}'\n"));
         }
         fs::write(dest, lines)?;

@@ -14,20 +14,23 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(app_state)
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            // Allow configured clip output directory, app data dir, and existing indexed clip
-            // directories in the scoped asset protocol so external imported folders survive restarts.
+            // Scope asset protocol strictly to preview/snapshot subdirectories (never exposing
+            // config.json or library.db), plus configured clip output_dir and indexed clip dirs.
             let state = app.state::<AppState>();
+            let previews_dir = state.data_dir().join("previews");
+            let snapshots_dir = state.data_dir().join("live_snapshots");
+            let _ = std::fs::create_dir_all(&previews_dir);
+            let _ = std::fs::create_dir_all(&snapshots_dir);
             let _ = app
                 .asset_protocol_scope()
-                .allow_directory(state.data_dir(), true);
+                .allow_directory(&previews_dir, true);
+            let _ = app
+                .asset_protocol_scope()
+                .allow_directory(&snapshots_dir, true);
             if let Ok(cfg) = AppConfig::load_or_default(state.config_path()) {
                 let _ = app
                     .asset_protocol_scope()
