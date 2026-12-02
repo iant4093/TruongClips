@@ -822,23 +822,21 @@ impl Database {
         old_prefix: &str,
         new_prefix: &str,
     ) -> Result<usize, DbError> {
-        let sep = if cfg!(target_os = "windows") {
-            '\\'
-        } else {
-            '/'
-        };
-        let norm_old = if cfg!(target_os = "windows") {
+        let is_win_style =
+            cfg!(target_os = "windows") || old_prefix.contains('\\') || new_prefix.contains('\\');
+        let sep = if is_win_style { '\\' } else { '/' };
+        let norm_old = if is_win_style {
             old_prefix.trim().replace('/', "\\")
         } else {
             old_prefix.trim().to_string()
         };
-        let norm_new = if cfg!(target_os = "windows") {
+        let norm_new = if is_win_style {
             new_prefix.trim().replace('/', "\\")
         } else {
             new_prefix.trim().to_string()
         };
-        let old_base = norm_old.trim_end_matches(sep);
-        let new_base = norm_new.trim_end_matches(sep);
+        let old_base = norm_old.trim_end_matches(['\\', '/']);
+        let new_base = norm_new.trim_end_matches(['\\', '/']);
         if old_base.is_empty() || new_base.is_empty() {
             return Err(DbError::InvalidInput(
                 "Both old and new drive prefixes must be non-empty.".into(),
@@ -858,16 +856,16 @@ impl Database {
             let old_base_lower = old_base.to_ascii_lowercase();
             let mut count = 0usize;
             for (id, raw_path) in rows {
-                let norm_path = if cfg!(target_os = "windows") {
+                let norm_path = if is_win_style {
                     raw_path.replace('/', "\\")
                 } else {
                     raw_path.clone()
                 };
-                let rest = if cfg!(target_os = "windows") {
+                let rest = if is_win_style {
                     let lower = norm_path.to_ascii_lowercase();
                     if lower.starts_with(&old_base_lower) {
                         let tail = &norm_path[old_base.len()..];
-                        if tail.is_empty() || tail.starts_with(sep) {
+                        if tail.is_empty() || tail.starts_with('\\') || tail.starts_with('/') {
                             Some(tail)
                         } else {
                             None
@@ -878,7 +876,7 @@ impl Database {
                 } else {
                     norm_path
                         .strip_prefix(old_base)
-                        .filter(|tail| tail.is_empty() || tail.starts_with(sep))
+                        .filter(|tail| tail.is_empty() || tail.starts_with('/'))
                 };
                 if let Some(tail) = rest {
                     let updated_path = if tail.is_empty() {
