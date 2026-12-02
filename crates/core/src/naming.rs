@@ -27,14 +27,25 @@ impl NamingContext {
     }
 }
 
-/// Strips Windows extended-length (`\\?\`) verbatim prefixes and canonicalizes existing paths
-/// so SQLite `file_path` records remain consistent across daemon, importer, and montage writes.
+/// Strips Windows local extended-length (`\\?\X:\`) verbatim prefixes (preserving `\\?\UNC\` as `\\`)
+/// and canonicalizes existing paths so SQLite `file_path` records stay consistent across writers.
 pub fn normalize_clip_path(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = resolved.to_string_lossy();
     #[cfg(target_os = "windows")]
     {
-        raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('/', "\\")
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", rest.replace('/', "\\"))
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                rest.replace('/', "\\")
+            } else {
+                raw.replace('/', "\\")
+            }
+        } else {
+            raw.replace('/', "\\")
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {

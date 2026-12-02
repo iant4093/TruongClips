@@ -242,20 +242,23 @@ impl Default for AppConfig {
 }
 
 fn is_unc_or_network_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    if s.starts_with(r"\\") || s.starts_with("//") {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
         use std::path::{Component, Prefix};
         if let Some(Component::Prefix(p)) = path.components().next() {
-            if matches!(p.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)) {
-                return true;
-            }
+            return matches!(
+                p.kind(),
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+            );
         }
+        let s = path.to_string_lossy();
+        (s.starts_with(r"\\") && !s.starts_with(r"\\?\")) || s.starts_with("//")
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        let s = path.to_string_lossy();
+        s.starts_with(r"\\") || s.starts_with("//")
+    }
 }
 
 fn is_bare_filesystem_root(path: &Path) -> bool {

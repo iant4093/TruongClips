@@ -1360,9 +1360,24 @@ pub async fn run_ipc_server(
                 security_descriptor: *mut *mut c_void,
                 security_descriptor_size: *mut u32,
             ) -> i32;
+            fn OpenProcessToken(
+                process_handle: *mut c_void,
+                desired_access: u32,
+                token_handle: *mut *mut c_void,
+            ) -> i32;
+            fn GetTokenInformation(
+                token_handle: *mut c_void,
+                token_information_class: u32,
+                token_information: *mut c_void,
+                token_information_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+            fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
         }
         #[link(name = "kernel32")]
         extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn CloseHandle(handle: *mut c_void) -> i32;
             fn LocalFree(hmem: *mut c_void) -> *mut c_void;
         }
 
@@ -1377,14 +1392,84 @@ pub async fn run_ipc_server(
             }
         }
 
+        fn current_user_sid_string() -> Option<String> {
+            const TOKEN_QUERY: u32 = 0x0008;
+            const TOKEN_USER_CLASS: u32 = 1;
+            let mut token: *mut c_void = std::ptr::null_mut();
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+                || token.is_null()
+            {
+                return None;
+            }
+            struct OwnedToken(*mut c_void);
+            impl Drop for OwnedToken {
+                fn drop(&mut self) {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+            let _tok = OwnedToken(token);
+
+            let mut needed: u32 = 0;
+            unsafe {
+                GetTokenInformation(
+                    token,
+                    TOKEN_USER_CLASS,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut needed,
+                );
+            }
+            if needed < std::mem::size_of::<*mut c_void>() as u32 {
+                return None;
+            }
+            let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TOKEN_USER_CLASS,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    (buf.len() * 8) as u32,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return None;
+            }
+            // First field of TOKEN_USER is SID_AND_ATTRIBUTES { Sid: PSID, Attributes: DWORD }.
+            let sid_ptr = unsafe { *(buf.as_ptr().cast::<*mut c_void>()) };
+            if sid_ptr.is_null() {
+                return None;
+            }
+            let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+            if unsafe { ConvertSidToStringSidW(sid_ptr, &mut wide_ptr) } == 0 || wide_ptr.is_null()
+            {
+                return None;
+            }
+            let _wide_guard = OwnedSecurityDescriptor(wide_ptr.cast::<c_void>());
+            let mut len = 0usize;
+            unsafe {
+                while *wide_ptr.add(len) != 0 && len < 256 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(wide_ptr, len);
+                Some(String::from_utf16_lossy(slice))
+            }
+        }
+
         fn create_secure_named_pipe(
             endpoint: &str,
             first_instance: bool,
         ) -> std::io::Result<NamedPipeServer> {
-            // Restrict pipe access strictly to Owner Rights (current user) + SYSTEM;
-            // explicitly excludes Everyone and ANONYMOUS LOGON from opening read handles.
+            // Restrict pipe access explicitly to the current user's TokenUser SID + SYSTEM
+            // (so elevated daemon <-> non-elevated UI always works while blocking other users & Everyone).
             const SDDL_REVISION_1: u32 = 1;
-            let sddl: Vec<u16> = "D:(A;;GA;;;OW)(A;;GA;;;SY)\0".encode_utf16().collect();
+            let sddl_str = match current_user_sid_string() {
+                Some(sid) => format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)\0"),
+                None => "D:P(A;;GA;;;OW)(A;;GA;;;SY)\0".to_string(),
+            };
+            let sddl: Vec<u16> = sddl_str.encode_utf16().collect();
             let mut sd_ptr: *mut c_void = std::ptr::null_mut();
             let ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1463,6 +1548,7 @@ pub async fn run_ipc_server(
             }
         }
         let mut guard = state.write().await;
+        guard.sleep_guard = None;
         if let Some(ref hk) = guard.hotkey_controller {
             hk.shutdown();
         }
@@ -1479,21 +1565,23 @@ pub async fn run_ipc_server(
         use tokio::net::{UnixListener, UnixStream};
 
         let sock_path = PathBuf::from(&endpoint);
+        let mut dedicated_parent: Option<PathBuf> = None;
         if let Some(parent) = sock_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
                 let parent_meta = std::fs::symlink_metadata(parent)?;
-                if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-                    anyhow::bail!(
-                        "IPC socket parent directory is not a safe directory: {}",
-                        parent.display()
-                    );
-                }
-                // Enforce private 0o700 permissions on our dedicated per-user IPC directory.
-                if parent != std::path::Path::new("/tmp")
-                    && parent != std::path::Path::new("/var/tmp")
-                {
+                let is_shared_tmp = parent == std::path::Path::new("/tmp")
+                    || parent == std::path::Path::new("/private/tmp")
+                    || parent == std::path::Path::new("/var/tmp");
+                if !is_shared_tmp {
+                    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                        anyhow::bail!(
+                            "IPC socket parent directory is not a safe directory: {}",
+                            parent.display()
+                        );
+                    }
                     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                    dedicated_parent = Some(parent.to_path_buf());
                 }
             }
         }
@@ -1511,6 +1599,13 @@ pub async fn run_ipc_server(
         let listener = UnixListener::bind(&sock_path)?;
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
         let expected_uid = std::fs::symlink_metadata(&sock_path)?.uid();
+        if let Some(ref parent) = dedicated_parent {
+            let parent_uid = std::fs::symlink_metadata(parent)?.uid();
+            if parent_uid != expected_uid {
+                let _ = std::fs::remove_file(&sock_path);
+                anyhow::bail!("IPC socket parent directory is not owned by current user");
+            }
+        }
 
         loop {
             tokio::select! {
@@ -1549,6 +1644,7 @@ pub async fn run_ipc_server(
             }
         }
         let mut guard = state.write().await;
+        guard.sleep_guard = None;
         guard.capture.shutdown();
         let _ = std::fs::remove_file(&sock_path);
         Ok(())
@@ -1594,10 +1690,9 @@ mod tests {
         #[cfg(target_os = "windows")]
         let endpoint = format!(r"\\.\pipe\truongclips-daemon-test-{unique}");
         #[cfg(not(target_os = "windows"))]
-        let endpoint = std::env::temp_dir()
-            .join(format!("truongclips-daemon-test-{unique}.sock"))
-            .to_string_lossy()
-            .into_owned();
+        let test_dir = std::env::temp_dir().join(format!("tc-test-{unique}"));
+        #[cfg(not(target_os = "windows"))]
+        let endpoint = test_dir.join("v1.sock").to_string_lossy().into_owned();
 
         let (shutdown_tx, _) = watch::channel(false);
         let server_ep = endpoint.clone();
@@ -1636,5 +1731,7 @@ mod tests {
         let bye = send_once(&endpoint, &IpcRequest::Shutdown).await;
         assert!(matches!(bye, IpcResponse::Ack { .. }));
         let _ = handle.await;
+        #[cfg(not(target_os = "windows"))]
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

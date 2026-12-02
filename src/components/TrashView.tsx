@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
@@ -11,33 +11,52 @@ export const TrashView: React.FC = () => {
     | null
   >(null);
   const [deleteFilesOnDisk, setDeleteFilesOnDisk] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!confirmAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setConfirmAction(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmAction]);
 
   const handleRestore = async (clipId: string) => {
+    if (busy) return;
+    setBusy(true);
     try {
       await api.restoreClip(clipId);
       pushToast('success', 'Clip restored to Library.');
-      await refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
+    } finally {
+      await refreshLibrary();
+      setBusy(false);
     }
   };
 
   const handleConfirm = async () => {
-    if (!confirmAction) return;
+    if (!confirmAction || busy) return;
     const target = confirmAction;
     const removeDisk = deleteFilesOnDisk;
     setConfirmAction(null);
     setDeleteFilesOnDisk(false);
+    setBusy(true);
 
     try {
       if (target.kind === 'single') {
-        await api.permanentlyDeleteClip(target.clipId, removeDisk);
-        pushToast(
-          'info',
-          removeDisk
-            ? 'Permanently deleted clip from library and disk.'
-            : 'Removed clip from library index (file kept on disk).',
-        );
+        const deleted = await api.permanentlyDeleteClip(target.clipId, removeDisk);
+        if (deleted) {
+          pushToast(
+            'info',
+            removeDisk
+              ? 'Permanently deleted clip from library and disk.'
+              : 'Removed clip from library index (file kept on disk).',
+          );
+        } else {
+          pushToast('info', 'Clip was already restored or removed.');
+        }
       } else {
         const count = await api.emptyTrash(removeDisk);
         pushToast(
@@ -47,9 +66,11 @@ export const TrashView: React.FC = () => {
             : `Removed ${count} clip(s) from library index (files kept on disk).`,
         );
       }
-      await refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
+    } finally {
+      await refreshLibrary();
+      setBusy(false);
     }
   };
 
@@ -68,6 +89,7 @@ export const TrashView: React.FC = () => {
             <button
               type="button"
               className="button button-danger"
+              disabled={busy}
               onClick={() => {
                 setDeleteFilesOnDisk(false);
                 setConfirmAction({ kind: 'all', count: trashedClips.length });
@@ -99,6 +121,7 @@ export const TrashView: React.FC = () => {
                 <button
                   type="button"
                   className="button"
+                  disabled={busy}
                   onClick={() => void handleRestore(clip.id)}
                 >
                   <RotateCcw size={13} /> Restore
@@ -106,6 +129,7 @@ export const TrashView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-danger-quiet"
+                  disabled={busy}
                   onClick={() => {
                     setDeleteFilesOnDisk(false);
                     setConfirmAction({ kind: 'single', clipId: clip.id, name: clip.game_name });
@@ -148,6 +172,7 @@ export const TrashView: React.FC = () => {
               <button
                 type="button"
                 className="button"
+                autoFocus
                 onClick={() => setConfirmAction(null)}
               >
                 Cancel
@@ -155,6 +180,7 @@ export const TrashView: React.FC = () => {
               <button
                 type="button"
                 className="button button-danger"
+                disabled={busy}
                 onClick={() => void handleConfirm()}
               >
                 Confirm Delete

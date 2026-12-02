@@ -14,14 +14,17 @@ pub enum HotkeyAction {
     TogglePrivacyMode,
 }
 
-/// Handle to reload or shut down the OS global hotkey thread cleanly (at-most-once shutdown
-/// prevents posting WM_QUIT to a recycled Win32 thread ID).
+/// Handle to reload or shut down the OS global hotkey thread cleanly (keeping the thread's
+/// `JoinHandle` alive prevents Win32 TID recycling until joined, and at-most-once shutdown
+/// guarantees `WM_QUIT` is never posted to an unrelated thread).
 #[derive(Default)]
 pub struct HotkeyController {
     #[cfg(target_os = "windows")]
     reload_tx: Option<std::sync::mpsc::Sender<Option<HotkeyConfig>>>,
     #[cfg(target_os = "windows")]
     thread_id: Option<u32>,
+    #[cfg(target_os = "windows")]
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     #[cfg(target_os = "windows")]
     stopped: AtomicBool,
 }
@@ -31,6 +34,14 @@ impl HotkeyController {
         #[cfg(target_os = "windows")]
         {
             if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            let handle_alive = self
+                .handle
+                .lock()
+                .map(|g| g.as_ref().is_some_and(|h| !h.is_finished()))
+                .unwrap_or(false);
+            if !handle_alive {
                 return;
             }
             if let (Some(tx), Some(tid)) = (&self.reload_tx, self.thread_id) {
@@ -52,11 +63,19 @@ impl HotkeyController {
             if self.stopped.swap(true, Ordering::AcqRel) {
                 return;
             }
-            if let (Some(tx), Some(tid)) = (&self.reload_tx, self.thread_id) {
-                let _ = tx.send(None);
-                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
-                let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            let join_handle = self.handle.lock().ok().and_then(|mut g| g.take());
+            if let Some(handle) = join_handle {
+                if !handle.is_finished() {
+                    if let (Some(tx), Some(tid)) = (&self.reload_tx, self.thread_id) {
+                        let _ = tx.send(None);
+                        use windows::Win32::Foundation::{LPARAM, WPARAM};
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            PostThreadMessageW, WM_QUIT,
+                        };
+                        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                    }
+                }
+                let _ = handle.join();
             }
         }
     }
@@ -86,7 +105,7 @@ pub fn spawn_global_hotkeys(
         let (reload_tx, reload_rx) = std::sync::mpsc::channel::<Option<HotkeyConfig>>();
         let (tid_tx, tid_rx) = std::sync::mpsc::sync_channel::<u32>(1);
 
-        std::thread::spawn(move || {
+        let join_handle = std::thread::spawn(move || {
             use tracing::{info, warn};
             use windows::Win32::System::Threading::GetCurrentThreadId;
             use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -187,122 +206,79 @@ pub fn spawn_global_hotkeys(
                         "CTRL" | "CONTROL" => mods |= MOD_CONTROL.0,
                         "SHIFT" => mods |= MOD_SHIFT.0,
                         "WIN" | "SUPER" | "META" | "CMD" => mods |= MOD_WIN.0,
-                        "F1" => {
-                            vk = Some(0x70);
-                            is_fn_key = true;
-                        }
-                        "F2" => {
-                            vk = Some(0x71);
-                            is_fn_key = true;
-                        }
-                        "F3" => {
-                            vk = Some(0x72);
-                            is_fn_key = true;
-                        }
-                        "F4" => {
-                            vk = Some(0x73);
-                            is_fn_key = true;
-                        }
-                        "F5" => {
-                            vk = Some(0x74);
-                            is_fn_key = true;
-                        }
-                        "F6" => {
-                            vk = Some(0x75);
-                            is_fn_key = true;
-                        }
-                        "F7" => {
-                            vk = Some(0x76);
-                            is_fn_key = true;
-                        }
-                        "F8" => {
-                            vk = Some(0x77);
-                            is_fn_key = true;
-                        }
-                        "F9" => {
-                            vk = Some(0x78);
-                            is_fn_key = true;
-                        }
-                        "F10" => {
-                            vk = Some(0x79);
-                            is_fn_key = true;
-                        }
-                        "F11" => {
-                            vk = Some(0x7A);
-                            is_fn_key = true;
-                        }
-                        "F12" => {
-                            vk = Some(0x7B);
-                            is_fn_key = true;
-                        }
-                        "F13" => {
-                            vk = Some(0x7C);
-                            is_fn_key = true;
-                        }
-                        "F14" => {
-                            vk = Some(0x7D);
-                            is_fn_key = true;
-                        }
-                        "F15" => {
-                            vk = Some(0x7E);
-                            is_fn_key = true;
-                        }
-                        "F16" => {
-                            vk = Some(0x7F);
-                            is_fn_key = true;
-                        }
-                        "F17" => {
-                            vk = Some(0x80);
-                            is_fn_key = true;
-                        }
-                        "F18" => {
-                            vk = Some(0x81);
-                            is_fn_key = true;
-                        }
-                        "F19" => {
-                            vk = Some(0x82);
-                            is_fn_key = true;
-                        }
-                        "F20" => {
-                            vk = Some(0x83);
-                            is_fn_key = true;
-                        }
-                        "F21" => {
-                            vk = Some(0x84);
-                            is_fn_key = true;
-                        }
-                        "F22" => {
-                            vk = Some(0x85);
-                            is_fn_key = true;
-                        }
-                        "F23" => {
-                            vk = Some(0x86);
-                            is_fn_key = true;
-                        }
-                        "F24" => {
-                            vk = Some(0x87);
-                            is_fn_key = true;
-                        }
-                        "PRINTSCREEN" | "SNAPSHOT" => {
-                            vk = Some(0x2C);
-                            is_fn_key = true;
-                        }
-                        "INSERT" => vk = Some(0x2D),
-                        "DELETE" => vk = Some(0x2E),
-                        "HOME" => vk = Some(0x24),
-                        "END" => vk = Some(0x23),
-                        "PAGEUP" => vk = Some(0x21),
-                        "PAGEDOWN" => vk = Some(0x22),
-                        "SPACE" => vk = Some(0x20),
-                        s if s.len() == 1 => {
-                            let b = s.as_bytes()[0];
-                            if b.is_ascii_alphanumeric() {
-                                vk = Some(u32::from(b));
-                            } else {
+                        key_tok => {
+                            // Reject invalid multi-key combos like "F1+A" or "Ctrl+A+B".
+                            if vk.is_some() {
                                 return None;
                             }
+                            let (code, fn_key) = match key_tok {
+                                "F1" => (0x70, true),
+                                "F2" => (0x71, true),
+                                "F3" => (0x72, true),
+                                "F4" => (0x73, true),
+                                "F5" => (0x74, true),
+                                "F6" => (0x75, true),
+                                "F7" => (0x76, true),
+                                "F8" => (0x77, true),
+                                "F9" => (0x78, true),
+                                "F10" => (0x79, true),
+                                "F11" => (0x7A, true),
+                                "F12" => (0x7B, true),
+                                "F13" => (0x7C, true),
+                                "F14" => (0x7D, true),
+                                "F15" => (0x7E, true),
+                                "F16" => (0x7F, true),
+                                "F17" => (0x80, true),
+                                "F18" => (0x81, true),
+                                "F19" => (0x82, true),
+                                "F20" => (0x83, true),
+                                "F21" => (0x84, true),
+                                "F22" => (0x85, true),
+                                "F23" => (0x86, true),
+                                "F24" => (0x87, true),
+                                "PRINTSCREEN" | "SNAPSHOT" => (0x2C, true),
+                                "INSERT" => (0x2D, false),
+                                "DELETE" => (0x2E, false),
+                                "HOME" => (0x24, false),
+                                "END" => (0x23, false),
+                                "PAGEUP" => (0x21, false),
+                                "PAGEDOWN" => (0x22, false),
+                                "SPACE" => (0x20, false),
+                                "NUMPAD0" => (0x60, false),
+                                "NUMPAD1" => (0x61, false),
+                                "NUMPAD2" => (0x62, false),
+                                "NUMPAD3" => (0x63, false),
+                                "NUMPAD4" => (0x64, false),
+                                "NUMPAD5" => (0x65, false),
+                                "NUMPAD6" => (0x66, false),
+                                "NUMPAD7" => (0x67, false),
+                                "NUMPAD8" => (0x68, false),
+                                "NUMPAD9" => (0x69, false),
+                                "NUMPADMULTIPLY" => (0x6A, false),
+                                "NUMPADADD" => (0x6B, false),
+                                "NUMPADSUBTRACT" => (0x6D, false),
+                                "NUMPADDECIMAL" => (0x6E, false),
+                                "NUMPADDIVIDE" => (0x6F, false),
+                                "VOLUMEMUTE" => (0xAD, true),
+                                "VOLUMEDOWN" => (0xAE, true),
+                                "VOLUMEUP" => (0xAF, true),
+                                "MEDIANEXTTRACK" => (0xB0, true),
+                                "MEDIAPREVTRACK" => (0xB1, true),
+                                "MEDIASTOP" => (0xB2, true),
+                                "MEDIAPLAYPAUSE" => (0xB3, true),
+                                s if s.len() == 1 => {
+                                    let b = s.as_bytes()[0];
+                                    if b.is_ascii_alphanumeric() {
+                                        (u32::from(b), false)
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                _ => return None,
+                            };
+                            vk = Some(code);
+                            is_fn_key = fn_key;
                         }
-                        _ => return None,
                     }
                 }
                 let key = vk?;
@@ -317,6 +293,7 @@ pub fn spawn_global_hotkeys(
         HotkeyController {
             reload_tx: Some(reload_tx),
             thread_id,
+            handle: std::sync::Mutex::new(Some(join_handle)),
             stopped: AtomicBool::new(false),
         }
     }

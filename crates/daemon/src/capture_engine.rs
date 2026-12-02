@@ -711,12 +711,15 @@ fn probe_avfoundation_indices(target: &CaptureTarget) -> (String, Option<String>
                     in_audio = true;
                     continue;
                 }
-                // Parse `[N] Device Name` after `[AVFoundation ...]` prefix
-                if let Some(idx_start) = line.rfind('[') {
-                    if let Some(idx_rel_end) = line[idx_start + 1..].find(']') {
-                        let idx_str = line[idx_start + 1..idx_start + 1 + idx_rel_end].trim();
+                // Parse `[N] Device Name` strictly after the `[AVFoundation ...]` log prefix so
+                // bracketed device names like `[0] USB Audio [Stereo]` are never skipped.
+                let after_prefix = line.find(']').map(|p| &line[p + 1..]).unwrap_or(line);
+                if let Some(idx_start) = after_prefix.find('[') {
+                    if let Some(idx_rel_end) = after_prefix[idx_start + 1..].find(']') {
+                        let idx_str =
+                            after_prefix[idx_start + 1..idx_start + 1 + idx_rel_end].trim();
                         if idx_str.chars().all(|c| c.is_ascii_digit()) && !idx_str.is_empty() {
-                            let rest = line[idx_start + 1 + idx_rel_end + 1..].trim();
+                            let rest = after_prefix[idx_start + 1 + idx_rel_end + 1..].trim();
                             if in_video && rest.starts_with("Capture screen") {
                                 if first_screen.is_none() {
                                     first_screen = Some(idx_str.to_string());

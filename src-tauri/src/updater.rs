@@ -55,7 +55,11 @@ impl Drop for UpdateLockGuard {
 /// Checks `latest.json` from GitHub Releases and returns availability + release notes.
 #[tauri::command]
 pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, String> {
-    let updater = match app.updater() {
+    let updater = match app
+        .updater_builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+    {
         Ok(updater) => updater,
         Err(err) => {
             return Ok(UpdateFeedStatus {
@@ -98,6 +102,7 @@ pub async fn install_native_update(
     let exit_handle = app.clone();
     let updater = app
         .updater_builder()
+        .timeout(Duration::from_secs(120))
         .on_before_exit(move || {
             if let Some(st) = exit_handle.try_state::<AppState>() {
                 st.begin_shutdown();
@@ -157,9 +162,10 @@ pub async fn install_native_update(
         .await
         .map_err(|e| format!("Failed to download update: {e}"))?;
 
-    // Quiesce & cleanly shut down the daemon so ffmpeg and daemon binaries are never locked
-    // during bundle/installer replacement and old daemon processes never survive restart.
+    // Quiesce & cleanly shut down the daemon while holding `daemon_start_lock` so no concurrent
+    // startup can respawn the daemon while files are being swapped.
     let _quiesce_guard = state.enter_update_quiesce();
+    let _daemon_guard = state.daemon_start_lock().lock().await;
     let endpoint = state.ipc_endpoint().to_string();
     let _ = crate::ipc_client::send_request_with_timeout(
         &endpoint,
@@ -189,7 +195,7 @@ pub async fn install_native_update(
     let cancel_app = app.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Some(st) = cancel_app.try_state::<AppState>() {
-            st.cancel_all_and_wait(Duration::from_secs(3));
+            st.cancel_all_and_wait(Duration::from_secs(5));
         }
     })
     .await;
@@ -203,9 +209,19 @@ pub async fn install_native_update(
         p
     };
 
-    if let Err(e) = update.install(bytes) {
+    let install_res = tokio::task::spawn_blocking(move || update.install(bytes))
+        .await
+        .map_err(|e| format!("Update install worker failed: {e}"))?;
+
+    if let Err(e) = install_res {
         #[cfg(target_os = "macos")]
         let _ = std::fs::remove_file(&marker_path);
+        // Restart the daemon cleanly so replay capture recovers if installation failed or was canceled.
+        let ep_restart = endpoint.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::commands::spawn_daemon_if_offline(&ep_restart);
+        })
+        .await;
         return Err(format!("Failed to install update: {e}"));
     }
 

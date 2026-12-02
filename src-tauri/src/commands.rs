@@ -69,24 +69,44 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
 }
 
 fn is_unc_or_network_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    if s.starts_with(r"\\") || s.starts_with("//") {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
         use std::path::Prefix;
         if let Some(Component::Prefix(p)) = path.components().next() {
-            if matches!(p.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)) {
-                return true;
-            }
+            return matches!(
+                p.kind(),
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+            );
         }
+        let s = path.to_string_lossy();
+        (s.starts_with(r"\\") && !s.starts_with(r"\\?\")) || s.starts_with("//")
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        let s = path.to_string_lossy();
+        s.starts_with(r"\\") || s.starts_with("//")
+    }
 }
 
 fn is_bare_filesystem_root(path: &Path) -> bool {
     !path.components().any(|c| matches!(c, Component::Normal(_)))
+}
+
+fn strip_win_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 fn verify_no_symlink_ancestors(path: &Path) -> Result<(), String> {
@@ -96,23 +116,25 @@ fn verify_no_symlink_ancestors(path: &Path) -> Result<(), String> {
         if matches!(comp, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
+        // On macOS, `/tmp`, `/var`, and `/etc` are standard OS root compatibility symlinks
+        // (`-> private/tmp`, `private/var`, `private/etc`); allow only those exact OS root links.
+        #[cfg(target_os = "macos")]
+        {
+            if current == Path::new("/tmp")
+                || current == Path::new("/var")
+                || current == Path::new("/etc")
+            {
+                continue;
+            }
+        }
         if let Ok(meta) = fs::symlink_metadata(&current) {
+            // In Rust 1.94, `file_type().is_symlink()` detects POSIX symlinks AND Windows symlinks
+            // + NTFS junctions without falsely rejecting OneDrive Cloud Files / CompactOS reparse points.
             if meta.file_type().is_symlink() {
                 return Err(format!(
                     "Refusing to traverse or modify symlink/junction path: {}",
                     current.display()
                 ));
-            }
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    return Err(format!(
-                        "Refusing to traverse or modify Windows reparse point/junction: {}",
-                        current.display()
-                    ));
-                }
             }
         }
     }
@@ -139,10 +161,13 @@ fn validate_media_input_path(raw: &str) -> Result<PathBuf, String> {
     verify_no_symlink_ancestors(&pb)?;
     let canonical = fs::canonicalize(&pb)
         .map_err(|e| format!("Media file does not exist or is inaccessible: {e}"))?;
+    if is_unc_or_network_path(&canonical) {
+        return Err("Mapped network/UNC media paths are not allowed.".into());
+    }
     if !canonical.is_file() {
         return Err("Media path must point to a regular file.".into());
     }
-    Ok(canonical)
+    Ok(strip_win_verbatim_prefix(&canonical))
 }
 
 fn validate_output_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
@@ -226,6 +251,9 @@ pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> 
         return Err("App is updating or shutting down; cannot start daemon right now.".into());
     }
     let _start_guard = state.daemon_start_lock().lock().await;
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; cannot start daemon right now.".into());
+    }
     let ping = IpcRequest::Ping {
         client_version: env!("CARGO_PKG_VERSION").into(),
     };
@@ -495,13 +523,15 @@ pub async fn stop_competing_recorder(
     state: State<'_, AppState>,
     pid: u32,
 ) -> Result<String, String> {
-    if let Ok(IpcResponse::Ack { message }) = ipc_client::send_request(
+    match ipc_client::send_request(
         state.ipc_endpoint(),
         &IpcRequest::StopCompetingRecorder { pid },
     )
     .await
     {
-        return Ok(message);
+        Ok(IpcResponse::Ack { message }) => return Ok(message),
+        Ok(IpcResponse::Error { message, .. }) => return Err(message),
+        _ => {}
     }
     #[cfg(target_os = "windows")]
     {
@@ -680,15 +710,6 @@ pub fn list_trashed_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>,
     db.list_trashed_clips().map_err(|e| e.to_string())
 }
 
-fn strip_win_verbatim_prefix(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
-    } else {
-        path.to_path_buf()
-    }
-}
-
 /// Imports an existing NVIDIA ShadowPlay / video folder in place (zero copying).
 #[tauri::command]
 pub async fn import_folder(
@@ -704,8 +725,12 @@ pub async fn import_folder(
     {
         return Err("Refusing to import a network UNC path or bare filesystem root.".into());
     }
+    verify_no_symlink_ancestors(&raw_pb)?;
     let canonical =
         fs::canonicalize(&raw_pb).map_err(|_| format!("Folder does not exist: {folder_path}"))?;
+    if is_unc_or_network_path(&canonical) {
+        return Err("Refusing to import a mapped network/UNC folder.".into());
+    }
     let root = strip_win_verbatim_prefix(&canonical);
     if !root.is_dir() || is_bare_filesystem_root(&root) {
         return Err(format!("Path is not an importable folder: {folder_path}"));

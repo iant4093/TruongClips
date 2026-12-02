@@ -29,6 +29,8 @@ export const LiveBufferView: React.FC = () => {
   const [liveBookmarkNote, setLiveBookmarkNote] = useState('');
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
   const [snapshotNonce, setSnapshotNonce] = useState(0);
+  const [creatingSnapshot, setCreatingSnapshot] = useState(false);
+  const snapshotNonceRef = React.useRef(0);
 
   const handleDropBookmark = async () => {
     try {
@@ -51,10 +53,13 @@ export const LiveBufferView: React.FC = () => {
   };
 
   const handleLiveSnapshot = async () => {
+    if (creatingSnapshot) return;
+    setCreatingSnapshot(true);
     try {
       const info = await api.createLiveSnapshot();
       if (info.available && info.snapshot_path) {
-        const nextNonce = snapshotNonce + 1;
+        snapshotNonceRef.current += 1;
+        const nextNonce = snapshotNonceRef.current;
         setSnapshotNonce(nextNonce);
         setSnapshotUrl(`${api.toAssetUrl(info.snapshot_path)}?v=${nextNonce}`);
         pushToast('success', `Live buffer snapshot ready (${info.buffered_secs.toFixed(1)}s).`);
@@ -66,6 +71,8 @@ export const LiveBufferView: React.FC = () => {
       }
     } catch (err) {
       pushToast('error', String(err));
+    } finally {
+      setCreatingSnapshot(false);
     }
   };
 
@@ -92,10 +99,10 @@ export const LiveBufferView: React.FC = () => {
           <button
             type="button"
             className="button"
-            disabled={!daemonConnected}
+            disabled={!daemonConnected || creatingSnapshot}
             onClick={() => void handleLiveSnapshot()}
           >
-            <Play size={14} /> Scrub Live Buffer
+            <Play size={14} /> {creatingSnapshot ? 'Creating Snapshot…' : 'Scrub Live Buffer'}
           </button>
           <button
             type="button"

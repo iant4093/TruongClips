@@ -67,6 +67,9 @@ interface StudioState {
 
 let nextToastId = 1;
 
+let daemonReqSeq = 0;
+let libraryReqSeq = 0;
+
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeView: 'library',
   selectedClipId: null,
@@ -111,6 +114,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
   hydrate: async () => {
+    const dSeq = ++daemonReqSeq;
+    const lSeq = ++libraryReqSeq;
     set({ loading: true });
     try {
       const results = await Promise.allSettled([
@@ -136,29 +141,34 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (results[0].status === 'fulfilled') patch.appInfo = results[0].value;
       else failures.push('app info');
 
-      if (results[1].status === 'fulfilled') {
-        patch.daemonConnected = results[1].value.connected;
-        patch.daemonStatus = results[1].value.status;
-        patch.daemonError = results[1].value.error;
-      } else {
-        patch.daemonConnected = false;
-        patch.daemonError = String(results[1].reason);
+      if (dSeq === daemonReqSeq) {
+        if (results[1].status === 'fulfilled') {
+          patch.daemonConnected = results[1].value.connected;
+          patch.daemonStatus = results[1].value.status;
+          patch.daemonError = results[1].value.error;
+        } else {
+          patch.daemonConnected = false;
+          patch.daemonError = String(results[1].reason);
+        }
+        if (results[11].status === 'fulfilled') patch.competingRecorders = results[11].value;
       }
 
       if (results[2].status === 'fulfilled') patch.config = results[2].value;
       else failures.push('config');
 
-      if (results[3].status === 'fulfilled') patch.clips = results[3].value;
-      else failures.push('clips');
+      if (lSeq === libraryReqSeq) {
+        if (results[3].status === 'fulfilled') patch.clips = results[3].value;
+        else failures.push('clips');
 
-      if (results[4].status === 'fulfilled') patch.trashedClips = results[4].value;
-      if (results[5].status === 'fulfilled') patch.collections = results[5].value;
-      if (results[6].status === 'fulfilled') patch.tags = results[6].value;
-      if (results[7].status === 'fulfilled') patch.storage = results[7].value;
-      if (results[8].status === 'fulfilled') patch.exportJobs = results[8].value;
+        if (results[4].status === 'fulfilled') patch.trashedClips = results[4].value;
+        if (results[5].status === 'fulfilled') patch.collections = results[5].value;
+        if (results[6].status === 'fulfilled') patch.tags = results[6].value;
+        if (results[7].status === 'fulfilled') patch.storage = results[7].value;
+        if (results[8].status === 'fulfilled') patch.exportJobs = results[8].value;
+      }
+
       if (results[9].status === 'fulfilled') patch.monitors = results[9].value;
       if (results[10].status === 'fulfilled') patch.audioDevices = results[10].value;
-      if (results[11].status === 'fulfilled') patch.competingRecorders = results[11].value;
       if (results[12].status === 'fulfilled') patch.macPermissions = results[12].value;
       if (results[13].status === 'fulfilled') patch.whisperModels = results[13].value;
 
@@ -173,6 +183,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   refreshLibrary: async () => {
+    const seq = ++libraryReqSeq;
     const results = await Promise.allSettled([
       api.listClips(false),
       api.listTrashedClips(),
@@ -181,6 +192,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       api.storageBreakdown(),
       api.listExportJobs(),
     ]);
+    if (seq !== libraryReqSeq) return;
     const patch: Partial<StudioState> = {};
     if (results[0].status === 'fulfilled') patch.clips = results[0].value;
     if (results[1].status === 'fulfilled') patch.trashedClips = results[1].value;
@@ -201,11 +213,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   refreshDaemon: async () => {
+    const seq = ++daemonReqSeq;
     try {
       const [daemon, competingRecorders] = await Promise.all([
         api.getDaemonStatus(),
         api.detectCompetingRecorders().catch(() => get().competingRecorders),
       ]);
+      if (seq !== daemonReqSeq) return;
       set({
         daemonConnected: daemon.connected,
         daemonStatus: daemon.status,
@@ -213,6 +227,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         competingRecorders,
       });
     } catch (err) {
+      if (seq !== daemonReqSeq) return;
       set({
         daemonConnected: false,
         daemonStatus: null,
@@ -232,15 +247,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   pingDaemon: async () => {
-    const res = await api.pingDaemon();
-    if (res.ok) {
-      get().pushToast(
-        'success',
-        `Daemon responded (v${res.daemon_version ?? '?'}, PID ${res.pid ?? '?'})`,
-      );
-      await get().refreshDaemon();
-    } else {
-      get().pushToast('error', res.error ?? 'Daemon did not respond.');
+    try {
+      const res = await api.pingDaemon();
+      if (res.ok) {
+        get().pushToast(
+          'success',
+          `Daemon responded (v${res.daemon_version ?? '?'}, PID ${res.pid ?? '?'})`,
+        );
+        await get().refreshDaemon();
+      } else {
+        get().pushToast('error', res.error ?? 'Daemon did not respond.');
+      }
+    } catch (err) {
+      get().pushToast('error', String(err));
     }
   },
 
@@ -308,13 +327,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (api.isTauriRuntime()) {
         await api.dismissPostUpdateMarker();
       }
+    } catch (err) {
+      get().pushToast('error', `Could not clear post-update marker: ${String(err)}`);
+    } finally {
       set((s) => ({
         macPermissions: s.macPermissions
           ? { ...s.macPermissions, post_update_regrant_recommended: false }
           : null,
       }));
-    } catch {
-      // ignore
     }
   },
 }));

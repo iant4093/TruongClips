@@ -163,7 +163,14 @@ pub fn probe_stub_capabilities() -> GpuCapabilities {
 pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
     #[cfg(target_os = "windows")]
     {
-        if wav_bytes.len() < 44 || &wav_bytes[..4] != b"RIFF" {
+        if wav_bytes.len() < 44 || &wav_bytes[..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+            return;
+        }
+        let riff_len = u32::from_le_bytes([wav_bytes[4], wav_bytes[5], wav_bytes[6], wav_bytes[7]]);
+        if (riff_len as usize)
+            .checked_add(8)
+            .is_none_or(|total| total > wav_bytes.len())
+        {
             return;
         }
         std::thread::spawn(move || {
@@ -193,6 +200,18 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+        let raw = path.to_string_lossy();
+        let cleaned = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                rest
+            } else {
+                &raw
+            }
+        } else {
+            &raw
+        };
+
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
         let ps_exe = Path::new(&sys_root)
             .join("System32")
@@ -200,23 +219,28 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
             .join("v1.0")
             .join("powershell.exe");
 
-        let out = std::process::Command::new(ps_exe)
-            .env("TRUONGCLIPS_CLIP_PATH", path)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Set-Clipboard -LiteralPath $env:TRUONGCLIPS_CLIP_PATH",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| CaptureError::Backend(format!("Clipboard copy failed: {e}")))?;
-        if !out.status.success() {
-            return Err(CaptureError::Backend(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
+        let mut last_err = String::new();
+        for attempt in 0..3u64 {
+            let out = std::process::Command::new(&ps_exe)
+                .env("TRUONGCLIPS_CLIP_PATH", cleaned)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Set-Clipboard -LiteralPath $env:TRUONGCLIPS_CLIP_PATH -ErrorAction Stop",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| CaptureError::Backend(format!("Clipboard copy failed: {e}")))?;
+            if out.status.success() {
+                return Ok(());
+            }
+            last_err = String::from_utf8_lossy(&out.stderr).into_owned();
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+            }
         }
-        Ok(())
+        Err(CaptureError::Backend(last_err))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -617,10 +641,91 @@ impl AppDetector for WinAppDetector {
         {
             use windows::core::{BOOL, PCWSTR};
             use windows::Win32::Foundation::{LPARAM, RECT};
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
             use windows::Win32::Graphics::Gdi::{
                 EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
-                ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW,
+                ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
             };
+
+            fn monitor_info_from_hmonitor(hmon: HMONITOR) -> Option<MonitorInfo> {
+                let mut info = MONITORINFOEXW::default();
+                info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                // Derive pointer from the full MONITORINFOEXW so provenance covers `szDevice`.
+                let ok = unsafe {
+                    GetMonitorInfoW(hmon, std::ptr::addr_of_mut!(info).cast::<MONITORINFO>())
+                }
+                .as_bool();
+                if !ok {
+                    return None;
+                }
+                let r = info.monitorInfo.rcMonitor;
+                let nul = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let dev_name = String::from_utf16_lossy(&info.szDevice[..nul]);
+                let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
+
+                let mut dm = DEVMODEW {
+                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                let refresh_hz = if unsafe {
+                    EnumDisplaySettingsW(
+                        PCWSTR(info.szDevice.as_ptr()),
+                        ENUM_CURRENT_SETTINGS,
+                        &mut dm,
+                    )
+                }
+                .as_bool()
+                    && dm.dmDisplayFrequency > 1
+                {
+                    dm.dmDisplayFrequency
+                } else {
+                    60
+                };
+
+                Some(MonitorInfo {
+                    id: dev_name.clone(),
+                    name: if is_primary {
+                        format!("{dev_name} (Primary)")
+                    } else {
+                        dev_name
+                    },
+                    width: (r.right - r.left).max(0) as u32,
+                    height: (r.bottom - r.top).max(0) as u32,
+                    offset_x: r.left,
+                    offset_y: r.top,
+                    refresh_hz,
+                    is_primary,
+                })
+            }
+
+            // Enumerate via DXGI adapter outputs first so slice indices match `ddagrab=output_idx`.
+            let mut monitors: Vec<MonitorInfo> = Vec::new();
+            if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+                let mut adapter_idx = 0u32;
+                while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                    let mut out_idx = 0u32;
+                    while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
+                        if let Ok(desc) = unsafe { output.GetDesc() } {
+                            if desc.AttachedToDesktop.as_bool() {
+                                if let Some(mon) = monitor_info_from_hmonitor(desc.Monitor) {
+                                    if !monitors.iter().any(|m| m.id == mon.id) {
+                                        monitors.push(mon);
+                                    }
+                                }
+                            }
+                        }
+                        out_idx += 1;
+                    }
+                    adapter_idx += 1;
+                }
+            }
+            if !monitors.is_empty() {
+                return Ok(monitors);
+            }
 
             unsafe extern "system" fn enum_proc(
                 hmon: HMONITOR,
@@ -633,55 +738,13 @@ impl AppDetector for WinAppDetector {
                 }
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let monitors = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
-                    let mut info = MONITORINFOEXW::default();
-                    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-                    if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
-                        let r = info.monitorInfo.rcMonitor;
-                        let nul = info
-                            .szDevice
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(info.szDevice.len());
-                        let dev_name = String::from_utf16_lossy(&info.szDevice[..nul]);
-                        let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
-
-                        let mut dm = DEVMODEW {
-                            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                            ..Default::default()
-                        };
-                        let refresh_hz = if EnumDisplaySettingsW(
-                            PCWSTR(info.szDevice.as_ptr()),
-                            ENUM_CURRENT_SETTINGS,
-                            &mut dm,
-                        )
-                        .as_bool()
-                            && dm.dmDisplayFrequency > 1
-                        {
-                            dm.dmDisplayFrequency
-                        } else {
-                            60
-                        };
-
-                        monitors.push(MonitorInfo {
-                            id: dev_name.clone(),
-                            name: if is_primary {
-                                format!("{dev_name} (Primary)")
-                            } else {
-                                dev_name
-                            },
-                            width: (r.right - r.left).max(0) as u32,
-                            height: (r.bottom - r.top).max(0) as u32,
-                            offset_x: r.left,
-                            offset_y: r.top,
-                            refresh_hz,
-                            is_primary,
-                        });
+                    if let Some(mon) = monitor_info_from_hmonitor(hmon) {
+                        monitors.push(mon);
                     }
                 }));
                 BOOL(1)
             }
 
-            let mut monitors: Vec<MonitorInfo> = Vec::new();
             let ptr = &mut monitors as *mut Vec<MonitorInfo> as isize;
             let _ = unsafe { EnumDisplayMonitors(None, None, Some(enum_proc), LPARAM(ptr)) };
             Ok(monitors)
@@ -844,7 +907,25 @@ pub fn configure_hkcu_daemon_autostart(
                 )));
             }
             let display = canonical.to_string_lossy();
-            let cleaned = display.strip_prefix(r"\\?\").unwrap_or(&display);
+            if display.starts_with(r"\\?\UNC\")
+                || display.starts_with(r"\\") && !display.starts_with(r"\\?\")
+            {
+                return Err(CaptureError::Backend(
+                    "Refusing to register network/UNC daemon binary for autostart".into(),
+                ));
+            }
+            let cleaned = if let Some(rest) = display.strip_prefix(r"\\?\") {
+                let b = rest.as_bytes();
+                if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                    rest
+                } else {
+                    return Err(CaptureError::Backend(
+                        "Daemon executable path must be on a local drive".into(),
+                    ));
+                }
+            } else {
+                &display
+            };
             if cleaned.contains('"')
                 || cleaned.ends_with('\\')
                 || cleaned.chars().any(|c| c.is_control())
@@ -865,16 +946,36 @@ pub fn configure_hkcu_daemon_autostart(
         };
 
         let mut hkey = HKEY::default();
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
-                Some(0),
-                KEY_SET_VALUE,
-                &mut hkey,
-            )
+        let status = if enabled {
+            use windows::Win32::System::Registry::{RegCreateKeyExW, REG_OPTION_NON_VOLATILE};
+            unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+                    Some(0),
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+            }
+        } else {
+            unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+                    Some(0),
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                )
+            }
         };
         if status.is_err() {
+            if !enabled && status == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
             return Err(CaptureError::Backend(format!(
                 "Failed to open HKCU Run key: {status:?}"
             )));

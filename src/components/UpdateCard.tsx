@@ -78,14 +78,20 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
     }
   };
 
+  const installingRef = React.useRef(false);
+
   const installUpdate = async () => {
+    if (installingRef.current) return;
+    installingRef.current = true;
     setInstalling(true);
     setProgress(null);
     try {
       await invoke<void>('install_native_update');
     } catch (err) {
       onError?.(err, 'Update installation failed');
+      installingRef.current = false;
       setInstalling(false);
+      setProgress(null);
     }
   };
 

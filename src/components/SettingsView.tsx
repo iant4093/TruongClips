@@ -11,15 +11,49 @@ export const SettingsView: React.FC = () => {
     useStudioStore();
   const hasBluetoothHfp = audioDevices.some((d) => d.is_bluetooth_hfp);
   const [draft, setDraft] = useState<AppConfig | null>(config);
+  const [numDrafts, setNumDrafts] = useState({
+    duration_secs: String(config?.buffer.duration_secs ?? 120),
+    ram_cap_mb: String(config?.buffer.ram_cap_mb ?? 2048),
+    cqp: String(config?.recording.cqp ?? 22),
+  });
   const [portableJson, setPortableJson] = useState('');
 
   useEffect(() => {
     setDraft(config);
+    if (config) {
+      setNumDrafts({
+        duration_secs: String(config.buffer.duration_secs),
+        ram_cap_mb: String(config.buffer.ram_cap_mb),
+        cqp: String(config.recording.cqp),
+      });
+    }
   }, [config]);
+
+  const clampInt = (raw: string, min: number, max: number, fallback: number): number => {
+    const trimmed = raw.trim();
+    if (trimmed === '') return fallback;
+    const n = Math.trunc(Number(trimmed));
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  };
 
   const handleSave = async () => {
     if (!draft) return;
-    await saveConfig(draft);
+    const duration_secs = clampInt(numDrafts.duration_secs, 5, 3600, draft.buffer.duration_secs);
+    const ram_cap_mb = clampInt(numDrafts.ram_cap_mb, 256, 32768, draft.buffer.ram_cap_mb);
+    const cqp = clampInt(numDrafts.cqp, 0, 51, draft.recording.cqp);
+    const normalized: AppConfig = {
+      ...draft,
+      buffer: { ...draft.buffer, duration_secs, ram_cap_mb },
+      recording: { ...draft.recording, cqp },
+    };
+    setDraft(normalized);
+    setNumDrafts({
+      duration_secs: String(duration_secs),
+      ram_cap_mb: String(ram_cap_mb),
+      cqp: String(cqp),
+    });
+    await saveConfig(normalized);
   };
 
   const handlePickOutputDir = async () => {
@@ -46,7 +80,15 @@ export const SettingsView: React.FC = () => {
     try {
       const imported = await importConfig(portableJson);
       setDraft(imported);
-      pushToast('success', 'Imported portable configuration and synced to daemon.');
+      setNumDrafts({
+        duration_secs: String(imported.buffer.duration_secs),
+        ram_cap_mb: String(imported.buffer.ram_cap_mb),
+        cqp: String(imported.recording.cqp),
+      });
+      pushToast(
+        'success',
+        'Imported portable configuration (local clips folder, login autostart, and monitor pinning preserved).',
+      );
     } catch (err) {
       pushToast('error', `Invalid config JSON: ${String(err)}`);
     }
@@ -55,12 +97,6 @@ export const SettingsView: React.FC = () => {
   const openMacSetting = (url: string) => {
     if (!api.isTauriRuntime()) return;
     void openShellUrl(url).catch((err) => pushToast('error', String(err)));
-  };
-
-  const clampInt = (raw: string, min: number, max: number, fallback: number): number => {
-    const n = Math.trunc(Number(raw));
-    if (!Number.isFinite(n)) return fallback;
-    return Math.max(min, Math.min(max, n));
   };
 
   return (
@@ -237,17 +273,23 @@ export const SettingsView: React.FC = () => {
                 max={3600}
                 disabled={!draft}
                 className="text-input"
-                value={draft?.buffer.duration_secs ?? 120}
-                onChange={(e) =>
-                  draft &&
-                  setDraft({
-                    ...draft,
-                    buffer: {
-                      ...draft.buffer,
-                      duration_secs: clampInt(e.target.value, 5, 3600, 120),
-                    },
-                  })
-                }
+                value={numDrafts.duration_secs}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setNumDrafts((prev) => ({ ...prev, duration_secs: raw }));
+                  if (/^\d+$/.test(raw.trim())) {
+                    const n = Math.trunc(Number(raw));
+                    if (draft && n >= 5 && n <= 3600) {
+                      setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: n } });
+                    }
+                  }
+                }}
+                onBlur={(e) => {
+                  if (!draft) return;
+                  const val = clampInt(e.target.value, 5, 3600, draft.buffer.duration_secs);
+                  setNumDrafts((prev) => ({ ...prev, duration_secs: String(val) }));
+                  setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: val } });
+                }}
               />
             </label>
             <label className="settings-field" style={{ marginBottom: 0 }}>
@@ -259,17 +301,23 @@ export const SettingsView: React.FC = () => {
                 max={32768}
                 disabled={!draft}
                 className="text-input"
-                value={draft?.buffer.ram_cap_mb ?? 2048}
-                onChange={(e) =>
-                  draft &&
-                  setDraft({
-                    ...draft,
-                    buffer: {
-                      ...draft.buffer,
-                      ram_cap_mb: clampInt(e.target.value, 256, 32768, 2048),
-                    },
-                  })
-                }
+                value={numDrafts.ram_cap_mb}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setNumDrafts((prev) => ({ ...prev, ram_cap_mb: raw }));
+                  if (/^\d+$/.test(raw.trim())) {
+                    const n = Math.trunc(Number(raw));
+                    if (draft && n >= 256 && n <= 32768) {
+                      setDraft({ ...draft, buffer: { ...draft.buffer, ram_cap_mb: n } });
+                    }
+                  }
+                }}
+                onBlur={(e) => {
+                  if (!draft) return;
+                  const val = clampInt(e.target.value, 256, 32768, draft.buffer.ram_cap_mb);
+                  setNumDrafts((prev) => ({ ...prev, ram_cap_mb: String(val) }));
+                  setDraft({ ...draft, buffer: { ...draft.buffer, ram_cap_mb: val } });
+                }}
               />
             </label>
             <label className="settings-field" style={{ marginBottom: 0 }}>
@@ -281,17 +329,23 @@ export const SettingsView: React.FC = () => {
                 max={51}
                 disabled={!draft}
                 className="text-input"
-                value={draft?.recording.cqp ?? 22}
-                onChange={(e) =>
-                  draft &&
-                  setDraft({
-                    ...draft,
-                    recording: {
-                      ...draft.recording,
-                      cqp: clampInt(e.target.value, 0, 51, 22),
-                    },
-                  })
-                }
+                value={numDrafts.cqp}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setNumDrafts((prev) => ({ ...prev, cqp: raw }));
+                  if (/^\d+$/.test(raw.trim())) {
+                    const n = Math.trunc(Number(raw));
+                    if (draft && n >= 0 && n <= 51) {
+                      setDraft({ ...draft, recording: { ...draft.recording, cqp: n } });
+                    }
+                  }
+                }}
+                onBlur={(e) => {
+                  if (!draft) return;
+                  const val = clampInt(e.target.value, 0, 51, draft.recording.cqp);
+                  setNumDrafts((prev) => ({ ...prev, cqp: String(val) }));
+                  setDraft({ ...draft, recording: { ...draft.recording, cqp: val } });
+                }}
               />
             </label>
           </div>
@@ -382,6 +436,12 @@ export const SettingsView: React.FC = () => {
           <span>Audio-Only Privacy Mode</span>
           <span className="badge mono">{draft?.hotkeys.toggle_privacy_mode ?? 'Alt+Shift+M'}</span>
         </div>
+        {appInfo?.platform === 'mac_os' && (
+          <div className="card-body muted" style={{ fontSize: 12 }}>
+            OS-wide global hotkeys are currently supported on Windows. On macOS, trigger Save
+            Replay and Recording from the menu bar icon or Studio UI.
+          </div>
+        )}
       </div>
 
       <div className="section-title">Offline AI &amp; Voice Trigger</div>
@@ -446,6 +506,10 @@ export const SettingsView: React.FC = () => {
             value={portableJson}
             onChange={(e) => setPortableJson(e.target.value)}
           />
+          <div className="muted" style={{ fontSize: 12 }}>
+            Machine-local settings (clips folder, login autostart, and monitor pinning) are
+            preserved automatically when importing a portable config.
+          </div>
         </div>
       </div>
 

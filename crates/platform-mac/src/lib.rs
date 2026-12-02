@@ -93,6 +93,9 @@ pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
             if std::fs::write(&tmp, &wav_bytes).is_ok() {
                 let _ = std::process::Command::new("/usr/bin/afplay")
                     .arg(&tmp)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
                     .status();
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -207,6 +210,8 @@ pub fn render_launch_agent_plist(daemon_binary: &Path, delay_secs: u32) -> Strin
 <dict>
   <key>Label</key>
   <string>com.truong.clips.daemon</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>com.truong.clips</string>
   <key>ProgramArguments</key>
   <array>
     <string>{bin}</string>
@@ -221,14 +226,15 @@ pub fn render_launch_agent_plist(daemon_binary: &Path, delay_secs: u32) -> Strin
     <false/>
   </dict>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Interactive</string>
 </dict>
 </plist>
 "#
     )
 }
 
-/// Configures or removes `~/Library/LaunchAgents/com.truong.clips.daemon.plist` on macOS.
+/// Configures or removes `~/Library/LaunchAgents/com.truong.clips.daemon.plist` on macOS,
+/// synchronizing `launchd` via `launchctl bootout`/`bootstrap`.
 pub fn configure_launch_agent_autostart(
     enabled: bool,
     daemon_binary: &Path,
@@ -236,10 +242,34 @@ pub fn configure_launch_agent_autostart(
 ) -> Result<(), CaptureError> {
     #[cfg(target_os = "macos")]
     {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Stdio;
+
         let home =
             std::env::var_os("HOME").ok_or_else(|| CaptureError::Backend("HOME not set".into()))?;
-        let agents_dir = Path::new(&home).join("Library/LaunchAgents");
+        let home_path = Path::new(&home);
+        let uid = std::fs::metadata(home_path).map(|m| m.uid()).unwrap_or(501);
+        let gui_domain = format!("gui/{uid}");
+        let service_target = format!("{gui_domain}/com.truong.clips.daemon");
+
+        let agents_dir = home_path.join("Library/LaunchAgents");
         let plist_path = agents_dir.join("com.truong.clips.daemon.plist");
+        if let Ok(meta) = std::fs::symlink_metadata(&plist_path) {
+            if meta.file_type().is_symlink() {
+                return Err(CaptureError::Backend(
+                    "Refusing to modify symlinked LaunchAgent plist".into(),
+                ));
+            }
+        }
+
+        // Always bootout any existing job before removing or reloading.
+        let _ = std::process::Command::new("/bin/launchctl")
+            .args(["bootout", &service_target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
         if enabled {
             let canonical = std::fs::canonicalize(daemon_binary).map_err(|e| {
                 CaptureError::Backend(format!("Daemon binary missing for LaunchAgent: {e}"))
@@ -252,8 +282,25 @@ pub fn configure_launch_agent_autostart(
             std::fs::create_dir_all(&agents_dir)
                 .map_err(|e| CaptureError::Backend(format!("LaunchAgents mkdir failed: {e}")))?;
             let content = render_launch_agent_plist(&canonical, delay_secs);
-            std::fs::write(&plist_path, content)
+            let tmp_path = agents_dir.join(format!(
+                ".com.truong.clips.daemon.{}.tmp",
+                std::process::id()
+            ));
+            std::fs::write(&tmp_path, content)
                 .map_err(|e| CaptureError::Backend(format!("Write LaunchAgent failed: {e}")))?;
+            if let Err(e) = std::fs::rename(&tmp_path, &plist_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(CaptureError::Backend(format!(
+                    "Atomic LaunchAgent rename failed: {e}"
+                )));
+            }
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["bootstrap", &gui_domain])
+                .arg(&plist_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         } else if plist_path.exists() {
             let _ = std::fs::remove_file(&plist_path);
         }
@@ -382,10 +429,9 @@ impl AppDetector for MacAppDetector {
             if asn.is_empty() {
                 return Ok(None);
             }
+            // Do NOT chain multiple `-only` flags (lsappinfo only honors one `-only` key).
             let info = std::process::Command::new("/usr/bin/lsappinfo")
-                .args([
-                    "info", "-only", "name", "-only", "bundleID", "-only", "pid", &asn,
-                ])
+                .args(["info", &asn])
                 .output();
             let Ok(info_out) = info else {
                 return Ok(None);
@@ -398,14 +444,24 @@ impl AppDetector for MacAppDetector {
             let mut bundle_id = String::new();
             let mut pid = 0u32;
             for line in text.lines() {
-                if let Some((_, val)) = line.split_once('=') {
+                let trimmed = line.trim();
+                if let Some((key, val)) = trimmed.split_once('=') {
+                    let k = key.trim();
                     let clean = val.trim().trim_matches('"');
-                    if line.contains("\"LSDisplayName\"") || line.contains("\"CFBundleName\"") {
+                    if k.contains("LSDisplayName")
+                        || (display_name.is_empty() && k.contains("CFBundleName"))
+                    {
                         display_name = clean.to_string();
-                    } else if line.contains("\"CFBundleIdentifier\"") {
+                    } else if k.contains("CFBundleIdentifier") || k == "bundleID" {
                         bundle_id = clean.to_string();
-                    } else if line.contains("\"pid\"") {
-                        pid = clean.parse::<u32>().unwrap_or(0);
+                    } else if k == "pid" || k == "\"pid\"" {
+                        let num_str = clean.split_whitespace().next().unwrap_or("");
+                        pid = num_str.parse::<u32>().unwrap_or(0);
+                    }
+                } else if display_name.is_empty() && trimmed.starts_with('"') {
+                    // Header line often begins with `"App Name" ASN:0x...:`
+                    if let Some(end_q) = trimmed[1..].find('"') {
+                        display_name = trimmed[1..1 + end_q].to_string();
                     }
                 }
             }
@@ -516,8 +572,10 @@ impl AppDetector for MacAppDetector {
                 }
             }
 
-            let available_bytes = std::process::Command::new("/bin/df")
-                .args(["-k", "--"])
+            // Use POSIX `-kP` for guaranteed single-line output; anchor on the `%` Capacity column
+            // so filesystems with spaces never shift indices, and extract mount point / device for diskutil.
+            let df_parsed = std::process::Command::new("/bin/df")
+                .args(["-kP", "--"])
                 .arg(probe_path)
                 .output()
                 .ok()
@@ -525,14 +583,31 @@ impl AppDetector for MacAppDetector {
                 .and_then(|o| {
                     let stdout = String::from_utf8_lossy(&o.stdout);
                     let line = stdout.lines().nth(1)?;
-                    let cols: Vec<&str> = line.split_whitespace().collect();
-                    // Filesystem 1024-blocks Used Available Capacity ...
-                    cols.get(3)?.parse::<u64>().ok().map(|kb| kb * 1024)
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    let cap_idx = tokens.iter().position(|t| t.ends_with('%'))?;
+                    let avail_kb = tokens.get(cap_idx.checked_sub(1)?)?.parse::<u64>().ok()?;
+                    let avail_bytes = avail_kb.saturating_mul(1024);
+                    let mount_pt = if cap_idx + 1 < tokens.len() {
+                        tokens[cap_idx + 1..].join(" ")
+                    } else {
+                        "/".to_string()
+                    };
+                    let dev_or_mount = tokens
+                        .first()
+                        .filter(|s| s.starts_with("/dev/"))
+                        .map(|s| (*s).to_string())
+                        .unwrap_or_else(|| mount_pt.clone());
+                    Some((avail_bytes, mount_pt, dev_or_mount))
                 });
 
+            let available_bytes = df_parsed.as_ref().map(|(b, _, _)| *b);
+            let diskutil_target = df_parsed
+                .as_ref()
+                .map(|(_, _, target)| target.as_str())
+                .unwrap_or("/");
+
             let out = std::process::Command::new("/usr/sbin/diskutil")
-                .arg("info")
-                .arg(probe_path)
+                .args(["info", diskutil_target])
                 .output();
             if let Ok(o) = out {
                 if o.status.success() {
@@ -548,8 +623,12 @@ impl AppDetector for MacAppDetector {
                         }
                     }
                     if let Some(drive_uuid) = uuid {
+                        let fallback_mount = df_parsed
+                            .as_ref()
+                            .map(|(_, m, _)| m.clone())
+                            .unwrap_or_else(|| "/".into());
                         return Ok(Some(VolumeInfo {
-                            mount_point: mount.unwrap_or_else(|| "/".into()),
+                            mount_point: mount.unwrap_or(fallback_mount),
                             drive_uuid,
                             available_bytes,
                         }));
@@ -557,11 +636,11 @@ impl AppDetector for MacAppDetector {
                 }
             }
 
-            if available_bytes.is_some() {
+            if let Some((avail, mount_pt, _)) = df_parsed {
                 return Ok(Some(VolumeInfo {
-                    mount_point: "/".into(),
+                    mount_point: mount_pt,
                     drive_uuid: "macos-root".into(),
-                    available_bytes,
+                    available_bytes: Some(avail),
                 }));
             }
             Ok(None)

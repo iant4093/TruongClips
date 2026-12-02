@@ -75,11 +75,14 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     ensureWindowStateWatcher();
-    document.documentElement.classList.toggle('tauri-frameless', isWin);
     void hydrate();
-  }, [hydrate, isWin]);
+  }, [hydrate]);
 
-  // Cold-start retry + live daemon status polling (faster on Live Buffer view, paused when hidden)
+  useEffect(() => {
+    document.documentElement.classList.toggle('tauri-frameless', isWin);
+  }, [isWin]);
+
+  // One-shot cold-start retry after auto-spawning the headless daemon
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const retryTimer = window.setTimeout(() => {
@@ -87,16 +90,33 @@ export const App: React.FC = () => {
         void refreshDaemon();
       }
     }, 900);
+    return () => window.clearTimeout(retryTimer);
+  }, [refreshDaemon]);
 
+  // Non-overlapping chained daemon polling (faster on Live Buffer view, paused when hidden)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    let timerId = 0;
     const intervalMs = activeView === 'live' ? 2000 : 6000;
-    const poll = window.setInterval(() => {
-      if (document.hidden) return;
-      void refreshDaemon();
-    }, intervalMs);
+
+    const scheduleNext = () => {
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        if (document.hidden) {
+          scheduleNext();
+          return;
+        }
+        void refreshDaemon().finally(() => {
+          if (!cancelled) scheduleNext();
+        });
+      }, intervalMs);
+    };
+    scheduleNext();
 
     return () => {
-      window.clearTimeout(retryTimer);
-      window.clearInterval(poll);
+      cancelled = true;
+      window.clearTimeout(timerId);
     };
   }, [activeView, refreshDaemon]);
 

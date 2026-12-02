@@ -35,10 +35,26 @@ pub struct AppState {
 }
 
 fn sweep_stale_temp_artifacts(data_dir: &Path) {
-    for sub in ["whisper_work", "montage_work", "previews", "chimes"] {
+    for sub in ["whisper_work", "montage_work", "previews"] {
         let dir = data_dir.join(sub);
         if dir.is_dir() {
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+    // Sweep only stale (>60s) chime WAV files so we never race with an actively running daemon's afplay.
+    let chimes_dir = data_dir.join("chimes");
+    if let Ok(entries) = fs::read_dir(&chimes_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(60));
+            if is_stale && path.extension().and_then(|e| e.to_str()) == Some("wav") {
+                let _ = fs::remove_file(path);
+            }
         }
     }
     // Remove orphaned burn_*.srt files
@@ -182,7 +198,26 @@ impl UpdaterAppState for AppState {
         self.shutting_down.store(true, Ordering::SeqCst);
     }
 
-    fn cancel_all_and_wait(&self, _timeout: std::time::Duration) {
+    fn cancel_all_and_wait(&self, timeout: std::time::Duration) {
+        // Wait up to `timeout` for any in-flight clip exports/trims or model downloads to drain
+        // while `quiescing`/`shutting_down` prevents new operations from starting.
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let busy_clips = self
+                .active_clip_ops
+                .lock()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            let busy_models = self
+                .active_model_downloads
+                .lock()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            if !busy_clips && !busy_models {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         if let Ok(db) = self.db.lock() {
             let _ = db.wal_checkpoint_truncate();
         }

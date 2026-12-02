@@ -119,12 +119,14 @@ export const LibraryView: React.FC = () => {
     return ['ALL', ...Array.from(set).sort()];
   }, [clips]);
 
+  const activeGame = games.includes(selectedGame) ? selectedGame : 'ALL';
+
   const filteredClips = useMemo(() => {
     const q = query.trim().toLowerCase();
     const ftsIds = ftsHits ? new Set(ftsHits.map((h) => h.clip_id)) : null;
 
     return clips.filter((clip) => {
-      if (selectedGame !== 'ALL' && clip.game_name !== selectedGame) return false;
+      if (activeGame !== 'ALL' && clip.game_name !== activeGame) return false;
       if (favoritesOnly && !clip.is_favorite) return false;
       if (!q) return true;
       if (clip.game_name.toLowerCase().includes(q)) return true;
@@ -132,7 +134,7 @@ export const LibraryView: React.FC = () => {
       if (ftsIds?.has(clip.id)) return true;
       return false;
     });
-  }, [clips, selectedGame, favoritesOnly, query, ftsHits]);
+  }, [clips, activeGame, favoritesOnly, query, ftsHits]);
 
   const grouped = useMemo(() => {
     if (!groupBySession) {
@@ -351,7 +353,7 @@ export const LibraryView: React.FC = () => {
               key={g}
               type="button"
               className="button"
-              aria-pressed={selectedGame === g}
+              aria-pressed={activeGame === g}
               onClick={() => setSelectedGame(g)}
             >
               {g === 'ALL' ? 'All Games' : g}
@@ -437,7 +439,7 @@ export const LibraryView: React.FC = () => {
                       }}
                     >
                       <video
-                        src={api.toAssetUrl(clip.file_path)}
+                        src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}`}
                         muted
                         preload="metadata"
                         onLoadedMetadata={(e) => {

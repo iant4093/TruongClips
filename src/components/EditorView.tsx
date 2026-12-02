@@ -80,6 +80,14 @@ function formatMs(ms: number): string {
   return `${mins}:${rem}`;
 }
 
+function sanitizeFilenamePart(name: string): string {
+  const cleaned = name
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 64) : 'Clip';
+}
+
 export const EditorView: React.FC = () => {
   const {
     appInfo,
@@ -130,6 +138,7 @@ export const EditorView: React.FC = () => {
   const [waveform, setWaveform] = useState<number[]>([]);
   const [exportPreset, setExportPreset] = useState<ExportPreset>('discord10_mb');
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [syncDrafts, setSyncDrafts] = useState<Record<number, string>>({});
 
   // Sync default whisper model when config hydrates after mount
   useEffect(() => {
@@ -176,7 +185,7 @@ export const EditorView: React.FC = () => {
       const avgVol = active.reduce((acc, t) => acc + t.volume, 0) / active.length;
       v.volume = Math.min(1, Math.max(0, avgVol));
     }
-  }, [edit.tracks]);
+  }, [edit.tracks, videoSuspended, clipId, mediaVersion]);
 
   // Load SQLite metadata keyed ONLY on clipId + mediaVersion (never wiped on unrelated library refresh)
   useEffect(() => {
@@ -185,6 +194,7 @@ export const EditorView: React.FC = () => {
     const parsedTracks = parseClipTracks(clipTracksJson);
     const base = defaultEdit(clipDurationMs, parsedTracks);
     setEdit(base);
+    setSyncDrafts({});
     setCurrentMs(0);
     setMediaDurationMs(0);
     setBookmarks([]);
@@ -287,10 +297,17 @@ export const EditorView: React.FC = () => {
   const trimEnd = Math.min(maxDurationMs, Math.max(rawTrimEnd, Math.min(maxDurationMs, 250)));
   const trimStart = Math.min(Math.max(0, edit.trim_start_ms), Math.max(0, trimEnd - 250));
 
-  // Editor keyboard transport shortcuts (Space, J/K/L, I/O, Left/Right) safely ignored inside inputs
+  // Editor keyboard transport shortcuts (Space, J/K/L, I/O, Left/Right) safely ignored inside inputs/modals
   useEffect(() => {
     if (!clipId) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (confirmReplace) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setConfirmReplace(false);
+        }
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -302,12 +319,15 @@ export const EditorView: React.FC = () => {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === ' ' && target?.closest('button, a, [role="button"], summary')) {
+        return;
+      }
       const v = videoRef.current;
       if (!v) return;
 
       if (e.key === ' ' || e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (v.paused) void v.play();
+        if (v.paused) void v.play().catch(() => {});
         else v.pause();
       } else if (e.key.toLowerCase() === 'j' || e.key === 'ArrowLeft') {
         e.preventDefault();
@@ -335,7 +355,7 @@ export const EditorView: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [clipId, maxDurationMs]);
+  }, [clipId, maxDurationMs, confirmReplace]);
 
   if (!clip) {
     return (
@@ -373,18 +393,28 @@ export const EditorView: React.FC = () => {
     if (!v) return;
     const ms = Math.round(v.currentTime * 1000);
     setCurrentMs(ms);
-    for (const cut of edit.middle_cuts) {
-      if (ms >= cut.start_ms && ms < cut.end_ms) {
-        v.currentTime = cut.end_ms / 1000;
-        return;
+    if (v.paused) return;
+
+    let targetMs = ms;
+    let advanced = true;
+    let guard = 0;
+    while (advanced && guard < edit.middle_cuts.length + 1) {
+      advanced = false;
+      guard += 1;
+      for (const cut of edit.middle_cuts) {
+        if (targetMs >= cut.start_ms && targetMs < cut.end_ms) {
+          targetMs = cut.end_ms;
+          advanced = true;
+        }
       }
     }
-    if (abLoop) {
-      if (ms < trimStart) {
-        v.currentTime = trimStart / 1000;
-      } else if (ms >= trimEnd) {
-        v.currentTime = trimStart / 1000;
-      }
+
+    if (abLoop && (targetMs < trimStart || targetMs >= trimEnd)) {
+      targetMs = trimStart;
+    }
+
+    if (targetMs !== ms) {
+      v.currentTime = Math.min(maxDurationMs, Math.max(0, targetMs)) / 1000;
     }
   };
 
@@ -447,7 +477,10 @@ export const EditorView: React.FC = () => {
   };
 
   const handleGrabFrame = async () => {
-    const out = await api.pickSavePath('Save Lossless Frame Grab', `${clip.game_name}_frame.png`);
+    const out = await api.pickSavePath(
+      'Save Lossless Frame Grab',
+      `${sanitizeFilenamePart(clip.game_name)}_frame.png`,
+    );
     if (!out) return;
     setBusyAction('grab');
     try {
@@ -473,8 +506,15 @@ export const EditorView: React.FC = () => {
   const handleReplaceOriginal = async () => {
     setConfirmReplace(false);
     setBusyAction('replace');
-    // Unmount video element briefly so Windows WebView2 releases any file lock during atomic swap
+    // Explicitly tear down the media element and yield briefly so Windows WebView2 releases any open file handle before atomic swap
+    const v = videoRef.current;
+    if (v) {
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    }
     setVideoSuspended(true);
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
     try {
       const msg = await api.replaceOriginalLosslessTrim(
         clip.id,
@@ -483,7 +523,7 @@ export const EditorView: React.FC = () => {
       );
       pushToast('success', msg);
       await refreshLibrary();
-      setMediaVersion((v) => v + 1);
+      setMediaVersion((ver) => ver + 1);
     } catch (err) {
       pushToast('error', String(err));
     } finally {
@@ -505,7 +545,7 @@ export const EditorView: React.FC = () => {
               : 'mp4';
     const out = await api.pickSavePath(
       'Export Edited Clip',
-      `${clip.game_name}_${exportPreset}.${ext}`,
+      `${sanitizeFilenamePart(clip.game_name)}_${exportPreset}.${ext}`,
     );
     if (!out) return;
     setBusyAction('export');
@@ -668,14 +708,33 @@ export const EditorView: React.FC = () => {
                 width: '100%',
                 height: '100%',
                 objectFit: 'contain',
-                transform:
-                  edit.crop.preset === 'zoom16x9' && edit.crop.zoom > 1
-                    ? `scale(${edit.crop.zoom})`
-                    : undefined,
-                transformOrigin: `${Math.round((edit.crop.x + 0.5 / Math.max(1, edit.crop.zoom)) * 100)}% ${Math.round((edit.crop.y + 0.5 / Math.max(1, edit.crop.zoom)) * 100)}%`,
               }}
             />
           )}
+          {edit.crop.preset === 'zoom16x9' && edit.crop.zoom > 1 && (() => {
+            const zoom = Math.min(4, Math.max(1, edit.crop.zoom));
+            const baseW = Math.min(1, Math.max(0.05, edit.crop.width || 1));
+            const baseH = Math.min(1, Math.max(0.05, edit.crop.height || 1));
+            const baseX = Math.min(1 - baseW, Math.max(0, edit.crop.x || 0));
+            const baseY = Math.min(1 - baseH, Math.max(0, edit.crop.y || 0));
+            const w = baseW / zoom;
+            const h = baseH / zoom;
+            const left = baseX + (baseW - w) * 0.5;
+            const top = baseY + (baseH - h) * 0.5;
+            return (
+              <div
+                style={{
+                  position: 'absolute',
+                  left: `${(left * 100).toFixed(2)}%`,
+                  top: `${(top * 100).toFixed(2)}%`,
+                  width: `${(w * 100).toFixed(2)}%`,
+                  height: `${(h * 100).toFixed(2)}%`,
+                  border: '2px dashed #ededed',
+                  pointerEvents: 'none',
+                }}
+              />
+            );
+          })()}
           {edit.crop.preset.startsWith('vertical9x16') && (
             <div
               style={{
@@ -886,11 +945,28 @@ export const EditorView: React.FC = () => {
                         max={5000}
                         className="text-input"
                         style={{ width: 72, minHeight: 24, padding: '2px 6px', fontSize: 11 }}
-                        value={trk.sync_offset_ms}
+                        value={syncDrafts[trk.track_index] ?? String(trk.sync_offset_ms)}
                         onChange={(e) => {
-                          const parsed = Math.trunc(Number(e.target.value) || 0);
-                          const clamped = Math.max(-5000, Math.min(5000, parsed));
+                          const raw = e.target.value;
+                          setSyncDrafts((prev) => ({ ...prev, [trk.track_index]: raw }));
+                          if (/^-?\d+$/.test(raw.trim())) {
+                            const clamped = Math.max(-5000, Math.min(5000, Math.trunc(Number(raw))));
+                            updateTrack(trk.track_index, { sync_offset_ms: clamped });
+                          }
+                        }}
+                        onBlur={(e) => {
+                          const raw = e.target.value.trim();
+                          const n = Math.trunc(Number(raw));
+                          const clamped =
+                            raw === '' || !Number.isFinite(n)
+                              ? 0
+                              : Math.max(-5000, Math.min(5000, n));
                           updateTrack(trk.track_index, { sync_offset_ms: clamped });
+                          setSyncDrafts((prev) => {
+                            const next = { ...prev };
+                            delete next[trk.track_index];
+                            return next;
+                          });
                         }}
                       />
                     </label>
@@ -1259,6 +1335,7 @@ export const EditorView: React.FC = () => {
               <button
                 type="button"
                 className="button"
+                autoFocus
                 onClick={() => setConfirmReplace(false)}
               >
                 Cancel
