@@ -1856,6 +1856,23 @@ pub fn stitch_montage_clips(
     output_path: &Path,
     work_dir: &Path,
 ) -> Result<(), MediaError> {
+    stitch_montage_clips_cancellable(input_paths, output_path, work_dir, None)
+}
+
+/// Cancellable variant of `stitch_montage_clips` that honors an `AtomicBool` cancel flag so
+/// update quiesce / app shutdown can abort long re-encodes promptly.
+pub fn stitch_montage_clips_cancellable(
+    input_paths: &[PathBuf],
+    output_path: &Path,
+    work_dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MediaError> {
+    if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(MediaError::CommandFailed {
+            status: -1,
+            stderr: "Montage stitch cancelled".into(),
+        });
+    }
     if input_paths.len() < 2 {
         return Err(MediaError::InvalidInput(
             "Select at least 2 clips to stitch a montage.".into(),
@@ -1877,6 +1894,12 @@ pub fn stitch_montage_clips(
 
     let probes: Vec<Option<ProbedClipInfo>> =
         input_paths.iter().map(|p| probe_clip(p).ok()).collect();
+    if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(MediaError::CommandFailed {
+            status: -1,
+            stderr: "Montage stitch cancelled".into(),
+        });
+    }
     let can_stream_copy = clips_stream_copy_compatible(&probes);
 
     if can_stream_copy {
@@ -1914,10 +1937,14 @@ pub fn stitch_montage_clips(
         }
         copy_args.push(output_path.to_string_lossy().into_owned());
 
-        let copy_res = run_ffmpeg(&copy_args);
+        let copy_res = run_ffmpeg_cancellable(&copy_args, Duration::from_secs(30 * 60), cancel);
         let _ = fs::remove_file(&manifest);
         if copy_res.is_ok() {
             return Ok(());
+        }
+        if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+            let _ = fs::remove_file(output_path);
+            return copy_res;
         }
     }
 
@@ -1990,7 +2017,11 @@ pub fn stitch_montage_clips(
         fc_args.extend(["-movflags".into(), "+faststart".into()]);
     }
     fc_args.push(output_path.to_string_lossy().into_owned());
-    run_ffmpeg(&fc_args)
+    let res = run_ffmpeg_cancellable(&fc_args, Duration::from_secs(30 * 60), cancel);
+    if res.is_err() && cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+        let _ = fs::remove_file(output_path);
+    }
+    res
 }
 
 fn sanitize_srt_text(raw: &str) -> String {

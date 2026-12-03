@@ -21,7 +21,7 @@ pub trait UpdaterAppState: Send + Sync + 'static {
     fn try_lock_update(&self) -> Option<UpdateLockGuard>;
     fn enter_update_quiesce(&self) -> UpdateLockGuard;
     fn begin_shutdown(&self);
-    fn cancel_all_and_wait(&self, timeout: Duration);
+    fn cancel_all_and_wait(&self, timeout: Duration) -> bool;
     fn data_dir(&self) -> &std::path::Path;
 }
 
@@ -73,7 +73,10 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
     {
         use std::ffi::c_void;
         const SYNCHRONIZE: u32 = 0x0010_0000;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
         const WAIT_OBJECT_0: u32 = 0;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: u32 = 5;
         const ERROR_INVALID_PARAMETER: u32 = 87;
 
         #[link(name = "kernel32")]
@@ -84,20 +87,51 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
                 process_id: u32,
             ) -> *mut c_void;
             fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+            fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
             fn CloseHandle(handle: *mut c_void) -> i32;
             fn GetLastError() -> u32;
         }
 
         let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-        if handle.is_null() {
-            return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+        if !handle.is_null() {
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let res = unsafe { WaitForSingleObject(handle, ms) };
+            unsafe {
+                CloseHandle(handle);
+            }
+            return res == WAIT_OBJECT_0;
         }
-        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-        let res = unsafe { WaitForSingleObject(handle, ms) };
-        unsafe {
-            CloseHandle(handle);
+
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INVALID_PARAMETER {
+            return true;
         }
-        res == WAIT_OBJECT_0
+        if err != ERROR_ACCESS_DENIED {
+            return false;
+        }
+
+        // Elevated (High-IL) daemon observed from Medium-IL UI denies SYNCHRONIZE; poll via
+        // PROCESS_QUERY_LIMITED_INFORMATION / GetExitCodeProcess or until PID disappears.
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let qh = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if qh.is_null() {
+                if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+                    return true;
+                }
+            } else {
+                let mut exit_code: u32 = STILL_ACTIVE;
+                let ok = unsafe { GetExitCodeProcess(qh, &mut exit_code) } != 0;
+                unsafe {
+                    CloseHandle(qh);
+                }
+                if ok && exit_code != STILL_ACTIVE {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
     }
     #[cfg(unix)]
     {
@@ -290,13 +324,45 @@ pub async fn install_native_update(
         }
     }
 
+    // On macOS, boot out any LaunchAgent service (including one still sleeping in `--delay-secs`
+    // before IPC bind) so launchd cannot wake or respawn the daemon mid-bundle-swap.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tokio::task::spawn_blocking(|| {
+            extern "C" {
+                fn geteuid() -> u32;
+            }
+            let target = format!("gui/{}/com.truong.clips.daemon", unsafe { geteuid() });
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["bootout", &target])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        })
+        .await;
+    }
+
     let cancel_app = app.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Some(st) = cancel_app.try_state::<AppState>() {
-            st.cancel_all_and_wait(Duration::from_secs(5));
-        }
+    let drained = tokio::task::spawn_blocking(move || {
+        cancel_app
+            .try_state::<AppState>()
+            .map(|st| st.cancel_all_and_wait(Duration::from_secs(5)))
+            .unwrap_or(true)
     })
-    .await;
+    .await
+    .unwrap_or(false);
+    if !drained {
+        let ep_restart = endpoint.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::commands::spawn_daemon_if_offline(&ep_restart);
+        })
+        .await;
+        return Err(
+            "An active export, trim, montage, or model download is still finishing. Wait a moment and retry the update."
+                .into(),
+        );
+    }
 
     // Only write post_update_relaunch marker on macOS right before bundle swap.
     #[cfg(target_os = "macos")]
@@ -307,9 +373,12 @@ pub async fn install_native_update(
         p
     };
 
-    let install_res = tokio::task::spawn_blocking(move || update.install(bytes))
-        .await
-        .map_err(|e| format!("Update install worker failed: {e}"))?;
+    let install_res: Result<(), String> =
+        match tokio::task::spawn_blocking(move || update.install(bytes)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("Update install worker failed: {e}")),
+        };
 
     if let Err(e) = install_res {
         #[cfg(target_os = "macos")]

@@ -12,6 +12,42 @@ use truongclips_capture_traits::{
 };
 use truongclips_core::{EncoderBackend, GpuCapabilities, VideoCodec};
 
+/// Resolves the exact `(adapter_idx, output_idx)` pair in DXGI for a Windows display device name
+/// (e.g. `\\.\DISPLAY2`), so FFmpeg `ddagrab` targets the right adapter and per-adapter output index
+/// on multi-GPU / Optimus systems or when detached outputs precede attached ones.
+pub fn dxgi_adapter_and_output_for_device(device_name: &str) -> Option<(u32, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+            let mut out_idx = 0u32;
+            while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
+                if let Ok(desc) = unsafe { output.GetDesc() } {
+                    let end = desc
+                        .DeviceName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.DeviceName.len());
+                    let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                    if name.eq_ignore_ascii_case(device_name) {
+                        return Some((adapter_idx, out_idx));
+                    }
+                }
+                out_idx += 1;
+            }
+            adapter_idx += 1;
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = device_name;
+        None
+    }
+}
+
 /// Classifies a Windows GPU adapter description & PCI vendor ID into hardware encoding capabilities.
 /// Automatically detects encoder-less GPUs (e.g. GT 1030, RX 6400, RX 6500 XT) and falls back to x264.
 pub fn classify_windows_gpu(vendor_id: u32, adapter_name: &str) -> GpuCapabilities {

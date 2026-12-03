@@ -35,15 +35,16 @@ impl HotkeyController {
     pub fn reload(&self, config: HotkeyConfig) {
         #[cfg(target_os = "windows")]
         {
+            // Hold `self.handle` across `stopped` check, `is_finished()`, and `PostThreadMessageW`
+            // so `shutdown()` cannot join/close the OS thread handle and allow Win32 TID reuse
+            // while we are posting the reload message.
+            let Ok(guard) = self.handle.lock() else {
+                return;
+            };
             if self.stopped.load(Ordering::Acquire) {
                 return;
             }
-            let handle_alive = self
-                .handle
-                .lock()
-                .map(|g| g.as_ref().is_some_and(|h| !h.is_finished()))
-                .unwrap_or(false);
-            if !handle_alive {
+            if guard.as_ref().is_none_or(|h| h.is_finished()) {
                 return;
             }
             let tid = self.thread_id.load(Ordering::Acquire);
@@ -162,9 +163,16 @@ pub fn spawn_global_hotkeys(
                 ];
 
                 let mut registered = Vec::new();
+                let mut seen_combos = std::collections::HashSet::new();
                 for &(id, combo, action) in bindings {
                     match parse_windows_hotkey(combo) {
                         Some((mods, vk)) => {
+                            if !seen_combos.insert((mods, vk)) {
+                                warn!(
+                                    "Duplicate global hotkey binding '{combo}' for {action:?}; skipping redundant registration"
+                                );
+                                continue;
+                            }
                             let flags = HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0);
                             if unsafe { RegisterHotKey(None, id, flags, vk) }.is_ok() {
                                 info!("Registered global hotkey {combo} -> {action:?}");

@@ -501,6 +501,21 @@ impl AppConfig {
         validate_hotkey_field("toggle_recording", &self.hotkeys.toggle_recording)?;
         validate_hotkey_field("drop_bookmark", &self.hotkeys.drop_bookmark)?;
         validate_hotkey_field("toggle_privacy_mode", &self.hotkeys.toggle_privacy_mode)?;
+        let mut seen_hotkeys = std::collections::HashSet::new();
+        for (label, raw) in [
+            ("save_replay", &self.hotkeys.save_replay),
+            ("toggle_recording", &self.hotkeys.toggle_recording),
+            ("drop_bookmark", &self.hotkeys.drop_bookmark),
+            ("toggle_privacy_mode", &self.hotkeys.toggle_privacy_mode),
+        ] {
+            let norm = normalize_hotkey_combo(raw);
+            if !seen_hotkeys.insert(norm) {
+                return Err(ConfigError::Validation(format!(
+                    "Duplicate hotkey binding detected for '{label}' ('{}'). Each action must use a unique shortcut.",
+                    raw.trim()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -572,6 +587,46 @@ impl AppConfig {
         cfg.validate()?;
         Ok(cfg)
     }
+}
+
+fn normalize_hotkey_combo(raw: &str) -> String {
+    let mut mods: Vec<&'static str> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    for part in raw.split('+') {
+        let tok = part.trim().to_ascii_uppercase();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.as_str() {
+            "ALT" | "OPTION" => {
+                if !mods.contains(&"ALT") {
+                    mods.push("ALT");
+                }
+            }
+            "CTRL" | "CONTROL" => {
+                if !mods.contains(&"CTRL") {
+                    mods.push("CTRL");
+                }
+            }
+            "SHIFT" => {
+                if !mods.contains(&"SHIFT") {
+                    mods.push("SHIFT");
+                }
+            }
+            "WIN" | "SUPER" | "META" | "CMD" | "COMMAND" => {
+                if !mods.contains(&"META") {
+                    mods.push("META");
+                }
+            }
+            "PRINTSCREEN" | "SNAPSHOT" => keys.push("PRINTSCREEN".to_string()),
+            other => keys.push(other.to_string()),
+        }
+    }
+    mods.sort_unstable();
+    let mut out = Vec::with_capacity(mods.len() + keys.len());
+    out.extend(mods.into_iter().map(String::from));
+    out.extend(keys);
+    out.join("+")
 }
 
 fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {

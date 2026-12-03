@@ -48,10 +48,12 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
     let unlisten: (() => void) | undefined;
     void listen<UpdateProgressPayload>('desktop-update-progress', (ev) => {
       if (active) setProgress(ev.payload);
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisten = fn;
-    });
+    })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
     return () => {
       active = false;
       unlisten?.();

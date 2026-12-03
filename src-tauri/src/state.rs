@@ -52,7 +52,7 @@ pub struct AppState {
     cancel_flag: Arc<AtomicBool>,
 }
 
-fn has_no_symlink_ancestors(path: &Path) -> bool {
+pub(crate) fn has_no_symlink_ancestors(path: &Path) -> bool {
     let mut current = PathBuf::new();
     for comp in path.components() {
         current.push(comp);
@@ -84,7 +84,7 @@ fn has_no_symlink_ancestors(path: &Path) -> bool {
     true
 }
 
-fn path_is_within_canonical(child: &Path, parent: &Path) -> bool {
+pub(crate) fn path_is_within_canonical(child: &Path, parent: &Path) -> bool {
     let norm = |p: &Path| -> Vec<String> {
         p.components()
             .map(|c| {
@@ -102,32 +102,52 @@ fn path_is_within_canonical(child: &Path, parent: &Path) -> bool {
     !p.is_empty() && c.len() >= p.len() && c[..p.len()] == p[..]
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
 fn sweep_stale_temp_artifacts(data_dir: &Path) {
+    if !has_no_symlink_ancestors(data_dir) || !is_real_dir(data_dir) {
+        return;
+    }
     for sub in ["whisper_work", "montage_work", "previews"] {
         let dir = data_dir.join(sub);
-        if dir.is_dir() {
+        if is_real_dir(&dir) {
             let _ = fs::remove_dir_all(&dir);
         }
     }
     // Sweep only stale (>60s) chime WAV files so we never race with an actively running daemon's afplay.
     let chimes_dir = data_dir.join("chimes");
-    if let Ok(entries) = fs::read_dir(&chimes_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_stale = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > std::time::Duration::from_secs(60));
-            if is_stale && path.extension().and_then(|e| e.to_str()) == Some("wav") {
-                let _ = fs::remove_file(path);
+    if is_real_dir(&chimes_dir) {
+        if let Ok(entries) = fs::read_dir(&chimes_dir) {
+            for entry in entries.flatten() {
+                if !entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let is_stale = fs::symlink_metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(60));
+                if is_stale && path.extension().and_then(|e| e.to_str()) == Some("wav") {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
     }
     // Remove orphaned burn_*.srt files
     if let Ok(entries) = fs::read_dir(data_dir) {
         for entry in entries.flatten() {
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+            {
+                continue;
+            }
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if name.starts_with("burn_") && name.ends_with(".srt") {
@@ -138,22 +158,46 @@ fn sweep_stale_temp_artifacts(data_dir: &Path) {
     }
     // Remove orphaned .part model downloads
     let models_dir = data_dir.join("models");
-    if let Ok(entries) = fs::read_dir(&models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("part") {
-                let _ = fs::remove_file(path);
+    if is_real_dir(&models_dir) {
+        if let Ok(entries) = fs::read_dir(&models_dir) {
+            for entry in entries.flatten() {
+                if !entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+                {
+                    continue;
+                }
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("part") {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
     }
-    // Remove orphaned live_snapshots temp files (*.tmp.*.mp4)
+    // Remove stale (>60s) orphaned live_snapshots temp files (*.tmp.*.mp4) so we never race with
+    // an already-running daemon remuxing a live buffer snapshot.
     let snaps_dir = data_dir.join("live_snapshots");
-    if let Ok(entries) = fs::read_dir(&snaps_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.contains(".tmp.") && name.ends_with(".mp4") {
-                    let _ = fs::remove_file(path);
+    if is_real_dir(&snaps_dir) {
+        if let Ok(entries) = fs::read_dir(&snaps_dir) {
+            for entry in entries.flatten() {
+                if !entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let is_stale = fs::symlink_metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(60));
+                if is_stale {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if name.contains(".tmp.") && name.ends_with(".mp4") {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
                 }
             }
         }
@@ -281,6 +325,9 @@ impl AppState {
             .active_clip_ops
             .lock()
             .map_err(|_| "Clip operation lock poisoned".to_string())?;
+        if self.is_quiescing_or_shutting_down() {
+            return Err("App is updating or shutting down; operation canceled.".into());
+        }
         if !set.insert(clip_id.to_string()) {
             return Err("Another file operation is already running on this clip.".into());
         }
@@ -295,6 +342,9 @@ impl AppState {
             .active_model_downloads
             .lock()
             .map_err(|_| "Model download lock poisoned".to_string())?;
+        if self.is_quiescing_or_shutting_down() {
+            return Err("App is updating or shutting down; download canceled.".into());
+        }
         if !set.insert(model_id.to_string()) {
             return Err(format!("Model '{model_id}' is already downloading."));
         }
@@ -323,10 +373,11 @@ impl UpdaterAppState for AppState {
         self.cancel_flag.store(true, Ordering::SeqCst);
     }
 
-    fn cancel_all_and_wait(&self, timeout: std::time::Duration) {
+    fn cancel_all_and_wait(&self, timeout: std::time::Duration) -> bool {
         // Wait up to `timeout` for any in-flight clip exports/trims or model downloads to drain
-        // while `quiescing`/`shutting_down` prevents new operations from starting.
+        // while `quiescing`/`shutting_down` (checked under the same mutexes) prevents new starts.
         let deadline = std::time::Instant::now() + timeout;
+        let mut drained = false;
         while std::time::Instant::now() < deadline {
             let busy_clips = self
                 .active_clip_ops
@@ -339,6 +390,7 @@ impl UpdaterAppState for AppState {
                 .map(|s| !s.is_empty())
                 .unwrap_or(false);
             if !busy_clips && !busy_models {
+                drained = true;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -346,6 +398,7 @@ impl UpdaterAppState for AppState {
         if let Ok(db) = self.db.lock() {
             let _ = db.wal_checkpoint_truncate();
         }
+        drained
     }
 
     fn data_dir(&self) -> &Path {

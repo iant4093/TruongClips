@@ -31,6 +31,7 @@ export const LiveBufferView: React.FC = () => {
   const [snapshotNonce, setSnapshotNonce] = useState(0);
   const [creatingSnapshot, setCreatingSnapshot] = useState(false);
   const snapshotNonceRef = React.useRef(0);
+  const videoRef = React.useRef<HTMLVideoElement | null>(null);
 
   const handleDropBookmark = async () => {
     try {
@@ -56,6 +57,17 @@ export const LiveBufferView: React.FC = () => {
     if (creatingSnapshot) return;
     setCreatingSnapshot(true);
     try {
+      // Release any open WebView2 file handle on live_buffer_latest.mp4 before daemon overwrites it
+      if (snapshotUrl || videoRef.current) {
+        const v = videoRef.current;
+        if (v) {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        }
+        setSnapshotUrl(null);
+        await new Promise((resolve) => window.setTimeout(resolve, 60));
+      }
       const info = await api.createLiveSnapshot();
       if (info.available && info.snapshot_path) {
         snapshotNonceRef.current += 1;
@@ -164,6 +176,7 @@ export const LiveBufferView: React.FC = () => {
           <div className="card-body stack">
             <strong>Live Buffer Scrub Preview</strong>
             <video
+              ref={videoRef}
               key={snapshotNonce}
               src={snapshotUrl}
               controls

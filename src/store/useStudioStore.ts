@@ -66,9 +66,11 @@ interface StudioState {
 }
 
 let nextToastId = 1;
+const toastTimers = new Map<number, number>();
 
 let daemonReqSeq = 0;
 let libraryReqSeq = 0;
+let configReqSeq = 0;
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeView: 'library',
@@ -103,19 +105,38 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   pushToast: (kind, message) => {
     const id = nextToastId++;
-    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, message }] }));
+    set((s) => {
+      const evicted = s.toasts.length >= 4 ? s.toasts.slice(0, s.toasts.length - 3) : [];
+      for (const item of evicted) {
+        const t = toastTimers.get(item.id);
+        if (t !== undefined) {
+          window.clearTimeout(t);
+          toastTimers.delete(item.id);
+        }
+      }
+      return { toasts: [...s.toasts.slice(-3), { id, kind, message }] };
+    });
     const duration = kind === 'error' ? 6500 : 3800;
-    window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      toastTimers.delete(id);
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
     }, duration);
+    toastTimers.set(id, timer);
   },
 
-  dismissToast: (id) =>
-    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+  dismissToast: (id) => {
+    const t = toastTimers.get(id);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      toastTimers.delete(id);
+    }
+    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+  },
 
   hydrate: async () => {
     const dSeq = ++daemonReqSeq;
     const lSeq = ++libraryReqSeq;
+    const cSeq = ++configReqSeq;
     set({ loading: true });
     try {
       const results = await Promise.allSettled([
@@ -153,8 +174,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         if (results[11].status === 'fulfilled') patch.competingRecorders = results[11].value;
       }
 
-      if (results[2].status === 'fulfilled') patch.config = results[2].value;
-      else failures.push('config');
+      if (cSeq === configReqSeq) {
+        if (results[2].status === 'fulfilled') patch.config = results[2].value;
+        else failures.push('config');
+      }
 
       if (lSeq === libraryReqSeq) {
         if (results[3].status === 'fulfilled') patch.clips = results[3].value;
@@ -305,9 +328,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   saveConfig: async (next) => {
+    const cSeq = ++configReqSeq;
     try {
       const saved = await api.updateConfig(next);
-      set({ config: saved });
+      if (cSeq === configReqSeq) {
+        set({ config: saved });
+      }
       get().pushToast('success', 'Settings saved and synced to daemon.');
       await get().refreshDaemon();
     } catch (err) {
@@ -316,8 +342,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   importConfig: async (rawJson) => {
+    const cSeq = ++configReqSeq;
     const imported = await api.importPortableConfig(rawJson);
-    set({ config: imported });
+    if (cSeq === configReqSeq) {
+      set({ config: imported });
+    }
     await get().refreshDaemon();
     return imported;
   },

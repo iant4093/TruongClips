@@ -17,6 +17,7 @@ export const SettingsView: React.FC = () => {
     cqp: String(config?.recording.cqp ?? 22),
   });
   const [portableJson, setPortableJson] = useState('');
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setDraft(config);
@@ -38,7 +39,7 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleSave = async () => {
-    if (!draft) return;
+    if (!draft || saving) return;
     const duration_secs = clampInt(numDrafts.duration_secs, 5, 3600, draft.buffer.duration_secs);
     const ram_cap_mb = clampInt(numDrafts.ram_cap_mb, 256, 32768, draft.buffer.ram_cap_mb);
     const cqp = clampInt(numDrafts.cqp, 0, 51, draft.recording.cqp);
@@ -53,14 +54,19 @@ export const SettingsView: React.FC = () => {
       ram_cap_mb: String(ram_cap_mb),
       cqp: String(cqp),
     });
-    await saveConfig(normalized);
+    setSaving(true);
+    try {
+      await saveConfig(normalized);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handlePickOutputDir = async () => {
     if (!draft || !api.isTauriRuntime()) return;
     const chosen = await api.pickFolder('Select Clips Output Directory');
     if (chosen) {
-      setDraft({ ...draft, output_dir: chosen });
+      setDraft((prev) => (prev ? { ...prev, output_dir: chosen } : prev));
     }
   };
 
@@ -87,7 +93,7 @@ export const SettingsView: React.FC = () => {
       });
       pushToast(
         'success',
-        'Imported portable configuration (local clips folder, login autostart, and monitor pinning preserved).',
+        'Imported portable configuration (clips folder and login autostart preserved; monitor pinning reset to auto-follow).',
       );
     } catch (err) {
       pushToast('error', `Invalid config JSON: ${String(err)}`);
@@ -113,9 +119,10 @@ export const SettingsView: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
+              disabled={saving}
               onClick={() => void handleSave()}
             >
-              <Save size={14} /> Save &amp; Sync Daemon
+              <Save size={14} /> {saving ? 'Saving…' : 'Save & Sync Daemon'}
             </button>
           </div>
         )}
@@ -507,8 +514,8 @@ export const SettingsView: React.FC = () => {
             onChange={(e) => setPortableJson(e.target.value)}
           />
           <div className="muted" style={{ fontSize: 12 }}>
-            Machine-local settings (clips folder, login autostart, and monitor pinning) are
-            preserved automatically when importing a portable config.
+            Machine-local clips folder and login autostart are preserved automatically when
+            importing a portable config; monitor pinning resets to auto-follow.
           </div>
         </div>
       </div>

@@ -46,7 +46,10 @@ function defaultEdit(durationMs: number, tracks: ClipTrackMeta[]): ClipEditPaylo
     tracks.find((t) => t.role === 'voice') ??
     tracks[1] ??
     tracks[0];
-  const gameTrack = tracks.find((t) => t.role === 'game') ?? tracks[0];
+  const gameTrack =
+    tracks.find((t) => t.role === 'game' && t.index !== micTrack?.index) ??
+    tracks.find((t) => t.index !== micTrack?.index) ??
+    tracks[0];
   return {
     trim_start_ms: 0,
     trim_end_ms: durationMs > 0 ? durationMs : null,
@@ -163,10 +166,12 @@ export const EditorView: React.FC = () => {
           setWhisperDlText(`${(ev.payload.downloaded / (1024 * 1024)).toFixed(1)} MB`);
         }
       },
-    ).then((fn) => {
-      if (!active) fn();
-      else unlisten = fn;
-    });
+    )
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
     return () => {
       active = false;
       unlisten?.();
@@ -215,36 +220,150 @@ export const EditorView: React.FC = () => {
       if (cancelled) return;
       if (savedEdit) {
         try {
-          const parsedTrackCfg = JSON.parse(savedEdit.track_settings_json) as {
-            tracks?: TrackEditSettings[];
-            auto_normalize_lufs?: number | null;
-            ducking?: ClipEditPayload['ducking'];
-            hdr_to_sdr?: boolean;
-            burn_captions?: boolean;
-          };
+          const rawTrackCfg: unknown = JSON.parse(savedEdit.track_settings_json);
+          const parsedTrackCfg =
+            rawTrackCfg && typeof rawTrackCfg === 'object'
+              ? (rawTrackCfg as {
+                  tracks?: unknown;
+                  auto_normalize_lufs?: unknown;
+                  ducking?: unknown;
+                  hdr_to_sdr?: unknown;
+                  burn_captions?: unknown;
+                })
+              : {};
           const validIdxSet = new Set(parsedTracks.map((t) => t.index));
-          const filteredTracks = (parsedTrackCfg.tracks ?? base.tracks).filter((t) =>
-            validIdxSet.has(t.track_index),
-          );
+          const rawTracks = Array.isArray(parsedTrackCfg.tracks)
+            ? parsedTrackCfg.tracks
+            : base.tracks;
+          const sanitizedTracks: TrackEditSettings[] = rawTracks
+            .filter(
+              (t): t is Record<string, unknown> =>
+                Boolean(t) &&
+                typeof t === 'object' &&
+                typeof (t as { track_index?: unknown }).track_index === 'number' &&
+                validIdxSet.has((t as { track_index: number }).track_index),
+            )
+            .map((t) => ({
+              track_index: Number(t.track_index),
+              volume: Number.isFinite(Number(t.volume)) ? Number(t.volume) : 1.0,
+              muted: Boolean(t.muted),
+              sync_offset_ms: Number.isFinite(Number(t.sync_offset_ms))
+                ? Math.trunc(Number(t.sync_offset_ms))
+                : 0,
+              fade_in_ms: Number.isFinite(Number(t.fade_in_ms))
+                ? Math.max(0, Math.trunc(Number(t.fade_in_ms)))
+                : 0,
+              fade_out_ms: Number.isFinite(Number(t.fade_out_ms))
+                ? Math.max(0, Math.trunc(Number(t.fade_out_ms)))
+                : 0,
+              spot_mutes: Array.isArray(t.spot_mutes)
+                ? t.spot_mutes.filter(
+                    (m): m is { start_ms: number; end_ms: number } =>
+                      Boolean(m) &&
+                      typeof m === 'object' &&
+                      Number.isFinite((m as { start_ms?: unknown }).start_ms) &&
+                      Number.isFinite((m as { end_ms?: unknown }).end_ms),
+                  )
+                : [],
+            }));
+
+          const rawCuts: unknown = JSON.parse(savedEdit.middle_cuts_json);
+          const safeCuts = Array.isArray(rawCuts)
+            ? rawCuts.filter(
+                (c): c is { start_ms: number; end_ms: number } =>
+                  Boolean(c) &&
+                  typeof c === 'object' &&
+                  Number.isFinite((c as { start_ms?: unknown }).start_ms) &&
+                  Number.isFinite((c as { end_ms?: unknown }).end_ms),
+              )
+            : [];
+
+          const rawCrop: unknown = JSON.parse(savedEdit.crop_json);
+          const cropObj =
+            rawCrop && typeof rawCrop === 'object' ? (rawCrop as Record<string, unknown>) : null;
+          const safeCrop: ClipEditPayload['crop'] =
+            cropObj && typeof cropObj.preset === 'string'
+              ? {
+                  preset: cropObj.preset as CropPreset,
+                  x: Number.isFinite(Number(cropObj.x)) ? Number(cropObj.x) : base.crop.x,
+                  y: Number.isFinite(Number(cropObj.y)) ? Number(cropObj.y) : base.crop.y,
+                  width: Number.isFinite(Number(cropObj.width))
+                    ? Number(cropObj.width)
+                    : base.crop.width,
+                  height: Number.isFinite(Number(cropObj.height))
+                    ? Number(cropObj.height)
+                    : base.crop.height,
+                  zoom: Number.isFinite(Number(cropObj.zoom))
+                    ? Number(cropObj.zoom)
+                    : base.crop.zoom,
+                }
+              : base.crop;
+
+          const duckObj =
+            parsedTrackCfg.ducking && typeof parsedTrackCfg.ducking === 'object'
+              ? (parsedTrackCfg.ducking as Record<string, unknown>)
+              : null;
+          const safeDucking: ClipEditPayload['ducking'] = duckObj
+            ? {
+                enabled: Boolean(duckObj.enabled),
+                trigger_track_index: Number.isFinite(Number(duckObj.trigger_track_index))
+                  ? Math.trunc(Number(duckObj.trigger_track_index))
+                  : base.ducking.trigger_track_index,
+                target_track_index: Number.isFinite(Number(duckObj.target_track_index))
+                  ? Math.trunc(Number(duckObj.target_track_index))
+                  : base.ducking.target_track_index,
+                attenuation_db: Number.isFinite(Number(duckObj.attenuation_db))
+                  ? Number(duckObj.attenuation_db)
+                  : base.ducking.attenuation_db,
+              }
+            : base.ducking;
+
+          const safeTrimStart = Number.isFinite(savedEdit.trim_start_ms)
+            ? Math.max(0, savedEdit.trim_start_ms)
+            : 0;
+          const safeTrimEnd =
+            savedEdit.trim_end_ms !== null && Number.isFinite(savedEdit.trim_end_ms)
+              ? savedEdit.trim_end_ms
+              : null;
+
           setEdit({
-            trim_start_ms: savedEdit.trim_start_ms,
-            trim_end_ms: savedEdit.trim_end_ms,
-            middle_cuts: JSON.parse(savedEdit.middle_cuts_json),
-            tracks: filteredTracks.length > 0 || parsedTracks.length === 0 ? filteredTracks : base.tracks,
-            crop: JSON.parse(savedEdit.crop_json),
-            auto_normalize_lufs: parsedTrackCfg.auto_normalize_lufs ?? null,
-            ducking: parsedTrackCfg.ducking ?? base.ducking,
-            hdr_to_sdr: parsedTrackCfg.hdr_to_sdr ?? false,
-            burn_captions: parsedTrackCfg.burn_captions ?? false,
+            trim_start_ms: safeTrimStart,
+            trim_end_ms: safeTrimEnd,
+            middle_cuts: safeCuts,
+            tracks:
+              sanitizedTracks.length > 0 || parsedTracks.length === 0
+                ? sanitizedTracks
+                : base.tracks,
+            crop: safeCrop,
+            auto_normalize_lufs:
+              typeof parsedTrackCfg.auto_normalize_lufs === 'number' &&
+              Number.isFinite(parsedTrackCfg.auto_normalize_lufs)
+                ? parsedTrackCfg.auto_normalize_lufs
+                : null,
+            ducking: safeDucking,
+            hdr_to_sdr: Boolean(parsedTrackCfg.hdr_to_sdr),
+            burn_captions: Boolean(parsedTrackCfg.burn_captions),
           });
         } catch {
           setEdit(base);
         }
       }
-      setBookmarks(bms);
+      setBookmarks(Array.isArray(bms) ? bms : []);
       if (tr) {
         try {
-          setCaptions(JSON.parse(tr.segments_json));
+          const parsedCaps: unknown = JSON.parse(tr.segments_json);
+          setCaptions(
+            Array.isArray(parsedCaps)
+              ? parsedCaps.filter(
+                  (seg): seg is CaptionSegment =>
+                    Boolean(seg) &&
+                    typeof seg === 'object' &&
+                    Number.isFinite((seg as { start_ms?: unknown }).start_ms) &&
+                    Number.isFinite((seg as { end_ms?: unknown }).end_ms) &&
+                    typeof (seg as { text?: unknown }).text === 'string',
+                )
+              : [],
+          );
         } catch {
           setCaptions([]);
         }
@@ -426,10 +545,16 @@ export const EditorView: React.FC = () => {
     }
   };
 
+  const normalizedEdit: ClipEditPayload = {
+    ...edit,
+    trim_start_ms: trimStart,
+    trim_end_ms: trimEnd,
+  };
+
   const handleSaveNonDestructive = async () => {
     setBusyAction('saving');
     try {
-      await api.saveClipEdit(clip.id, edit);
+      await api.saveClipEdit(clip.id, normalizedEdit);
       pushToast('success', 'Non-destructive edits saved to SQLite (zero duplicate files).');
     } catch (err) {
       pushToast('error', String(err));
@@ -439,11 +564,14 @@ export const EditorView: React.FC = () => {
   };
 
   const handleAddBookmark = async () => {
+    const targetClipId = clip.id;
     const note = bookmarkNote.trim() || `Moment at ${formatMs(currentMs)}`;
     try {
-      const bm = await api.addBookmark(clip.id, currentMs, note);
-      setBookmarks((prev) => [...prev, bm].sort((a, b) => a.timestamp_ms - b.timestamp_ms));
-      setBookmarkNote('');
+      const bm = await api.addBookmark(targetClipId, currentMs, note);
+      if (activeClipIdRef.current === targetClipId) {
+        setBookmarks((prev) => [...prev, bm].sort((a, b) => a.timestamp_ms - b.timestamp_ms));
+        setBookmarkNote('');
+      }
       pushToast('success', 'Bookmark saved and indexed in FTS5 search.');
     } catch (err) {
       pushToast('error', String(err));
@@ -477,13 +605,15 @@ export const EditorView: React.FC = () => {
   };
 
   const handleGrabFrame = async () => {
-    const out = await api.pickSavePath(
-      'Save Lossless Frame Grab',
-      `${sanitizeFilenamePart(clip.game_name)}_frame.png`,
-    );
-    if (!out) return;
+    if (busyAction !== null) return;
     setBusyAction('grab');
     try {
+      const out = await api.pickSavePath(
+        'Save Lossless Frame Grab',
+        `${sanitizeFilenamePart(clip.game_name)}_frame.png`,
+        [{ name: 'Image', extensions: ['png', 'webp', 'jpg', 'jpeg'] }],
+      );
+      if (!out) return;
       await api.grabFrame(clip.file_path, currentMs, out);
       pushToast('success', `Saved lossless frame grab to ${out}`);
     } catch (err) {
@@ -518,7 +648,7 @@ export const EditorView: React.FC = () => {
     try {
       const msg = await api.replaceOriginalLosslessTrim(
         clip.id,
-        edit,
+        normalizedEdit,
         config?.export.smart_cut_default ?? true,
       );
       pushToast('success', msg);
@@ -533,6 +663,7 @@ export const EditorView: React.FC = () => {
   };
 
   const handleExport = async () => {
+    if (busyAction !== null) return;
     const ext =
       exportPreset === 'gif'
         ? 'gif'
@@ -543,27 +674,34 @@ export const EditorView: React.FC = () => {
             : exportPreset === 'audio_wav'
               ? 'wav'
               : 'mp4';
-    const out = await api.pickSavePath(
-      'Export Edited Clip',
-      `${sanitizeFilenamePart(clip.game_name)}_${exportPreset}.${ext}`,
-    );
-    if (!out) return;
+    const filterExts =
+      ext === 'mp4' ? ['mp4', 'mkv', 'mov'] : [ext];
     setBusyAction('export');
+    let startedExport = false;
     try {
+      const out = await api.pickSavePath(
+        'Export Edited Clip',
+        `${sanitizeFilenamePart(clip.game_name)}_${exportPreset}.${ext}`,
+        [{ name: `${ext.toUpperCase()} Export`, extensions: filterExts }],
+      );
+      if (!out) return;
+      startedExport = true;
       // Flush any edited captions before burning subtitles into the exported clip
-      if (edit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
+      if (normalizedEdit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
         await api.saveTranscript(clip.id, captions);
       }
-      const job = await api.enqueueAndRunExport(clip.id, exportPreset, out, edit);
+      const job = await api.enqueueAndRunExport(clip.id, exportPreset, out, normalizedEdit);
       if (job.status === 'paused') {
         pushToast('info', job.error_message ?? 'Export paused while a game is running.');
       } else {
         pushToast('success', `Export completed: ${out}`);
       }
-      await refreshLibrary();
     } catch (err) {
       pushToast('error', `Export failed: ${String(err)}`);
     } finally {
+      if (startedExport) {
+        await refreshLibrary();
+      }
       setBusyAction(null);
     }
   };

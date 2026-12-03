@@ -41,12 +41,18 @@ export async function pickFolder(title: string): Promise<string | null> {
   return typeof selected === 'string' ? selected : null;
 }
 
+export interface SaveFileFilter {
+  name: string;
+  extensions: string[];
+}
+
 export async function pickSavePath(
   title: string,
   defaultPath: string,
+  filters?: SaveFileFilter[],
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  return saveDialog({ title, defaultPath });
+  return saveDialog({ title, defaultPath, filters });
 }
 
 export async function getAppInfo(): Promise<AppInfo> {

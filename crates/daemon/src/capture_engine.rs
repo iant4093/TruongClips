@@ -1012,7 +1012,11 @@ fn build_capture_profiles(
             };
 
             if !is_window_target {
-                let output_idx = selected_mon.map_or(0, |(idx, _)| idx);
+                let (adapter_idx, output_idx) = selected_mon
+                    .and_then(|(_, m)| {
+                        truongclips_platform_win::dxgi_adapter_and_output_for_device(&m.id)
+                    })
+                    .unwrap_or_else(|| (0, selected_mon.map_or(0, |(idx, _)| idx as u32)));
                 let dda_filter = if config.recording.gpu_downscale {
                     format!(
                         "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format={hw_pix_fmt}"
@@ -1020,10 +1024,16 @@ fn build_capture_profiles(
                 } else {
                     format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={hw_pix_fmt}")
                 };
-                let mut args = vec![
-                    "-hide_banner".into(),
-                    "-loglevel".into(),
-                    "warning".into(),
+                let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
+                if adapter_idx > 0 {
+                    args.extend([
+                        "-init_hw_device".into(),
+                        format!("d3d11va=dda:{adapter_idx}"),
+                        "-filter_hw_device".into(),
+                        "dda".into(),
+                    ]);
+                }
+                args.extend([
                     "-filter_complex".into(),
                     dda_filter,
                     "-fps_mode".into(),
@@ -1032,7 +1042,7 @@ fn build_capture_profiles(
                     fps.to_string(),
                     "-c:v".into(),
                     enc.into(),
-                ];
+                ]);
                 args.extend(encoder_quality_args(backend, codec, cqp, true));
                 args.extend([
                     "-g".into(),

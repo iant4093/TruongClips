@@ -97,11 +97,13 @@ export const LibraryView: React.FC = () => {
   };
 
   const handleStitchMontage = async () => {
-    if (selectedIds.length < 2) return;
-    const out = await api.pickSavePath('Save Stitched Montage', 'TruongClips_Montage.mp4');
-    if (!out) return;
+    if (stitching || selectedIds.length < 2) return;
     setStitching(true);
     try {
+      const out = await api.pickSavePath('Save Stitched Montage', 'TruongClips_Montage.mp4', [
+        { name: 'Video Clip', extensions: ['mp4', 'mkv', 'mov'] },
+      ]);
+      if (!out) return;
       await api.stitchMontage(selectedIds, out);
       setSelectedIds([]);
       pushToast('success', `Montage stitched and added to Library: ${out}`);
@@ -151,10 +153,11 @@ export const LibraryView: React.FC = () => {
   }, [filteredClips, groupBySession]);
 
   const handleImportFolder = async () => {
-    const dir = await api.pickFolder('Import Existing NVIDIA / Video Clips Folder');
-    if (!dir) return;
+    if (importing) return;
     setImporting(true);
     try {
+      const dir = await api.pickFolder('Import Existing NVIDIA / Video Clips Folder');
+      if (!dir) return;
       const res = await api.importFolder(dir);
       pushToast(
         'success',

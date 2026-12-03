@@ -89,15 +89,28 @@ pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
             std::thread::spawn(move || {
                 while let Ok(buf) = rx.recv() {
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+
                     let dir = truongclips_core::config::default_data_dir().join("chimes");
-                    let base_dir = if std::fs::create_dir_all(&dir).is_ok() {
-                        dir
-                    } else {
-                        std::env::temp_dir()
-                    };
+                    if std::fs::create_dir_all(&dir).is_err() {
+                        continue;
+                    }
+                    if std::fs::symlink_metadata(&dir)
+                        .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+                    {
+                        continue;
+                    }
                     let seq = CHIME_COUNTER.fetch_add(1, Ordering::Relaxed);
-                    let tmp = base_dir.join(format!("chime_{}_{}.wav", std::process::id(), seq));
-                    if std::fs::write(&tmp, &buf).is_ok() {
+                    let tmp = dir.join(format!("chime_{}_{}.wav", std::process::id(), seq));
+                    let written = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&tmp)
+                        .and_then(|mut f| f.write_all(&buf))
+                        .is_ok();
+                    if written {
                         let _ = std::process::Command::new("/usr/bin/afplay")
                             .arg(&tmp)
                             .stdin(std::process::Stdio::null())
@@ -170,7 +183,7 @@ pub fn check_tcc_permissions(data_dir: &Path) -> MacPermissionStatus {
         MacPermissionStatus {
             screen_recording: screen_state,
             system_audio: audio_state,
-            microphone: TccGrantState::Granted,
+            microphone: audio_state,
             post_update_regrant_recommended: post_update || !screen_granted,
             screen_settings_url: SCREEN_SETTINGS_URL.into(),
             audio_settings_url: AUDIO_SETTINGS_URL.into(),
@@ -244,8 +257,9 @@ pub fn render_launch_agent_plist(daemon_binary: &Path, delay_secs: u32) -> Strin
     )
 }
 
-/// Configures or removes `~/Library/LaunchAgents/com.truong.clips.daemon.plist` on macOS,
-/// synchronizing `launchd` via `launchctl bootout`/`bootstrap`.
+/// Configures or removes `~/Library/LaunchAgents/com.truong.clips.daemon.plist` on macOS.
+/// When enabling, writes the plist atomically for next login without tearing down an active
+/// recording daemon (avoiding `launchd` `KeepAlive` crash-loops against a GUI-spawned daemon).
 pub fn configure_launch_agent_autostart(
     enabled: bool,
     daemon_binary: &Path,
@@ -253,17 +267,32 @@ pub fn configure_launch_agent_autostart(
 ) -> Result<(), CaptureError> {
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         use std::process::Stdio;
+
+        extern "C" {
+            fn geteuid() -> u32;
+        }
 
         let home =
             std::env::var_os("HOME").ok_or_else(|| CaptureError::Backend("HOME not set".into()))?;
         let home_path = Path::new(&home);
-        let uid = std::fs::metadata(home_path).map(|m| m.uid()).unwrap_or(501);
-        let gui_domain = format!("gui/{uid}");
-        let service_target = format!("{gui_domain}/com.truong.clips.daemon");
+        let uid = unsafe { geteuid() };
+        let service_target = format!("gui/{uid}/com.truong.clips.daemon");
 
-        let agents_dir = home_path.join("Library/LaunchAgents");
+        let library_dir = home_path.join("Library");
+        let agents_dir = library_dir.join("LaunchAgents");
+        for dir in [&library_dir, &agents_dir] {
+            if let Ok(meta) = std::fs::symlink_metadata(dir) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CaptureError::Backend(format!(
+                        "Refusing to traverse symlinked LaunchAgents directory: {}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
         let plist_path = agents_dir.join("com.truong.clips.daemon.plist");
         if let Ok(meta) = std::fs::symlink_metadata(&plist_path) {
             if meta.file_type().is_symlink() {
@@ -272,14 +301,6 @@ pub fn configure_launch_agent_autostart(
                 ));
             }
         }
-
-        // Always bootout any existing job before removing or reloading.
-        let _ = std::process::Command::new("/bin/launchctl")
-            .args(["bootout", &service_target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
 
         if enabled {
             let canonical = std::fs::canonicalize(daemon_binary).map_err(|e| {
@@ -290,9 +311,34 @@ pub fn configure_launch_agent_autostart(
                     "Refusing to register unexpected binary name in LaunchAgent".into(),
                 ));
             }
+            let Some(canon_str) = canonical.to_str() else {
+                return Err(CaptureError::Backend(
+                    "Daemon binary path is not valid UTF-8 for LaunchAgent plist".into(),
+                ));
+            };
+            if canon_str.chars().any(|c| c.is_control()) {
+                return Err(CaptureError::Backend(
+                    "Daemon binary path contains invalid control characters".into(),
+                ));
+            }
+
+            let content = render_launch_agent_plist(&canonical, delay_secs);
+            if let Ok(existing) = std::fs::read_to_string(&plist_path) {
+                if existing == content {
+                    return Ok(());
+                }
+            }
+
             std::fs::create_dir_all(&agents_dir)
                 .map_err(|e| CaptureError::Backend(format!("LaunchAgents mkdir failed: {e}")))?;
-            let content = render_launch_agent_plist(&canonical, delay_secs);
+            if std::fs::symlink_metadata(&agents_dir)
+                .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+            {
+                return Err(CaptureError::Backend(
+                    "LaunchAgents directory is not a safe directory".into(),
+                ));
+            }
+
             use std::sync::atomic::{AtomicU64, Ordering};
             static PLIST_SEQ: AtomicU64 = AtomicU64::new(1);
             let seq = PLIST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -301,23 +347,40 @@ pub fn configure_launch_agent_autostart(
                 std::process::id(),
                 seq
             ));
-            std::fs::write(&tmp_path, content)
-                .map_err(|e| CaptureError::Backend(format!("Write LaunchAgent failed: {e}")))?;
+            let write_res = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .and_then(|mut f| f.write_all(content.as_bytes()));
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(CaptureError::Backend(format!(
+                    "Write LaunchAgent failed: {e}"
+                )));
+            }
             if let Err(e) = std::fs::rename(&tmp_path, &plist_path) {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(CaptureError::Backend(format!(
                     "Atomic LaunchAgent rename failed: {e}"
                 )));
             }
+        } else {
             let _ = std::process::Command::new("/bin/launchctl")
-                .args(["bootstrap", &gui_domain])
-                .arg(&plist_path)
+                .args(["bootout", &service_target])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-        } else if plist_path.exists() {
-            let _ = std::fs::remove_file(&plist_path);
+            match std::fs::remove_file(&plist_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(CaptureError::Backend(format!(
+                        "Remove LaunchAgent plist failed: {e}"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -587,8 +650,10 @@ impl AppDetector for MacAppDetector {
                 }
             }
 
-            // Use POSIX `-kP` for guaranteed single-line output; anchor on the `%` Capacity column
-            // so filesystems with spaces never shift indices, and extract mount point / device for diskutil.
+            // Use POSIX `-kP` for guaranteed single-line output; anchor strictly on the numeric
+            // `<digits>%` Capacity column (>= index 3) so filesystems with spaces never shift
+            // indices, and slice the raw line after that token to preserve consecutive spaces in
+            // mount point names.
             let df_parsed = std::process::Command::new("/bin/df")
                 .args(["-kP", "--"])
                 .arg(probe_path)
@@ -598,31 +663,64 @@ impl AppDetector for MacAppDetector {
                 .and_then(|o| {
                     let stdout = String::from_utf8_lossy(&o.stdout);
                     let line = stdout.lines().nth(1)?;
-                    let tokens: Vec<&str> = line.split_whitespace().collect();
-                    let cap_idx = tokens.iter().position(|t| t.ends_with('%'))?;
-                    let avail_kb = tokens.get(cap_idx.checked_sub(1)?)?.parse::<u64>().ok()?;
+                    let mut token_spans: Vec<(usize, usize, &str)> = Vec::new();
+                    let bytes = line.as_bytes();
+                    let mut idx = 0usize;
+                    while idx < bytes.len() {
+                        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                            idx += 1;
+                        }
+                        if idx >= bytes.len() {
+                            break;
+                        }
+                        let start = idx;
+                        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                            idx += 1;
+                        }
+                        token_spans.push((start, idx, &line[start..idx]));
+                    }
+                    let cap_idx = token_spans
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, (_, _, tok))| {
+                            if i < 3 {
+                                return None;
+                            }
+                            let num = tok.strip_suffix('%')?;
+                            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                                Some(i)
+                            } else {
+                                None
+                            }
+                        })?;
+                    let avail_kb = token_spans
+                        .get(cap_idx.checked_sub(1)?)?
+                        .2
+                        .parse::<u64>()
+                        .ok()?;
                     let avail_bytes = avail_kb.saturating_mul(1024);
-                    let mount_pt = if cap_idx + 1 < tokens.len() {
-                        tokens[cap_idx + 1..].join(" ")
-                    } else {
+                    let (_, cap_end, _) = token_spans[cap_idx];
+                    let mount_raw = line[cap_end..].trim_start();
+                    let mount_pt = if mount_raw.is_empty() {
                         "/".to_string()
+                    } else {
+                        mount_raw.to_string()
                     };
-                    let dev_or_mount = tokens
+                    let dev_or_mount = token_spans
                         .first()
+                        .map(|(_, _, s)| *s)
                         .filter(|s| s.starts_with("/dev/"))
-                        .map(|s| (*s).to_string())
+                        .map(String::from)
                         .unwrap_or_else(|| mount_pt.clone());
                     Some((avail_bytes, mount_pt, dev_or_mount))
                 });
 
-            let available_bytes = df_parsed.as_ref().map(|(b, _, _)| *b);
-            let diskutil_target = df_parsed
-                .as_ref()
-                .map(|(_, _, target)| target.as_str())
-                .unwrap_or("/");
+            let Some((avail_bytes, mount_pt, diskutil_target)) = df_parsed else {
+                return Ok(None);
+            };
 
             let out = std::process::Command::new("/usr/sbin/diskutil")
-                .args(["info", diskutil_target])
+                .args(["info", &diskutil_target])
                 .output();
             if let Ok(o) = out {
                 if o.status.success() {
@@ -632,33 +730,32 @@ impl AppDetector for MacAppDetector {
                     for line in stdout.lines() {
                         let trimmed = line.trim();
                         if let Some(val) = trimmed.strip_prefix("Volume UUID:") {
-                            uuid = Some(val.trim().to_string());
+                            let clean = val.trim();
+                            if !clean.is_empty() {
+                                uuid = Some(clean.to_string());
+                            }
                         } else if let Some(val) = trimmed.strip_prefix("Mount Point:") {
-                            mount = Some(val.trim().to_string());
+                            let clean = val.trim();
+                            if !clean.is_empty() {
+                                mount = Some(clean.to_string());
+                            }
                         }
                     }
                     if let Some(drive_uuid) = uuid {
-                        let fallback_mount = df_parsed
-                            .as_ref()
-                            .map(|(_, m, _)| m.clone())
-                            .unwrap_or_else(|| "/".into());
                         return Ok(Some(VolumeInfo {
-                            mount_point: mount.unwrap_or(fallback_mount),
+                            mount_point: mount.unwrap_or(mount_pt),
                             drive_uuid,
-                            available_bytes,
+                            available_bytes: Some(avail_bytes),
                         }));
                     }
                 }
             }
 
-            if let Some((avail, mount_pt, _)) = df_parsed {
-                return Ok(Some(VolumeInfo {
-                    mount_point: mount_pt,
-                    drive_uuid: "macos-root".into(),
-                    available_bytes: Some(avail),
-                }));
-            }
-            Ok(None)
+            Ok(Some(VolumeInfo {
+                mount_point: mount_pt,
+                drive_uuid: "macos-root".into(),
+                available_bytes: Some(avail_bytes),
+            }))
         }
         #[cfg(not(target_os = "macos"))]
         {

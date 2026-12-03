@@ -18,23 +18,38 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            // Scope asset protocol strictly to preview/snapshot subdirectories (never exposing
-            // config.json or library.db), plus configured clip output_dir and indexed clip dirs.
+            // Scope asset protocol strictly to verified preview/snapshot subdirectories (never
+            // exposing config.json or library.db), plus validated clip output_dir and indexed clip files.
             let state = app.state::<AppState>();
+            let canon_data = std::fs::canonicalize(state.data_dir())
+                .unwrap_or_else(|_| state.data_dir().to_path_buf());
             let previews_dir = state.data_dir().join("previews");
             let snapshots_dir = state.data_dir().join("live_snapshots");
             let _ = std::fs::create_dir_all(&previews_dir);
             let _ = std::fs::create_dir_all(&snapshots_dir);
-            let _ = app
-                .asset_protocol_scope()
-                .allow_directory(&previews_dir, true);
-            let _ = app
-                .asset_protocol_scope()
-                .allow_directory(&snapshots_dir, true);
+            for sub in [&previews_dir, &snapshots_dir] {
+                if state::has_no_symlink_ancestors(sub)
+                    && std::fs::symlink_metadata(sub)
+                        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                {
+                    if let Ok(canon_sub) = std::fs::canonicalize(sub) {
+                        let _ = app.asset_protocol_scope().allow_directory(&canon_sub, true);
+                    }
+                }
+            }
             if let Ok(cfg) = AppConfig::load_or_default(state.config_path()) {
-                let _ = app
-                    .asset_protocol_scope()
-                    .allow_directory(&cfg.output_dir, true);
+                if state::has_no_symlink_ancestors(&cfg.output_dir) {
+                    if let Ok(canon_out) = std::fs::canonicalize(&cfg.output_dir) {
+                        let overlaps_data =
+                            state::path_is_within_canonical(&canon_out, &canon_data)
+                                || state::path_is_within_canonical(&canon_data, &canon_out);
+                        if !overlaps_data
+                            && !truongclips_core::config::is_unc_or_network_path(&canon_out)
+                        {
+                            let _ = app.asset_protocol_scope().allow_directory(&canon_out, true);
+                        }
+                    }
+                }
             }
             if let Ok(db) = state.db().lock() {
                 if let Ok(clips) = db.list_clips(true) {
@@ -48,18 +63,26 @@ pub fn run() {
                             )
                         });
                         if !ext_ok
+                            || !p.is_absolute()
+                            || p.components()
+                                .any(|comp| matches!(comp, std::path::Component::ParentDir))
                             || truongclips_core::config::is_unc_or_network_path(&p)
                             || truongclips_core::config::has_windows_verbatim_or_device_prefix(&p)
                             || truongclips_core::config::has_unsafe_windows_component(&p)
+                            || !state::has_no_symlink_ancestors(&p)
                         {
                             continue;
                         }
                         if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                            if meta.is_file()
-                                && !meta.file_type().is_symlink()
-                                && allowed.insert(p.clone())
-                            {
-                                let _ = app.asset_protocol_scope().allow_file(&p);
+                            if meta.is_file() && !meta.file_type().is_symlink() {
+                                if let Ok(canon) = std::fs::canonicalize(&p) {
+                                    if !truongclips_core::config::is_unc_or_network_path(&canon)
+                                        && !state::path_is_within_canonical(&canon, &canon_data)
+                                        && allowed.insert(canon.clone())
+                                    {
+                                        let _ = app.asset_protocol_scope().allow_file(&canon);
+                                    }
+                                }
                             }
                         }
                     }
@@ -84,6 +107,10 @@ pub fn run() {
                     client_version: env!("CARGO_PKG_VERSION").into(),
                 };
                 if ipc_client::send_request(&endpoint, &ping).await.is_err() {
+                    // Re-check after awaiting ping so an update quiesce cannot race with spawn.
+                    if st.is_quiescing_or_shutting_down() {
+                        return;
+                    }
                     let ep = endpoint.clone();
                     let spawned =
                         tokio::task::spawn_blocking(move || commands::spawn_daemon_if_offline(&ep))
@@ -105,6 +132,7 @@ pub fn run() {
                 }
             });
 
+            #[allow(unused_mut)]
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("TruongClips")
                 .inner_size(1280.0, 820.0)

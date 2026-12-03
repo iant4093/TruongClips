@@ -31,6 +31,9 @@ describe('TruongClips Studio Shell', () => {
     useStudioStore.setState({
       activeView: 'library',
       selectedClipId: null,
+      appInfo: null,
+      config: null,
+      loading: false,
       daemonConnected: false,
       daemonStatus: null,
       daemonError: null,

@@ -33,6 +33,168 @@ fn enable_per_monitor_dpi_awareness() {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win_session_shutdown {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+    use tokio::sync::watch;
+    use tracing::info;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, CW_USEDEFAULT, MSG,
+        WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSEXW,
+        WS_OVERLAPPEDWINDOW,
+    };
+
+    struct ShutdownState {
+        tx: watch::Sender<bool>,
+        done: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    static SESSION_STATE: OnceLock<ShutdownState> = OnceLock::new();
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let res = std::panic::catch_unwind(|| match msg {
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    info!("received Windows WM_ENDSESSION; finalizing daemon cleanly");
+                    if let Some(st) = SESSION_STATE.get() {
+                        let _ = st.tx.send(true);
+                        let (lock, cvar) = &*st.done;
+                        if let Ok(mut done) = lock.lock() {
+                            let deadline = std::time::Instant::now() + Duration::from_millis(3500);
+                            while !*done {
+                                let rem =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                match cvar.wait_timeout(done, rem) {
+                                    Ok((g, _)) => done = g,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        });
+        res.unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+    }
+
+    pub struct SessionWindowGuard {
+        hwnd: Arc<AtomicIsize>,
+        done: Arc<(Mutex<bool>, Condvar)>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SessionWindowGuard {
+        pub fn spawn(shutdown_tx: watch::Sender<bool>) -> Self {
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let _ = SESSION_STATE.set(ShutdownState {
+                tx: shutdown_tx,
+                done: Arc::clone(&done),
+            });
+            let hwnd_cell = Arc::new(AtomicIsize::new(0));
+            let hwnd_thread = Arc::clone(&hwnd_cell);
+
+            let handle = std::thread::spawn(move || {
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+                }
+                let class_name: Vec<u16> = "TruongClipsSessionWindow\0".encode_utf16().collect();
+                let hinst = HINSTANCE(unsafe { GetModuleHandleW(std::ptr::null()) });
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(wnd_proc),
+                    hInstance: hinst,
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = RegisterClassExW(&wc);
+                    // Hidden top-level overlapped window (NOT HWND_MESSAGE) so Windows delivers
+                    // broadcast WM_QUERYENDSESSION / WM_ENDSESSION on user logoff/shutdown.
+                    let Ok(hwnd) = CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        PCWSTR(class_name.as_ptr()),
+                        PCWSTR(class_name.as_ptr()),
+                        WS_OVERLAPPEDWINDOW,
+                        CW_USEDEFAULT,
+                        CW_USEDEFAULT,
+                        0,
+                        0,
+                        None,
+                        None,
+                        Some(hinst),
+                        None,
+                    ) else {
+                        return;
+                    };
+                    hwnd_thread.store(hwnd.0 as isize, Ordering::Release);
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    hwnd_thread.store(0, Ordering::Release);
+                }
+            });
+
+            Self {
+                hwnd: hwnd_cell,
+                done,
+                handle: Some(handle),
+            }
+        }
+
+        pub fn signal_done_and_close(mut self) {
+            {
+                let (lock, cvar) = &*self.done;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
+                }
+            }
+            let raw = self.hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(raw as *mut c_void)),
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
@@ -54,6 +216,9 @@ async fn main() -> anyhow::Result<()> {
 
     let endpoint = default_ipc_endpoint();
     let (shutdown_tx, _) = watch::channel(false);
+
+    #[cfg(target_os = "windows")]
+    let session_wnd = win_session_shutdown::SessionWindowGuard::spawn(shutdown_tx.clone());
 
     let ctrlc_tx = shutdown_tx.clone();
     tokio::spawn(async move {
@@ -105,5 +270,8 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    run_ipc_server(endpoint, None, shutdown_tx).await
+    let res = run_ipc_server(endpoint, None, shutdown_tx).await;
+    #[cfg(target_os = "windows")]
+    session_wnd.signal_done_and_close();
+    res
 }

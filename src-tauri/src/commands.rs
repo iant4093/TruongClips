@@ -388,6 +388,9 @@ pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> 
     {
         return Ok(format!("Daemon is already running (PID {pid})."));
     }
+    if state.is_quiescing_or_shutting_down() {
+        return Err("App is updating or shutting down; cannot start daemon right now.".into());
+    }
 
     let ep = state.ipc_endpoint().to_string();
     let msg = tokio::task::spawn_blocking(move || spawn_daemon_if_offline(&ep))
@@ -828,9 +831,17 @@ pub async fn import_portable_config(
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app
-        .asset_protocol_scope()
-        .allow_directory(&cfg.output_dir, true);
+    if verify_no_symlink_ancestors(&cfg.output_dir).is_ok() {
+        if let Ok(resolved_out) = resolve_path_with_existing_ancestor(&cfg.output_dir) {
+            let canon_data = canonical_data_dir(&state);
+            if !is_bare_filesystem_root(&resolved_out) && !paths_overlap(&resolved_out, &canon_data)
+            {
+                let _ = app
+                    .asset_protocol_scope()
+                    .allow_directory(&resolved_out, true);
+            }
+        }
+    }
     let _ = ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
         &IpcRequest::ReloadConfig,
@@ -1900,8 +1911,14 @@ pub async fn stitch_montage(
     }
     let work_dir = state.data_dir().join("montage_work");
     let out_for_task = out_pb.clone();
+    let cancel_flag = state.cancel_flag();
     let (probed, size, drive_uuid) = tokio::task::spawn_blocking(move || {
-        truongclips_media::stitch_montage_clips(&paths, &out_for_task, &work_dir)?;
+        truongclips_media::stitch_montage_clips_cancellable(
+            &paths,
+            &out_for_task,
+            &work_dir,
+            Some(&cancel_flag),
+        )?;
         let probed = truongclips_media::probe_clip(&out_for_task).ok();
         let size = fs::metadata(&out_for_task).map_or(0, |m| m.len() as i64);
         let drive_uuid = platform_detector()
