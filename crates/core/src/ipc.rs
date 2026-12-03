@@ -176,10 +176,15 @@ pub fn default_ipc_endpoint() -> String {
 
     #[cfg(target_os = "windows")]
     {
-        // Scope pipe name per Windows user to avoid Fast User Switching collisions.
-        let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+        // Scope pipe name per Windows user SID (avoiding DOMAINA\user vs DOMAINB\user collisions
+        // and USERNAME env drift); falls back to USERNAME only if token query fails.
+        let identity = current_win_user_sid().unwrap_or_else(|| {
+            std::env::var("USERNAME")
+                .unwrap_or_else(|_| "user".into())
+                .to_ascii_lowercase()
+        });
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in user.to_ascii_lowercase().as_bytes() {
+        for b in identity.as_bytes() {
             hash ^= u64::from(*b);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
@@ -187,14 +192,12 @@ pub fn default_ipc_endpoint() -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        // Place the socket inside a private per-user 0o700 directory (never directly in shared /tmp)
-        // while staying well under macOS's 104-byte sockaddr_un.sun_path limit.
-        let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-        let mut hash: u32 = 0x811c_9dc5;
-        for b in user.as_bytes() {
-            hash ^= u32::from(*b);
-            hash = hash.wrapping_mul(0x0100_0193);
+        // Place the socket inside a private per-UID 0o700 directory (never directly in shared /tmp)
+        // using geteuid() so launchd and GUI sessions always agree without relying on $USER.
+        extern "C" {
+            fn geteuid() -> u32;
         }
+        let uid = unsafe { geteuid() };
 
         if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
             let trimmed = xdg.trim();
@@ -209,15 +212,114 @@ pub fn default_ipc_endpoint() -> String {
         }
 
         // On macOS, std::env::temp_dir() resolves to per-user 0o700 $TMPDIR (/var/folders/.../T/).
-        // Nest inside a dedicated `tc-<hash>` dir so the server can enforce strict 0o700 ownership.
+        // Nest inside a dedicated `tc-u<uid>` dir so the server can enforce strict 0o700 ownership.
         let candidate = std::env::temp_dir()
-            .join(format!("tc-{hash:08x}"))
+            .join(format!("tc-u{uid}"))
             .join("v1.sock");
         if candidate.to_string_lossy().len() < 96 {
             candidate.to_string_lossy().into_owned()
         } else {
-            format!("/tmp/tc-{hash:08x}/v1.sock")
+            format!("/tmp/tc-u{uid}/v1.sock")
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn current_win_user_sid() -> Option<String> {
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    let mut token: *mut c_void = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return None;
+    }
+    struct OwnedHandle(*mut c_void);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _tok = OwnedHandle(token);
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed < std::mem::size_of::<*mut c_void>() as u32 {
+        return None;
+    }
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast::<c_void>(),
+            (buf.len() * 8) as u32,
+            &mut needed,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let sid_ptr = unsafe { *(buf.as_ptr().cast::<*mut c_void>()) };
+    if sid_ptr.is_null() {
+        return None;
+    }
+    let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid_ptr, &mut wide_ptr) } == 0 || wide_ptr.is_null() {
+        return None;
+    }
+    struct OwnedLocal(*mut c_void);
+    impl Drop for OwnedLocal {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+    let _wide = OwnedLocal(wide_ptr.cast::<c_void>());
+    let mut len = 0usize;
+    unsafe {
+        while *wide_ptr.add(len) != 0 && len < 256 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+            wide_ptr, len,
+        )))
     }
 }
 

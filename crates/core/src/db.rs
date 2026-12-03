@@ -183,9 +183,17 @@ pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     }
 }
 
+fn sanitize_fps(fps: f64) -> f64 {
+    if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        0.0
+    }
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self, DbError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
@@ -201,6 +209,29 @@ impl Database {
         db.configure_pragmas(true)?;
         db.migrate()?;
         Ok(db)
+    }
+
+    /// Executes `f` inside a `BEGIN IMMEDIATE` transaction with an RAII rollback guard so
+    /// closure errors, `COMMIT;` failures (`SQLITE_BUSY`/`SQLITE_IOERR`), and panics never
+    /// leak an open transaction on the shared connection.
+    fn with_immediate_tx<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        F: FnOnce() -> Result<T, DbError>,
+    {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        struct RollbackGuard<'a>(&'a Connection, bool);
+        impl Drop for RollbackGuard<'_> {
+            fn drop(&mut self) {
+                if !self.1 && !self.0.is_autocommit() {
+                    let _ = self.0.execute_batch("ROLLBACK;");
+                }
+            }
+        }
+        let mut guard = RollbackGuard(&self.conn, false);
+        let val = f()?;
+        self.conn.execute_batch("COMMIT;")?;
+        guard.1 = true;
+        Ok(val)
     }
 
     fn configure_pragmas(&self, in_memory: bool) -> Result<(), DbError> {
@@ -273,8 +304,7 @@ impl Database {
         if existing_ver == LATEST_SCHEMA_VERSION {
             return Ok(());
         }
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<(), DbError> {
+        self.with_immediate_tx(|| {
             self.conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS schema_migrations (
                     version INTEGER PRIMARY KEY,
@@ -304,18 +334,7 @@ impl Database {
                 )?;
             }
             Ok(())
-        })();
-
-        match res {
-            Ok(()) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        })
     }
 
     pub fn wal_checkpoint_truncate(&self) -> Result<(), DbError> {
@@ -354,7 +373,7 @@ impl Database {
                 clip.duration_ms.max(0),
                 clip.width.max(0),
                 clip.height.max(0),
-                clip.fps.max(0.0),
+                sanitize_fps(clip.fps),
                 clip.codec,
                 i32::from(clip.is_hdr),
                 clip.file_size_bytes.max(0),
@@ -407,43 +426,70 @@ impl Database {
         Ok(found.is_some())
     }
 
+    fn find_clip_id_by_path(&self, file_path: &str) -> Result<Option<String>, DbError> {
+        #[cfg(target_os = "windows")]
+        {
+            self.conn
+                .query_row(
+                    "SELECT id FROM clips WHERE LOWER(REPLACE(file_path, '/', '\\')) = LOWER(REPLACE(?1, '/', '\\')) LIMIT 1",
+                    params![file_path],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(DbError::from)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.conn
+                .query_row(
+                    "SELECT id FROM clips WHERE file_path = ?1 LIMIT 1",
+                    params![file_path],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(DbError::from)
+        }
+    }
+
     pub fn insert_clip_ignore_duplicate(
         &self,
         clip: &NewClip,
     ) -> Result<Option<ClipRecord>, DbError> {
-        if self.path_exists_in_db(&clip.file_path)? {
-            return Ok(None);
-        }
-        let id = Uuid::new_v4().to_string();
-        let inserted = self.conn.execute(
-            "INSERT INTO clips (
-                id, file_path, drive_uuid, game_name, session_id, created_at,
-                duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, NULL)
-            ON CONFLICT(file_path) DO NOTHING",
-            params![
-                id,
-                clip.file_path,
-                clip.drive_uuid,
-                clip.game_name,
-                clip.session_id,
-                clip.created_at,
-                clip.duration_ms.max(0),
-                clip.width.max(0),
-                clip.height.max(0),
-                clip.fps.max(0.0),
-                clip.codec,
-                i32::from(clip.is_hdr),
-                clip.file_size_bytes.max(0),
-                clip.tracks_json,
-                clip.health_json,
-            ],
-        )?;
-        if inserted == 0 {
-            return Ok(None);
-        }
-        self.get_clip(&id)
+        self.with_immediate_tx(|| {
+            if self.path_exists_in_db(&clip.file_path)? {
+                return Ok(None);
+            }
+            let id = Uuid::new_v4().to_string();
+            let inserted = self.conn.execute(
+                "INSERT INTO clips (
+                    id, file_path, drive_uuid, game_name, session_id, created_at,
+                    duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
+                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, NULL)
+                ON CONFLICT(file_path) DO NOTHING",
+                params![
+                    id,
+                    clip.file_path,
+                    clip.drive_uuid,
+                    clip.game_name,
+                    clip.session_id,
+                    clip.created_at,
+                    clip.duration_ms.max(0),
+                    clip.width.max(0),
+                    clip.height.max(0),
+                    sanitize_fps(clip.fps),
+                    clip.codec,
+                    i32::from(clip.is_hdr),
+                    clip.file_size_bytes.max(0),
+                    clip.tracks_json,
+                    clip.health_json,
+                ],
+            )?;
+            if inserted == 0 {
+                return Ok(None);
+            }
+            self.get_clip(&id)
+        })
     }
 
     /// Inserts a batch of imported clips inside a single `BEGIN IMMEDIATE` transaction so bulk
@@ -452,8 +498,7 @@ impl Database {
         if clips.is_empty() {
             return Ok(0);
         }
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<usize, DbError> {
+        self.with_immediate_tx(|| {
             let mut imported = 0usize;
             for clip in clips {
                 if self.path_exists_in_db(&clip.file_path)? {
@@ -477,7 +522,7 @@ impl Database {
                         clip.duration_ms.max(0),
                         clip.width.max(0),
                         clip.height.max(0),
-                        clip.fps.max(0.0),
+                        sanitize_fps(clip.fps),
                         clip.codec,
                         i32::from(clip.is_hdr),
                         clip.file_size_bytes.max(0),
@@ -490,73 +535,102 @@ impl Database {
                 }
             }
             Ok(imported)
-        })();
-        match res {
-            Ok(n) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(n)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        })
     }
 
-    /// Inserts a clip or refreshes its metadata and clears `deleted_at` if a file at the same
-    /// path is overwritten (e.g., stitching a new montage over an existing destination).
+    /// Inserts a clip or refreshes its metadata atomically (clearing stale edits, bookmarks,
+    /// transcripts, and FTS entries) when a file at the same path is overwritten.
     pub fn upsert_clip_by_path(&self, clip: &NewClip) -> Result<ClipRecord, DbError> {
-        let id = Uuid::new_v4().to_string();
-        self.conn.execute(
-            "INSERT INTO clips (
-                id, file_path, drive_uuid, game_name, session_id, created_at,
-                duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, NULL)
-            ON CONFLICT(file_path) DO UPDATE SET
-                drive_uuid = excluded.drive_uuid,
-                game_name = excluded.game_name,
-                session_id = excluded.session_id,
-                created_at = excluded.created_at,
-                duration_ms = excluded.duration_ms,
-                width = excluded.width,
-                height = excluded.height,
-                fps = excluded.fps,
-                codec = excluded.codec,
-                is_hdr = excluded.is_hdr,
-                file_size_bytes = excluded.file_size_bytes,
-                cover_frame_ms = NULL,
-                tracks_json = excluded.tracks_json,
-                health_json = excluded.health_json,
-                deleted_at = NULL",
-            params![
-                id,
-                clip.file_path,
-                clip.drive_uuid,
-                clip.game_name,
-                clip.session_id,
-                clip.created_at,
-                clip.duration_ms.max(0),
-                clip.width.max(0),
-                clip.height.max(0),
-                clip.fps.max(0.0),
-                clip.codec,
-                i32::from(clip.is_hdr),
-                clip.file_size_bytes.max(0),
-                clip.tracks_json,
-                clip.health_json,
-            ],
-        )?;
-        self.conn
-            .query_row(
-                "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
+        self.with_immediate_tx(|| {
+            let safe_fps = sanitize_fps(clip.fps);
+            if let Some(existing_id) = self.find_clip_id_by_path(&clip.file_path)? {
+                self.conn.execute(
+                    "UPDATE clips
+                     SET file_path = ?1,
+                         drive_uuid = ?2,
+                         game_name = ?3,
+                         session_id = ?4,
+                         created_at = ?5,
+                         duration_ms = ?6,
+                         width = ?7,
+                         height = ?8,
+                         fps = ?9,
+                         codec = ?10,
+                         is_hdr = ?11,
+                         file_size_bytes = ?12,
+                         cover_frame_ms = NULL,
+                         tracks_json = ?13,
+                         health_json = ?14,
+                         watched_at = NULL,
+                         is_favorite = 0,
+                         deleted_at = NULL
+                     WHERE id = ?15",
+                    params![
+                        clip.file_path,
+                        clip.drive_uuid,
+                        clip.game_name,
+                        clip.session_id,
+                        clip.created_at,
+                        clip.duration_ms.max(0),
+                        clip.width.max(0),
+                        clip.height.max(0),
+                        safe_fps,
+                        clip.codec,
+                        i32::from(clip.is_hdr),
+                        clip.file_size_bytes.max(0),
+                        clip.tracks_json,
+                        clip.health_json,
+                        existing_id,
+                    ],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM clip_edits WHERE clip_id = ?1",
+                    params![existing_id],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM transcripts WHERE clip_id = ?1",
+                    params![existing_id],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM bookmarks WHERE clip_id = ?1",
+                    params![existing_id],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM transcripts_fts WHERE clip_id = ?1",
+                    params![existing_id],
+                )?;
+                self.get_clip(&existing_id)?
+                    .ok_or_else(|| DbError::InvalidInput("Updated clip vanished".into()))
+            } else {
+                let id = Uuid::new_v4().to_string();
+                self.conn.execute(
+                    "INSERT INTO clips (
+                        id, file_path, drive_uuid, game_name, session_id, created_at,
                         duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
                         cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
-                 FROM clips WHERE file_path = ?1",
-                params![clip.file_path],
-                map_clip_row,
-            )
-            .map_err(DbError::from)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, NULL)",
+                    params![
+                        id,
+                        clip.file_path,
+                        clip.drive_uuid,
+                        clip.game_name,
+                        clip.session_id,
+                        clip.created_at,
+                        clip.duration_ms.max(0),
+                        clip.width.max(0),
+                        clip.height.max(0),
+                        safe_fps,
+                        clip.codec,
+                        i32::from(clip.is_hdr),
+                        clip.file_size_bytes.max(0),
+                        clip.tracks_json,
+                        clip.health_json,
+                    ],
+                )?;
+                self.get_clip(&id)?
+                    .ok_or_else(|| DbError::InvalidInput("Inserted clip vanished".into()))
+            }
+        })
     }
 
     /// Atomically inserts a newly saved clip together with any pending live bookmarks in one
@@ -566,8 +640,7 @@ impl Database {
         clip: &NewClip,
         bookmarks: &[(i64, String, String, i64)],
     ) -> Result<Option<ClipRecord>, DbError> {
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<Option<ClipRecord>, DbError> {
+        self.with_immediate_tx(|| {
             if self.path_exists_in_db(&clip.file_path)? {
                 return Ok(None);
             }
@@ -589,7 +662,7 @@ impl Database {
                     clip.duration_ms.max(0),
                     clip.width.max(0),
                     clip.height.max(0),
-                    clip.fps.max(0.0),
+                    sanitize_fps(clip.fps),
                     clip.codec,
                     i32::from(clip.is_hdr),
                     clip.file_size_bytes.max(0),
@@ -617,17 +690,7 @@ impl Database {
                 }
             }
             self.get_clip(&clip_id)
-        })();
-        match res {
-            Ok(val) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(val)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        })
     }
 
     pub fn get_clip(&self, clip_id: &str) -> Result<Option<ClipRecord>, DbError> {
@@ -729,8 +792,7 @@ impl Database {
         file_size_bytes: i64,
         tracks_json: &str,
     ) -> Result<bool, DbError> {
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<bool, DbError> {
+        self.with_immediate_tx(|| {
             let safe_dur = duration_ms.max(0);
             let updated = self.conn.execute(
                 "UPDATE clips
@@ -748,7 +810,7 @@ impl Database {
                     safe_dur,
                     width.max(0),
                     height.max(0),
-                    fps.max(0.0),
+                    sanitize_fps(fps),
                     codec,
                     i32::from(is_hdr),
                     file_size_bytes.max(0),
@@ -781,17 +843,7 @@ impl Database {
                 params![clip_id, safe_dur],
             )?;
             Ok(updated > 0)
-        })();
-        match res {
-            Ok(val) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(val)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        })
     }
 
     pub fn update_clip_path(
@@ -843,8 +895,7 @@ impl Database {
             ));
         }
 
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<usize, DbError> {
+        self.with_immediate_tx(|| {
             let mut stmt = self
                 .conn
                 .prepare("SELECT id, file_path FROM clips WHERE drive_uuid = ?1")?;
@@ -887,15 +938,25 @@ impl Database {
                     if updated_path == raw_path {
                         continue;
                     }
-                    // Skip colliding paths rather than rolling back all other valid relinks.
-                    let collision: Option<String> = self
-                        .conn
-                        .query_row(
-                            "SELECT id FROM clips WHERE file_path = ?1 AND id != ?2 LIMIT 1",
-                            params![updated_path, id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
+                    // Skip colliding paths rather than rolling back all other valid relinks
+                    // (case/separator-insensitive on Windows-style paths).
+                    let collision: Option<String> = if is_win_style {
+                        self.conn
+                            .query_row(
+                                "SELECT id FROM clips WHERE LOWER(REPLACE(file_path, '/', '\\')) = LOWER(REPLACE(?1, '/', '\\')) AND id != ?2 LIMIT 1",
+                                params![updated_path, id],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                    } else {
+                        self.conn
+                            .query_row(
+                                "SELECT id FROM clips WHERE file_path = ?1 AND id != ?2 LIMIT 1",
+                                params![updated_path, id],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                    };
                     if collision.is_some() {
                         continue;
                     }
@@ -907,18 +968,7 @@ impl Database {
                 }
             }
             Ok(count)
-        })();
-
-        match res {
-            Ok(c) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(c)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        })
     }
 
     pub fn soft_delete_clip(&self, clip_id: &str, deleted_at: i64) -> Result<bool, DbError> {
@@ -944,8 +994,7 @@ impl Database {
         &self,
         clip_id: &str,
     ) -> Result<Option<(ClipRecord, bool)>, DbError> {
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<Option<(ClipRecord, bool)>, DbError> {
+        self.with_immediate_tx(|| {
             let Some(clip) = self.get_clip(clip_id)? else {
                 return Ok(None);
             };
@@ -965,22 +1014,11 @@ impl Database {
             )?;
             let still_referenced = self.path_exists_in_db(&clip.file_path)?;
             Ok(Some((clip, !still_referenced)))
-        })();
-        match res {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(v)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        })
     }
 
     pub fn permanently_delete_clip(&self, clip_id: &str) -> Result<bool, DbError> {
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<bool, DbError> {
+        self.with_immediate_tx(|| {
             let deleted = self
                 .conn
                 .execute("DELETE FROM clips WHERE id = ?1", params![clip_id])?;
@@ -989,22 +1027,16 @@ impl Database {
                 params![clip_id],
             )?;
             Ok(deleted > 0)
-        })();
-        match res {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(v)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        })
     }
 
-    pub fn purge_expired_trash(&self, cutoff_deleted_at: i64) -> Result<Vec<ClipRecord>, DbError> {
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<Vec<ClipRecord>, DbError> {
+    /// Purges expired trashed clips and returns `(clip, safe_to_unlink_disk)` where
+    /// `safe_to_unlink_disk` is `true` only if no remaining DB row references the same file path.
+    pub fn purge_expired_trash(
+        &self,
+        cutoff_deleted_at: i64,
+    ) -> Result<Vec<(ClipRecord, bool)>, DbError> {
+        self.with_immediate_tx(|| {
             let mut stmt = self.conn.prepare(
                 "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
                         duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
@@ -1025,18 +1057,13 @@ impl Database {
                     params![clip.id],
                 )?;
             }
-            Ok(expired)
-        })();
-        match res {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(v)
+            let mut out = Vec::with_capacity(expired.len());
+            for clip in expired {
+                let safe_to_unlink = !self.path_exists_in_db(&clip.file_path)?;
+                out.push((clip, safe_to_unlink));
             }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+            Ok(out)
+        })
     }
 
     pub fn get_clip_edit(&self, clip_id: &str) -> Result<Option<ClipEditRecord>, DbError> {
@@ -1063,6 +1090,14 @@ impl Database {
     }
 
     pub fn upsert_clip_edit(&self, edit: &ClipEditRecord) -> Result<(), DbError> {
+        let start = edit.trim_start_ms.max(0);
+        if let Some(end) = edit.trim_end_ms {
+            if end <= start {
+                return Err(DbError::InvalidInput(
+                    "trim_end_ms must be greater than trim_start_ms.".into(),
+                ));
+            }
+        }
         self.conn.execute(
             "INSERT INTO clip_edits (
                 clip_id, trim_start_ms, trim_end_ms, middle_cuts_json,
@@ -1077,7 +1112,7 @@ impl Database {
                 updated_at = excluded.updated_at",
             params![
                 edit.clip_id,
-                edit.trim_start_ms.max(0),
+                start,
                 edit.trim_end_ms,
                 edit.middle_cuts_json,
                 edit.track_settings_json,
@@ -1097,8 +1132,7 @@ impl Database {
     ) -> Result<BookmarkRecord, DbError> {
         let id = Uuid::new_v4().to_string();
         let ts = timestamp_ms.max(0);
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<(), DbError> {
+        self.with_immediate_tx(|| {
             self.conn.execute(
                 "INSERT INTO bookmarks (id, clip_id, timestamp_ms, note, source)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1111,24 +1145,14 @@ impl Database {
                     params![clip_id, id, note],
                 )?;
             }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(BookmarkRecord {
-                    id,
-                    clip_id: clip_id.to_string(),
-                    timestamp_ms: ts,
-                    note: note.to_string(),
-                    source: source.to_string(),
-                })
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+            Ok(BookmarkRecord {
+                id,
+                clip_id: clip_id.to_string(),
+                timestamp_ms: ts,
+                note: note.to_string(),
+                source: source.to_string(),
+            })
+        })
     }
 
     pub fn list_bookmarks(&self, clip_id: &str) -> Result<Vec<BookmarkRecord>, DbError> {
@@ -1155,8 +1179,7 @@ impl Database {
     }
 
     pub fn delete_bookmark(&self, bookmark_id: &str) -> Result<bool, DbError> {
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<bool, DbError> {
+        self.with_immediate_tx(|| {
             let deleted = self
                 .conn
                 .execute("DELETE FROM bookmarks WHERE id = ?1", params![bookmark_id])?;
@@ -1165,17 +1188,7 @@ impl Database {
                 params![bookmark_id],
             )?;
             Ok(deleted > 0)
-        })();
-        match res {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(v)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        })
     }
 
     pub fn get_transcript(&self, clip_id: &str) -> Result<Option<TranscriptRecord>, DbError> {
@@ -1198,8 +1211,7 @@ impl Database {
     }
 
     pub fn upsert_transcript(&self, record: &TranscriptRecord) -> Result<(), DbError> {
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<(), DbError> {
+        self.with_immediate_tx(|| {
             self.conn.execute(
                 "INSERT INTO transcripts (clip_id, segments_json, full_text, updated_at)
                  VALUES (?1, ?2, ?3, ?4)
@@ -1226,17 +1238,7 @@ impl Database {
                 )?;
             }
             Ok(())
-        })();
-        match res {
-            Ok(()) => {
-                self.conn.execute_batch("COMMIT;")?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        })
     }
 
     /// Searches indexed transcripts & bookmark notes safely (never crashes on FTS5 punctuation
@@ -1322,7 +1324,11 @@ impl Database {
 
     pub fn list_collection_clip_ids(&self, collection_id: &str) -> Result<Vec<String>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT clip_id FROM collection_clips WHERE collection_id = ?1 ORDER BY added_at DESC",
+            "SELECT cc.clip_id
+             FROM collection_clips cc
+             INNER JOIN clips c ON c.id = cc.clip_id
+             WHERE cc.collection_id = ?1 AND c.deleted_at IS NULL
+             ORDER BY cc.added_at DESC",
         )?;
         let rows = stmt.query_map(params![collection_id], |r| r.get(0))?;
         let mut out = Vec::new();
@@ -1549,7 +1555,11 @@ impl Database {
         error_message: Option<&str>,
         updated_at: i64,
     ) -> Result<bool, DbError> {
-        let pct = progress_pct.clamp(0.0, 100.0);
+        let pct = if progress_pct.is_finite() {
+            progress_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         let updated = self.conn.execute(
             "UPDATE export_jobs
              SET status = ?1, progress_pct = ?2, error_message = ?3, updated_at = ?4

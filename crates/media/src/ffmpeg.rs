@@ -440,7 +440,7 @@ pub fn compute_kept_intervals_rel(
     middle_cuts: &[TimeRangeMs],
 ) -> Vec<(i64, i64)> {
     let start = trim_start_ms.max(0);
-    let end = trim_end_ms.max(start + 200);
+    let end = trim_end_ms.max(start.saturating_add(200));
     let mut cuts: Vec<(i64, i64)> = middle_cuts
         .iter()
         .filter_map(|c| {
@@ -576,13 +576,29 @@ pub fn build_export_plan(
         args.extend(["-ss".into(), format!("{trim_start_secs:.3}")]);
     }
     args.extend(["-i".into(), input_path.to_string_lossy().into_owned()]);
-    if !has_middle_cuts {
+    let omit_duration_cap = clip_duration_ms <= 0
+        && edit.trim_end_ms.is_none()
+        && edit.middle_cuts.is_empty()
+        && !preview_3s_only;
+    if !has_middle_cuts && !omit_duration_cap {
         args.extend(["-t".into(), format!("{span_secs:.3}")]);
     }
 
     if strip_metadata {
         args.extend(["-map_metadata".into(), "-1".into()]);
     }
+
+    let force_mix_multitrack = input_audio_tracks > 1
+        && (has_middle_cuts
+            || edit.auto_normalize_lufs.is_some()
+            || matches!(
+                preset,
+                ExportPreset::Discord10Mb
+                    | ExportPreset::Discord25Mb
+                    | ExportPreset::Discord50Mb
+                    | ExportPreset::AudioMp3
+                    | ExportPreset::AudioWav
+            ));
 
     // When middle cuts are active, defer fades & loudnorm until AFTER atrim+concat so fade-out
     // targets the post-cut tail and loudnorm measures only kept audio.
@@ -592,6 +608,7 @@ pub fn build_export_plan(
         effective_duration_secs,
         input_audio_tracks,
         !has_middle_cuts,
+        force_mix_multitrack,
     );
     let post_concat_audio_chain = if has_middle_cuts {
         build_post_concat_audio_mastering(edit, effective_duration_secs, input_audio_tracks)
@@ -755,7 +772,7 @@ pub fn build_export_plan(
             let x = (base_x + (base_w - w) * 0.5).clamp(0.0, 1.0 - w);
             let y = (base_y + (base_h - h) * 0.5).clamp(0.0, 1.0 - h);
             vfilters.push(format!(
-                "crop=trunc(iw*{w:.4}/2)*2:trunc(ih*{h:.4}/2)*2:trunc(iw*{x:.4}/2)*2:trunc(ih*{y:.4}/2)*2"
+                r"crop=max(2\,trunc(iw*{w:.4}/2)*2):max(2\,trunc(ih*{h:.4}/2)*2):trunc(iw*{x:.4}/2)*2:trunc(ih*{y:.4}/2)*2"
             ));
         }
     }
@@ -880,6 +897,11 @@ pub fn build_export_plan(
         };
     }
 
+    // Guarantee even dimensions for 4:2:0 video codecs (H.264/HEVC/AV1) on odd-sized window captures.
+    if edit.crop.preset == CropPreset::None {
+        vfilters.insert(0, "scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
+    }
+
     // Combine middle cuts + video filters + audio filtergraph cleanly without conflicting -vf/-filter_complex
     let mut muted_all_audio = false;
     if has_middle_cuts {
@@ -985,11 +1007,46 @@ pub fn build_export_plan(
         }
     }
 
-    let (backend, codec) = choose_export_encoder(preset, available_backends, supported_codecs);
+    let is_mov_container = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov"));
+    let filtered_codecs: Vec<VideoCodec>;
+    let filtered_backends: Vec<EncoderBackend>;
+    let (eff_backends, eff_codecs): (&[EncoderBackend], &[VideoCodec]) = if is_mov_container {
+        // FFmpeg's `mov` muxer rejects AV1 (`av1 only supported in MP4 and AVIF`).
+        filtered_codecs = supported_codecs
+            .iter()
+            .copied()
+            .filter(|c| *c != VideoCodec::Av1)
+            .collect();
+        filtered_backends = available_backends
+            .iter()
+            .copied()
+            .filter(|b| *b != EncoderBackend::SvtAv1)
+            .collect();
+        (&filtered_backends, &filtered_codecs)
+    } else {
+        (available_backends, supported_codecs)
+    };
+
+    let (backend, codec) = choose_export_encoder(preset, eff_backends, eff_codecs);
     let encoder_name = ffmpeg_video_encoder_name(backend, codec);
     let mut target_video_kbps = None;
 
     args.extend(["-c:v".into(), encoder_name.into()]);
+
+    // Enforce compatible 8-bit 4:2:0 pixel format for H.264, QSV, Discord, and HDR->SDR exports
+    // so 10-bit sources never fail hardware encoders or produce unplayable High-10 Discord clips.
+    let is_discord = matches!(
+        preset,
+        ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb
+    );
+    if backend == EncoderBackend::Qsv {
+        args.extend(["-pix_fmt".into(), "nv12".into()]);
+    } else if codec == VideoCodec::H264 || is_discord || edit.hdr_to_sdr {
+        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    }
 
     match preset {
         ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb => {
@@ -1003,14 +1060,26 @@ pub fn build_export_plan(
             let video_kbps =
                 calculate_target_video_kbps(effective_duration_secs, target_mb, audio_kbps);
             target_video_kbps = Some(video_kbps);
-            args.extend([
-                "-b:v".into(),
-                format!("{video_kbps}k"),
-                "-maxrate".into(),
-                format!("{}k", (video_kbps as f32 * 1.15) as u32),
-                "-bufsize".into(),
-                format!("{}k", video_kbps * 2),
-            ]);
+            if encoder_name == "libsvtav1" {
+                // SVT-AV1 rejects `-maxrate` in VBR (`-b:v`) mode; use `-preset 8 -b:v -bufsize`.
+                args.extend([
+                    "-preset".into(),
+                    "8".into(),
+                    "-b:v".into(),
+                    format!("{video_kbps}k"),
+                    "-bufsize".into(),
+                    format!("{}k", video_kbps * 2),
+                ]);
+            } else {
+                args.extend([
+                    "-b:v".into(),
+                    format!("{video_kbps}k"),
+                    "-maxrate".into(),
+                    format!("{}k", (video_kbps as f32 * 1.15) as u32),
+                    "-bufsize".into(),
+                    format!("{}k", video_kbps * 2),
+                ]);
+            }
             if !muted_all_audio {
                 args.extend([
                     "-c:a".into(),
@@ -1067,17 +1136,20 @@ fn build_post_concat_audio_mastering(
         .max()
         .unwrap_or(0);
     if max_fade_in_ms > 0 {
-        let d = (max_fade_in_ms as f64) / 1000.0;
+        let d = ((max_fade_in_ms as f64) / 1000.0).min(duration_secs.max(0.001));
         ops.push(format!("afade=t=in:st=0:d={d:.3}"));
     }
     if max_fade_out_ms > 0 {
-        let d = (max_fade_out_ms as f64) / 1000.0;
+        let d = ((max_fade_out_ms as f64) / 1000.0).min(duration_secs.max(0.001));
         let st = (duration_secs - d).max(0.0);
         ops.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
     }
     if let Some(raw_lufs) = edit.auto_normalize_lufs {
         let lufs = sanitize_finite(raw_lufs, -14.0).clamp(-30.0, -5.0);
-        ops.push(format!("loudnorm=I={lufs:.1}:TP=-1.0:LRA=11"));
+        // `loudnorm` internally upsamples to 192 kHz; resample back to 48 kHz for AAC/WAV compatibility.
+        ops.push(format!(
+            "loudnorm=I={lufs:.1}:TP=-1.0:LRA=11,aresample=48000"
+        ));
     }
     if ops.is_empty() {
         None
@@ -1092,6 +1164,7 @@ fn build_audio_filtergraph(
     duration_secs: f64,
     input_audio_tracks: usize,
     include_post_mastering: bool,
+    force_mix_multitrack: bool,
 ) -> AudioGraphResult {
     // Video-only clips (e.g. Windows screen capture or macOS privacy-mode capture) have 0 audio
     // streams; emitting MuteAll ensures `-an` and `concat=...:a=0` without referencing `[0:a:0]`.
@@ -1099,28 +1172,41 @@ fn build_audio_filtergraph(
         return AudioGraphResult::MuteAll;
     }
 
-    if edit.tracks.is_empty() {
-        if include_post_mastering && edit.auto_normalize_lufs.is_some() {
-            let lufs = sanitize_finite(edit.auto_normalize_lufs.unwrap_or(-14.0), -14.0)
-                .clamp(-30.0, -5.0);
-            return AudioGraphResult::Filter(format!(
-                "[0:a:0]loudnorm=I={lufs:.1}:TP=-1.0:LRA=11[aout]"
-            ));
-        }
-        return AudioGraphResult::Passthrough;
-    }
-
-    let valid_tracks: Vec<_> = edit
+    let valid_tracks: Vec<truongclips_core::TrackEditSettings> = edit
         .tracks
         .iter()
         .take(16)
         .filter(|t| (t.track_index as usize) < input_audio_tracks)
+        .cloned()
         .collect();
-    if valid_tracks.is_empty() {
-        return AudioGraphResult::Passthrough;
-    }
 
-    let active_tracks: Vec<_> = valid_tracks.into_iter().filter(|t| !t.muted).collect();
+    let effective_tracks: Vec<truongclips_core::TrackEditSettings> = if valid_tracks.is_empty() {
+        if !force_mix_multitrack && input_audio_tracks == 1 {
+            if include_post_mastering && edit.auto_normalize_lufs.is_some() {
+                let lufs = sanitize_finite(edit.auto_normalize_lufs.unwrap_or(-14.0), -14.0)
+                    .clamp(-30.0, -5.0);
+                return AudioGraphResult::Filter(format!(
+                    "[0:a:0]loudnorm=I={lufs:.1}:TP=-1.0:LRA=11,aresample=48000[aout]"
+                ));
+            }
+            return AudioGraphResult::Passthrough;
+        }
+        if !force_mix_multitrack {
+            return AudioGraphResult::Passthrough;
+        }
+        // Synthesize default unity tracks so multi-track clips mix down cleanly for Discord,
+        // middle cuts, loudnorm, and MP3/WAV exports even when `edit.tracks` is empty/stale.
+        (0..input_audio_tracks.min(16))
+            .map(|i| truongclips_core::TrackEditSettings {
+                track_index: i as u32,
+                ..Default::default()
+            })
+            .collect()
+    } else {
+        valid_tracks
+    };
+
+    let active_tracks: Vec<_> = effective_tracks.into_iter().filter(|t| !t.muted).collect();
     if active_tracks.is_empty() {
         return AudioGraphResult::MuteAll;
     }
@@ -1130,10 +1216,11 @@ fn build_audio_filtergraph(
 
     for (idx, trk) in active_tracks.iter().enumerate() {
         let mut ops = Vec::new();
-        if trk.sync_offset_ms > 0 {
-            ops.push(format!("adelay={}:all=1", trk.sync_offset_ms));
-        } else if trk.sync_offset_ms < 0 {
-            let skip_secs = (i64::from(trk.sync_offset_ms).unsigned_abs() as f64) / 1000.0;
+        let sync_ms = trk.sync_offset_ms.clamp(-10_000, 10_000);
+        if sync_ms > 0 {
+            ops.push(format!("adelay={sync_ms}:all=1"));
+        } else if sync_ms < 0 {
+            let skip_secs = (i64::from(sync_ms).unsigned_abs() as f64) / 1000.0;
             ops.push(format!("atrim=start={skip_secs:.3},asetpts=PTS-STARTPTS"));
         }
         let vol = sanitize_finite(trk.volume, 1.0).clamp(0.0, 3.0);
@@ -1155,11 +1242,11 @@ fn build_audio_filtergraph(
         }
         if include_post_mastering {
             if trk.fade_in_ms > 0 {
-                let d = (trk.fade_in_ms as f64) / 1000.0;
+                let d = ((trk.fade_in_ms as f64) / 1000.0).min(duration_secs.max(0.001));
                 ops.push(format!("afade=t=in:st=0:d={d:.3}"));
             }
             if trk.fade_out_ms > 0 {
-                let d = (trk.fade_out_ms as f64) / 1000.0;
+                let d = ((trk.fade_out_ms as f64) / 1000.0).min(duration_secs.max(0.001));
                 let st = (duration_secs - d).max(0.0);
                 ops.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
             }
@@ -1174,7 +1261,8 @@ fn build_audio_filtergraph(
         track_labels.push((trk.track_index, label));
     }
 
-    // Optional sidechain ducking when enabled and both trigger + target tracks are active & distinct
+    // Optional sidechain ducking when enabled and both trigger + target tracks are active & distinct.
+    // Pad only `[duck_key]` with `apad` so a shorter/shifted trigger track never truncates target audio.
     if edit.ducking.enabled && edit.ducking.trigger_track_index != edit.ducking.target_track_index {
         let trig_pos = track_labels
             .iter()
@@ -1187,7 +1275,8 @@ fn build_audio_filtergraph(
             let targ_orig = track_labels[gp].1.clone();
             let atten_db = sanitize_finite(edit.ducking.attenuation_db, -8.0).clamp(-24.0, -1.0);
             let ratio = ((-atten_db) / 2.0).clamp(2.0, 12.0);
-            chains.push(format!("{trig_orig}asplit=2[duck_key][duck_trig]"));
+            chains.push(format!("{trig_orig}asplit=2[duck_key_raw][duck_trig]"));
+            chains.push("[duck_key_raw]apad[duck_key]".to_string());
             chains.push(format!(
                 "{targ_orig}[duck_key]sidechaincompress=threshold=0.05:ratio={ratio:.1}:attack=20:release=250[duck_targ]"
             ));
@@ -1211,7 +1300,9 @@ fn build_audio_filtergraph(
     if include_post_mastering {
         if let Some(raw_lufs) = edit.auto_normalize_lufs {
             let lufs = sanitize_finite(raw_lufs, -14.0).clamp(-30.0, -5.0);
-            post.push(format!("loudnorm=I={lufs:.1}:TP=-1.0:LRA=11"));
+            post.push(format!(
+                "loudnorm=I={lufs:.1}:TP=-1.0:LRA=11,aresample=48000"
+            ));
         }
     }
 
@@ -1282,6 +1373,7 @@ pub fn probe_clip(path: &Path) -> Result<ProbedClipInfo, MediaError> {
     let mut tracks = Vec::new();
     let mut audio_idx = 0u32;
 
+    let mut max_stream_dur = 0.0f64;
     if let Some(streams) = val["streams"].as_array() {
         for s in streams {
             let stream_dur = s["duration"]
@@ -1294,18 +1386,30 @@ pub fn probe_clip(path: &Path) -> Result<ProbedClipInfo, MediaError> {
                         .or_else(|| s["tags"]["duration"].as_str())
                         .and_then(parse_hms_duration_secs)
                 });
-            if duration_secs <= 0.0 {
-                if let Some(sd) = stream_dur {
-                    duration_secs = duration_secs.max(sd);
-                }
+            if let Some(sd) = stream_dur {
+                max_stream_dur = max_stream_dur.max(sd);
             }
 
             match s["codec_type"].as_str() {
                 Some("video")
                     if width == 0 && s["disposition"]["attached_pic"].as_i64() != Some(1) =>
                 {
-                    width = s["width"].as_i64().unwrap_or(0) as i32;
-                    height = s["height"].as_i64().unwrap_or(0) as i32;
+                    let mut raw_w = s["width"].as_i64().unwrap_or(0) as i32;
+                    let mut raw_h = s["height"].as_i64().unwrap_or(0) as i32;
+                    let rot = s["tags"]["rotate"]
+                        .as_str()
+                        .and_then(|r| r.parse::<i64>().ok())
+                        .or_else(|| {
+                            s["side_data_list"]
+                                .as_array()
+                                .and_then(|arr| arr.iter().find_map(|sd| sd["rotation"].as_i64()))
+                        })
+                        .unwrap_or(0);
+                    if rot.abs() % 180 == 90 {
+                        std::mem::swap(&mut raw_w, &mut raw_h);
+                    }
+                    width = raw_w;
+                    height = raw_h;
                     codec = s["codec_name"].as_str().unwrap_or("h264").to_string();
                     let avg_fps = s["avg_frame_rate"]
                         .as_str()
@@ -1360,6 +1464,9 @@ pub fn probe_clip(path: &Path) -> Result<ProbedClipInfo, MediaError> {
                 _ => {}
             }
         }
+    }
+    if duration_secs <= 0.0 && max_stream_dur > 0.0 {
+        duration_secs = max_stream_dur;
     }
 
     Ok(ProbedClipInfo {
@@ -1422,13 +1529,13 @@ pub fn atomic_write_verify_swap(
         ));
     }
 
-    // Never allow an unverified destructive replacement if ffprobe is unavailable.
+    // Never allow an unverified or video-less destructive replacement if ffprobe is unavailable.
     let probed = match probe_clip(new_temp_path) {
-        Ok(info) if info.duration_ms > 0 => info,
+        Ok(info) if info.duration_ms > 0 && info.width > 0 && info.height > 0 => info,
         Ok(_) => {
             let _ = fs::remove_file(new_temp_path);
             return Err(MediaError::InvalidInput(
-                "Replacement clip reported zero duration; aborting swap to protect original clip."
+                "Replacement clip reported zero duration or missing video stream; aborting swap to protect original clip."
                     .into(),
             ));
         }
@@ -1503,7 +1610,7 @@ pub fn extract_waveform_peaks(
     .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
-    let mut stdout = child.stdout.take().ok_or_else(|| {
+    let stdout = child.stdout.take().ok_or_else(|| {
         MediaError::InvalidInput("Failed to capture FFmpeg waveform stdout pipe".into())
     })?;
     let stderr_handle = child
@@ -1511,104 +1618,111 @@ pub fn extract_waveform_peaks(
         .take()
         .map(|s| std::thread::spawn(move || read_bounded(s, 64 * 1024)));
 
-    // Stream PCM samples into a fixed-capacity coalescing peak buffer (max 4096 floats = 16 KB RAM)
+    // Stream PCM samples on a dedicated reader thread so the calling thread can enforce the
+    // 60s timeout via `child.try_wait()` and kill a stalled FFmpeg process immediately.
     const MAX_CELLS: usize = 4096;
     const MAX_PCM_BYTES: usize = 128 * 1024 * 1024;
+    let cap_reached = std::sync::Arc::new(AtomicBool::new(false));
+    let cap_for_reader = std::sync::Arc::clone(&cap_reached);
+    let pcm_handle = std::thread::spawn(move || {
+        let mut reader = stdout;
+        let mut cells: Vec<f32> = Vec::with_capacity(MAX_CELLS);
+        let mut stride: usize = 1;
+        let mut cur_max: f32 = 0.0;
+        let mut cur_count: usize = 0;
+        let mut leftover_byte: Option<u8> = None;
+        let mut total_bytes: usize = 0;
+        let mut buf = [0u8; 16384];
+
+        let push_sample = |val: f32,
+                           cells: &mut Vec<f32>,
+                           stride: &mut usize,
+                           cur_max: &mut f32,
+                           cur_count: &mut usize| {
+            *cur_max = cur_max.max(val);
+            *cur_count += 1;
+            if *cur_count >= *stride {
+                cells.push(*cur_max);
+                *cur_max = 0.0;
+                *cur_count = 0;
+                if cells.len() >= MAX_CELLS {
+                    let mut merged = Vec::with_capacity(MAX_CELLS / 2);
+                    for pair in cells.chunks(2) {
+                        let p = if pair.len() == 2 {
+                            pair[0].max(pair[1])
+                        } else {
+                            pair[0]
+                        };
+                        merged.push(p);
+                    }
+                    *cells = merged;
+                    *stride = stride.saturating_mul(2);
+                }
+            }
+        };
+
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_bytes = total_bytes.saturating_add(n);
+                    let mut i = 0;
+                    if let Some(prev) = leftover_byte.take() {
+                        let val =
+                            i16::from_le_bytes([prev, buf[0]]).unsigned_abs() as f32 / 32768.0;
+                        push_sample(val, &mut cells, &mut stride, &mut cur_max, &mut cur_count);
+                        i = 1;
+                    }
+                    while i + 1 < n {
+                        let val = i16::from_le_bytes([buf[i], buf[i + 1]]).unsigned_abs() as f32
+                            / 32768.0;
+                        push_sample(val, &mut cells, &mut stride, &mut cur_max, &mut cur_count);
+                        i += 2;
+                    }
+                    if i < n {
+                        leftover_byte = Some(buf[i]);
+                    }
+                    if total_bytes >= MAX_PCM_BYTES {
+                        cap_for_reader.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if cur_count > 0 {
+            cells.push(cur_max);
+        }
+        cells
+    });
+
     let start = Instant::now();
     let timeout = Duration::from_secs(60);
-
-    let mut cells: Vec<f32> = Vec::with_capacity(MAX_CELLS);
-    let mut stride: usize = 1;
-    let mut cur_max: f32 = 0.0;
-    let mut cur_count: usize = 0;
-    let mut leftover_byte: Option<u8> = None;
-    let mut total_bytes: usize = 0;
-    let mut buf = [0u8; 16384];
     let mut hit_cap_or_timeout = false;
-
-    loop {
-        if start.elapsed() >= timeout {
+    let status = loop {
+        if cap_reached.load(Ordering::Acquire) || start.elapsed() >= timeout {
             hit_cap_or_timeout = true;
             let _ = child.kill();
-            break;
+            break child.wait()?;
         }
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                total_bytes = total_bytes.saturating_add(n);
-                let mut i = 0;
-                if let Some(prev) = leftover_byte.take() {
-                    let val = i16::from_le_bytes([prev, buf[0]]).unsigned_abs() as f32 / 32768.0;
-                    cur_max = cur_max.max(val);
-                    cur_count += 1;
-                    if cur_count >= stride {
-                        cells.push(cur_max);
-                        cur_max = 0.0;
-                        cur_count = 0;
-                        if cells.len() >= MAX_CELLS {
-                            let mut merged = Vec::with_capacity(MAX_CELLS / 2);
-                            for pair in cells.chunks(2) {
-                                let p = if pair.len() == 2 {
-                                    pair[0].max(pair[1])
-                                } else {
-                                    pair[0]
-                                };
-                                merged.push(p);
-                            }
-                            cells = merged;
-                            stride = stride.saturating_mul(2);
-                        }
-                    }
-                    i = 1;
-                }
-                while i + 1 < n {
-                    let val =
-                        i16::from_le_bytes([buf[i], buf[i + 1]]).unsigned_abs() as f32 / 32768.0;
-                    cur_max = cur_max.max(val);
-                    cur_count += 1;
-                    if cur_count >= stride {
-                        cells.push(cur_max);
-                        cur_max = 0.0;
-                        cur_count = 0;
-                        if cells.len() >= MAX_CELLS {
-                            let mut merged = Vec::with_capacity(MAX_CELLS / 2);
-                            for pair in cells.chunks(2) {
-                                let p = if pair.len() == 2 {
-                                    pair[0].max(pair[1])
-                                } else {
-                                    pair[0]
-                                };
-                                merged.push(p);
-                            }
-                            cells = merged;
-                            stride = stride.saturating_mul(2);
-                        }
-                    }
-                    i += 2;
-                }
-                if i < n {
-                    leftover_byte = Some(buf[i]);
-                }
-                if total_bytes >= MAX_PCM_BYTES {
-                    hit_cap_or_timeout = true;
-                    let _ = child.kill();
-                    break;
-                }
-            }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => {
+            Err(e) => {
                 let _ = child.kill();
-                break;
+                let _ = child.wait();
+                let _ = pcm_handle.join();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(MediaError::Io(e));
             }
         }
-    }
-    drop(stdout);
+    };
 
-    if cur_count > 0 {
-        cells.push(cur_max);
-    }
-
-    let status = child.wait()?;
+    let cells = pcm_handle.join().unwrap_or_default();
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -1723,6 +1837,7 @@ fn clips_stream_copy_compatible(probes: &[Option<ProbedClipInfo>]) -> bool {
             return false;
         };
         p.codec == first.codec
+            && p.is_hdr == first.is_hdr
             && p.width == first.width
             && p.height == first.height
             && (p.fps.round() as i64 - first_fps).abs() <= 1

@@ -333,4 +333,78 @@ fn real_ffmpeg_end_to_end_pipeline() {
     let mixed_info = probe_clip(&mixed_montage).expect("probe mixed montage");
     assert_eq!(mixed_info.tracks.len(), 1);
     assert!(mixed_info.duration_ms >= 5200);
+
+    // 13. Sidechain ducking with negative sync_offset_ms on trigger track + loudnorm
+    //     must not truncate target audio and must resample loudnorm back to 48000 Hz.
+    let mut duck_edit = edit.clone();
+    duck_edit.tracks[1].sync_offset_ms = -800;
+    duck_edit.ducking.enabled = true;
+    duck_edit.ducking.trigger_track_index = 1;
+    duck_edit.ducking.target_track_index = 0;
+    let duck_out = dir.path().join("ducked_loudnorm.mp4");
+    let duck_plan = build_export_plan(
+        &src_clip,
+        &duck_out,
+        info.duration_ms,
+        info.tracks.len(),
+        &duck_edit,
+        ExportPreset::Discord10Mb,
+        &[EncoderBackend::X264],
+        &[VideoCodec::H264],
+        true,
+        None,
+        false,
+    );
+    run_ffmpeg(&duck_plan.args).expect("ducking + loudnorm export");
+    let duck_info = probe_clip(&duck_out).expect("probe ducked export");
+    assert!(duck_info.duration_ms >= 2100);
+    assert_eq!(duck_info.tracks.len(), 1);
+    assert_eq!(duck_info.tracks[0].sample_rate_hz, 48_000);
+
+    // 14. MOV container automatically avoids AV1 even when SVT-AV1 is preferred
+    let mov_out = dir.path().join("export_no_av1.mov");
+    let mov_plan = build_export_plan(
+        &src_clip,
+        &mov_out,
+        info.duration_ms,
+        info.tracks.len(),
+        &ClipEditPayload::default(),
+        ExportPreset::OriginalQuality,
+        &[EncoderBackend::SvtAv1, EncoderBackend::X264],
+        &[VideoCodec::Av1, VideoCodec::H264],
+        true,
+        None,
+        true,
+    );
+    assert_ne!(mov_plan.selected_encoder, "libsvtav1");
+    run_ffmpeg(&mov_plan.args).expect("MOV export falling back off AV1");
+    assert!(fs::metadata(&mov_out).expect("mov meta").len() > 1000);
+
+    // 15. SVT-AV1 Discord export (if bundled ffmpeg supports libsvtav1) must not fail with -maxrate
+    if let Some(ffmpeg_bin) = locate_binary("ffmpeg") {
+        let has_svtav1 = std::process::Command::new(ffmpeg_bin)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libsvtav1"));
+        if has_svtav1 {
+            let av1_out = dir.path().join("discord_svtav1.mp4");
+            let av1_plan = build_export_plan(
+                &src_clip,
+                &av1_out,
+                info.duration_ms,
+                info.tracks.len(),
+                &ClipEditPayload::default(),
+                ExportPreset::Discord10Mb,
+                &[EncoderBackend::SvtAv1, EncoderBackend::X264],
+                &[VideoCodec::Av1, VideoCodec::H264],
+                true,
+                None,
+                true,
+            );
+            assert_eq!(av1_plan.selected_encoder, "libsvtav1");
+            run_ffmpeg(&av1_plan.args).expect("SVT-AV1 Discord 10 MB export");
+            let av1_info = probe_clip(&av1_out).expect("probe svtav1 export");
+            assert!(av1_info.file_size_bytes > 1000);
+        }
+    }
 }

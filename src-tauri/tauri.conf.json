@@ -45,7 +45,7 @@
   },
   "plugins": {
     "shell": {
-      "open": "^(?:https://github\\.com/iant4093/TruongClips(?:/[A-Za-z0-9\\-._~/%#?=&]*)?|x-apple\\.systempreferences:com\\.apple\\.preference\\.security\\?Privacy_[A-Za-z]+)$"
+      "open": "^(?:https://github\\.com/iant4093/TruongClips/releases(?:/tag/v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9\\-]+)?)?|x-apple\\.systempreferences:com\\.apple\\.preference\\.security\\?Privacy_(?:ScreenCapture|AudioCapture|Microphone))$"
     },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlBOTM1NzZGNjQ4MEMxRTQKUldUa3dZQmtiMWVUbWc4bnRzV3k0ZGlOVSt5VXhMNVJ1U0xsK1hPakdmYlJzUVpxUC84RnVYZVMK",

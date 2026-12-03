@@ -286,17 +286,15 @@ impl LiveCaptureSupervisor {
 
         // Always advance generation on every worker spawn (including pause/resume and watchdog
         // restarts) so new `seg_g<gen>_000000.mkv` files never collide with or mis-sort against
-        // older segments in `ring_dir`.
+        // older segments in `ring_dir`. Run with `current_dir(&self.ring_dir)` and a relative
+        // segment pattern so `%` characters inside `ring_dir` never break FFmpeg's segment muxer.
         self.generation = self.generation.saturating_add(1);
-        let pattern = self
-            .ring_dir
-            .join(format!("seg_g{:06}_%06d.mkv", self.generation))
-            .to_string_lossy()
-            .into_owned();
+        let pattern = format!("seg_g{:06}_%06d.mkv", self.generation);
 
         let _ = fs::create_dir_all(&self.ring_dir);
         let mut cmd = Command::new(ffmpeg);
-        cmd.args(&profile.args)
+        cmd.current_dir(&self.ring_dir)
+            .args(&profile.args)
             .arg(&pattern)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -337,7 +335,7 @@ impl LiveCaptureSupervisor {
 
     pub fn ring_stats(&self) -> RingStats {
         let gen_prefix = self.current_generation_prefix();
-        let mut segs: Vec<(String, PathBuf, u64)> = Vec::new();
+        let mut segs: Vec<(u64, String, PathBuf, u64)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.ring_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -345,19 +343,19 @@ impl LiveCaptureSupervisor {
                     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
-                    if !name.starts_with(&gen_prefix) {
+                    let Some(seq) = parse_segment_seq(name, &gen_prefix) else {
                         continue;
-                    }
+                    };
                     if let Ok(meta) = entry.metadata() {
-                        segs.push((name.to_string(), path, meta.len()));
+                        segs.push((seq, name.to_string(), path, meta.len()));
                     }
                 }
             }
         }
-        // Segment filenames are monotonic (`seg_g<06d>_<06d>.mkv`), immune to wall-clock skew.
-        segs.sort_by(|a, b| a.0.cmp(&b.0));
-        let total_bytes: u64 = segs.iter().map(|(_, _, sz)| *sz).sum();
-        let segments: Vec<PathBuf> = segs.into_iter().map(|(_, p, _)| p).collect();
+        // Sort numerically by segment sequence number so sorting stays monotonic past 1,000,000.
+        segs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let total_bytes: u64 = segs.iter().map(|(_, _, _, sz)| *sz).sum();
+        let segments: Vec<PathBuf> = segs.into_iter().map(|(_, _, p, _)| p).collect();
         let count = segments.len();
         let buffered_secs =
             (count as f32 * self.segment_secs as f32).min(self.max_duration_secs as f32);
@@ -490,27 +488,33 @@ pub struct RemuxSnapshot {
     pub is_capturing: bool,
 }
 
+fn parse_segment_seq(name: &str, gen_prefix: &str) -> Option<u64> {
+    let rest = name.strip_prefix(gen_prefix)?;
+    let num = rest.strip_suffix(".mkv")?;
+    num.parse::<u64>().ok()
+}
+
 /// Scans `ring_dir` for finalized segments matching `snap.generation` and stages them into a
 /// dedicated temp directory via hard-links (fallback copy), safe to invoke inside `spawn_blocking`.
 pub fn stage_remux_segments_off_lock(
     snap: &RemuxSnapshot,
 ) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
     let gen_prefix = format!("seg_g{:06}_", snap.generation);
-    let mut segs: Vec<(String, PathBuf)> = Vec::new();
+    let mut segs: Vec<(u64, String, PathBuf)> = Vec::new();
     if let Ok(entries) = fs::read_dir(&snap.ring_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("mkv") {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with(&gen_prefix) {
-                        segs.push((name.to_string(), path));
+                    if let Some(seq) = parse_segment_seq(name, &gen_prefix) {
+                        segs.push((seq, name.to_string(), path));
                     }
                 }
             }
         }
     }
-    segs.sort_by(|a, b| a.0.cmp(&b.0));
-    let segments: Vec<PathBuf> = segs.into_iter().map(|(_, p)| p).collect();
+    segs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let segments: Vec<PathBuf> = segs.into_iter().map(|(_, _, p)| p).collect();
     let buffered_secs =
         (segments.len() as f32 * snap.segment_secs as f32).min(snap.max_duration_secs as f32);
 
@@ -551,16 +555,28 @@ pub fn stage_remux_segments_off_lock(
     let mut staged = Vec::with_capacity(non_empty.len());
     for (i, seg) in non_empty.iter().enumerate() {
         let dst = stage_dir.join(format!("seg_{i:06}.mkv"));
-        if fs::hard_link(seg, &dst).is_err() {
-            if let Err(err) = fs::copy(seg, &dst) {
-                let _ = fs::remove_dir_all(&stage_dir);
-                return Err(format!(
-                    "Failed to stage ring-buffer segment {} for remux: {err}",
-                    seg.display()
-                ));
+        match fs::hard_link(seg, &dst) {
+            Ok(()) => staged.push(dst),
+            Err(link_err) if link_err.kind() == std::io::ErrorKind::NotFound => {
+                // Oldest segment was pruned concurrently by the watcher tick; skip cleanly.
+                continue;
             }
+            Err(_) => match fs::copy(seg, &dst) {
+                Ok(_) => staged.push(dst),
+                Err(copy_err) if copy_err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(copy_err) => {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(format!(
+                        "Failed to stage ring-buffer segment {} for remux: {copy_err}",
+                        seg.display()
+                    ));
+                }
+            },
         }
-        staged.push(dst);
+    }
+    if staged.is_empty() {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err("All candidate ring-buffer segments were rotated; try again.".into());
     }
 
     Ok((stage_dir, staged, buffered_secs))
@@ -633,6 +649,10 @@ pub fn remux_staged_segments_to_mp4(
         "0".into(),
         "-i".into(),
         manifest_path.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:v?".into(),
+        "-map".into(),
+        "0:a?".into(),
         "-c".into(),
         "copy".into(),
         "-avoid_negative_ts".into(),
@@ -658,8 +678,14 @@ pub fn salvage_session_mkv(
             "error".into(),
             "-i".into(),
             temp_mkv.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0:v?".into(),
+            "-map".into(),
+            "0:a?".into(),
             "-c".into(),
             "copy".into(),
+            "-avoid_negative_ts".into(),
+            "make_zero".into(),
             "-movflags".into(),
             "+faststart".into(),
             dest_mp4.to_string_lossy().into_owned(),

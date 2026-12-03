@@ -40,9 +40,26 @@ pub fn run() {
                 if let Ok(clips) = db.list_clips(true) {
                     let mut allowed = std::collections::HashSet::new();
                     for c in clips {
-                        if let Some(parent) = std::path::Path::new(&c.file_path).parent() {
-                            if allowed.insert(parent.to_path_buf()) {
-                                let _ = app.asset_protocol_scope().allow_directory(parent, false);
+                        let p = std::path::PathBuf::from(&c.file_path);
+                        let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "mp4" | "mkv" | "mov" | "webm"
+                            )
+                        });
+                        if !ext_ok
+                            || truongclips_core::config::is_unc_or_network_path(&p)
+                            || truongclips_core::config::has_windows_verbatim_or_device_prefix(&p)
+                            || truongclips_core::config::has_unsafe_windows_component(&p)
+                        {
+                            continue;
+                        }
+                        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                            if meta.is_file()
+                                && !meta.file_type().is_symlink()
+                                && allowed.insert(p.clone())
+                            {
+                                let _ = app.asset_protocol_scope().allow_file(&p);
                             }
                         }
                     }

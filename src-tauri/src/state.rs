@@ -52,6 +52,56 @@ pub struct AppState {
     cancel_flag: Arc<AtomicBool>,
 }
 
+fn has_no_symlink_ancestors(path: &Path) -> bool {
+    let mut current = PathBuf::new();
+    for comp in path.components() {
+        current.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if current == Path::new("/tmp")
+                || current == Path::new("/var")
+                || current == Path::new("/etc")
+            {
+                continue;
+            }
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn path_is_within_canonical(child: &Path, parent: &Path) -> bool {
+    let norm = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy().into_owned();
+                if cfg!(target_os = "windows") {
+                    s.to_ascii_lowercase()
+                } else {
+                    s
+                }
+            })
+            .collect()
+    };
+    let c = norm(child);
+    let p = norm(parent);
+    !p.is_empty() && c.len() >= p.len() && c[..p.len()] == p[..]
+}
+
 fn sweep_stale_temp_artifacts(data_dir: &Path) {
     for sub in ["whisper_work", "montage_work", "previews"] {
         let dir = data_dir.join(sub);
@@ -131,13 +181,37 @@ impl AppState {
         let _ = db.reset_stuck_export_jobs(now);
         if let Ok(expired) = db.purge_expired_trash(now - retention_days * 86_400) {
             if let Ok(canonical_out) = fs::canonicalize(&cfg.output_dir) {
-                for clip in expired {
-                    let p = Path::new(&clip.file_path);
-                    if let Ok(meta) = fs::symlink_metadata(p) {
-                        if meta.is_file() && !meta.file_type().is_symlink() {
-                            if let Ok(canon_clip) = fs::canonicalize(p) {
-                                if canon_clip.starts_with(&canonical_out) {
-                                    let _ = fs::remove_file(p);
+                if !truongclips_core::config::is_unc_or_network_path(&canonical_out) {
+                    for (clip, safe_to_unlink) in expired {
+                        if !safe_to_unlink {
+                            continue;
+                        }
+                        let p = Path::new(&clip.file_path);
+                        if !p.is_absolute()
+                            || truongclips_core::config::is_unc_or_network_path(p)
+                            || truongclips_core::config::has_windows_verbatim_or_device_prefix(p)
+                            || truongclips_core::config::has_unsafe_windows_component(p)
+                        {
+                            continue;
+                        }
+                        let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "mp4" | "mkv" | "mov" | "webm"
+                            )
+                        });
+                        if !ext_ok || !has_no_symlink_ancestors(p) {
+                            continue;
+                        }
+                        if let Ok(meta) = fs::symlink_metadata(p) {
+                            if meta.is_file() && !meta.file_type().is_symlink() {
+                                if let Ok(canon_clip) = fs::canonicalize(p) {
+                                    if !truongclips_core::config::is_unc_or_network_path(
+                                        &canon_clip,
+                                    ) && path_is_within_canonical(&canon_clip, &canonical_out)
+                                    {
+                                        let _ = fs::remove_file(p);
+                                    }
                                 }
                             }
                         }

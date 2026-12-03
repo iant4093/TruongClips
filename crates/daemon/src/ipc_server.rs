@@ -893,6 +893,15 @@ async fn dispatch_request(
             )
         }
         IpcRequest::SetCaptureTarget { target } => {
+            if let Err(msg) = validate_capture_target(&target) {
+                return (
+                    IpcResponse::Error {
+                        code: "invalid_capture_target".into(),
+                        message: msg,
+                    },
+                    false,
+                );
+            }
             let probe_target = target.clone();
             let (mons, preprobed) = tokio::task::spawn_blocking(move || {
                 let mons = platform_detector().list_monitors().unwrap_or_default();
@@ -1370,6 +1379,36 @@ async fn dispatch_request(
     }
 }
 
+fn validate_capture_target(target: &CaptureTarget) -> Result<(), String> {
+    match target {
+        CaptureTarget::ActiveGameOrDisplay => Ok(()),
+        CaptureTarget::Monitor { id, name } => {
+            if id.trim().is_empty()
+                || id.chars().count() > 256
+                || id.chars().any(|c| c.is_control())
+            {
+                return Err("Invalid monitor ID in capture target.".into());
+            }
+            if name.trim().is_empty()
+                || name.chars().count() > 256
+                || name.chars().any(|c| c.is_control())
+            {
+                return Err("Invalid monitor name in capture target.".into());
+            }
+            Ok(())
+        }
+        CaptureTarget::Window { title, .. } => {
+            if title.trim().is_empty()
+                || title.chars().count() > 256
+                || title.chars().any(|c| c.is_control())
+            {
+                return Err("Invalid window title in capture target.".into());
+            }
+            Ok(())
+        }
+    }
+}
+
 fn probe_platform_gpu() -> GpuCapabilities {
     #[cfg(target_os = "windows")]
     {
@@ -1724,12 +1763,18 @@ pub async fn run_ipc_server(
             first_instance: bool,
         ) -> std::io::Result<NamedPipeServer> {
             // Restrict pipe access explicitly to the current user's TokenUser SID + SYSTEM
-            // (so elevated daemon <-> non-elevated UI always works while blocking other users & Everyone).
+            // without WRITE_DAC/WRITE_OWNER/DELETE, and enforce a Medium-IL mandatory label
+            // so elevated daemon <-> non-elevated UI works while blocking Low-IL/AppContainer
+            // and other local users. Fail closed if the current user SID cannot be resolved.
             const SDDL_REVISION_1: u32 = 1;
-            let sddl_str = match current_user_sid_string() {
-                Some(sid) => format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)\0"),
-                None => "D:P(A;;GA;;;OW)(A;;GA;;;SY)\0".to_string(),
-            };
+            let sid = current_user_sid_string().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Failed to resolve current user SID for Named Pipe security descriptor",
+                )
+            })?;
+            let sddl_str =
+                format!("O:{sid}D:P(A;;0x0012019f;;;{sid})(A;;GA;;;SY)S:(ML;;NW;;;ME)\0");
             let sddl: Vec<u16> = sddl_str.encode_utf16().collect();
             let mut sd_ptr: *mut c_void = std::ptr::null_mut();
             let ok = unsafe {
@@ -1821,51 +1866,91 @@ pub async fn run_ipc_server(
 
     #[cfg(not(target_os = "windows"))]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{
+            DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+        };
+        use std::os::unix::io::AsRawFd;
         use tokio::net::{UnixListener, UnixStream};
 
+        extern "C" {
+            fn geteuid() -> u32;
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+
+        let expected_uid = unsafe { geteuid() };
         let sock_path = PathBuf::from(&endpoint);
-        let mut dedicated_parent: Option<PathBuf> = None;
-        if let Some(parent) = sock_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-                let parent_meta = std::fs::symlink_metadata(parent)?;
-                let is_shared_tmp = parent == std::path::Path::new("/tmp")
-                    || parent == std::path::Path::new("/private/tmp")
-                    || parent == std::path::Path::new("/var/tmp");
-                if !is_shared_tmp {
-                    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-                        anyhow::bail!(
-                            "IPC socket parent directory is not a safe directory: {}",
-                            parent.display()
-                        );
-                    }
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-                    dedicated_parent = Some(parent.to_path_buf());
-                }
+        let parent = sock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("IPC socket path must have a parent directory"))?;
+        let is_shared_tmp = parent == std::path::Path::new("/")
+            || parent == std::path::Path::new("/tmp")
+            || parent == std::path::Path::new("/private/tmp")
+            || parent == std::path::Path::new("/var/tmp");
+        if is_shared_tmp {
+            anyhow::bail!(
+                "Refusing to bind IPC socket directly inside shared directory: {}",
+                parent.display()
+            );
+        }
+
+        // Atomically create private 0o700 directory and verify ownership/non-symlink BEFORE touching sock_path.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        let parent_meta = std::fs::symlink_metadata(parent)?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            anyhow::bail!(
+                "IPC socket parent directory is not a safe directory: {}",
+                parent.display()
+            );
+        }
+        if parent_meta.uid() != expected_uid {
+            anyhow::bail!("IPC socket parent directory is not owned by current user");
+        }
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+
+        // Acquire an exclusive non-blocking flock inside the private 0o700 directory so two
+        // concurrent daemon starts cannot race on stale socket unlinking.
+        let lock_path = parent.join("daemon.lock");
+        if let Ok(lm) = std::fs::symlink_metadata(&lock_path) {
+            if lm.file_type().is_symlink() || !lm.is_file() {
+                anyhow::bail!("Refusing to open non-regular IPC lock file");
             }
+        }
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+        let lock_meta = lock_file.metadata()?;
+        if !lock_meta.is_file() || lock_meta.uid() != expected_uid {
+            anyhow::bail!("IPC lock file is not a regular file owned by current user");
+        }
+        if unsafe { flock(lock_file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            anyhow::bail!("Another truongclips-daemon is already running on {endpoint}");
         }
 
         if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!("Refusing to bind IPC socket over symlink: {endpoint}");
+            if !meta.file_type().is_socket() {
+                anyhow::bail!("Refusing to unlink non-socket path at IPC endpoint: {endpoint}");
             }
             if UnixStream::connect(&sock_path).await.is_ok() {
                 anyhow::bail!("Another truongclips-daemon is already listening on {endpoint}");
             }
-            let _ = std::fs::remove_file(&sock_path);
+            std::fs::remove_file(&sock_path)?;
         }
 
         // Bind single-instance Unix socket FIRST before initializing capture/ring_dir/hotkeys.
         let listener = UnixListener::bind(&sock_path)?;
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
-        let expected_uid = std::fs::symlink_metadata(&sock_path)?.uid();
-        if let Some(ref parent) = dedicated_parent {
-            let parent_uid = std::fs::symlink_metadata(parent)?.uid();
-            if parent_uid != expected_uid {
-                let _ = std::fs::remove_file(&sock_path);
-                anyhow::bail!("IPC socket parent directory is not owned by current user");
-            }
+        if std::fs::symlink_metadata(&sock_path)?.uid() != expected_uid {
+            let _ = std::fs::remove_file(&sock_path);
+            anyhow::bail!("Bound IPC socket is not owned by current user");
         }
 
         let (state, hk_task, watcher_task) =
@@ -1917,6 +2002,7 @@ pub async fn run_ipc_server(
         }
         finalize_daemon_shutdown(&state, &shutdown_tx, hk_task, watcher_task).await;
         let _ = std::fs::remove_file(&sock_path);
+        drop(lock_file);
         Ok(())
     }
 }

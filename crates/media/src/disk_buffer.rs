@@ -121,7 +121,7 @@ impl DiskRingBuffer {
 
     pub fn allocate_next_segment_path(&mut self, extension: &str) -> (u64, PathBuf) {
         let idx = self.next_index;
-        self.next_index += 1;
+        self.next_index = self.next_index.checked_add(1).unwrap_or(1);
         let path = self.root_dir.join(format!("seg_{idx:08}.{extension}"));
         (idx, path)
     }
@@ -132,7 +132,14 @@ impl DiskRingBuffer {
         path: PathBuf,
         duration_secs: f32,
     ) -> Result<(), DiskBufferError> {
-        let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let size_bytes = fs::metadata(&path)?.len();
+        if size_bytes == 0 {
+            let _ = fs::remove_file(&path);
+            return Err(DiskBufferError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Refusing to commit empty 0-byte segment",
+            )));
+        }
         let safe_dur = if duration_secs.is_finite() {
             duration_secs.max(0.0)
         } else {

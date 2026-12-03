@@ -12,6 +12,9 @@ use truongclips_ai_local::{
     WhisperModelSpec,
 };
 use truongclips_capture_traits::AppDetector;
+use truongclips_core::config::{
+    has_unsafe_windows_component, has_windows_verbatim_or_device_prefix, is_unc_or_network_path,
+};
 use truongclips_core::{
     normalize_clip_path, AppConfig, AudioDeviceSummary, BookmarkRecord, CaptionSegment,
     CaptureTarget, ClipEditPayload, ClipEditRecord, ClipRecord, CollectionRecord,
@@ -68,26 +71,6 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
     }
 }
 
-fn is_unc_or_network_path(path: &Path) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use std::path::Prefix;
-        if let Some(Component::Prefix(p)) = path.components().next() {
-            return matches!(
-                p.kind(),
-                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
-            );
-        }
-        let s = path.to_string_lossy();
-        (s.starts_with(r"\\") && !s.starts_with(r"\\?\")) || s.starts_with("//")
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let s = path.to_string_lossy();
-        s.starts_with(r"\\") || s.starts_with("//")
-    }
-}
-
 fn is_bare_filesystem_root(path: &Path) -> bool {
     !path.components().any(|c| matches!(c, Component::Normal(_)))
 }
@@ -109,6 +92,104 @@ fn strip_win_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn normalized_components(path: &Path) -> Vec<String> {
+    let stripped = strip_win_verbatim_prefix(path);
+    stripped
+        .components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().into_owned();
+            if cfg!(target_os = "windows") {
+                s.to_ascii_lowercase()
+            } else {
+                s
+            }
+        })
+        .collect()
+}
+
+fn path_is_within_dir(child: &Path, dir: &Path) -> bool {
+    let c = normalized_components(child);
+    let d = normalized_components(dir);
+    !d.is_empty() && c.len() >= d.len() && c[..d.len()] == d[..]
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    path_is_within_dir(a, b) || path_is_within_dir(b, a)
+}
+
+/// Resolves the nearest existing ancestor via `fs::canonicalize` and rejects mapped network/SMB drives
+/// (whose canonical path becomes `\\?\UNC\...`), then reattaches any non-existent trailing components.
+fn resolve_path_with_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(cur) = cursor {
+        match fs::canonicalize(cur) {
+            Ok(canon) => {
+                if is_unc_or_network_path(&canon) {
+                    return Err("Mapped network/UNC paths are not allowed.".into());
+                }
+                let mut resolved = strip_win_verbatim_prefix(&canon);
+                for seg in tail.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = cur.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                cursor = cur.parent();
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to resolve path ancestor {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Path has no existing local filesystem root: {}",
+        path.display()
+    ))
+}
+
+fn canonical_data_dir(state: &AppState) -> PathBuf {
+    fs::canonicalize(state.data_dir())
+        .map(|p| strip_win_verbatim_prefix(&p))
+        .unwrap_or_else(|_| strip_win_verbatim_prefix(state.data_dir()))
+}
+
+fn validate_capture_target(target: &CaptureTarget) -> Result<(), String> {
+    match target {
+        CaptureTarget::ActiveGameOrDisplay => Ok(()),
+        CaptureTarget::Monitor { id, name } => {
+            if id.trim().is_empty()
+                || id.chars().count() > 256
+                || id.chars().any(|c| c.is_control())
+            {
+                return Err("Invalid monitor ID in capture target.".into());
+            }
+            if name.trim().is_empty()
+                || name.chars().count() > 256
+                || name.chars().any(|c| c.is_control())
+            {
+                return Err("Invalid monitor name in capture target.".into());
+            }
+            Ok(())
+        }
+        CaptureTarget::Window { title, .. } => {
+            if title.trim().is_empty()
+                || title.chars().count() > 256
+                || title.chars().any(|c| c.is_control())
+            {
+                return Err("Invalid window title in capture target.".into());
+            }
+            Ok(())
+        }
+    }
+}
+
 fn verify_no_symlink_ancestors(path: &Path) -> Result<(), String> {
     let mut current = PathBuf::new();
     for comp in path.components() {
@@ -127,12 +208,21 @@ fn verify_no_symlink_ancestors(path: &Path) -> Result<(), String> {
                 continue;
             }
         }
-        if let Ok(meta) = fs::symlink_metadata(&current) {
-            // In Rust 1.94, `file_type().is_symlink()` detects POSIX symlinks AND Windows symlinks
-            // + NTFS junctions without falsely rejecting OneDrive Cloud Files / CompactOS reparse points.
-            if meta.file_type().is_symlink() {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                // In Rust 1.94, `file_type().is_symlink()` detects POSIX symlinks AND Windows symlinks
+                // + NTFS junctions without falsely rejecting OneDrive Cloud Files / CompactOS reparse points.
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to traverse or modify symlink/junction path: {}",
+                        current.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
                 return Err(format!(
-                    "Refusing to traverse or modify symlink/junction path: {}",
+                    "Failed to inspect ancestor path {}: {e}",
                     current.display()
                 ));
             }
@@ -143,7 +233,7 @@ fn verify_no_symlink_ancestors(path: &Path) -> Result<(), String> {
 
 fn validate_media_input_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty() || trimmed.starts_with('-') || raw.chars().any(|c| c.is_control()) {
         return Err("Invalid media file path.".into());
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -155,8 +245,17 @@ fn validate_media_input_path(raw: &str) -> Result<PathBuf, String> {
         }
     }
     let pb = PathBuf::from(trimmed);
-    if is_unc_or_network_path(&pb) {
-        return Err("Network/UNC media paths are not allowed.".into());
+    if !pb.is_absolute() {
+        return Err("Media input path must be an absolute path.".into());
+    }
+    if pb.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Media input path must not contain parent directory traversal ('..').".into());
+    }
+    if is_unc_or_network_path(&pb)
+        || has_windows_verbatim_or_device_prefix(&pb)
+        || has_unsafe_windows_component(&pb)
+    {
+        return Err("Network, device, or unsafe media paths are not allowed.".into());
     }
     verify_no_symlink_ancestors(&pb)?;
     let canonical = fs::canonicalize(&pb)
@@ -170,17 +269,25 @@ fn validate_media_input_path(raw: &str) -> Result<PathBuf, String> {
     Ok(strip_win_verbatim_prefix(&canonical))
 }
 
-fn validate_output_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
+fn validate_output_path(
+    raw: &str,
+    allowed_exts: &[&str],
+    data_dir: &Path,
+) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty() || trimmed.starts_with('-') || raw.chars().any(|c| c.is_control()) {
         return Err("Invalid output path.".into());
     }
     let pb = PathBuf::from(trimmed);
     if !pb.is_absolute() {
         return Err("Output path must be an absolute path.".into());
     }
-    if is_unc_or_network_path(&pb) || is_bare_filesystem_root(&pb) {
-        return Err("Output path must be a local non-root path.".into());
+    if is_unc_or_network_path(&pb)
+        || has_windows_verbatim_or_device_prefix(&pb)
+        || has_unsafe_windows_component(&pb)
+        || is_bare_filesystem_root(&pb)
+    {
+        return Err("Output path must be a safe local non-root path.".into());
     }
     if pb.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Output path must not contain parent directory traversal ('..').".into());
@@ -197,7 +304,17 @@ fn validate_output_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, Str
         ));
     }
     verify_no_symlink_ancestors(&pb)?;
-    Ok(pb)
+    let resolved = resolve_path_with_existing_ancestor(&pb)?;
+    if is_bare_filesystem_root(&resolved) {
+        return Err("Output path must not target a filesystem root.".into());
+    }
+    let canon_data = fs::canonicalize(data_dir)
+        .map(|p| strip_win_verbatim_prefix(&p))
+        .unwrap_or_else(|_| strip_win_verbatim_prefix(data_dir));
+    if path_is_within_dir(&resolved, &canon_data) {
+        return Err("Output path cannot write inside TruongClips internal data directory.".into());
+    }
+    Ok(resolved)
 }
 
 fn allowed_exts_for_preset(preset: ExportPreset) -> &'static [&'static str] {
@@ -418,6 +535,7 @@ pub async fn set_capture_target(
     state: State<'_, AppState>,
     target: CaptureTarget,
 ) -> Result<String, String> {
+    validate_capture_target(&target)?;
     match ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
         &IpcRequest::SetCaptureTarget { target },
@@ -630,6 +748,15 @@ pub async fn update_config(
     config: AppConfig,
 ) -> Result<AppConfig, String> {
     config.validate().map_err(|e| e.to_string())?;
+    verify_no_symlink_ancestors(&config.output_dir)?;
+    let resolved_out = resolve_path_with_existing_ancestor(&config.output_dir)?;
+    let canon_data = canonical_data_dir(&state);
+    if is_bare_filesystem_root(&resolved_out) || paths_overlap(&resolved_out, &canon_data) {
+        return Err(
+            "Clip output folder cannot be a filesystem root or overlap TruongClips internal data directory."
+                .into(),
+        );
+    }
     let save_app = app.clone();
     let cfg_to_save = config.clone();
     tokio::task::spawn_blocking(move || {
@@ -654,7 +781,7 @@ pub async fn update_config(
     .map_err(|e| e.to_string())??;
     let _ = app
         .asset_protocol_scope()
-        .allow_directory(&config.output_dir, true);
+        .allow_directory(&resolved_out, true);
     let _ = ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
         &IpcRequest::ReloadConfig,
@@ -690,10 +817,9 @@ pub async fn import_portable_config(
             .map_err(|_| "Config mutex poisoned".to_string())?;
         // Preserve machine-local/security-sensitive fields rather than letting pasted portable
         // JSON redirect output_dir (e.g. SMB/root), silently enable OS autostart, or pin foreign windows.
-        if let Ok(existing) = AppConfig::load_or_default(st.config_path()) {
-            cfg.output_dir = existing.output_dir;
-            cfg.daemon.autostart = existing.daemon.autostart;
-        }
+        let existing = AppConfig::load_or_default(st.config_path()).unwrap_or_default();
+        cfg.output_dir = existing.output_dir;
+        cfg.daemon.autostart = existing.daemon.autostart;
         cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         cfg.validate().map_err(|e| e.to_string())?;
         cfg.save_atomic(st.config_path())
@@ -749,10 +875,16 @@ pub async fn import_folder(
     let raw_pb = PathBuf::from(folder_path.trim());
     if folder_path.trim().is_empty()
         || folder_path.chars().any(|c| c.is_control())
+        || !raw_pb.is_absolute()
+        || raw_pb
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
         || is_unc_or_network_path(&raw_pb)
+        || has_windows_verbatim_or_device_prefix(&raw_pb)
+        || has_unsafe_windows_component(&raw_pb)
         || is_bare_filesystem_root(&raw_pb)
     {
-        return Err("Refusing to import a network UNC path or bare filesystem root.".into());
+        return Err("Refusing to import a relative, unsafe, network UNC, or root path.".into());
     }
     verify_no_symlink_ancestors(&raw_pb)?;
     let canonical =
@@ -761,12 +893,14 @@ pub async fn import_folder(
         return Err("Refusing to import a mapped network/UNC folder.".into());
     }
     let root = strip_win_verbatim_prefix(&canonical);
-    if !root.is_dir() || is_bare_filesystem_root(&root) {
+    let canon_data = canonical_data_dir(&state);
+    if !root.is_dir() || is_bare_filesystem_root(&root) || path_is_within_dir(&root, &canon_data) {
         return Err(format!("Path is not an importable folder: {folder_path}"));
     }
 
+    let skip_data_dir = canon_data.clone();
     let probed_clips = tokio::task::spawn_blocking(move || {
-        let video_files = collect_video_files(&root);
+        let video_files = collect_video_files(&root, &skip_data_dir);
         let detector = platform_detector();
         let mut results = Vec::with_capacity(video_files.len());
         for path in video_files {
@@ -818,14 +952,11 @@ pub async fn import_folder(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Only grant asset protocol scope to directories that actually contain discovered video files.
-    let mut allowed_dirs = std::collections::HashSet::new();
+    // Grant asset protocol scope strictly to each discovered video file (never sibling files).
     for clip in &probed_clips {
-        if let Some(parent) = Path::new(&clip.file_path).parent() {
-            if allowed_dirs.insert(parent.to_path_buf()) {
-                let _ = app.asset_protocol_scope().allow_directory(parent, false);
-            }
-        }
+        let _ = app
+            .asset_protocol_scope()
+            .allow_file(Path::new(&clip.file_path));
     }
 
     let scanned = probed_clips.len();
@@ -850,7 +981,7 @@ pub async fn import_folder(
     })
 }
 
-fn collect_video_files(root: &Path) -> Vec<PathBuf> {
+fn collect_video_files(root: &Path, skip_data_dir: &Path) -> Vec<PathBuf> {
     const MAX_DEPTH: usize = 8;
     const MAX_FILES: usize = 5_000;
     let mut out = Vec::new();
@@ -858,6 +989,9 @@ fn collect_video_files(root: &Path) -> Vec<PathBuf> {
     while let Some((dir, depth)) = stack.pop() {
         if out.len() >= MAX_FILES {
             break;
+        }
+        if path_is_within_dir(&dir, skip_data_dir) {
+            continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -931,9 +1065,14 @@ pub fn restore_clip(state: State<'_, AppState>, clip_id: String) -> Result<bool,
 }
 
 fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
-    if is_unc_or_network_path(path) {
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || is_unc_or_network_path(path)
+        || has_windows_verbatim_or_device_prefix(path)
+        || has_unsafe_windows_component(path)
+    {
         return Err(format!(
-            "Refusing to delete network path: {}",
+            "Refusing to delete unsafe, relative, or network path: {}",
             path.display()
         ));
     }
@@ -949,6 +1088,7 @@ fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
         ));
     }
     verify_no_symlink_ancestors(path)?;
+    let _ = resolve_path_with_existing_ancestor(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(format!(
             "Refusing to delete symlink target: {}",
@@ -1278,7 +1418,11 @@ pub async fn grab_frame(
 ) -> Result<String, String> {
     let input = validate_media_input_path(&file_path)?;
     ensure_known_media_path(&state, &input)?;
-    let output = validate_output_path(&output_path, &["png", "webp", "jpg", "jpeg"])?;
+    let output = validate_output_path(
+        &output_path,
+        &["png", "webp", "jpg", "jpeg"],
+        state.data_dir(),
+    )?;
     tokio::task::spawn_blocking(move || {
         truongclips_media::extract_frame_grab(&input, timestamp_ms, &output)
     })
@@ -1425,7 +1569,11 @@ pub async fn enqueue_and_run_export(
         return Err("App is updating or shutting down; export canceled.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
-    let out_path = validate_output_path(&output_path, allowed_exts_for_preset(preset))?;
+    let out_path = validate_output_path(
+        &output_path,
+        allowed_exts_for_preset(preset),
+        state.data_dir(),
+    )?;
     let now = Utc::now().timestamp();
     let cfg = {
         let _cfg_lock = state
@@ -1661,11 +1809,18 @@ pub async fn preview_export_sample(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    let final_path = preview_dir.join(format!("sample_{safe_id}.mp4"));
+    let preview_ext = match preset {
+        ExportPreset::Gif => "gif",
+        ExportPreset::AnimatedWebp => "webp",
+        ExportPreset::AudioMp3 => "mp3",
+        ExportPreset::AudioWav => "wav",
+        _ => "mp4",
+    };
+    let final_path = preview_dir.join(format!("sample_{safe_id}.{preview_ext}"));
     static PREVIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = preview_dir.join(format!(
-        "sample_{safe_id}.{}.{}.tmp.mp4",
+        "sample_{safe_id}.{}.{}.tmp.{preview_ext}",
         std::process::id(),
         seq
     ));
@@ -1728,7 +1883,7 @@ pub async fn stitch_montage(
     for id in &sorted_unique_ids {
         _clip_guards.push(state.try_lock_clip_op(id)?);
     }
-    let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"])?;
+    let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"], state.data_dir())?;
     let raw_paths: Vec<String> = {
         let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
         let mut out = Vec::new();
@@ -1760,9 +1915,7 @@ pub async fn stitch_montage(
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
 
-    if let Some(parent) = out_pb.parent() {
-        let _ = app.asset_protocol_scope().allow_directory(parent, false);
-    }
+    let _ = app.asset_protocol_scope().allow_file(&out_pb);
 
     let normalized_out = normalize_clip_path(&out_pb);
     let new_clip = NewClip {

@@ -33,7 +33,14 @@ impl CfrPacer {
     }
 
     pub fn pace(&mut self, source_pts_ns: i64) -> PaceDecision {
-        let base = *self.start_source_pts_ns.get_or_insert(source_pts_ns);
+        let mut base = *self.start_source_pts_ns.get_or_insert(source_pts_ns);
+        // Handle backward PTS discontinuity (e.g. clock reset or capture restart) by re-anchoring
+        // so the next frame maps cleanly onto `next_frame_index` instead of stalling forever.
+        if self.next_frame_index > 0 && source_pts_ns < base {
+            let expected_elapsed_ns = self.pts_for_index(self.next_frame_index);
+            base = source_pts_ns.saturating_sub(expected_elapsed_ns);
+            self.start_source_pts_ns = Some(base);
+        }
         let elapsed_ns = source_pts_ns.saturating_sub(base).max(0);
         let target_index =
             ((elapsed_ns as i128 * i128::from(self.target_fps)) / 1_000_000_000i128).max(0) as u64;

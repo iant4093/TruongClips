@@ -24,6 +24,12 @@ impl RamRingBuffer {
     }
 
     pub fn push(&mut self, packet: EncodedPacket) {
+        // Reset cleanly on backward DTS discontinuities so duration eviction & buffered_secs stay valid.
+        if let Some(back) = self.packets.back() {
+            if packet.dts_ns < back.dts_ns {
+                self.clear();
+            }
+        }
         // Maintain the IDR-first invariant: drop leading non-keyframes while empty.
         if self.packets.is_empty() && !packet.is_keyframe {
             return;

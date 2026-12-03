@@ -241,15 +241,12 @@ impl Default for AppConfig {
     }
 }
 
-fn is_unc_or_network_path(path: &Path) -> bool {
+pub fn is_unc_or_network_path(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::path::{Component, Prefix};
         if let Some(Component::Prefix(p)) = path.components().next() {
-            return matches!(
-                p.kind(),
-                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
-            );
+            return !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
         }
         let s = path.to_string_lossy();
         (s.starts_with(r"\\") && !s.starts_with(r"\\?\")) || s.starts_with("//")
@@ -261,6 +258,61 @@ fn is_unc_or_network_path(path: &Path) -> bool {
     }
 }
 
+pub fn has_windows_verbatim_or_device_prefix(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(p)) = path.components().next() {
+            return matches!(
+                p.kind(),
+                Prefix::Verbatim(_)
+                    | Prefix::VerbatimDisk(_)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::DeviceNS(_)
+            );
+        }
+        let s = path.to_string_lossy();
+        s.starts_with(r"\\?\") || s.starts_with(r"\\.\")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub fn has_unsafe_windows_component(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        const RESERVED: &[&str] = &[
+            "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4",
+            "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+            "LPT7", "LPT8", "LPT9",
+        ];
+        for comp in path.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                let s = seg.to_string_lossy();
+                // Reject NTFS Alternate Data Streams (`foo.exe:bar.mp4`), trailing dots/spaces,
+                // literal `..` inside verbatim paths, and Windows reserved device names.
+                if s == ".." || s.contains(':') || s.ends_with('.') || s.ends_with(' ') {
+                    return true;
+                }
+                let upper = s.to_ascii_uppercase();
+                let stem = upper.split('.').next().unwrap_or("").trim();
+                if RESERVED.contains(&stem) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn is_bare_filesystem_root(path: &Path) -> bool {
     let has_normal = path
         .components()
@@ -269,8 +321,13 @@ fn is_bare_filesystem_root(path: &Path) -> bool {
 }
 
 fn validate_hotkey_field(label: &str, binding: &str) -> Result<(), ConfigError> {
+    if binding.chars().any(|c| c.is_control()) {
+        return Err(ConfigError::Validation(format!(
+            "Hotkey '{label}' must not contain control characters."
+        )));
+    }
     let trimmed = binding.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty() || trimmed.len() > 64 {
         return Err(ConfigError::Validation(format!(
             "Hotkey '{label}' must be 1..=64 printable characters."
         )));
@@ -291,7 +348,9 @@ impl AppConfig {
                 .output_dir
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
+            || has_windows_verbatim_or_device_prefix(&self.output_dir)
             || is_unc_or_network_path(&self.output_dir)
+            || has_unsafe_windows_component(&self.output_dir)
             || is_bare_filesystem_root(&self.output_dir)
         {
             return Err(ConfigError::Validation(
@@ -328,12 +387,27 @@ impl AppConfig {
                 "Codec preference list cannot be empty.".into(),
             ));
         }
-        if let CaptureTarget::Window { ref title, .. } = self.recording.capture_target {
-            if title.len() > 256 || title.chars().any(|c| c.is_control()) {
-                return Err(ConfigError::Validation(
-                    "Capture window title must be <= 256 printable characters.".into(),
-                ));
+        match &self.recording.capture_target {
+            CaptureTarget::Window { title, .. } => {
+                if title.len() > 256 || title.chars().any(|c| c.is_control()) {
+                    return Err(ConfigError::Validation(
+                        "Capture window title must be <= 256 printable characters.".into(),
+                    ));
+                }
             }
+            CaptureTarget::Monitor { id, name } => {
+                if id.len() > 256
+                    || name.len() > 256
+                    || id.chars().any(|c| c.is_control())
+                    || name.chars().any(|c| c.is_control())
+                {
+                    return Err(ConfigError::Validation(
+                        "Capture monitor identifier and name must be <= 256 printable characters."
+                            .into(),
+                    ));
+                }
+            }
+            CaptureTarget::ActiveGameOrDisplay => {}
         }
         if self.buffer.duration_secs < 5 || self.buffer.duration_secs > 3600 {
             return Err(ConfigError::Validation(
@@ -365,9 +439,21 @@ impl AppConfig {
                 "Audio bitrate must be between 64 and 512 kbps.".into(),
             ));
         }
+        if let Some(ref mic_id) = self.audio.mic_device_id {
+            if mic_id.len() > 256 || mic_id.chars().any(|c| c.is_control()) {
+                return Err(ConfigError::Validation(
+                    "Microphone device ID must be <= 256 printable characters.".into(),
+                ));
+            }
+        }
         if self.daemon.startup_delay_secs > 120 {
             return Err(ConfigError::Validation(
                 "Daemon startup delay must be at most 120 seconds.".into(),
+            ));
+        }
+        if self.daemon.idle_afk_pause_mins > 1440 {
+            return Err(ConfigError::Validation(
+                "Idle AFK pause duration must be at most 1440 minutes.".into(),
             ));
         }
         if self.export.discord_default_target_mb == 0 || self.export.discord_default_target_mb > 500
@@ -376,13 +462,35 @@ impl AppConfig {
                 "Discord target size must be between 1 MB and 500 MB.".into(),
             ));
         }
+        if self.ai.whisper_model.is_empty()
+            || self.ai.whisper_model.len() > 64
+            || self.ai.whisper_model.contains("..")
+            || self.ai.whisper_model.contains('/')
+            || self.ai.whisper_model.contains('\\')
+            || self.ai.whisper_model.chars().any(|c| c.is_control())
+        {
+            return Err(ConfigError::Validation(
+                "Whisper model identifier must be 1..=64 safe characters.".into(),
+            ));
+        }
+        if self.ai.wake_word_phrase.len() > 128
+            || self.ai.wake_word_phrase.chars().any(|c| c.is_control())
+        {
+            return Err(ConfigError::Validation(
+                "Wake-word phrase must be <= 128 printable characters.".into(),
+            ));
+        }
+        if self.naming_template.chars().any(|c| c.is_control()) {
+            return Err(ConfigError::Validation(
+                "Naming template must not contain control characters.".into(),
+            ));
+        }
         let tpl = self.naming_template.trim();
         if tpl.is_empty()
             || tpl.len() > 160
             || tpl.contains("..")
             || tpl.contains('/')
             || tpl.contains('\\')
-            || tpl.chars().any(|c| c.is_control())
         {
             return Err(ConfigError::Validation(
                 "Naming template must be 1..=160 printable chars without path separators or '..'."
@@ -410,12 +518,25 @@ impl AppConfig {
     /// Never removes the existing config file before replacement so power loss cannot wipe settings.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
         self.validate()?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
 
         let payload = serde_json::to_string_pretty(self)?;
         let tmp_name = format!(".config-{}-{}.tmp", std::process::id(), Uuid::new_v4());
         let tmp_path = parent.join(tmp_name);
+
+        struct TmpGuard(Option<PathBuf>);
+        impl Drop for TmpGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let mut guard = TmpGuard(Some(tmp_path.clone()));
 
         {
             let mut file = File::create(&tmp_path)?;
@@ -423,19 +544,31 @@ impl AppConfig {
             file.sync_all()?;
         }
 
-        if let Err(err) = replace_file_atomic(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(ConfigError::Io(err));
-        }
+        replace_file_atomic(&tmp_path, path)?;
+        guard.0 = None;
         Ok(())
     }
 
+    /// Exports a portable JSON backup with machine-local fields stripped so backups transfer
+    /// cleanly between Windows and macOS machines without leaking local paths or hardware IDs.
     pub fn export_portable_json(&self) -> Result<String, ConfigError> {
-        Ok(serde_json::to_string_pretty(self)?)
+        self.validate()?;
+        let mut portable = self.clone();
+        portable.output_dir = PathBuf::new();
+        portable.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
+        portable.audio.mic_device_id = None;
+        portable.daemon.autostart = false;
+        Ok(serde_json::to_string_pretty(&portable)?)
     }
 
+    /// Imports a portable JSON backup, resetting machine-local fields (`output_dir`, `autostart`,
+    /// `capture_target`, `mic_device_id`) BEFORE validation so Windows <-> macOS transfers succeed.
     pub fn import_portable_json(raw: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = serde_json::from_str(raw)?;
+        let mut cfg: Self = serde_json::from_str(raw)?;
+        cfg.output_dir = default_videos_dir();
+        cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
+        cfg.audio.mic_device_id = None;
+        cfg.daemon.autostart = false;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -500,7 +633,7 @@ pub fn default_videos_dir() -> PathBuf {
         }
         return user_dirs.home_dir().join("Videos").join("TruongClips");
     }
-    PathBuf::from("TruongClips")
+    std::env::temp_dir().join("TruongClips")
 }
 
 #[cfg(test)]

@@ -26,10 +26,9 @@ fn verify_pipe_server_same_user(
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetNamedPipeServerProcessId(pipe: *mut c_void, server_pid: *mut u32) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
-        fn OpenProcess(desired_access: u32, inherit: i32, process_id: u32) -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
     }
     #[link(name = "advapi32")]
     extern "system" {
@@ -45,6 +44,16 @@ fn verify_pipe_server_same_user(
             token_information_length: u32,
             return_length: *mut u32,
         ) -> i32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            ppdacl: *mut *mut c_void,
+            ppsacl: *mut *mut c_void,
+            ppsecurity_descriptor: *mut *mut c_void,
+        ) -> u32;
         fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
     }
 
@@ -59,13 +68,25 @@ fn verify_pipe_server_same_user(
         }
     }
 
-    fn process_user_sid_buf(proc_handle: *mut c_void) -> Result<Vec<u64>, String> {
+    struct OwnedLocalMem(*mut c_void);
+    impl Drop for OwnedLocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn current_user_sid_buf() -> Result<Vec<u64>, String> {
         const TOKEN_QUERY: u32 = 0x0008;
         const TOKEN_USER_CLASS: u32 = 1;
         let mut token: *mut c_void = std::ptr::null_mut();
-        if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) } == 0 || token.is_null()
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+            || token.is_null()
         {
-            return Err("Failed to query process token for IPC verification".into());
+            return Err("Failed to query current process token for IPC verification".into());
         }
         let _tok = OwnedHandle(token);
         let mut needed: u32 = 0;
@@ -97,28 +118,36 @@ fn verify_pipe_server_same_user(
         Ok(buf)
     }
 
-    let mut server_pid: u32 = 0;
-    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server_pid) } == 0
-        || server_pid == 0
-    {
-        return Err("Could not verify Named Pipe server PID".into());
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    let server_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
-    if server_proc.is_null() {
-        return Err("Refusing to talk to IPC Named Pipe owned by another user/context".into());
-    }
-    let _proc_guard = OwnedHandle(server_proc);
+    // Query the kernel object owner SID directly on the open pipe handle (eliminating PID-reuse
+    // TOCTOU and succeeding even when daemon runs at High integrity and UI runs at Medium integrity).
+    const SE_KERNEL_OBJECT: u32 = 6;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const ERROR_SUCCESS: u32 = 0;
 
-    let self_buf = process_user_sid_buf(unsafe { GetCurrentProcess() })?;
-    let server_buf = process_user_sid_buf(server_proc)?;
+    let mut owner_sid: *mut c_void = std::ptr::null_mut();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            pipe.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let _sd_guard = OwnedLocalMem(sd);
+    if status != ERROR_SUCCESS || sd.is_null() || owner_sid.is_null() {
+        return Err("Refusing IPC connection: could not verify Named Pipe owner SID".into());
+    }
+
+    let self_buf = current_user_sid_buf()?;
     let self_sid = unsafe { *(self_buf.as_ptr().cast::<*mut c_void>()) };
-    let server_sid = unsafe { *(server_buf.as_ptr().cast::<*mut c_void>()) };
-    if self_sid.is_null() || server_sid.is_null() || unsafe { EqualSid(self_sid, server_sid) } == 0
-    {
+    if self_sid.is_null() || unsafe { EqualSid(self_sid, owner_sid) } == 0 {
         return Err(
-            "Refusing IPC connection: Named Pipe server user SID does not match current user"
-                .into(),
+            "Refusing IPC connection: Named Pipe owner SID does not match current user".into(),
         );
     }
     Ok(())
