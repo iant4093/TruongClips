@@ -19,6 +19,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyArtifactSignature } from './verify-minisign.mjs';
 
 const APP_SLUG = 'truongclips';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -78,23 +79,29 @@ if (!isMac && !isWin) {
   process.exit(1);
 }
 
-// Guard against silently bundling host-arch sidecars when cross-compiling with `--target`.
-if (targetTriple) {
-  const hostIsMac = process.platform === 'darwin';
-  const hostIsWin = process.platform === 'win32';
-  const hostArch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
-  const targetArch = targetTriple.startsWith('aarch64') ? 'aarch64' : 'x86_64';
-  if ((isMac !== hostIsMac) || (isWin !== hostIsWin) || targetArch !== hostArch) {
-    console.error(
-      `[release] Cross-target builds (${targetTriple}) require matching target FFmpeg/FFprobe sidecars. Build natively on ${isMac ? 'macOS arm64' : 'Windows x64'}.`,
-    );
-    process.exit(1);
-  }
+// Enforce exact supported native architectures (macOS aarch64 / Windows x86_64) so cross-target
+// or unsupported arches (e.g. i686, win32 arm64) never misbundle host-arch sidecars or mislabel latest.json.
+const hostIsMac = process.platform === 'darwin';
+const hostIsWin = process.platform === 'win32';
+const hostArch = process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch;
+const targetArch = targetTriple ? targetTriple.split('-')[0] : hostArch;
+const expectedArch = isMac ? 'aarch64' : 'x86_64';
+if (isMac !== hostIsMac || isWin !== hostIsWin || targetArch !== hostArch || targetArch !== expectedArch) {
+  console.error(
+    `[release] Unsupported or cross-target build (${targetTriple || `${process.platform}-${process.arch}`}). Build natively on ${isMac ? 'macOS arm64 (aarch64)' : 'Windows x64 (x86_64)'}.`,
+  );
+  process.exit(1);
 }
 
-const env = { ...process.env };
+// Keep signing private keys strictly out of daemon cargo build scripts and sidecar downloads.
+const buildEnv = { ...process.env, TRUONGCLIPS_BUILD_VERSION: String(version) };
+delete buildEnv.TAURI_SIGNING_PRIVATE_KEY;
+delete buildEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+delete buildEnv.TAURI_SIGNING_PRIVATE_KEY_PATH;
+
+const signEnv = { ...process.env, TRUONGCLIPS_BUILD_VERSION: String(version) };
 if (!unsigned) {
-  if (!env.TAURI_SIGNING_PRIVATE_KEY && !env.TAURI_SIGNING_PRIVATE_KEY_PATH) {
+  if (!signEnv.TAURI_SIGNING_PRIVATE_KEY && !signEnv.TAURI_SIGNING_PRIVATE_KEY_PATH) {
     const keyFile = join(homedir(), '.tauri', `${APP_SLUG}.key`);
     if (!existsSync(keyFile)) {
       console.error(
@@ -102,19 +109,19 @@ if (!unsigned) {
       );
       process.exit(1);
     }
-    env.TAURI_SIGNING_PRIVATE_KEY = readFileSync(keyFile, 'utf8').replace(/^\uFEFF/, '').trim();
+    signEnv.TAURI_SIGNING_PRIVATE_KEY = readFileSync(keyFile, 'utf8').replace(/^\uFEFF/, '').trim();
   }
-  env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= '';
+  signEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= '';
 }
 
-// 1. Build & stage headless daemon + bundled FFmpeg/FFprobe sidecars
+// 1. Build & stage headless daemon + bundled FFmpeg/FFprobe sidecars (without signing keys in env)
 console.log('[release] Building truongclips-daemon and staging bundled sidecars...');
 const daemonArgs = ['build', '--release', '--locked', '-p', 'truongclips-daemon'];
 if (targetTriple) daemonArgs.push('--target', targetTriple);
-execFileSync('cargo', daemonArgs, { cwd: root, env, stdio: 'inherit' });
+execFileSync('cargo', daemonArgs, { cwd: root, env: buildEnv, stdio: 'inherit' });
 execFileSync(process.execPath, [join(root, 'scripts', 'fetch-sidecars.mjs')], {
   cwd: root,
-  env,
+  env: buildEnv,
   stdio: 'inherit',
 });
 
@@ -160,7 +167,7 @@ const buildArgs = [
   JSON.stringify({ bundle: { createUpdaterArtifacts: !unsigned } }),
   ...forwardedArgs,
 ];
-const build = spawnSync(process.execPath, buildArgs, { cwd: root, env, stdio: 'inherit' });
+const build = spawnSync(process.execPath, buildArgs, { cwd: root, env: signEnv, stdio: 'inherit' });
 if (build.status !== 0) process.exit(build.status ?? 1);
 
 const bundleCandidates = targetTriple
@@ -185,13 +192,7 @@ if (unsigned) {
   process.exit(0);
 }
 
-const archKey = targetTriple
-  ? targetTriple.startsWith('aarch64')
-    ? 'aarch64'
-    : 'x86_64'
-  : process.arch === 'arm64'
-    ? 'aarch64'
-    : 'x86_64';
+const archKey = expectedArch;
 const platKey = `${isMac ? 'darwin' : 'windows'}-${archKey}`;
 const artifactDir = join(bundleDir, isMac ? 'macos' : 'nsis');
 const suffix = isMac ? '.app.tar.gz' : '-setup.exe';
@@ -214,6 +215,13 @@ if (!signature) {
   console.error(`[release] Empty updater signature in ${join(artifactDir, `${file}.sig`)}`);
   process.exit(1);
 }
+const pubkey = override.plugins?.updater?.pubkey ?? conf.plugins?.updater?.pubkey ?? '';
+if (!pubkey) {
+  console.error('[release] Missing plugins.updater.pubkey in tauri.conf.json');
+  process.exit(1);
+}
+await verifyArtifactSignature(join(artifactDir, file), signature, pubkey);
+console.log(`[release] Cryptographically verified minisign signature for ${file}`);
 
 const outDir = join(bundleDir, 'release-assets');
 mkdirSync(outDir, { recursive: true });
@@ -233,6 +241,10 @@ if (isMac) {
 const baseUrl = endpoint
   .replace(/\/latest\.json$/, '')
   .replace(/\/latest\/download$/, `/download/v${version}`);
+if (!baseUrl.startsWith('https://')) {
+  console.error(`[release] Invalid updater endpoint '${endpoint}' (must resolve to an https:// base URL).`);
+  process.exit(1);
+}
 const manifest = {
   version,
   notes,

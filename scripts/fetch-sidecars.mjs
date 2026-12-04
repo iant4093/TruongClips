@@ -63,16 +63,38 @@ async function sha256File(filePath) {
   return hash.digest('hex');
 }
 
-async function fetchText(url) {
-  const res = await fetch(url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(30_000),
-    headers: { 'User-Agent': 'TruongClips-SidecarFetcher/1.0' },
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching ${url}`);
+async function fetchHttps(url, { timeoutMs, maxRedirects = 10 }) {
+  let current = url;
+  const deadline = Date.now() + timeoutMs;
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    let parsed;
+    try {
+      parsed = new URL(current);
+    } catch {
+      throw new Error(`Invalid URL: ${current}`);
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new Error(`Refusing non-HTTPS URL: ${current}`);
+    }
+    const remaining = Math.max(1000, deadline - Date.now());
+    const res = await fetch(current, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(remaining),
+      headers: { 'User-Agent': 'TruongClips-SidecarFetcher/1.0' },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) {
+        throw new Error(`HTTP ${res.status} redirect without Location header for ${current}`);
+      }
+      // Drain/cancel redirect body before following.
+      await res.body?.cancel().catch(() => {});
+      current = new URL(loc, parsed).toString();
+      continue;
+    }
+    return res;
   }
-  return res.text();
+  throw new Error(`Too many redirects (>${maxRedirects}) fetching ${url}`);
 }
 
 async function downloadFile(url, destPath, expectedSha256) {
@@ -82,11 +104,7 @@ async function downloadFile(url, destPath, expectedSha256) {
     );
   }
   console.log(`[sidecars] Downloading ${url} ...`);
-  const res = await fetch(url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(120_000),
-    headers: { 'User-Agent': 'TruongClips-SidecarFetcher/1.0' },
-  });
+  const res = await fetchHttps(url, { timeoutMs: 120_000 });
   if (!res.ok || !res.body) {
     throw new Error(`HTTP ${res.status} downloading ${url}`);
   }
@@ -138,64 +156,27 @@ function commitVerifiedBinary(stagedSrc, destPath) {
   }
 }
 
-async function fetchBtbNChecksums() {
-  const raw = await fetchText(
-    'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256',
-  );
-  const map = new Map();
-  for (const line of raw.split(/\r?\n/)) {
-    const m = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
-    if (m) {
-      map.set(m[2].trim(), m[1].toLowerCase());
-    }
-  }
-  return map;
-}
-
 async function stageWindows() {
-  // BtbN GPL builds include NVENC, AMF, QSV, ddagrab, libx264, and libsvtav1.
-  // Verify every downloaded archive against BtbN's published checksums.sha256 (or explicit env SHA).
   const customUrl = process.env.TRUONGCLIPS_FFMPEG_WIN_URL;
   const customSha = (process.env.TRUONGCLIPS_FFMPEG_WIN_SHA256 || '').trim();
-  const candidates = customUrl
-    ? [{ url: customUrl, filename: null, sha: customSha }]
-    : [
-        {
-          url: 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip',
-          filename: 'ffmpeg-n8.1-latest-win64-gpl-8.1.zip',
-        },
-        {
-          url: 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-9.1.zip',
-          filename: 'ffmpeg-n9.1-latest-win64-gpl-9.1.zip',
-        },
-        {
-          url: 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip',
-          filename: 'ffmpeg-master-latest-win64-gpl.zip',
-        },
-      ];
-
-  let checksums = null;
-  if (!customUrl && !customSha) {
-    checksums = await fetchBtbNChecksums();
+  if (process.arch !== 'x64' && !customUrl) {
+    throw new Error(
+      `Unsupported Windows architecture '${process.arch}'. Provide TRUONGCLIPS_FFMPEG_WIN_URL and TRUONGCLIPS_FFMPEG_WIN_SHA256 or build on Windows x64.`,
+    );
   }
+  // Pinned immutable permanent monthly BtbN GPL build (NVENC, AMF, QSV, ddagrab, libx264, libsvtav1).
+  const PINNED_WIN_URL =
+    'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-win64-gpl-8.1.zip';
+  const PINNED_WIN_SHA = '69f58130894c67902d03a475cc3faec8ed621118f803b32a954d430035762264';
+
+  const url = customUrl || PINNED_WIN_URL;
+  const expectedSha = customUrl ? customSha : customSha || PINNED_WIN_SHA;
 
   const zipPath = join(cacheDir, 'ffmpeg-win64.zip');
   const stageDir = join(cacheDir, 'win-stage');
   mkdirSync(stageDir, { recursive: true });
 
-  let lastErr;
-  for (const cand of candidates) {
-    try {
-      const expectedSha = customSha || (cand.filename ? checksums?.get(cand.filename) || '' : '');
-      await downloadFile(cand.url, zipPath, expectedSha);
-      lastErr = null;
-      break;
-    } catch (err) {
-      lastErr = err;
-      console.warn(`[sidecars] Failed to fetch ${cand.url}: ${err.message}`);
-    }
-  }
-  if (lastErr) throw lastErr;
+  await downloadFile(url, zipPath, expectedSha);
 
   // Extract ONLY regular ffmpeg.exe and ffprobe.exe entries via .NET ZipFile (prevents Zip-Slip).
   console.log('[sidecars] Extracting Windows FFmpeg binaries safely...');
@@ -233,15 +214,51 @@ async function stageWindows() {
   console.log(`[sidecars] Verified: ${fpVer}`);
 }
 
-function assertSafeZipEntriesMac(zipPath) {
-  const entries = execFileSync('unzip', ['-Z1', zipPath], { encoding: 'utf8' })
+function extractSafeMacBinary(zipPath, targetName, outPath) {
+  // Inspect entry modes via `unzip -Z -s` to reject any symlink (`l`) or path traversal entry,
+  // then stream ONLY the matched regular binary via `unzip -p` (zero directory/symlink creation).
+  const listing = execFileSync('unzip', ['-Z', '-s', zipPath], { encoding: 'utf8' })
     .split(/\r?\n/)
-    .filter(Boolean);
-  for (const name of entries) {
+    .filter((line) => line.length > 0 && !line.startsWith('Archive:') && !line.startsWith('Zip file size:') && !/^\d+\s+files?,/.test(line));
+  let matchedEntry = null;
+  for (const line of listing) {
+    // Format: `<mode> <ver> <os> <size> <attr> <method> <date> <time> <name>`
+    const m = line.match(/^([^\s]+)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/);
+    if (!m) continue;
+    const mode = m[1];
+    const name = m[2];
     if (name.startsWith('/') || name.includes('\\') || name.split('/').includes('..')) {
-      throw new Error(`Unsafe ZIP entry in ${zipPath}: ${name}`);
+      throw new Error(`Unsafe ZIP entry path in ${zipPath}: ${name}`);
+    }
+    if (mode.startsWith('l')) {
+      throw new Error(`Refusing symlink entry in macOS ZIP ${zipPath}: ${name}`);
+    }
+    if (!mode.startsWith('-') && !mode.startsWith('d')) {
+      throw new Error(`Refusing non-regular ZIP entry (${mode}) in ${zipPath}: ${name}`);
+    }
+    const leaf = name.split('/').pop()?.toLowerCase() ?? '';
+    if (mode.startsWith('-') && leaf === targetName.toLowerCase()) {
+      if (matchedEntry !== null) {
+        throw new Error(`Ambiguous multiple '${targetName}' entries in ${zipPath}`);
+      }
+      matchedEntry = name;
     }
   }
+  if (!matchedEntry) {
+    throw new Error(`Could not locate regular '${targetName}' entry inside ${zipPath}`);
+  }
+  const binary = execFileSync('unzip', ['-p', zipPath, matchedEntry], {
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (!binary || binary.length < 1024 * 1024) {
+    throw new Error(`Extracted '${targetName}' from ${zipPath} looks truncated (${binary?.length ?? 0} bytes)`);
+  }
+  const ws = createWriteStream(outPath, { flags: 'wx', mode: 0o755 });
+  return new Promise((resolvePromise, rejectPromise) => {
+    ws.on('error', rejectPromise);
+    ws.on('finish', () => resolvePromise(outPath));
+    ws.end(binary);
+  });
 }
 
 async function stageMacOs() {
@@ -279,18 +296,10 @@ async function stageMacOs() {
     downloadFile(ffmpegUrl, ffZip, ffmpegSha),
     downloadFile(ffprobeUrl, fpZip, ffprobeSha),
   ]);
-  assertSafeZipEntriesMac(ffZip);
-  assertSafeZipEntriesMac(fpZip);
   mkdirSync(extractDir, { recursive: true });
 
-  execFileSync('unzip', ['-o', ffZip, '-d', extractDir], { stdio: 'inherit' });
-  execFileSync('unzip', ['-o', fpZip, '-d', extractDir], { stdio: 'inherit' });
-
-  const ffmpegStaged = findSafeRegularFile(extractDir, 'ffmpeg');
-  const ffprobeStaged = findSafeRegularFile(extractDir, 'ffprobe');
-  if (!ffmpegStaged || !ffprobeStaged) {
-    throw new Error('Could not locate regular ffmpeg / ffprobe files inside macOS archives');
-  }
+  const ffmpegStaged = await extractSafeMacBinary(ffZip, 'ffmpeg', join(extractDir, 'ffmpeg'));
+  const ffprobeStaged = await extractSafeMacBinary(fpZip, 'ffprobe', join(extractDir, 'ffprobe'));
 
   // Prepare, sign, and execute-verify inside temporary extractDir BEFORE committing to targetDir.
   chmodSync(ffmpegStaged, 0o755);

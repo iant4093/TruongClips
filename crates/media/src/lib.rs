@@ -10,8 +10,9 @@ pub use disk_buffer::{DiskBufferError, DiskRingBuffer, DiskSegment, LowDiskActio
 pub use ffmpeg::{
     atomic_write_verify_swap, build_export_plan, calculate_target_video_kbps,
     choose_export_encoder, compute_kept_intervals_rel, encoder_quality_args, extract_frame_grab,
-    extract_waveform_peaks, ffmpeg_video_encoder_name, generate_hover_sprite_sheet, locate_binary,
-    locate_bundled_daemon, probe_clip, render_srt, render_srt_for_intervals, render_srt_shifted,
+    extract_frame_grab_cancellable, extract_waveform_peaks, extract_waveform_peaks_cancellable,
+    ffmpeg_video_encoder_name, generate_hover_sprite_sheet, locate_binary, locate_bundled_daemon,
+    probe_clip, probe_clip_cancellable, render_srt, render_srt_for_intervals, render_srt_shifted,
     run_binary_cancellable, run_ffmpeg, run_ffmpeg_cancellable, stitch_montage_clips,
     stitch_montage_clips_cancellable, ExportPlan, MediaError, ProbedClipInfo,
 };

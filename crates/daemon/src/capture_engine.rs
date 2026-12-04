@@ -416,7 +416,7 @@ impl LiveCaptureSupervisor {
 
     pub fn remux_ring_to_mp4(&self, dest_mp4: &Path) -> Result<usize, String> {
         let (stage_dir, segments, _) = self.stage_remux_segments()?;
-        remux_staged_segments_to_mp4(&stage_dir, &segments, dest_mp4)
+        remux_staged_segments_to_mp4(&stage_dir, &segments, dest_mp4, None)
     }
 
     pub fn start_session_recording(
@@ -464,7 +464,7 @@ impl LiveCaptureSupervisor {
         let Some(handle) = self.session_child.take() else {
             return Ok(None);
         };
-        finalize_session_recording(handle)
+        finalize_session_recording(handle, None)
     }
 
     pub fn shutdown(&mut self) {
@@ -614,10 +614,44 @@ pub fn stop_child_blocking(mut child: Child) {
     graceful_stop_ffmpeg(&mut child);
 }
 
+struct AtomicTmpGuard(Option<PathBuf>);
+impl AtomicTmpGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for AtomicTmpGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn make_sibling_temp_mp4(dest_mp4: &Path) -> PathBuf {
+    static REMUX_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = REMUX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = dest_mp4.as_os_str().to_os_string();
+    os.push(format!(".{}.{}.tmp.mp4", std::process::id(), seq));
+    PathBuf::from(os)
+}
+
+fn commit_temp_mp4(tmp: &Path, dest: &Path) -> Result<(), String> {
+    if fs::rename(tmp, dest).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(dest);
+    fs::rename(tmp, dest).map_err(|e| e.to_string())
+}
+
 pub fn remux_staged_segments_to_mp4(
     stage_dir: &Path,
     segments: &[PathBuf],
     dest_mp4: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
     let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
     if segments.is_empty() {
@@ -639,6 +673,9 @@ pub fn remux_staged_segments_to_mp4(
     }
     fs::write(&manifest_path, content).map_err(|e| e.to_string())?;
 
+    let tmp_mp4 = make_sibling_temp_mp4(dest_mp4);
+    let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
+
     let args = vec![
         "-y".into(),
         "-v".into(),
@@ -659,10 +696,13 @@ pub fn remux_staged_segments_to_mp4(
         "make_zero".into(),
         "-movflags".into(),
         "+faststart".into(),
-        dest_mp4.to_string_lossy().into_owned(),
+        tmp_mp4.to_string_lossy().into_owned(),
     ];
 
-    truongclips_media::run_ffmpeg(&args).map_err(|e| e.to_string())?;
+    truongclips_media::run_ffmpeg_cancellable(&args, Duration::from_secs(30 * 60), cancel)
+        .map_err(|e| e.to_string())?;
+    commit_temp_mp4(&tmp_mp4, dest_mp4)?;
+    tmp_guard.disarm();
     Ok(segments.len())
 }
 
@@ -670,8 +710,14 @@ pub fn salvage_session_mkv(
     temp_mkv: PathBuf,
     dest_mp4: PathBuf,
     game_name: String,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<(PathBuf, String)>, String> {
     if temp_mkv.is_file() && fs::metadata(&temp_mkv).is_ok_and(|m| m.len() > 1024) {
+        if let Some(parent) = dest_mp4.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp_mp4 = make_sibling_temp_mp4(&dest_mp4);
+        let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
         let args = vec![
             "-y".into(),
             "-v".into(),
@@ -688,9 +734,12 @@ pub fn salvage_session_mkv(
             "make_zero".into(),
             "-movflags".into(),
             "+faststart".into(),
-            dest_mp4.to_string_lossy().into_owned(),
+            tmp_mp4.to_string_lossy().into_owned(),
         ];
-        truongclips_media::run_ffmpeg(&args).map_err(|e| e.to_string())?;
+        truongclips_media::run_ffmpeg_cancellable(&args, Duration::from_secs(30 * 60), cancel)
+            .map_err(|e| e.to_string())?;
+        commit_temp_mp4(&tmp_mp4, &dest_mp4)?;
+        tmp_guard.disarm();
         let _ = fs::remove_file(&temp_mkv);
         return Ok(Some((dest_mp4, game_name)));
     }
@@ -700,9 +749,10 @@ pub fn salvage_session_mkv(
 
 pub fn finalize_session_recording(
     (mut child, temp_mkv, dest_mp4, game_name): (Child, PathBuf, PathBuf, String),
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<(PathBuf, String)>, String> {
     graceful_stop_ffmpeg(&mut child);
-    salvage_session_mkv(temp_mkv, dest_mp4, game_name)
+    salvage_session_mkv(temp_mkv, dest_mp4, game_name, cancel)
 }
 
 fn graceful_stop_ffmpeg(child: &mut Child) {
@@ -775,19 +825,27 @@ fn probe_avfoundation_indices(target: &CaptureTarget) -> (String, Option<String>
     };
 
     if let Some(ffmpeg) = locate_binary("ffmpeg") {
-        if let Ok(out) = Command::new(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-f",
-                "avfoundation",
-                "-list_devices",
-                "true",
-                "-i",
-                "",
-            ])
-            .output()
-        {
-            let stderr = String::from_utf8_lossy(&out.stderr);
+        let probe_args: Vec<std::ffi::OsString> = [
+            "-hide_banner",
+            "-f",
+            "avfoundation",
+            "-list_devices",
+            "true",
+            "-i",
+            "",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        if let Ok((_, _, stderr_bytes)) = truongclips_media::run_binary_cancellable(
+            &ffmpeg,
+            &probe_args,
+            Duration::from_secs(10),
+            None,
+            64 * 1024,
+            128 * 1024,
+        ) {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let mut in_video = false;
             let mut in_audio = false;
             let mut first_screen: Option<String> = None;

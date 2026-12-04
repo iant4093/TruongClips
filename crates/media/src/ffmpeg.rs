@@ -417,13 +417,18 @@ pub fn choose_export_encoder(
 /// Escapes a filesystem path for FFmpeg's `subtitles=filename='...'` single-quoted option.
 /// Strips control characters and applies FFmpeg's two-level quoting (`'` -> `'\\\''`, `:` -> `\:`).
 pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
-    let normalized = path.to_string_lossy().replace('\\', "/");
+    let raw = path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    let normalized = raw.replace('\\', "/");
+    #[cfg(not(target_os = "windows"))]
+    let normalized = raw.into_owned();
     let mut out = String::with_capacity(normalized.len() + 8);
     for ch in normalized.chars() {
         if ch == '\r' || ch == '\n' || ch == '\0' {
             continue;
         }
         match ch {
+            '\\' => out.push_str(r"\\"),
             ':' => out.push_str(r"\:"),
             '\'' => out.push_str(r"'\\\''"),
             c => out.push(c),
@@ -1330,6 +1335,20 @@ fn parse_hms_duration_secs(raw: &str) -> Option<f64> {
 
 /// Probes a video file using `ffprobe` to extract dimensions, FPS, codec, HDR flag, and audio tracks.
 pub fn probe_clip(path: &Path) -> Result<ProbedClipInfo, MediaError> {
+    probe_clip_cancellable(path, None)
+}
+
+/// Cancellable variant of `probe_clip`.
+pub fn probe_clip_cancellable(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<ProbedClipInfo, MediaError> {
+    if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(MediaError::CommandFailed {
+            status: -1,
+            stderr: "Probe cancelled".into(),
+        });
+    }
     let ffprobe = locate_binary("ffprobe").ok_or(MediaError::FfprobeNotFound)?;
     let args: Vec<OsString> = vec![
         OsString::from("-v"),
@@ -1344,7 +1363,7 @@ pub fn probe_clip(path: &Path) -> Result<ProbedClipInfo, MediaError> {
         &ffprobe,
         &args,
         Duration::from_secs(30),
-        None,
+        cancel,
         8 * 1024 * 1024,
         64 * 1024,
     )?;
@@ -1585,6 +1604,22 @@ pub fn extract_waveform_peaks(
     track_index: u32,
     bucket_count: usize,
 ) -> Result<Vec<f32>, MediaError> {
+    extract_waveform_peaks_cancellable(input_path, track_index, bucket_count, None)
+}
+
+/// Cancellable variant of `extract_waveform_peaks`.
+pub fn extract_waveform_peaks_cancellable(
+    input_path: &Path,
+    track_index: u32,
+    bucket_count: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<f32>, MediaError> {
+    if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(MediaError::CommandFailed {
+            status: -1,
+            stderr: "Waveform extraction cancelled".into(),
+        });
+    }
     let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
     let buckets = bucket_count.clamp(16, 1024);
 
@@ -1699,10 +1734,22 @@ pub fn extract_waveform_peaks(
 
     let start = Instant::now();
     let timeout = Duration::from_secs(60);
-    let mut hit_cap_or_timeout = false;
+    let mut hit_cap = false;
+    let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
-        if cap_reached.load(Ordering::Acquire) || start.elapsed() >= timeout {
-            hit_cap_or_timeout = true;
+        if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+            cancelled = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        if cap_reached.load(Ordering::Acquire) {
+            hit_cap = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
             let _ = child.kill();
             break child.wait()?;
         }
@@ -1727,7 +1774,16 @@ pub fn extract_waveform_peaks(
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
-    if !hit_cap_or_timeout && !status.success() {
+    if cancelled {
+        return Err(MediaError::CommandFailed {
+            status: -1,
+            stderr: "Waveform extraction cancelled".into(),
+        });
+    }
+    if timed_out {
+        return Err(MediaError::TimedOut(timeout.as_secs()));
+    }
+    if !hit_cap && !status.success() {
         return Err(MediaError::CommandFailed {
             status: status.code().unwrap_or(-1),
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
@@ -1791,6 +1847,22 @@ pub fn extract_frame_grab(
     timestamp_ms: i64,
     output_path: &Path,
 ) -> Result<(), MediaError> {
+    extract_frame_grab_cancellable(input_path, timestamp_ms, output_path, None)
+}
+
+/// Cancellable variant of `extract_frame_grab`.
+pub fn extract_frame_grab_cancellable(
+    input_path: &Path,
+    timestamp_ms: i64,
+    output_path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MediaError> {
+    if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(MediaError::CommandFailed {
+            status: -1,
+            stderr: "Frame grab cancelled".into(),
+        });
+    }
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1807,7 +1879,10 @@ pub fn extract_frame_grab(
         "1".into(),
         output_path.to_string_lossy().into_owned(),
     ];
-    run_ffmpeg(&args).or_else(|_| {
+    run_ffmpeg_cancellable(&args, Duration::from_secs(120), cancel).or_else(|err| {
+        if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(err);
+        }
         let eof_args = vec![
             "-y".into(),
             "-v".into(),
@@ -1820,7 +1895,7 @@ pub fn extract_frame_grab(
             "1".into(),
             output_path.to_string_lossy().into_owned(),
         ];
-        run_ffmpeg(&eof_args)
+        run_ffmpeg_cancellable(&eof_args, Duration::from_secs(120), cancel)
     })
 }
 
@@ -2037,10 +2112,11 @@ fn sanitize_srt_text(raw: &str) -> String {
                     '}' => ')',
                     '<' => '[',
                     '>' => ']',
+                    '\\' => '/',
                     other => other,
                 })
                 .collect();
-            cleaned.replace("-->", "->").trim().to_string()
+            cleaned.trim().to_string()
         })
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
@@ -2055,6 +2131,7 @@ pub fn render_srt_for_intervals(
     trim_start_ms: i64,
     kept_rel: &[(i64, i64)],
 ) -> String {
+    let trim_start = trim_start_ms.max(0);
     let mut cues: Vec<(i64, i64, String)> = Vec::new();
 
     for seg in segments {
@@ -2062,8 +2139,8 @@ pub fn render_srt_for_intervals(
         if text.is_empty() {
             continue;
         }
-        let seg_start_rel = seg.start_ms.saturating_sub(trim_start_ms);
-        let seg_end_rel = seg.end_ms.saturating_sub(trim_start_ms);
+        let seg_start_rel = seg.start_ms.saturating_sub(trim_start);
+        let seg_end_rel = seg.end_ms.saturating_sub(trim_start);
         if seg_end_rel <= 0 || seg_end_rel <= seg_start_rel {
             continue;
         }
@@ -2103,29 +2180,33 @@ pub fn render_srt_for_intervals(
 /// Generates an `.srt` subtitle file from editable caption segments for FFmpeg burn-in.
 /// Optionally shifts timestamps backward by `trim_start_ms` when trimming a clip before burn-in.
 pub fn render_srt_shifted(segments: &[CaptionSegment], trim_start_ms: i64) -> String {
-    let mut out = String::new();
-    let mut idx = 1usize;
+    let trim_start = trim_start_ms.max(0);
+    let mut cues: Vec<(i64, i64, String)> = Vec::new();
     for seg in segments {
         let text = sanitize_srt_text(&seg.text);
         if text.is_empty() {
             continue;
         }
-        let end_ms = seg.end_ms.saturating_sub(trim_start_ms);
+        let end_ms = seg.end_ms.saturating_sub(trim_start);
         if end_ms <= 0 {
             continue;
         }
-        let start_ms = seg.start_ms.saturating_sub(trim_start_ms).max(0);
+        let start_ms = seg.start_ms.saturating_sub(trim_start).max(0);
         if end_ms <= start_ms {
             continue;
         }
+        cues.push((start_ms, end_ms, text));
+    }
+    cues.sort_by_key(|(start, end, _)| (*start, *end));
+    let mut out = String::new();
+    for (idx, (start_ms, end_ms, text)) in cues.into_iter().enumerate() {
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
-            idx,
+            idx + 1,
             format_srt_ts(start_ms),
             format_srt_ts(end_ms),
             text
         ));
-        idx += 1;
     }
     out
 }

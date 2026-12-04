@@ -104,7 +104,9 @@ pub fn run() {
                 }
                 let endpoint = st.ipc_endpoint().to_string();
                 let ping = truongclips_core::IpcRequest::Ping {
-                    client_version: env!("CARGO_PKG_VERSION").into(),
+                    client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
+                        .unwrap_or(env!("CARGO_PKG_VERSION"))
+                        .into(),
                 };
                 if ipc_client::send_request(&endpoint, &ping).await.is_err() {
                     // Re-check after awaiting ping so an update quiesce cannot race with spawn.

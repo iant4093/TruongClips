@@ -78,10 +78,13 @@ fn has_valid_ggml_magic(prefix: &[u8]) -> bool {
 }
 
 fn is_valid_installed_model(path: &Path, spec: &WhisperModelSpec) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() < min_expected_model_bytes(spec.size_mb) {
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.len() < min_expected_model_bytes(spec.size_mb)
+    {
         return false;
     }
     let Ok(mut f) = fs::File::open(path) else {
@@ -89,6 +92,67 @@ fn is_valid_installed_model(path: &Path, spec: &WhisperModelSpec) -> bool {
     };
     let mut prefix = [0u8; 4];
     f.read_exact(&mut prefix).is_ok() && has_valid_ggml_magic(&prefix)
+}
+
+fn verify_safe_dir(dir: &Path) -> Result<(), AiError> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(AiError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing to use symlink or non-directory: {}",
+                dir.display()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+fn sha256_regular_file(path: &Path) -> Result<String, std::io::Error> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing to hash symlink or non-regular file",
+        ));
+    }
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+async fn race_cancel<T, F>(fut: F, cancel: Option<&AtomicBool>) -> Result<T, AiError>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(flag) = cancel else {
+        return Ok(fut.await);
+    };
+    if flag.load(Ordering::Acquire) {
+        return Err(AiError::DownloadFailed("Download canceled".into()));
+    }
+    tokio::pin!(fut);
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(res),
+            _ = ticker.tick() => {
+                if flag.load(Ordering::Acquire) {
+                    return Err(AiError::DownloadFailed("Download canceled".into()));
+                }
+            }
+        }
+    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -201,15 +265,38 @@ where
         .find(|m| m.id == model_id)
         .ok_or_else(|| AiError::UnknownModel(model_id.to_string()))?;
 
-    let is_canceled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let expected_sha = expected_model_sha256(&spec.id).ok_or_else(|| {
+        AiError::DownloadFailed(format!(
+            "No pinned SHA-256 digest configured for Whisper model '{}'",
+            spec.id
+        ))
+    })?;
+
+    let is_canceled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
     if is_canceled() {
         return Err(AiError::DownloadFailed("Download canceled".into()));
     }
 
     tokio::fs::create_dir_all(models_dir).await?;
+    verify_safe_dir(models_dir)?;
     let dest = models_dir.join(&spec.filename);
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(AiError::DownloadFailed(format!(
+                "Refusing to read or overwrite symlinked model path: {}",
+                dest.display()
+            )));
+        }
+    }
     if is_valid_installed_model(&dest, &spec) {
-        return Ok(dest);
+        let dest_for_hash = dest.clone();
+        let existing_sha = tokio::task::spawn_blocking(move || sha256_regular_file(&dest_for_hash))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if existing_sha.as_deref() == Some(expected_sha) {
+            return Ok(dest);
+        }
     }
 
     let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -246,10 +333,8 @@ where
         .build()
         .map_err(|e| AiError::DownloadFailed(e.to_string()))?;
 
-    let resp = client
-        .get(&spec.download_url)
-        .send()
-        .await
+    let resp = race_cancel(client.get(&spec.download_url).send(), cancel)
+        .await?
         .map_err(|e| AiError::DownloadFailed(e.to_string()))?;
     if !resp.status().is_success() {
         return Err(AiError::DownloadFailed(format!("HTTP {}", resp.status())));
@@ -266,7 +351,11 @@ where
         }
     }
 
-    let mut file = tokio::fs::File::create(&part_path).await?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .await?;
     let mut stream = resp.bytes_stream();
     let mut downloaded = 0u64;
     let mut last_reported = 0u64;
@@ -274,7 +363,7 @@ where
     let mut header_buf = Vec::with_capacity(4);
     let mut hasher = Sha256::new();
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = race_cancel(stream.next(), cancel).await? {
         if is_canceled() {
             return Err(AiError::DownloadFailed("Download canceled".into()));
         }
@@ -323,12 +412,20 @@ where
             )));
         }
     }
-    if let Some(expected_sha) = expected_model_sha256(&spec.id) {
-        let actual_sha = hex_lower(&hasher.finalize());
-        if actual_sha != expected_sha {
+    let actual_sha = hex_lower(&hasher.finalize());
+    if actual_sha != expected_sha {
+        return Err(AiError::DownloadFailed(format!(
+            "SHA-256 integrity mismatch for '{}': expected {expected_sha}, got {actual_sha}",
+            spec.id
+        )));
+    }
+
+    verify_safe_dir(models_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
             return Err(AiError::DownloadFailed(format!(
-                "SHA-256 integrity mismatch for '{}': expected {expected_sha}, got {actual_sha}",
-                spec.id
+                "Refusing to overwrite symlinked model path: {}",
+                dest.display()
             )));
         }
     }
@@ -366,6 +463,7 @@ pub fn transcribe_clip_track(
         .into_iter()
         .find(|m| m.id == model_id)
         .ok_or_else(|| AiError::UnknownModel(model_id.to_string()))?;
+    verify_safe_dir(models_dir)?;
     let model_path = models_dir.join(&spec.filename);
     if !is_valid_installed_model(&model_path, &spec) {
         return Err(AiError::ModelNotDownloaded(model_id.to_string()));
@@ -374,9 +472,10 @@ pub fn transcribe_clip_track(
     let whisper_bin = locate_binary("whisper-cli").ok_or(AiError::RuntimeNotFound)?;
 
     fs::create_dir_all(work_dir)?;
+    verify_safe_dir(work_dir)?;
     let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
     let run_dir = work_dir.join(format!("whisper_run_{}_{}", std::process::id(), seq));
-    fs::create_dir_all(&run_dir)?;
+    fs::create_dir(&run_dir)?;
     let _dir_guard = TempDirGuard(run_dir.clone());
 
     let wav_path = run_dir.join("input_16k.wav");
@@ -553,27 +652,50 @@ fn parse_srt_ts(ts: &str) -> Option<i64> {
         .checked_add(ms)
 }
 
+fn is_known_srt_html_tag(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "b" | "/b" | "i" | "/i" | "u" | "/u" | "s" | "/s" | "font" | "/font"
+    ) {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("font") {
+        return rest.starts_with(|c: char| c.is_ascii_whitespace());
+    }
+    false
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 fn strip_srt_markup(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '{' && i + 1 < chars.len() && chars[i + 1] == '\\' {
-            if let Some(close) = chars[i + 2..].iter().position(|&c| c == '}') {
+            let max_end = (i + 2 + 256).min(chars.len());
+            if let Some(close) = chars[i + 2..max_end].iter().position(|&c| c == '}') {
                 i += close + 3;
                 continue;
             }
         } else if chars[i] == '<' {
-            if let Some(close) = chars[i + 1..].iter().position(|&c| c == '>') {
+            let max_end = (i + 1 + 66).min(chars.len());
+            if let Some(close) = chars[i + 1..max_end].iter().position(|&c| c == '>') {
                 let inner: String = chars[i + 1..i + 1 + close].iter().collect();
-                let trimmed = inner.trim();
-                let is_html_tag = !trimmed.is_empty()
-                    && trimmed.len() <= 64
-                    && trimmed
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c == '/' || c.is_ascii_alphabetic());
-                if is_html_tag {
+                if is_known_srt_html_tag(inner.trim()) {
                     i += close + 2;
                     continue;
                 }
@@ -590,11 +712,12 @@ fn tokenize_words(input: &str) -> Vec<String> {
     let mut current = String::new();
     let chars: Vec<char> = input.chars().collect();
     for (idx, &ch) in chars.iter().enumerate() {
-        let lower = ch.to_lowercase();
         if ch.is_alphanumeric() {
-            for lc in lower {
+            for lc in ch.to_lowercase() {
                 current.push(lc);
             }
+        } else if is_combining_mark(ch) && !current.is_empty() {
+            current.push(ch);
         } else if matches!(ch, '\'' | '\u{2019}' | '-')
             && !current.is_empty()
             && chars
@@ -663,8 +786,9 @@ impl WakeWordGuard {
         if !self.enabled || self.phrase_tokens.is_empty() {
             return false;
         }
+        let cooldown = self.cooldown_ms.max(0) as u64;
         if let Some(last) = self.last_trigger_ms {
-            if now_ms >= last && now_ms.saturating_sub(last) < self.cooldown_ms {
+            if now_ms < last || now_ms.abs_diff(last) < cooldown {
                 return false;
             }
         }

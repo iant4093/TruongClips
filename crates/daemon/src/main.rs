@@ -36,7 +36,6 @@ fn enable_per_monitor_dpi_awareness() {
 #[cfg(target_os = "windows")]
 mod win_session_shutdown {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::Duration;
     use tokio::sync::watch;
@@ -52,7 +51,9 @@ mod win_session_shutdown {
 
     struct ShutdownState {
         tx: watch::Sender<bool>,
-        done: Arc<(Mutex<bool>, Condvar)>,
+        // `(done, hwnd)` guarded by the same mutex so `signal_done_and_close` can never miss
+        // a concurrently created `HWND` and deadlock on `handle.join()`.
+        sync: Arc<(Mutex<(bool, isize)>, Condvar)>,
     }
 
     static SESSION_STATE: OnceLock<ShutdownState> = OnceLock::new();
@@ -70,17 +71,17 @@ mod win_session_shutdown {
                     info!("received Windows WM_ENDSESSION; finalizing daemon cleanly");
                     if let Some(st) = SESSION_STATE.get() {
                         let _ = st.tx.send(true);
-                        let (lock, cvar) = &*st.done;
-                        if let Ok(mut done) = lock.lock() {
+                        let (lock, cvar) = &*st.sync;
+                        if let Ok(mut guard) = lock.lock() {
                             let deadline = std::time::Instant::now() + Duration::from_millis(3500);
-                            while !*done {
+                            while !guard.0 {
                                 let rem =
                                     deadline.saturating_duration_since(std::time::Instant::now());
                                 if rem.is_zero() {
                                     break;
                                 }
-                                match cvar.wait_timeout(done, rem) {
-                                    Ok((g, _)) => done = g,
+                                match cvar.wait_timeout(guard, rem) {
+                                    Ok((g, _)) => guard = g,
                                     Err(_) => break,
                                 }
                             }
@@ -103,20 +104,18 @@ mod win_session_shutdown {
     }
 
     pub struct SessionWindowGuard {
-        hwnd: Arc<AtomicIsize>,
-        done: Arc<(Mutex<bool>, Condvar)>,
+        sync: Arc<(Mutex<(bool, isize)>, Condvar)>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
     impl SessionWindowGuard {
         pub fn spawn(shutdown_tx: watch::Sender<bool>) -> Self {
-            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let sync = Arc::new((Mutex::new((false, 0isize)), Condvar::new()));
             let _ = SESSION_STATE.set(ShutdownState {
                 tx: shutdown_tx,
-                done: Arc::clone(&done),
+                sync: Arc::clone(&sync),
             });
-            let hwnd_cell = Arc::new(AtomicIsize::new(0));
-            let hwnd_thread = Arc::clone(&hwnd_cell);
+            let sync_thread = Arc::clone(&sync);
 
             let handle = std::thread::spawn(move || {
                 #[link(name = "kernel32")]
@@ -152,36 +151,58 @@ mod win_session_shutdown {
                     ) else {
                         return;
                     };
-                    hwnd_thread.store(hwnd.0 as isize, Ordering::Release);
+                    // Publish `hwnd` atomically with checking `done` so fast exits never deadlock.
+                    {
+                        let (lock, _) = &*sync_thread;
+                        match lock.lock() {
+                            Ok(mut guard) => {
+                                if guard.0 {
+                                    let _ = DestroyWindow(hwnd);
+                                    return;
+                                }
+                                guard.1 = hwnd.0 as isize;
+                            }
+                            Err(_) => {
+                                let _ = DestroyWindow(hwnd);
+                                return;
+                            }
+                        }
+                    }
                     let mut msg = MSG::default();
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
-                    hwnd_thread.store(0, Ordering::Release);
+                    let (lock, _) = &*sync_thread;
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.1 = 0;
+                    }
                 }
             });
 
             Self {
-                hwnd: hwnd_cell,
-                done,
+                sync,
                 handle: Some(handle),
             }
         }
 
         pub fn signal_done_and_close(mut self) {
-            {
-                let (lock, cvar) = &*self.done;
-                if let Ok(mut done) = lock.lock() {
-                    *done = true;
-                    cvar.notify_all();
+            let raw_hwnd = {
+                let (lock, cvar) = &*self.sync;
+                match lock.lock() {
+                    Ok(mut guard) => {
+                        guard.0 = true;
+                        let h = guard.1;
+                        cvar.notify_all();
+                        h
+                    }
+                    Err(_) => 0,
                 }
-            }
-            let raw = self.hwnd.load(Ordering::Acquire);
-            if raw != 0 {
+            };
+            if raw_hwnd != 0 {
                 unsafe {
                     let _ = PostMessageW(
-                        Some(HWND(raw as *mut c_void)),
+                        Some(HWND(raw_hwnd as *mut c_void)),
                         WM_CLOSE,
                         WPARAM(0),
                         LPARAM(0),

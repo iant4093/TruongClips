@@ -278,7 +278,9 @@ pub async fn install_native_update(
     let _daemon_guard = state.daemon_start_lock().lock().await;
     let endpoint = state.ipc_endpoint().to_string();
     let ping = truongclips_core::IpcRequest::Ping {
-        client_version: env!("CARGO_PKG_VERSION").into(),
+        client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .into(),
     };
     let daemon_pid = match crate::ipc_client::send_request_with_timeout(
         &endpoint,

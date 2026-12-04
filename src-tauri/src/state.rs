@@ -35,6 +35,18 @@ impl Drop for ResourceLockGuard {
     }
 }
 
+pub struct BgOpGuard {
+    counter: Arc<Mutex<usize>>,
+}
+
+impl Drop for BgOpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut count) = self.counter.lock() {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
 pub struct AppState {
     data_dir: PathBuf,
     config_path: PathBuf,
@@ -46,6 +58,7 @@ pub struct AppState {
     daemon_start_lock: tokio::sync::Mutex<()>,
     active_clip_ops: Arc<Mutex<HashSet<String>>>,
     active_model_downloads: Arc<Mutex<HashSet<String>>>,
+    active_bg_ops: Arc<Mutex<usize>>,
     update_lock: Arc<AtomicBool>,
     quiescing: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
@@ -277,6 +290,7 @@ impl AppState {
             daemon_start_lock: tokio::sync::Mutex::new(()),
             active_clip_ops: Arc::new(Mutex::new(HashSet::new())),
             active_model_downloads: Arc::new(Mutex::new(HashSet::new())),
+            active_bg_ops: Arc::new(Mutex::new(0)),
             update_lock: Arc::new(AtomicBool::new(false)),
             quiescing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -353,6 +367,19 @@ impl AppState {
             key: model_id.to_string(),
         })
     }
+    pub fn try_lock_bg_op(&self) -> Result<BgOpGuard, String> {
+        let mut count = self
+            .active_bg_ops
+            .lock()
+            .map_err(|_| "Background operation lock poisoned".to_string())?;
+        if self.is_quiescing_or_shutting_down() {
+            return Err("App is updating or shutting down; operation canceled.".into());
+        }
+        *count += 1;
+        Ok(BgOpGuard {
+            counter: Arc::clone(&self.active_bg_ops),
+        })
+    }
 }
 
 impl UpdaterAppState for AppState {
@@ -374,8 +401,8 @@ impl UpdaterAppState for AppState {
     }
 
     fn cancel_all_and_wait(&self, timeout: std::time::Duration) -> bool {
-        // Wait up to `timeout` for any in-flight clip exports/trims or model downloads to drain
-        // while `quiescing`/`shutting_down` (checked under the same mutexes) prevents new starts.
+        // Wait up to `timeout` for any in-flight clip exports/trims, model downloads, or
+        // background sidecar/import ops to drain while `quiescing`/`shutting_down` prevents new starts.
         let deadline = std::time::Instant::now() + timeout;
         let mut drained = false;
         while std::time::Instant::now() < deadline {
@@ -389,7 +416,8 @@ impl UpdaterAppState for AppState {
                 .lock()
                 .map(|s| !s.is_empty())
                 .unwrap_or(false);
-            if !busy_clips && !busy_models {
+            let busy_bg = self.active_bg_ops.lock().map(|c| *c > 0).unwrap_or(false);
+            if !busy_clips && !busy_models && !busy_bg {
                 drained = true;
                 break;
             }

@@ -97,6 +97,8 @@ jobs:
 
       - name: Build & stage daemon binary
         shell: bash
+        env:
+          TRUONGCLIPS_BUILD_VERSION: ${{ steps.version.outputs.version }}
         run: |
           cargo build --release --locked -p truongclips-daemon
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -112,14 +114,15 @@ jobs:
       - name: Build installers
         shell: bash
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          TRUONGCLIPS_BUILD_VERSION: ${{ steps.version.outputs.version }}
           VERSION: ${{ steps.version.outputs.version }}
           BUNDLES: ${{ matrix.bundles }}
         run: |
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then updater=true; else updater=false; fi
           npx tauri build --bundles "$BUNDLES" \
-            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$updater}}" \
+            --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{\"createUpdaterArtifacts\":$updater}}" \
             -- --locked
           if [ "$RUNNER_OS" = "macOS" ]; then
             if [ -d "target/release/bundle/macos/TruongClips.app" ]; then
@@ -216,9 +219,16 @@ jobs:
           base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
           version="${base}.${GITHUB_RUN_NUMBER}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          VERSION="$version" node <<'NODE'
-            const fs = require("fs");
+          VERSION="$version" node --input-type=module <<'NODE'
+            import fs from "node:fs";
+            import { verifyArtifactSignature } from "./scripts/verify-minisign.mjs";
             const v = process.env.VERSION;
+            const conf = JSON.parse(fs.readFileSync("./src-tauri/tauri.conf.json", "utf8"));
+            const pubkey = conf?.plugins?.updater?.pubkey;
+            if (!pubkey) {
+              console.error("Missing plugins.updater.pubkey in src-tauri/tauri.conf.json");
+              process.exit(1);
+            }
             const url = (f) => `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/v${v}/${f}`;
             const entries = [
               ["darwin-aarch64", "TruongClips-macOS.app.tar.gz"],
@@ -234,13 +244,14 @@ jobs:
               console.error("Refusing to publish release with missing updater artifacts/signatures:", missing.join(", "));
               process.exit(1);
             }
-            const platforms = Object.fromEntries(
-              signed.map(([platform, file]) => {
-                const signature = fs.readFileSync(`release-assets/${file}.sig`, "utf8").trim();
-                if (!signature) throw new Error(`Empty updater signature for ${platform}`);
-                return [platform, { signature, url: url(file) }];
-              })
-            );
+            const platforms = {};
+            for (const [platform, file] of signed) {
+              const signature = fs.readFileSync(`release-assets/${file}.sig`, "utf8").trim();
+              if (!signature) throw new Error(`Empty updater signature for ${platform}`);
+              await verifyArtifactSignature(`release-assets/${file}`, signature, pubkey);
+              console.log(`Cryptographically verified minisign signature for ${platform} (${file})`);
+              platforms[platform] = { signature, url: url(file) };
+            }
             const notes = fs.readFileSync("release-notes.txt", "utf8").trim() || `TruongClips ${v}`;
             const manifest = { version: v, notes, pub_date: new Date().toISOString(), platforms };
             fs.writeFileSync("release-assets/latest.json", JSON.stringify(manifest, null, 2));
