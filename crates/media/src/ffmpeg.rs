@@ -2491,8 +2491,17 @@ mod tests {
 
     #[test]
     fn escape_filter_path_handles_apostrophes_and_control_chars() {
-        let escaped = escape_ffmpeg_filter_path(Path::new("C:\\Users\\O'Brien\\burn\n_1.srt"));
-        assert_eq!(escaped, r"C\:/Users/O'\\\''Brien/burn_1.srt");
+        #[cfg(target_os = "windows")]
+        {
+            let escaped = escape_ffmpeg_filter_path(Path::new("C:\\Users\\O'Brien\\burn\n_1.srt"));
+            assert_eq!(escaped, r"C\:/Users/O'\\\''Brien/burn_1.srt");
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let escaped =
+                escape_ffmpeg_filter_path(Path::new("/Users/O'Brien/clip:1\\burn\n_1.srt"));
+            assert_eq!(escaped, r"/Users/O'\\\''Brien/clip\:1\\burn_1.srt");
+        }
         let amf_av1 = encoder_quality_args(EncoderBackend::Amf, VideoCodec::Av1, 22, true);
         assert!(amf_av1.contains(&"qvbr".to_string()));
         assert!(amf_av1.contains(&"-qvbr_quality_level".to_string()));
