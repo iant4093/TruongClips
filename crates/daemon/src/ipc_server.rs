@@ -2039,6 +2039,7 @@ pub async fn run_ipc_server(
         }
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
