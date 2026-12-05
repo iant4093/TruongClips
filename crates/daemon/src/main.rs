@@ -45,9 +45,11 @@ mod win_session_shutdown {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, CW_USEDEFAULT, MSG,
-        WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSEXW,
-        WS_OVERLAPPEDWINDOW,
+        WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
+        WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
     };
+
+    const WM_SESSION_GUARD_CLOSE: u32 = WM_APP + 1;
 
     struct ShutdownState {
         tx: watch::Sender<bool>,
@@ -90,8 +92,18 @@ mod win_session_shutdown {
                 }
                 LRESULT(0)
             }
-            WM_CLOSE => {
+            WM_SESSION_GUARD_CLOSE => {
                 let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                // External graceful close (e.g., `taskkill /IM` without /F, Restart Manager, or
+                // installer): trigger daemon shutdown and keep the session window alive until
+                // `signal_done_and_close()` tears it down via `WM_SESSION_GUARD_CLOSE`.
+                info!("received Windows WM_CLOSE; initiating graceful daemon shutdown");
+                if let Some(st) = SESSION_STATE.get() {
+                    let _ = st.tx.send(true);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -203,7 +215,7 @@ mod win_session_shutdown {
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(raw_hwnd as *mut c_void)),
-                        WM_CLOSE,
+                        WM_SESSION_GUARD_CLOSE,
                         WPARAM(0),
                         LPARAM(0),
                     );

@@ -2093,7 +2093,10 @@ pub async fn run_ipc_server(
             anyhow::bail!("IPC lock file is not a regular file owned by current user");
         }
         if unsafe { flock(lock_file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-            anyhow::bail!("Another truongclips-daemon is already running on {endpoint}");
+            // Exit cleanly (status 0) so macOS LaunchAgent (`KeepAlive -> SuccessfulExit: false`)
+            // does not crash-loop when the GUI started the daemon during `--delay-secs`.
+            info!("Another truongclips-daemon is already running on {endpoint}; exiting cleanly");
+            return Ok(());
         }
 
         if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
@@ -2101,7 +2104,10 @@ pub async fn run_ipc_server(
                 anyhow::bail!("Refusing to unlink non-socket path at IPC endpoint: {endpoint}");
             }
             if UnixStream::connect(&sock_path).await.is_ok() {
-                anyhow::bail!("Another truongclips-daemon is already listening on {endpoint}");
+                info!(
+                    "Another truongclips-daemon is already listening on {endpoint}; exiting cleanly"
+                );
+                return Ok(());
             }
             std::fs::remove_file(&sock_path)?;
         }

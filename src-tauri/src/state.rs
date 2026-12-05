@@ -347,6 +347,10 @@ impl AppState {
         Arc::clone(&self.cancel_flag)
     }
 
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
     pub fn is_quiescing_or_shutting_down(&self) -> bool {
         self.quiescing.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire)
     }

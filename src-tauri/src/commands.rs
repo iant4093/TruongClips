@@ -398,7 +398,20 @@ pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> 
     let msg = tokio::task::spawn_blocking(move || spawn_daemon_if_offline(&ep))
         .await
         .map_err(|e| e.to_string())??;
-    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    // Wait up to 2s under `daemon_start_lock` until IPC is reachable so callers and
+    // `install_native_update` can immediately discover the spawned daemon PID via `Ping`.
+    for _ in 0..20 {
+        if state.is_shutting_down() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if ipc_client::send_request(state.ipc_endpoint(), &ping)
+            .await
+            .is_ok()
+        {
+            break;
+        }
+    }
     Ok(msg)
 }
 
@@ -784,7 +797,16 @@ pub async fn update_config(
             .autostart_lock()
             .lock()
             .map_err(|_| "Autostart mutex poisoned".to_string())?;
-        sync_daemon_autostart(&cfg_to_save);
+        // Reload the latest persisted config under `config_lock` before writing OS autostart
+        // so concurrent `update_config` calls always converge to the final `config.json` state.
+        let latest_cfg = {
+            let _lock = st
+                .config_lock()
+                .lock()
+                .map_err(|_| "Config mutex poisoned".to_string())?;
+            AppConfig::load_or_default(st.config_path()).unwrap_or(cfg_to_save)
+        };
+        sync_daemon_autostart(&latest_cfg);
         Ok::<(), String>(())
     })
     .await
@@ -821,19 +843,36 @@ pub async fn import_portable_config(
     let cfg = tokio::task::spawn_blocking(move || {
         let mut cfg = AppConfig::import_portable_json(&raw_json).map_err(|e| e.to_string())?;
         let st = save_app.state::<AppState>();
-        let _lock = st
-            .config_lock()
+        {
+            let _lock = st
+                .config_lock()
+                .lock()
+                .map_err(|_| "Config mutex poisoned".to_string())?;
+            // Preserve machine-local/security-sensitive fields rather than letting pasted portable
+            // JSON redirect output_dir (e.g. SMB/root), silently enable OS autostart, or pin foreign windows.
+            let existing = AppConfig::load_or_default(st.config_path()).unwrap_or_default();
+            cfg.output_dir = existing.output_dir;
+            cfg.daemon.autostart = existing.daemon.autostart;
+            cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
+            cfg.validate().map_err(|e| e.to_string())?;
+            cfg.save_atomic(st.config_path())
+                .map_err(|e| e.to_string())?;
+        }
+        // Sync updated `startup_delay_secs` to the OS autostart registration if autostart is active.
+        let _auto_lock = st
+            .autostart_lock()
             .lock()
-            .map_err(|_| "Config mutex poisoned".to_string())?;
-        // Preserve machine-local/security-sensitive fields rather than letting pasted portable
-        // JSON redirect output_dir (e.g. SMB/root), silently enable OS autostart, or pin foreign windows.
-        let existing = AppConfig::load_or_default(st.config_path()).unwrap_or_default();
-        cfg.output_dir = existing.output_dir;
-        cfg.daemon.autostart = existing.daemon.autostart;
-        cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
-        cfg.validate().map_err(|e| e.to_string())?;
-        cfg.save_atomic(st.config_path())
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "Autostart mutex poisoned".to_string())?;
+        let latest_cfg = {
+            let _lock = st
+                .config_lock()
+                .lock()
+                .map_err(|_| "Config mutex poisoned".to_string())?;
+            AppConfig::load_or_default(st.config_path()).unwrap_or_else(|_| cfg.clone())
+        };
+        if latest_cfg.daemon.autostart {
+            sync_daemon_autostart(&latest_cfg);
+        }
         Ok::<AppConfig, String>(cfg)
     })
     .await

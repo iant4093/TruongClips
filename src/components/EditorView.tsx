@@ -441,6 +441,14 @@ export const EditorView: React.FC = () => {
       if (e.key === ' ' && target?.closest('button, a, [role="button"], summary')) {
         return;
       }
+      // Let native `<video controls>` handle Space / ArrowLeft / ArrowRight when focused so they
+      // don't double-fire (toggling play/pause back immediately or double-seeking).
+      if (
+        target?.tagName === 'VIDEO' &&
+        (e.key === ' ' || e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+      ) {
+        return;
+      }
       const v = videoRef.current;
       if (!v) return;
 
@@ -830,9 +838,9 @@ export const EditorView: React.FC = () => {
         >
           {!videoSuspended && (
             <video
-              key={`${clip.id}-${mediaVersion}`}
+              key={`${clip.id}-${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
               ref={videoRef}
-              src={`${api.toAssetUrl(clip.file_path)}${mediaVersion > 0 ? `?v=${mediaVersion}` : ''}`}
+              src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
               controls
               onLoadedMetadata={(e) => {
                 const dur = e.currentTarget.duration;

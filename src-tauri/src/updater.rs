@@ -58,8 +58,11 @@ impl Drop for UpdateLockGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
         if let Some((ref cancel, ref shutting_down)) = self.cancel_flag {
-            if !shutting_down.load(Ordering::Acquire) {
-                cancel.store(false, Ordering::SeqCst);
+            // SeqCst store-then-load Dekker recheck ensures a concurrent `begin_shutdown()`
+            // can never lose its `cancel_flag = true` signal.
+            cancel.store(false, Ordering::SeqCst);
+            if shutting_down.load(Ordering::SeqCst) {
+                cancel.store(true, Ordering::SeqCst);
             }
         }
     }

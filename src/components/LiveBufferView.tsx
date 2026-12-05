@@ -11,6 +11,8 @@ import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { CaptureTarget } from '../types/ipc';
 
+let nextSnapshotNonce = 0;
+
 export const LiveBufferView: React.FC = () => {
   const {
     appInfo,
@@ -28,9 +30,8 @@ export const LiveBufferView: React.FC = () => {
 
   const [liveBookmarkNote, setLiveBookmarkNote] = useState('');
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
-  const [snapshotNonce, setSnapshotNonce] = useState(0);
+  const [snapshotNonce, setSnapshotNonce] = useState('');
   const [creatingSnapshot, setCreatingSnapshot] = useState(false);
-  const snapshotNonceRef = React.useRef(0);
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
 
   const handleDropBookmark = async () => {
@@ -70,8 +71,8 @@ export const LiveBufferView: React.FC = () => {
       }
       const info = await api.createLiveSnapshot();
       if (info.available && info.snapshot_path) {
-        snapshotNonceRef.current += 1;
-        const nextNonce = snapshotNonceRef.current;
+        nextSnapshotNonce += 1;
+        const nextNonce = `${Date.now()}-${nextSnapshotNonce}`;
         setSnapshotNonce(nextNonce);
         setSnapshotUrl(`${api.toAssetUrl(info.snapshot_path)}?v=${nextNonce}`);
         pushToast('success', `Live buffer snapshot ready (${info.buffered_secs.toFixed(1)}s).`);

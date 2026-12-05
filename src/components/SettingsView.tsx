@@ -41,7 +41,7 @@ export const SettingsView: React.FC = () => {
   const handleSave = async () => {
     if (!draft || saving) return;
     const duration_secs = clampInt(numDrafts.duration_secs, 5, 3600, draft.buffer.duration_secs);
-    const ram_cap_mb = clampInt(numDrafts.ram_cap_mb, 256, 32768, draft.buffer.ram_cap_mb);
+    const ram_cap_mb = clampInt(numDrafts.ram_cap_mb, 64, 32768, draft.buffer.ram_cap_mb);
     const cqp = clampInt(numDrafts.cqp, 0, 51, draft.recording.cqp);
     const normalized: AppConfig = {
       ...draft,
@@ -64,9 +64,13 @@ export const SettingsView: React.FC = () => {
 
   const handlePickOutputDir = async () => {
     if (!draft || !api.isTauriRuntime()) return;
-    const chosen = await api.pickFolder('Select Clips Output Directory');
-    if (chosen) {
-      setDraft((prev) => (prev ? { ...prev, output_dir: chosen } : prev));
+    try {
+      const chosen = await api.pickFolder('Select Clips Output Directory');
+      if (chosen) {
+        setDraft((prev) => (prev ? { ...prev, output_dir: chosen } : prev));
+      }
+    } catch (err) {
+      pushToast('error', String(err));
     }
   };
 
@@ -82,21 +86,18 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleImportPortable = async () => {
-    if (!portableJson.trim() || !api.isTauriRuntime()) return;
+    if (!portableJson.trim() || !api.isTauriRuntime() || saving) return;
+    setSaving(true);
     try {
-      const imported = await importConfig(portableJson);
-      setDraft(imported);
-      setNumDrafts({
-        duration_secs: String(imported.buffer.duration_secs),
-        ram_cap_mb: String(imported.buffer.ram_cap_mb),
-        cqp: String(imported.recording.cqp),
-      });
+      await importConfig(portableJson);
       pushToast(
         'success',
         'Imported portable configuration (clips folder and login autostart preserved; monitor pinning reset to auto-follow).',
       );
     } catch (err) {
       pushToast('error', `Invalid config JSON: ${String(err)}`);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -304,7 +305,7 @@ export const SettingsView: React.FC = () => {
               <input
                 type="number"
                 step={1}
-                min={256}
+                min={64}
                 max={32768}
                 disabled={!draft}
                 className="text-input"
@@ -314,14 +315,14 @@ export const SettingsView: React.FC = () => {
                   setNumDrafts((prev) => ({ ...prev, ram_cap_mb: raw }));
                   if (/^\d+$/.test(raw.trim())) {
                     const n = Math.trunc(Number(raw));
-                    if (draft && n >= 256 && n <= 32768) {
+                    if (draft && n >= 64 && n <= 32768) {
                       setDraft({ ...draft, buffer: { ...draft.buffer, ram_cap_mb: n } });
                     }
                   }
                 }}
                 onBlur={(e) => {
                   if (!draft) return;
-                  const val = clampInt(e.target.value, 256, 32768, draft.buffer.ram_cap_mb);
+                  const val = clampInt(e.target.value, 64, 32768, draft.buffer.ram_cap_mb);
                   setNumDrafts((prev) => ({ ...prev, ram_cap_mb: String(val) }));
                   setDraft({ ...draft, buffer: { ...draft.buffer, ram_cap_mb: val } });
                 }}
@@ -499,7 +500,7 @@ export const SettingsView: React.FC = () => {
             <button
               type="button"
               className="button"
-              disabled={!portableJson.trim()}
+              disabled={!portableJson.trim() || saving}
               onClick={() => void handleImportPortable()}
             >
               <Upload size={13} /> Import Config JSON

@@ -127,10 +127,11 @@ pub fn run() {
                             .await
                             .is_ok_and(|r| r.is_ok());
                     if spawned {
-                        // Hold `daemon_start_lock` until IPC comes up (bounded 2s) so an immediate
-                        // `start_daemon` command cannot spawn a duplicate daemon.
+                        // Hold `daemon_start_lock` until IPC comes up (bounded 2s) so neither an
+                        // immediate `start_daemon` nor `install_native_update` (which waits on
+                        // `daemon_start_lock` and needs `Ping` to discover the new PID) can miss it.
                         for _ in 0..20 {
-                            if st.is_quiescing_or_shutting_down() {
+                            if st.is_shutting_down() {
                                 break;
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
