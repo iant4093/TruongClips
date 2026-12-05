@@ -348,6 +348,34 @@ pub async fn install_native_update(
         .await;
     }
 
+    async fn respawn_daemon_and_wait(endpoint: &str, state: &AppState) {
+        let ep_restart = endpoint.to_string();
+        let spawned = tokio::task::spawn_blocking(move || {
+            crate::commands::spawn_daemon_if_offline(&ep_restart)
+        })
+        .await
+        .is_ok_and(|r| r.is_ok());
+        if spawned {
+            let ping = truongclips_core::IpcRequest::Ping {
+                client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .into(),
+            };
+            for _ in 0..20 {
+                if state.is_shutting_down() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if crate::ipc_client::send_request(endpoint, &ping)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
     let cancel_app = app.clone();
     let drained = tokio::task::spawn_blocking(move || {
         cancel_app
@@ -358,11 +386,7 @@ pub async fn install_native_update(
     .await
     .unwrap_or(false);
     if !drained {
-        let ep_restart = endpoint.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = crate::commands::spawn_daemon_if_offline(&ep_restart);
-        })
-        .await;
+        respawn_daemon_and_wait(&endpoint, &state).await;
         return Err(
             "An active export, trim, montage, or model download is still finishing. Wait a moment and retry the update."
                 .into(),
@@ -388,12 +412,9 @@ pub async fn install_native_update(
     if let Err(e) = install_res {
         #[cfg(target_os = "macos")]
         let _ = std::fs::remove_file(&marker_path);
-        // Restart the daemon cleanly so replay capture recovers if installation failed or was canceled.
-        let ep_restart = endpoint.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = crate::commands::spawn_daemon_if_offline(&ep_restart);
-        })
-        .await;
+        // Restart the daemon cleanly and wait for IPC readiness under `_daemon_guard` so an
+        // immediate retry cannot miss the respawned daemon PID.
+        respawn_daemon_and_wait(&endpoint, &state).await;
         return Err(format!("Failed to install update: {e}"));
     }
 

@@ -1591,6 +1591,16 @@ pub fn atomic_write_verify_swap(
     original_path: &Path,
     new_temp_path: &Path,
 ) -> Result<ProbedClipInfo, MediaError> {
+    atomic_write_verify_swap_cancellable(original_path, new_temp_path, None)
+}
+
+/// Cancellable variant of `atomic_write_verify_swap` that honors `cancel` while verifying the
+/// replacement clip via `ffprobe`.
+pub fn atomic_write_verify_swap_cancellable(
+    original_path: &Path,
+    new_temp_path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<ProbedClipInfo, MediaError> {
     if let Ok(orig_meta) = fs::symlink_metadata(original_path) {
         if orig_meta.file_type().is_symlink() {
             let _ = fs::remove_file(new_temp_path);
@@ -1608,7 +1618,7 @@ pub fn atomic_write_verify_swap(
     }
 
     // Never allow an unverified or video-less destructive replacement if ffprobe is unavailable.
-    let probed = match probe_clip(new_temp_path) {
+    let probed = match probe_clip_cancellable(new_temp_path, cancel) {
         Ok(info) if info.duration_ms > 0 && info.width > 0 && info.height > 0 => info,
         Ok(_) => {
             let _ = fs::remove_file(new_temp_path);

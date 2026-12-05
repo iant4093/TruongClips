@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use truongclips_capture_traits::MonitorInfo;
@@ -29,17 +29,33 @@ pub struct PreprobedCaptureDevices {
     avfoundation: Option<(String, Option<String>)>,
 }
 
+impl PreprobedCaptureDevices {
+    pub fn is_populated(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.avfoundation.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
+        }
+    }
+}
+
 /// Probes platform capture device indices (AVFoundation on macOS; no-op elsewhere).
-pub fn probe_capture_devices(target: &CaptureTarget) -> PreprobedCaptureDevices {
+pub fn probe_capture_devices(
+    target: &CaptureTarget,
+    cancel: Option<&AtomicBool>,
+) -> PreprobedCaptureDevices {
     #[cfg(target_os = "macos")]
     {
         PreprobedCaptureDevices {
-            avfoundation: Some(probe_avfoundation_indices(target)),
+            avfoundation: Some(probe_avfoundation_indices(target, cancel)),
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = target;
+        let _ = (target, cancel);
         PreprobedCaptureDevices::default()
     }
 }
@@ -87,7 +103,7 @@ impl LiveCaptureSupervisor {
         let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         let max_duration_secs = config.buffer.duration_secs.max(15);
         let generation = 0;
-        let preprobed = probe_capture_devices(&config.recording.capture_target);
+        let preprobed = probe_capture_devices(&config.recording.capture_target, None);
         let profiles = build_capture_profiles(segment_secs, config, gpu, monitors, &preprobed);
         Self {
             ring_dir,
@@ -815,7 +831,10 @@ fn resolve_windows_monitor<'a>(
 }
 
 #[cfg(target_os = "macos")]
-fn probe_avfoundation_indices(target: &CaptureTarget) -> (String, Option<String>) {
+fn probe_avfoundation_indices(
+    target: &CaptureTarget,
+    cancel: Option<&AtomicBool>,
+) -> (String, Option<String>) {
     let desired_screen_num: usize = match target {
         CaptureTarget::Monitor { id, .. } => id
             .strip_prefix("screen-")
@@ -841,7 +860,7 @@ fn probe_avfoundation_indices(target: &CaptureTarget) -> (String, Option<String>
             &ffmpeg,
             &probe_args,
             Duration::from_secs(10),
-            None,
+            cancel,
             64 * 1024,
             128 * 1024,
         ) {
@@ -1256,7 +1275,7 @@ fn build_capture_profiles(
         let (screen_idx, audio_idx) = preprobed
             .avfoundation
             .clone()
-            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target));
+            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target, None));
 
         if !config.audio.privacy_mode_active {
             if let Some(ref a_idx) = audio_idx {
@@ -1520,7 +1539,7 @@ fn build_single_file_capture_args(
         let (screen_idx, audio_idx) = preprobed
             .avfoundation
             .clone()
-            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target));
+            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target, None));
         let av_input = match (config.audio.privacy_mode_active, audio_idx) {
             (false, Some(a)) => format!("{screen_idx}:{a}"),
             _ => format!("{screen_idx}:none"),

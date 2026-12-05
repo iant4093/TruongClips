@@ -114,6 +114,7 @@ pub struct DaemonState {
     in_flight_jobs: Arc<AtomicUsize>,
     cancel_snapshots: Arc<AtomicBool>,
     cancel_remux: Arc<AtomicBool>,
+    reserved_dest_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
     on_battery_cached: bool,
     last_slow_poll: Option<Instant>,
     monitors_cached: Vec<MonitorInfo>,
@@ -161,6 +162,7 @@ impl DaemonState {
             in_flight_jobs: Arc::new(AtomicUsize::new(0)),
             cancel_snapshots: Arc::new(AtomicBool::new(false)),
             cancel_remux: Arc::new(AtomicBool::new(false)),
+            reserved_dest_paths: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             on_battery_cached: false,
             last_slow_poll: None,
             monitors_cached,
@@ -466,6 +468,62 @@ fn deduplicate_dest_path(mut path: PathBuf) -> PathBuf {
     path
 }
 
+struct DestReservation {
+    path: PathBuf,
+    reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+}
+
+impl Drop for DestReservation {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.reserved.lock() {
+            set.remove(&self.path);
+        }
+    }
+}
+
+fn reserve_unique_dest_path(
+    mut path: PathBuf,
+    reserved: &Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+) -> DestReservation {
+    let mut set = reserved.lock().unwrap_or_else(|e| e.into_inner());
+    let chosen = if !set.contains(&path) && !path_occupied(&path) {
+        path
+    } else {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clip")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4")
+            .to_string();
+        let mut picked = None;
+        for idx in 1..=999 {
+            path.set_file_name(format!("{stem}_{idx}.{ext}"));
+            if !set.contains(&path) && !path_occupied(&path) {
+                picked = Some(path.clone());
+                break;
+            }
+        }
+        picked.unwrap_or_else(|| {
+            let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            path.set_file_name(format!("{stem}_{}_{}.{ext}", nanos, seq));
+            path
+        })
+    };
+    set.insert(chosen.clone());
+    DestReservation {
+        path: chosen,
+        reserved: Arc::clone(reserved),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn index_saved_clip_detached(
     path: &std::path::Path,
@@ -477,6 +535,7 @@ fn index_saved_clip_detached(
     target_fps: u32,
     bookmarks: Vec<PendingBookmark>,
     saved_at: Instant,
+    cancel: Option<&AtomicBool>,
 ) {
     let detector = platform_detector();
     let drive_uuid = detector
@@ -485,7 +544,7 @@ fn index_saved_clip_detached(
         .flatten()
         .map(|v| v.drive_uuid);
 
-    let probed = truongclips_media::probe_clip(path).ok();
+    let probed = truongclips_media::probe_clip_cancellable(path, cancel).ok();
     let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
     let duration_ms = probed.as_ref().map_or(0, |p| p.duration_ms);
     let now_ts = Local::now().timestamp();
@@ -656,7 +715,16 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
                 finalize_session_recording(session_handle, Some(&cancel_flag))
             {
                 index_saved_clip_detached(
-                    &dest, &game, w, h, fps, dropped, target_fps, bms, saved_at,
+                    &dest,
+                    &game,
+                    w,
+                    h,
+                    fps,
+                    dropped,
+                    target_fps,
+                    bms,
+                    saved_at,
+                    Some(&cancel_flag),
                 );
             }
         })
@@ -673,7 +741,18 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
             if let Ok(Some((dest, g))) =
                 salvage_session_mkv(temp_mkv, dest_mp4, game, Some(&cancel_flag))
             {
-                index_saved_clip_detached(&dest, &g, w, h, fps, dropped, target_fps, bms, saved_at);
+                index_saved_clip_detached(
+                    &dest,
+                    &g,
+                    w,
+                    h,
+                    fps,
+                    dropped,
+                    target_fps,
+                    bms,
+                    saved_at,
+                    Some(&cancel_flag),
+                );
             }
         })
         .await;
@@ -816,13 +895,31 @@ async fn dispatch_request(
             }
         }
         IpcRequest::ReloadConfig => {
-            let cfg_path = state.read().await.config_path.clone();
+            let (cfg_path, _probe_job, cancel_probe) = {
+                let guard = state.read().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "Daemon is shutting down or updating.".into(),
+                        },
+                        false,
+                    );
+                }
+                (
+                    guard.config_path.clone(),
+                    JobGuard::acquire(&guard.in_flight_jobs),
+                    Arc::clone(&guard.cancel_snapshots),
+                )
+            };
             let loaded = tokio::task::spawn_blocking(move || {
                 let cfg = AppConfig::load_or_default(&cfg_path);
                 let mons = platform_detector().list_monitors().unwrap_or_default();
                 let preprobed = cfg
                     .as_ref()
-                    .map(|c| probe_capture_devices(&c.recording.capture_target))
+                    .map(|c| {
+                        probe_capture_devices(&c.recording.capture_target, Some(&cancel_probe))
+                    })
                     .unwrap_or_default();
                 (cfg, mons, preprobed)
             })
@@ -881,10 +978,28 @@ async fn dispatch_request(
             )
         }
         IpcRequest::SetPrivacyMode { enabled } => {
-            let target = state.read().await.capture_target.clone();
-            let preprobed = tokio::task::spawn_blocking(move || probe_capture_devices(&target))
-                .await
-                .unwrap_or_default();
+            let (target, _probe_job, cancel_probe) = {
+                let guard = state.read().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "Daemon is shutting down or updating.".into(),
+                        },
+                        false,
+                    );
+                }
+                (
+                    guard.capture_target.clone(),
+                    JobGuard::acquire(&guard.in_flight_jobs),
+                    Arc::clone(&guard.cancel_snapshots),
+                )
+            };
+            let preprobed = tokio::task::spawn_blocking(move || {
+                probe_capture_devices(&target, Some(&cancel_probe))
+            })
+            .await
+            .unwrap_or_default();
             let (prev_child, _stop_job) = {
                 let mut guard = state.write().await;
                 if guard.shutting_down {
@@ -931,10 +1046,26 @@ async fn dispatch_request(
                     false,
                 );
             }
+            let (_probe_job, cancel_probe) = {
+                let guard = state.read().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "Daemon is shutting down or updating.".into(),
+                        },
+                        false,
+                    );
+                }
+                (
+                    JobGuard::acquire(&guard.in_flight_jobs),
+                    Arc::clone(&guard.cancel_snapshots),
+                )
+            };
             let probe_target = target.clone();
             let (mons, preprobed) = tokio::task::spawn_blocking(move || {
                 let mons = platform_detector().list_monitors().unwrap_or_default();
-                let preprobed = probe_capture_devices(&probe_target);
+                let preprobed = probe_capture_devices(&probe_target, Some(&cancel_probe));
                 (mons, preprobed)
             })
             .await
@@ -1066,7 +1197,7 @@ async fn dispatch_request(
                 }
             };
 
-            let (raw_dest, game, w, h, fps, dropped, target_fps, bookmarks) = {
+            let (raw_dest, reserved, game, w, h, fps, dropped, target_fps, bookmarks) = {
                 let mut guard = state.write().await;
                 if guard.shutting_down {
                     let _ = std::fs::remove_dir_all(&stage_dir);
@@ -1092,8 +1223,10 @@ async fn dispatch_request(
                     &ctx,
                 );
                 let bookmarks: Vec<PendingBookmark> = guard.pending_bookmarks.drain(..).collect();
+                let reserved = Arc::clone(&guard.reserved_dest_paths);
                 (
                     raw_dest,
+                    reserved,
                     game,
                     guard.config.recording.width,
                     guard.config.recording.height,
@@ -1107,7 +1240,8 @@ async fn dispatch_request(
             let game_for_task = game.clone();
             let bookmarks_backup = bookmarks.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let dest = deduplicate_dest_path(raw_dest);
+                let dest_reservation = reserve_unique_dest_path(raw_dest, &reserved);
+                let dest = dest_reservation.path.clone();
                 let count = remux_staged_segments_to_mp4(
                     &stage_dir,
                     &segments,
@@ -1124,6 +1258,7 @@ async fn dispatch_request(
                     target_fps,
                     bookmarks,
                     saved_at,
+                    Some(&cancel_remux),
                 );
                 Ok::<(PathBuf, usize), String>((dest, count))
             })
@@ -1251,7 +1386,7 @@ async fn dispatch_request(
             }
         }
         IpcRequest::ToggleRecording => {
-            let (already_recording, target) = {
+            let (already_recording, target, _probe_job, cancel_probe) = {
                 let guard = state.read().await;
                 if guard.shutting_down {
                     return (
@@ -1265,55 +1400,72 @@ async fn dispatch_request(
                 (
                     guard.recorder_state == RecorderState::RecordingSession,
                     guard.capture_target.clone(),
+                    JobGuard::acquire(&guard.in_flight_jobs),
+                    Arc::clone(&guard.cancel_snapshots),
                 )
             };
-            let preprobed = if !already_recording {
-                tokio::task::spawn_blocking(move || probe_capture_devices(&target))
+            let mut preprobed = if !already_recording {
+                let c = Arc::clone(&cancel_probe);
+                let t = target.clone();
+                tokio::task::spawn_blocking(move || probe_capture_devices(&t, Some(&c)))
                     .await
                     .unwrap_or_default()
             } else {
                 PreprobedCaptureDevices::default()
             };
 
-            let (_job, _fin_guard, stop_payload) = {
-                let mut guard = state.write().await;
-                if guard.shutting_down {
-                    return (
-                        IpcResponse::Error {
-                            code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
-                        },
-                        false,
-                    );
-                }
-                if guard.recorder_state == RecorderState::RecordingSession {
-                    guard.recorder_state = RecorderState::Buffering;
-                    let job_guard = JobGuard::acquire(&guard.in_flight_jobs);
-                    let fin_guard = AtomicFlagGuard::acquire(&guard.session_finalizing);
-                    let handle = guard.capture.take_session_recording();
-                    let sleep_guard = guard.sleep_guard.take();
-                    let bookmarks: Vec<PendingBookmark> =
-                        guard.pending_bookmarks.drain(..).collect();
-                    let cancel_remux = Arc::clone(&guard.cancel_remux);
-                    (
-                        job_guard,
-                        fin_guard,
-                        Some((
-                            handle,
-                            sleep_guard,
-                            guard.config.recording.width,
-                            guard.config.recording.height,
-                            guard.config.recording.fps,
-                            guard.cfr_pacer.dropped_frames(),
-                            guard.cfr_pacer.target_fps(),
-                            bookmarks,
-                            cancel_remux,
-                        )),
-                    )
-                } else {
-                    return (guard.start_full_session_recording(&preprobed), false);
-                }
+            let (_job, _fin_guard, stop_payload) = loop {
+                let reprobe_target = {
+                    let mut guard = state.write().await;
+                    if guard.shutting_down {
+                        return (
+                            IpcResponse::Error {
+                                code: "shutting_down".into(),
+                                message: "Daemon is shutting down or updating.".into(),
+                            },
+                            false,
+                        );
+                    }
+                    if guard.recorder_state == RecorderState::RecordingSession {
+                        guard.recorder_state = RecorderState::Buffering;
+                        let job_guard = JobGuard::acquire(&guard.in_flight_jobs);
+                        let fin_guard = AtomicFlagGuard::acquire(&guard.session_finalizing);
+                        let handle = guard.capture.take_session_recording();
+                        let sleep_guard = guard.sleep_guard.take();
+                        let bookmarks: Vec<PendingBookmark> =
+                            guard.pending_bookmarks.drain(..).collect();
+                        let cancel_remux = Arc::clone(&guard.cancel_remux);
+                        break (
+                            job_guard,
+                            fin_guard,
+                            Some((
+                                handle,
+                                sleep_guard,
+                                guard.config.recording.width,
+                                guard.config.recording.height,
+                                guard.config.recording.fps,
+                                guard.cfr_pacer.dropped_frames(),
+                                guard.cfr_pacer.target_fps(),
+                                bookmarks,
+                                cancel_remux,
+                            )),
+                        );
+                    } else if !preprobed.is_populated() {
+                        // Session exited between the read and write lock; probe off-lock so we
+                        // never run `ffmpeg -list_devices` while holding `state.write().await`.
+                        guard.capture_target.clone()
+                    } else {
+                        return (guard.start_full_session_recording(&preprobed), false);
+                    }
+                };
+                let c = Arc::clone(&cancel_probe);
+                preprobed = tokio::task::spawn_blocking(move || {
+                    probe_capture_devices(&reprobe_target, Some(&c))
+                })
+                .await
+                .unwrap_or_default();
             };
+            drop(_probe_job);
 
             let saved_at = Instant::now();
             let resp = if let Some((
@@ -1333,7 +1485,16 @@ async fn dispatch_request(
                     let out = finalize_session_recording(handle, Some(&cancel_remux))?;
                     if let Some((ref dest, ref game)) = out {
                         index_saved_clip_detached(
-                            dest, game, w, h, fps, dropped, target_fps, bookmarks, saved_at,
+                            dest,
+                            game,
+                            w,
+                            h,
+                            fps,
+                            dropped,
+                            target_fps,
+                            bookmarks,
+                            saved_at,
+                            Some(&cancel_remux),
                         );
                     }
                     Ok::<Option<(PathBuf, String)>, String>(out)
@@ -1415,8 +1576,11 @@ async fn dispatch_request(
                     cleanup_guard,
                 )
             };
+            // Move `cleanup_job` inside the spawned teardown task so `in_flight` tracks `session_handle`
+            // finalization under the same `drain_deadline` + `cancel_remux` timeout as other jobs.
             let cancel_for_cleanup = Arc::clone(&cancel_remux);
-            let _ = tokio::task::spawn_blocking(move || {
+            let teardown_handle = tokio::task::spawn_blocking(move || {
+                let _job = cleanup_job;
                 if let Some(hk) = hk_controller {
                     hk.shutdown();
                 }
@@ -1429,16 +1593,23 @@ async fn dispatch_request(
                         finalize_session_recording(sh, Some(&cancel_for_cleanup))
                     {
                         index_saved_clip_detached(
-                            &dest, &game, w, h, fps, dropped, target_fps, bookmarks, saved_at,
+                            &dest,
+                            &game,
+                            w,
+                            h,
+                            fps,
+                            dropped,
+                            target_fps,
+                            bookmarks,
+                            saved_at,
+                            Some(&cancel_for_cleanup),
                         );
                     }
                 }
                 drop(sleep_guard);
-            })
-            .await;
-            drop(cleanup_job);
+            });
 
-            // Wait for any other in-flight remux/finalize/salvage tasks to drain cleanly before Ack.
+            // Wait for our teardown AND any other in-flight remux/finalize/salvage tasks to drain.
             let drain_deadline = Instant::now() + Duration::from_secs(15);
             while in_flight.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1459,6 +1630,9 @@ async fn dispatch_request(
                         true,
                     );
                 }
+            }
+            if teardown_handle.is_finished() {
+                let _ = teardown_handle.await;
             }
             (
                 IpcResponse::Ack {
@@ -1686,6 +1860,7 @@ async fn finalize_daemon_shutdown(
         meta,
         in_flight,
         cancel_remux,
+        teardown_job,
     ) = {
         let mut guard = state.write().await;
         guard.shutting_down = true;
@@ -1709,14 +1884,25 @@ async fn finalize_daemon_shutdown(
         );
         let inflight = Arc::clone(&guard.in_flight_jobs);
         let cancel_rmx = Arc::clone(&guard.cancel_remux);
-        (rc, sh, sg, hk, bms, meta, inflight, cancel_rmx)
+        let teardown_job = JobGuard::acquire(&guard.in_flight_jobs);
+        (
+            rc,
+            sh,
+            sg,
+            hk,
+            bms,
+            meta,
+            inflight,
+            cancel_rmx,
+            teardown_job,
+        )
     };
 
-    let _ = tokio::time::timeout(Duration::from_secs(5), hk_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), watcher_task).await;
-
+    // Start FFmpeg/hotkey/SleepGuard teardown IMMEDIATELY in parallel with joining background tasks
+    // so short OS shutdown windows (e.g. 3.5s Windows WM_ENDSESSION) never stall behind hk/watcher.
     let cancel_for_fin = Arc::clone(&cancel_remux);
-    let _ = tokio::task::spawn_blocking(move || {
+    let teardown_handle = tokio::task::spawn_blocking(move || {
+        let _job = teardown_job;
         if let Some(hk) = hk_controller {
             hk.shutdown();
         }
@@ -1727,24 +1913,43 @@ async fn finalize_daemon_shutdown(
             let (w, h, fps, dropped, target_fps) = meta;
             if let Ok(Some((dest, game))) = finalize_session_recording(sh, Some(&cancel_for_fin)) {
                 index_saved_clip_detached(
-                    &dest, &game, w, h, fps, dropped, target_fps, bookmarks, saved_at,
+                    &dest,
+                    &game,
+                    w,
+                    h,
+                    fps,
+                    dropped,
+                    target_fps,
+                    bookmarks,
+                    saved_at,
+                    Some(&cancel_for_fin),
                 );
             }
         }
         drop(sleep_guard);
-    })
-    .await;
+    });
 
-    let drain_deadline = Instant::now() + Duration::from_secs(15);
-    while in_flight.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    if in_flight.load(Ordering::Acquire) > 0 {
-        cancel_remux.store(true, Ordering::Release);
-        let force_deadline = Instant::now() + Duration::from_secs(2);
-        while in_flight.load(Ordering::Acquire) > 0 && Instant::now() < force_deadline {
+    let drain_fut = async {
+        let drain_deadline = Instant::now() + Duration::from_secs(15);
+        while in_flight.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        if in_flight.load(Ordering::Acquire) > 0 {
+            cancel_remux.store(true, Ordering::Release);
+            let force_deadline = Instant::now() + Duration::from_secs(2);
+            while in_flight.load(Ordering::Acquire) > 0 && Instant::now() < force_deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+
+    let _ = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), hk_task),
+        tokio::time::timeout(Duration::from_secs(5), watcher_task),
+        drain_fut,
+    );
+    if teardown_handle.is_finished() {
+        let _ = teardown_handle.await;
     }
 }
 
@@ -1955,7 +2160,7 @@ pub async fn run_ipc_server(
             };
             let mut opts = ServerOptions::new();
             opts.first_pipe_instance(first_instance)
-                .max_instances(MAX_CONCURRENT_IPC_CONNS + 1)
+                .max_instances(MAX_CONCURRENT_IPC_CONNS + 2)
                 .reject_remote_clients(true);
             unsafe {
                 opts.create_with_security_attributes_raw(
@@ -1966,12 +2171,39 @@ pub async fn run_ipc_server(
         }
 
         // Acquire single-instance Named Pipe FIRST before initializing capture/ring_dir/hotkeys.
-        let mut server = create_secure_named_pipe(&endpoint, true)?;
+        let mut server_opt: Option<NamedPipeServer> =
+            Some(create_secure_named_pipe(&endpoint, true)?);
         let (state, hk_task, watcher_task) = init_daemon_runtime(config_path, &shutdown_tx).await?;
         info!("truongclips-daemon IPC listening on {endpoint}");
 
         let mut fatal_err: Option<anyhow::Error> = None;
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if server_opt.is_none() {
+                match create_secure_named_pipe(&endpoint, false) {
+                    Ok(next) => server_opt = Some(next),
+                    Err(err) if err.raw_os_error() == Some(231) => {
+                        // Transient ERROR_PIPE_BUSY while active handlers finish and release handles.
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        fatal_err = Some(err.into());
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                }
+            }
+            let server = server_opt.as_mut().expect("pipe server initialized above");
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -1979,17 +2211,11 @@ pub async fn run_ipc_server(
                     }
                 }
                 res = server.connect() => {
+                    let connected = server_opt.take().expect("pipe server owned");
                     match res {
                         Ok(()) => {
-                            let connected = server;
-                            match create_secure_named_pipe(&endpoint, false) {
-                                Ok(next) => server = next,
-                                Err(err) => {
-                                    fatal_err = Some(err.into());
-                                    let _ = shutdown_tx.send(true);
-                                    break;
-                                }
-                            }
+                            // Acquire semaphore permit BEFORE creating the next listener instance so
+                            // rejected overflow clients drop immediately and never trigger ERROR_PIPE_BUSY.
                             if let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() {
                                 let state_clone = Arc::clone(&state);
                                 let tx_clone = shutdown_tx.clone();
@@ -1998,20 +2224,14 @@ pub async fn run_ipc_server(
                                     handle_connection(connected, state_clone, tx_clone).await;
                                 });
                             } else {
+                                drop(connected);
                                 warn!("IPC connection limit ({MAX_CONCURRENT_IPC_CONNS}) reached; dropping client");
                             }
                         }
                         Err(err) => {
+                            drop(connected);
                             warn!("Transient Named Pipe connect error: {err}; recreating pipe instance");
                             tokio::time::sleep(Duration::from_millis(50)).await;
-                            match create_secure_named_pipe(&endpoint, false) {
-                                Ok(next) => server = next,
-                                Err(recreate_err) => {
-                                    fatal_err = Some(recreate_err.into());
-                                    let _ = shutdown_tx.send(true);
-                                    break;
-                                }
-                            }
                         }
                     }
                 }

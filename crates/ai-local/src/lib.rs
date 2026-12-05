@@ -463,7 +463,19 @@ pub fn transcribe_clip_track(
         .into_iter()
         .find(|m| m.id == model_id)
         .ok_or_else(|| AiError::UnknownModel(model_id.to_string()))?;
-    verify_safe_dir(models_dir)?;
+    match fs::symlink_metadata(models_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(AiError::ExecutionFailed(format!(
+                "Models directory is not a safe directory: {}",
+                models_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AiError::ModelNotDownloaded(model_id.to_string()));
+        }
+        Err(e) => return Err(AiError::Io(e)),
+    }
     let model_path = models_dir.join(&spec.filename);
     if !is_valid_installed_model(&model_path, &spec) {
         return Err(AiError::ModelNotDownloaded(model_id.to_string()));
@@ -530,56 +542,107 @@ pub fn transcribe_clip_track(
 
     if !status.success() {
         let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
-        let detail = if stderr_str.is_empty() {
-            String::from_utf8_lossy(&stdout).trim().to_string()
-        } else {
+        let stdout_str = String::from_utf8_lossy(&stdout).trim().to_string();
+        let detail = if !stderr_str.is_empty() {
             stderr_str
+        } else if !stdout_str.is_empty() {
+            stdout_str
+        } else {
+            format!(
+                "whisper-cli exited with status {}",
+                status
+                    .code()
+                    .map_or_else(|| "terminated by signal".to_string(), |c| c.to_string())
+            )
         };
         return Err(AiError::ExecutionFailed(detail));
     }
 
+    const MAX_SRT_BYTES: usize = 8 * 1024 * 1024;
     let mut srt_os: OsString = out_prefix.as_os_str().to_os_string();
     srt_os.push(".srt");
     let srt_path = PathBuf::from(srt_os);
-    let raw_bytes = fs::read(&srt_path)?;
+    let srt_meta = fs::symlink_metadata(&srt_path)?;
+    if srt_meta.file_type().is_symlink() || !srt_meta.is_file() {
+        return Err(AiError::ExecutionFailed(
+            "Whisper SRT output path is not a regular file.".into(),
+        ));
+    }
+    let mut raw_bytes = Vec::new();
+    let file = fs::File::open(&srt_path)?;
+    file.take((MAX_SRT_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)?;
+    if raw_bytes.len() > MAX_SRT_BYTES {
+        return Err(AiError::ExecutionFailed(
+            "Whisper produced an oversized SRT output (>8 MB).".into(),
+        ));
+    }
     let raw_srt = String::from_utf8_lossy(&raw_bytes);
     Ok(parse_srt_segments(&raw_srt))
 }
 
+struct SrtLines<'a> {
+    rem: &'a str,
+}
+
+impl<'a> Iterator for SrtLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rem.is_empty() {
+            return None;
+        }
+        let bytes = self.rem.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                let line = &self.rem[..i];
+                self.rem = &self.rem[i + 1..];
+                return Some(line);
+            }
+            if bytes[i] == b'\r' {
+                let line = &self.rem[..i];
+                let skip = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+                self.rem = &self.rem[i + skip..];
+                return Some(line);
+            }
+            i += 1;
+        }
+        let line = self.rem;
+        self.rem = "";
+        Some(line)
+    }
+}
+
 /// Parses standard `.srt` subtitle output into structured editable `CaptionSegment` records.
 /// Handles UTF-8 BOM, CRLF/CR/LF line endings, whitespace-only blank lines, trailing SRT positioning
-/// metadata, and 1–3 digit fractional timestamps.
+/// metadata, and 1–3 digit fractional timestamps, enforcing the same safety caps as `save_transcript`.
 pub fn parse_srt_segments(srt: &str) -> Vec<CaptionSegment> {
+    const MAX_SEGMENTS: usize = 10_000;
+    const MAX_SEGMENT_CHARS: usize = 1_000;
+    const MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
     let cleaned = srt.trim_start_matches('\u{FEFF}');
-    let normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
-
-    let mut blocks: Vec<Vec<&str>> = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    for line in normalized.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if !current.is_empty() {
-                blocks.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(trimmed);
-        }
-    }
-    if !current.is_empty() {
-        blocks.push(current);
-    }
-
     let mut segments = Vec::new();
-    for lines in blocks {
+    let mut total_bytes = 0usize;
+    let mut current: Vec<&str> = Vec::new();
+
+    let mut flush_block = |lines: &mut Vec<&str>| -> bool {
         if lines.len() < 2 {
-            continue;
+            lines.clear();
+            return true;
         }
         // Support both numbered cues (`1\n00:00:01,000 --> ...`) and headerless timestamp cues.
         let (id, ts_idx) = if lines[0].contains("-->") {
             ((segments.len() + 1) as u32, 0usize)
         } else {
             if lines.len() < 3 {
-                continue;
+                lines.clear();
+                return true;
             }
             let parsed_id = lines[0]
                 .parse::<u32>()
@@ -588,28 +651,56 @@ pub fn parse_srt_segments(srt: &str) -> Vec<CaptionSegment> {
         };
 
         let Some((start_str, end_raw)) = lines[ts_idx].split_once("-->") else {
-            continue;
+            lines.clear();
+            return true;
         };
         let end_token = end_raw.split_whitespace().next().unwrap_or("");
         let Some(start_ms) = parse_srt_ts(start_str.trim()) else {
-            continue;
+            lines.clear();
+            return true;
         };
         let Some(end_ms) = parse_srt_ts(end_token) else {
-            continue;
+            lines.clear();
+            return true;
         };
         if end_ms <= start_ms {
-            continue;
+            lines.clear();
+            return true;
         }
-        let text = strip_srt_markup(&lines[ts_idx + 1..].join(" "));
+        let text: String = strip_srt_markup(&lines[ts_idx + 1..].join(" "))
+            .chars()
+            .take(MAX_SEGMENT_CHARS)
+            .collect();
+        lines.clear();
         if text.is_empty() {
-            continue;
+            return true;
         }
+        let next_bytes = total_bytes.saturating_add(text.len());
+        if segments.len() >= MAX_SEGMENTS || next_bytes > MAX_TOTAL_BYTES {
+            return false;
+        }
+        total_bytes = next_bytes;
         segments.push(CaptionSegment {
             id,
             start_ms,
             end_ms,
             text,
         });
+        true
+    };
+
+    for line in (SrtLines { rem: cleaned }) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() && !flush_block(&mut current) {
+                return segments;
+            }
+        } else if current.len() < 64 {
+            current.push(trimmed);
+        }
+    }
+    if !current.is_empty() {
+        let _ = flush_block(&mut current);
     }
     segments
 }

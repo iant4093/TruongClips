@@ -956,7 +956,10 @@ pub async fn import_folder(
     let skip_data_dir = canon_data.clone();
     let cancel_flag = state.cancel_flag();
     let probed_clips = tokio::task::spawn_blocking(move || {
-        let video_files = collect_video_files(&root, &skip_data_dir);
+        let video_files = collect_video_files(&root, &skip_data_dir, Some(&cancel_flag));
+        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("App is updating or shutting down; folder import canceled.".to_string());
+        }
         let detector = platform_detector();
         let mut results = Vec::with_capacity(video_files.len());
         for path in video_files {
@@ -1084,13 +1087,19 @@ pub async fn import_folder(
     })
 }
 
-fn collect_video_files(root: &Path, skip_data_dir: &Path) -> Vec<PathBuf> {
+fn collect_video_files(
+    root: &Path,
+    skip_data_dir: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Vec<PathBuf> {
     const MAX_DEPTH: usize = 8;
     const MAX_FILES: usize = 5_000;
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        if out.len() >= MAX_FILES {
+        if out.len() >= MAX_FILES
+            || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        {
             break;
         }
         if path_is_within_dir(&dir, skip_data_dir) {
@@ -1100,7 +1109,9 @@ fn collect_video_files(root: &Path, skip_data_dir: &Path) -> Vec<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
-            if out.len() >= MAX_FILES {
+            if out.len() >= MAX_FILES
+                || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            {
                 break;
             }
             let Ok(ft) = entry.file_type() else {
@@ -1207,6 +1218,7 @@ fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn permanently_delete_clip(
+    app: AppHandle,
     state: State<'_, AppState>,
     clip_id: String,
     delete_file_on_disk: Option<bool>,
@@ -1214,79 +1226,79 @@ pub async fn permanently_delete_clip(
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let delete_disk = delete_file_on_disk.unwrap_or(false);
 
-    // Atomically verify `deleted_at IS NOT NULL`, delete DB row + FTS, and confirm no other row
-    // shares the same file path before unlinking on disk (eliminates restore_clip TOCTOU race).
-    let deleted = {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        db.permanently_delete_trashed_clip(&clip_id)
-            .map_err(|e| e.to_string())?
-    };
-
-    let Some((clip, safe_to_unlink)) = deleted else {
-        return Ok(false);
-    };
-
-    if delete_disk && safe_to_unlink {
-        let p = PathBuf::from(clip.file_path);
-        tokio::task::spawn_blocking(move || remove_regular_file_if_exists(&p))
-            .await
-            .map_err(|e| e.to_string())??;
-    }
-    Ok(true)
+    // Atomically verify `deleted_at IS NOT NULL`, delete DB row + FTS, and unlink off the Tokio runtime.
+    tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let deleted = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.permanently_delete_trashed_clip(&clip_id)
+                .map_err(|e| e.to_string())?
+        };
+        let Some((clip, safe_to_unlink)) = deleted else {
+            return Ok(false);
+        };
+        if delete_disk && safe_to_unlink {
+            remove_regular_file_if_exists(Path::new(&clip.file_path))?;
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn empty_trash(
-    state: State<'_, AppState>,
+    app: AppHandle,
     delete_files_on_disk: Option<bool>,
 ) -> Result<usize, String> {
-    let trashed = {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        db.list_trashed_clips().map_err(|e| e.to_string())?
-    };
-
     let delete_disk = delete_files_on_disk.unwrap_or(false);
-    let mut removed = 0usize;
-    let mut errors = Vec::new();
-    for clip in trashed {
-        let Ok(_clip_guard) = state.try_lock_clip_op(&clip.id) else {
-            errors.push(format!(
-                "Clip '{}' is busy with an active export or edit; skipped.",
-                clip.game_name
-            ));
-            continue;
+    tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let trashed = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.list_trashed_clips().map_err(|e| e.to_string())?
         };
-        let deleted = {
-            let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-            match db.permanently_delete_trashed_clip(&clip.id) {
-                Ok(v) => v,
-                Err(e) => {
-                    errors.push(e.to_string());
-                    continue;
+        let mut removed = 0usize;
+        let mut errors = Vec::new();
+        for clip in trashed {
+            let Ok(_clip_guard) = st.try_lock_clip_op(&clip.id) else {
+                errors.push(format!(
+                    "Clip '{}' is busy with an active export or edit; skipped.",
+                    clip.game_name
+                ));
+                continue;
+            };
+            let deleted = {
+                let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+                match db.permanently_delete_trashed_clip(&clip.id) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        errors.push(e.to_string());
+                        continue;
+                    }
                 }
-            }
-        };
-        if let Some((row, safe_to_unlink)) = deleted {
-            removed += 1;
-            if delete_disk && safe_to_unlink {
-                let p = PathBuf::from(row.file_path);
-                match tokio::task::spawn_blocking(move || remove_regular_file_if_exists(&p)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => errors.push(err),
-                    Err(err) => errors.push(err.to_string()),
+            };
+            if let Some((row, safe_to_unlink)) = deleted {
+                removed += 1;
+                if delete_disk && safe_to_unlink {
+                    if let Err(err) = remove_regular_file_if_exists(Path::new(&row.file_path)) {
+                        errors.push(err);
+                    }
                 }
             }
         }
-    }
 
-    if !errors.is_empty() {
-        return Err(format!(
-            "Removed {removed} clips, but {} item(s) had errors: {}",
-            errors.len(),
-            errors[0]
-        ));
-    }
-    Ok(removed)
+        if !errors.is_empty() {
+            return Err(format!(
+                "Removed {removed} clips, but {} item(s) had errors: {}",
+                errors.len(),
+                errors[0]
+            ));
+        }
+        Ok(removed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1496,66 +1508,73 @@ fn ensure_known_media_path(state: &AppState, canonical: &Path) -> Result<(), Str
 
 #[tauri::command]
 pub async fn extract_waveform(
+    app: AppHandle,
     state: State<'_, AppState>,
     file_path: String,
     track_index: u32,
     buckets: Option<usize>,
 ) -> Result<Vec<f32>, String> {
     let _bg_guard = state.try_lock_bg_op()?;
-    let p = validate_media_input_path(&file_path)?;
-    ensure_known_media_path(&state, &p)?;
     let count = buckets.unwrap_or(160);
     let cancel_flag = state.cancel_flag();
     tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let p = validate_media_input_path(&file_path)?;
+        ensure_known_media_path(&st, &p)?;
         truongclips_media::extract_waveform_peaks_cancellable(
             &p,
             track_index,
             count,
             Some(&cancel_flag),
         )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn grab_frame(
+    app: AppHandle,
     state: State<'_, AppState>,
     file_path: String,
     timestamp_ms: i64,
     output_path: String,
 ) -> Result<String, String> {
     let _bg_guard = state.try_lock_bg_op()?;
-    let input = validate_media_input_path(&file_path)?;
-    ensure_known_media_path(&state, &input)?;
-    let output = validate_output_path(
-        &output_path,
-        &["png", "webp", "jpg", "jpeg"],
-        state.data_dir(),
-    )?;
     let cancel_flag = state.cancel_flag();
+    let out_for_ret = output_path.clone();
     tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let input = validate_media_input_path(&file_path)?;
+        ensure_known_media_path(&st, &input)?;
+        let output =
+            validate_output_path(&output_path, &["png", "webp", "jpg", "jpeg"], st.data_dir())?;
         truongclips_media::extract_frame_grab_cancellable(
             &input,
             timestamp_ms,
             &output,
             Some(&cancel_flag),
         )
+        .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    Ok(output_path)
+    .map_err(|e| e.to_string())??;
+    Ok(out_for_ret)
 }
 
-async fn resolve_clip_audio_tracks(clip: &ClipRecord, validated_path: &Path) -> usize {
+async fn resolve_clip_audio_tracks(
+    clip: &ClipRecord,
+    validated_path: &Path,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> usize {
     if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&clip.tracks_json) {
         return arr.len();
     }
     let path = validated_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        truongclips_media::probe_clip(&path).map_or(0, |p| p.tracks.len())
+        truongclips_media::probe_clip_cancellable(&path, Some(&cancel_flag))
+            .map_or(0, |p| p.tracks.len())
     })
     .await
     .unwrap_or(0)
@@ -1563,6 +1582,7 @@ async fn resolve_clip_audio_tracks(clip: &ClipRecord, validated_path: &Path) -> 
 
 #[tauri::command]
 pub async fn replace_original_lossless_trim(
+    app: AppHandle,
     state: State<'_, AppState>,
     clip_id: String,
     edit: ClipEditPayload,
@@ -1572,14 +1592,21 @@ pub async fn replace_original_lossless_trim(
         return Err("App is updating or shutting down; trim replacement canceled.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
-    let clip = {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        db.get_clip(&clip_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Clip not found".to_string())?
-    };
-
-    let orig = validate_media_input_path(&clip.file_path)?;
+    let prep_app = app.clone();
+    let prep_id = clip_id.clone();
+    let (clip, orig) = tokio::task::spawn_blocking(move || {
+        let st = prep_app.state::<AppState>();
+        let clip = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.get_clip(&prep_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Clip not found".to_string())?
+        };
+        let orig = validate_media_input_path(&clip.file_path)?;
+        Ok::<(ClipRecord, PathBuf), String>((clip, orig))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let ext = orig
         .extension()
         .and_then(|e| e.to_str())
@@ -1611,7 +1638,7 @@ pub async fn replace_original_lossless_trim(
     } else {
         ExportPreset::LosslessKeyframeCopy
     };
-    let input_audio_tracks = resolve_clip_audio_tracks(&clip, &orig).await;
+    let input_audio_tracks = resolve_clip_audio_tracks(&clip, &orig, state.cancel_flag()).await;
     let caps = state.gpu_caps();
     let plan = truongclips_media::build_export_plan(
         &orig,
@@ -1639,7 +1666,11 @@ pub async fn replace_original_lossless_trim(
             let _ = fs::remove_file(&tmp_for_swap);
             return Err(err);
         }
-        truongclips_media::atomic_write_verify_swap(&orig_for_swap, &tmp_for_swap)
+        truongclips_media::atomic_write_verify_swap_cancellable(
+            &orig_for_swap,
+            &tmp_for_swap,
+            Some(&cancel_flag),
+        )
     })
     .await
     .map_err(|e| {
@@ -1649,23 +1680,30 @@ pub async fn replace_original_lossless_trim(
     .map_err(|e| e.to_string())?;
 
     let tracks_json = serde_json::to_string(&probed.tracks).unwrap_or_else(|_| "[]".into());
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    db.update_clip_after_replace(
-        &clip_id,
-        probed.duration_ms,
-        probed.width,
-        probed.height,
-        probed.fps,
-        &probed.codec,
-        probed.is_hdr,
-        probed.file_size_bytes,
-        &tracks_json,
-        Some((&edit, clip.duration_ms)),
-    )
-    .map_err(|e| format!("Clip replaced on disk, but failed to update database: {e}"))?;
+    let file_size_bytes = probed.file_size_bytes;
+    let orig_dur_ms = clip.duration_ms;
+    tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        db.update_clip_after_replace(
+            &clip_id,
+            probed.duration_ms,
+            probed.width,
+            probed.height,
+            probed.fps,
+            &probed.codec,
+            probed.is_hdr,
+            probed.file_size_bytes,
+            &tracks_json,
+            Some((&edit, orig_dur_ms)),
+        )
+        .map_err(|e| format!("Clip replaced on disk, but failed to update database: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(format!(
         "Safely replaced original clip via atomic write-verify-swap ({:.2} MB).",
-        probed.file_size_bytes as f64 / (1024.0 * 1024.0)
+        file_size_bytes as f64 / (1024.0 * 1024.0)
     ))
 }
 
@@ -1819,7 +1857,8 @@ pub async fn enqueue_and_run_export(
         }
     }
 
-    let input_audio_tracks = resolve_clip_audio_tracks(&clip, &input_path).await;
+    let input_audio_tracks =
+        resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await;
     if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
     {
         let msg = "This clip has no audio tracks to export as MP3/WAV.".to_string();
@@ -1929,6 +1968,7 @@ pub async fn enqueue_and_run_export(
 
 #[tauri::command]
 pub async fn preview_export_sample(
+    app: AppHandle,
     state: State<'_, AppState>,
     clip_id: String,
     preset: ExportPreset,
@@ -1938,20 +1978,28 @@ pub async fn preview_export_sample(
         return Err("App is updating or shutting down; preview canceled.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
-    let clip = {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        db.get_clip(&clip_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Clip not found".to_string())?
-    };
-    let input_path = validate_media_input_path(&clip.file_path)?;
-    let input_audio_tracks = resolve_clip_audio_tracks(&clip, &input_path).await;
+    let prep_id = clip_id.clone();
+    let (clip, input_path, preview_dir) = tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let clip = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.get_clip(&prep_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Clip not found".to_string())?
+        };
+        let input_path = validate_media_input_path(&clip.file_path)?;
+        let preview_dir = st.data_dir().join("previews");
+        let _ = fs::create_dir_all(&preview_dir);
+        Ok::<(ClipRecord, PathBuf, PathBuf), String>((clip, input_path, preview_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let input_audio_tracks =
+        resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await;
     if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
     {
         return Err("This clip has no audio tracks to preview as MP3/WAV.".into());
     }
-    let preview_dir = state.data_dir().join("previews");
-    let _ = fs::create_dir_all(&preview_dir);
     let safe_id: String = clip_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -2036,21 +2084,28 @@ pub async fn stitch_montage(
     for id in &sorted_unique_ids {
         _clip_guards.push(state.try_lock_clip_op(id)?);
     }
-    let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"], state.data_dir())?;
-    let raw_paths: Vec<String> = {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        let mut out = Vec::new();
-        for id in &clip_ids {
-            if let Some(clip) = db.get_clip(id).map_err(|e| e.to_string())? {
-                out.push(clip.file_path);
+    let prep_app = app.clone();
+    let (out_pb, paths) = tokio::task::spawn_blocking(move || {
+        let st = prep_app.state::<AppState>();
+        let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"], st.data_dir())?;
+        let raw_paths: Vec<String> = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            let mut out = Vec::new();
+            for id in &clip_ids {
+                if let Some(clip) = db.get_clip(id).map_err(|e| e.to_string())? {
+                    out.push(clip.file_path);
+                }
             }
+            out
+        };
+        let mut paths = Vec::with_capacity(raw_paths.len());
+        for raw in raw_paths {
+            paths.push(validate_media_input_path(&raw)?);
         }
-        out
-    };
-    let mut paths = Vec::with_capacity(raw_paths.len());
-    for raw in raw_paths {
-        paths.push(validate_media_input_path(&raw)?);
-    }
+        Ok::<(PathBuf, Vec<PathBuf>), String>((out_pb, paths))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let work_dir = state.data_dir().join("montage_work");
     static MONTAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = MONTAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2093,7 +2148,8 @@ pub async fn stitch_montage(
                 .map_err(|e| format!("Failed to commit stitched montage atomically: {e}"))?;
         }
         tmp_guard.0 = None;
-        let probed = truongclips_media::probe_clip(&out_for_task).ok();
+        let probed =
+            truongclips_media::probe_clip_cancellable(&out_for_task, Some(&cancel_flag)).ok();
         let size = fs::metadata(&out_for_task).map_or(0, |m| m.len() as i64);
         let drive_uuid = platform_detector()
             .resolve_volume_for_path(&out_for_task)
@@ -2129,8 +2185,15 @@ pub async fn stitch_montage(
             .unwrap_or_else(|| "[]".into()),
         health_json: r#"{"dropped_frames":0,"avg_fps":60.0,"warnings":[]}"#.into(),
     };
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    let _ = db.upsert_clip_by_path(&new_clip);
+    let db_app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let st = db_app.state::<AppState>();
+        let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        let _ = db.upsert_clip_by_path(&new_clip);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(normalized_out)
 }
 
@@ -2235,6 +2298,7 @@ pub fn save_transcript(
 
 #[tauri::command]
 pub async fn generate_captions(
+    app: AppHandle,
     state: State<'_, AppState>,
     clip_id: String,
     track_index: u32,
@@ -2244,15 +2308,23 @@ pub async fn generate_captions(
         return Err("App is updating or shutting down; transcription canceled.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
-    let clip = {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        db.get_clip(&clip_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Clip not found".to_string())?
-    };
+    let prep_app = app.clone();
+    let prep_id = clip_id.clone();
+    let (clip, clip_path) = tokio::task::spawn_blocking(move || {
+        let st = prep_app.state::<AppState>();
+        let clip = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.get_clip(&prep_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Clip not found".to_string())?
+        };
+        let clip_path = validate_media_input_path(&clip.file_path)?;
+        Ok::<(ClipRecord, PathBuf), String>((clip, clip_path))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-    let clip_path = validate_media_input_path(&clip.file_path)?;
-    let audio_tracks = resolve_clip_audio_tracks(&clip, &clip_path).await;
+    let audio_tracks = resolve_clip_audio_tracks(&clip, &clip_path, state.cancel_flag()).await;
     if audio_tracks == 0 {
         return Err("This clip has no audio tracks to transcribe.".into());
     }
@@ -2295,8 +2367,13 @@ pub async fn generate_captions(
         full_text,
         updated_at: Utc::now().timestamp(),
     };
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    db.upsert_transcript(&record).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        db.upsert_transcript(&record).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(segments)
 }
 

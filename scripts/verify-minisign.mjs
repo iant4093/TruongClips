@@ -72,10 +72,11 @@ export async function verifyArtifactSignature(artifactPath, signatureText, pubke
     throw new Error(`Ed25519 artifact signature verification failed for ${artifactPath}`);
   }
 
-  if (!lines[2].startsWith('trusted comment:')) {
+  const TRUSTED_COMMENT_PREFIX = 'trusted comment: ';
+  if (!lines[2].startsWith(TRUSTED_COMMENT_PREFIX)) {
     throw new Error('Missing trusted comment line in minisign signature');
   }
-  const trustedComment = lines[2].slice('trusted comment:'.length).trimStart();
+  const trustedComment = lines[2].slice(TRUSTED_COMMENT_PREFIX.length);
   const globalSig = Buffer.from(lines[3].trim(), 'base64');
   if (globalSig.length !== 64) {
     throw new Error(`Invalid global signature length: ${globalSig.length}`);

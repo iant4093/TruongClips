@@ -93,14 +93,23 @@ if (isMac !== hostIsMac || isWin !== hostIsWin || targetArch !== hostArch || tar
   process.exit(1);
 }
 
-// Keep signing private keys strictly out of daemon cargo build scripts and sidecar downloads.
+// Keep signing private keys strictly out of daemon cargo builds, frontend builds, and unsigned builds.
 const buildEnv = { ...process.env, TRUONGCLIPS_BUILD_VERSION: String(version) };
 delete buildEnv.TAURI_SIGNING_PRIVATE_KEY;
 delete buildEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
 delete buildEnv.TAURI_SIGNING_PRIVATE_KEY_PATH;
 
-const signEnv = { ...process.env, TRUONGCLIPS_BUILD_VERSION: String(version) };
+const signEnv = { ...buildEnv };
 if (!unsigned) {
+  if (process.env.TAURI_SIGNING_PRIVATE_KEY) {
+    signEnv.TAURI_SIGNING_PRIVATE_KEY = process.env.TAURI_SIGNING_PRIVATE_KEY;
+  }
+  if (process.env.TAURI_SIGNING_PRIVATE_KEY_PATH) {
+    signEnv.TAURI_SIGNING_PRIVATE_KEY_PATH = process.env.TAURI_SIGNING_PRIVATE_KEY_PATH;
+  }
+  if (process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD !== undefined) {
+    signEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+  }
   if (!signEnv.TAURI_SIGNING_PRIVATE_KEY && !signEnv.TAURI_SIGNING_PRIVATE_KEY_PATH) {
     const keyFile = join(homedir(), '.tauri', `${APP_SLUG}.key`);
     if (!existsSync(keyFile)) {
@@ -147,7 +156,23 @@ if (isMac) {
   );
 }
 
-// 2. Build Tauri bundle (avoiding duplicate `--` when caller already passes Cargo args)
+// 2. Build frontend strictly under `buildEnv` (no signing keys exposed to Vite/npm plugins)
+console.log('[release] Building frontend bundle...');
+if (process.env.npm_execpath) {
+  execFileSync(process.execPath, [process.env.npm_execpath, 'run', 'build'], {
+    cwd: root,
+    env: buildEnv,
+    stdio: 'inherit',
+  });
+} else {
+  execFileSync(isWin ? 'npm.cmd' : 'npm', ['run', 'build'], {
+    cwd: root,
+    env: buildEnv,
+    stdio: 'inherit',
+  });
+}
+
+// 3. Build Tauri bundle (avoiding duplicate `--` when caller already passes Cargo args)
 const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
 const forwardedArgs = [...args];
 const sepIdx = forwardedArgs.indexOf('--');
@@ -164,7 +189,7 @@ const buildArgs = [
   'build',
   ...(explicitBundles ? [] : ['--bundles', isMac ? 'app,dmg' : 'nsis']),
   '--config',
-  JSON.stringify({ bundle: { createUpdaterArtifacts: !unsigned } }),
+  JSON.stringify({ build: { beforeBuildCommand: '' }, bundle: { createUpdaterArtifacts: !unsigned } }),
   ...forwardedArgs,
 ];
 const build = spawnSync(process.execPath, buildArgs, { cwd: root, env: signEnv, stdio: 'inherit' });
