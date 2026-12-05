@@ -1874,14 +1874,52 @@ pub async fn run_ipc_server(
             }
         }
 
+        fn is_current_process_elevated() -> bool {
+            const TOKEN_QUERY: u32 = 0x0008;
+            const TOKEN_ELEVATION_CLASS: u32 = 20;
+            let mut token: *mut c_void = std::ptr::null_mut();
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+                || token.is_null()
+            {
+                return false;
+            }
+            struct OwnedToken(*mut c_void);
+            impl Drop for OwnedToken {
+                fn drop(&mut self) {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+            let _tok = OwnedToken(token);
+            let mut elevation: u32 = 0;
+            let mut needed: u32 = 0;
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TOKEN_ELEVATION_CLASS,
+                    (&mut elevation as *mut u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return false;
+            }
+            elevation != 0
+        }
+
         fn create_secure_named_pipe(
             endpoint: &str,
             first_instance: bool,
         ) -> std::io::Result<NamedPipeServer> {
             // Restrict pipe access explicitly to the current user's TokenUser SID + SYSTEM
-            // without WRITE_DAC/WRITE_OWNER/DELETE, and enforce a Medium-IL mandatory label
-            // so elevated daemon <-> non-elevated UI works while blocking Low-IL/AppContainer
-            // and other local users. Fail closed if the current user SID cannot be resolved.
+            // without WRITE_DAC/WRITE_OWNER/DELETE, and enforce a Medium-IL NO_READ_UP +
+            // NO_WRITE_UP mandatory label (blocking Low-IL/AppContainer read-only DoS and
+            // other local users). When the daemon runs elevated (High IL), withhold
+            // FILE_CREATE_PIPE_INSTANCE (0x0004) from the non-elevated user SID (0x0012019b)
+            // while granting Administrators (BA) + SYSTEM (SY) full pipe creation rights so
+            // a Medium-IL process cannot squat additional server instances on the same pipe.
             const SDDL_REVISION_1: u32 = 1;
             let sid = current_user_sid_string().ok_or_else(|| {
                 std::io::Error::new(
@@ -1889,8 +1927,13 @@ pub async fn run_ipc_server(
                     "Failed to resolve current user SID for Named Pipe security descriptor",
                 )
             })?;
-            let sddl_str =
-                format!("O:{sid}D:P(A;;0x0012019f;;;{sid})(A;;GA;;;SY)S:(ML;;NW;;;ME)\0");
+            let sddl_str = if is_current_process_elevated() {
+                format!(
+                    "O:{sid}D:P(A;;0x0012019b;;;{sid})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0"
+                )
+            } else {
+                format!("O:{sid}D:P(A;;0x0012019f;;;{sid})(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0")
+            };
             let sddl: Vec<u16> = sddl_str.encode_utf16().collect();
             let mut sd_ptr: *mut c_void = std::ptr::null_mut();
             let ok = unsafe {
@@ -1912,6 +1955,7 @@ pub async fn run_ipc_server(
             };
             let mut opts = ServerOptions::new();
             opts.first_pipe_instance(first_instance)
+                .max_instances(MAX_CONCURRENT_IPC_CONNS + 1)
                 .reject_remote_clients(true);
             unsafe {
                 opts.create_with_security_attributes_raw(

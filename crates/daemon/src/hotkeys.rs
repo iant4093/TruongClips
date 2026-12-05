@@ -246,7 +246,7 @@ pub fn spawn_global_hotkeys(
                         "ALT" | "OPTION" => mods |= MOD_ALT.0,
                         "CTRL" | "CONTROL" => mods |= MOD_CONTROL.0,
                         "SHIFT" => mods |= MOD_SHIFT.0,
-                        "WIN" | "SUPER" | "META" | "CMD" => mods |= MOD_WIN.0,
+                        "WIN" | "SUPER" | "META" | "CMD" | "COMMAND" => mods |= MOD_WIN.0,
                         key_tok => {
                             // Reject invalid multi-key combos like "F1+A" or "Ctrl+A+B".
                             if vk.is_some() {

@@ -285,9 +285,36 @@ pub fn has_unsafe_windows_component(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
         const RESERVED: &[&str] = &[
-            "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4",
-            "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
-            "LPT7", "LPT8", "LPT9",
+            "CON",
+            "PRN",
+            "AUX",
+            "NUL",
+            "CONIN$",
+            "CONOUT$",
+            "COM1",
+            "COM2",
+            "COM3",
+            "COM4",
+            "COM5",
+            "COM6",
+            "COM7",
+            "COM8",
+            "COM9",
+            "COM\u{00B9}",
+            "COM\u{00B2}",
+            "COM\u{00B3}",
+            "LPT1",
+            "LPT2",
+            "LPT3",
+            "LPT4",
+            "LPT5",
+            "LPT6",
+            "LPT7",
+            "LPT8",
+            "LPT9",
+            "LPT\u{00B9}",
+            "LPT\u{00B2}",
+            "LPT\u{00B3}",
         ];
         for comp in path.components() {
             if let std::path::Component::Normal(seg) = comp {
@@ -320,7 +347,7 @@ fn is_bare_filesystem_root(path: &Path) -> bool {
     !has_normal
 }
 
-fn validate_hotkey_field(label: &str, binding: &str) -> Result<(), ConfigError> {
+fn parse_and_normalize_hotkey(label: &str, binding: &str) -> Result<String, ConfigError> {
     if binding.chars().any(|c| c.is_control()) {
         return Err(ConfigError::Validation(format!(
             "Hotkey '{label}' must not contain control characters."
@@ -332,7 +359,85 @@ fn validate_hotkey_field(label: &str, binding: &str) -> Result<(), ConfigError> 
             "Hotkey '{label}' must be 1..=64 printable characters."
         )));
     }
-    Ok(())
+    let mut mods: Vec<&'static str> = Vec::new();
+    let mut primary_key: Option<String> = None;
+    let mut is_fn_key = false;
+    for raw in trimmed.split('+') {
+        let tok = raw.trim().to_ascii_uppercase();
+        if tok.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "Hotkey '{label}' ('{trimmed}') contains an empty '+' segment."
+            )));
+        }
+        match tok.as_str() {
+            "ALT" | "OPTION" => {
+                if !mods.contains(&"ALT") {
+                    mods.push("ALT");
+                }
+            }
+            "CTRL" | "CONTROL" => {
+                if !mods.contains(&"CTRL") {
+                    mods.push("CTRL");
+                }
+            }
+            "SHIFT" => {
+                if !mods.contains(&"SHIFT") {
+                    mods.push("SHIFT");
+                }
+            }
+            "WIN" | "SUPER" | "META" | "CMD" | "COMMAND" => {
+                if !mods.contains(&"META") {
+                    mods.push("META");
+                }
+            }
+            key_tok => {
+                if primary_key.is_some() {
+                    return Err(ConfigError::Validation(format!(
+                        "Hotkey '{label}' ('{trimmed}') must contain only one primary key."
+                    )));
+                }
+                let (norm_key, fn_key) = match key_tok {
+                    "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10"
+                    | "F11" | "F12" | "F13" | "F14" | "F15" | "F16" | "F17" | "F18" | "F19"
+                    | "F20" | "F21" | "F22" | "F23" | "F24" | "VOLUMEMUTE" | "VOLUMEDOWN"
+                    | "VOLUMEUP" | "MEDIANEXTTRACK" | "MEDIAPREVTRACK" | "MEDIASTOP"
+                    | "MEDIAPLAYPAUSE" => (key_tok.to_string(), true),
+                    "PRINTSCREEN" | "SNAPSHOT" => ("PRINTSCREEN".to_string(), true),
+                    "INSERT" | "DELETE" | "HOME" | "END" | "PAGEUP" | "PAGEDOWN" | "SPACE"
+                    | "NUMPAD0" | "NUMPAD1" | "NUMPAD2" | "NUMPAD3" | "NUMPAD4" | "NUMPAD5"
+                    | "NUMPAD6" | "NUMPAD7" | "NUMPAD8" | "NUMPAD9" | "NUMPADMULTIPLY"
+                    | "NUMPADADD" | "NUMPADSUBTRACT" | "NUMPADDECIMAL" | "NUMPADDIVIDE" => {
+                        (key_tok.to_string(), false)
+                    }
+                    s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
+                        (s.to_string(), false)
+                    }
+                    _ => {
+                        return Err(ConfigError::Validation(format!(
+                            "Hotkey '{label}' ('{trimmed}') uses unsupported key '{key_tok}'."
+                        )));
+                    }
+                };
+                primary_key = Some(norm_key);
+                is_fn_key = fn_key;
+            }
+        }
+    }
+    let Some(key) = primary_key else {
+        return Err(ConfigError::Validation(format!(
+            "Hotkey '{label}' ('{trimmed}') must include a primary key (not modifiers alone)."
+        )));
+    };
+    if mods.is_empty() && !is_fn_key {
+        return Err(ConfigError::Validation(format!(
+            "Hotkey '{label}' ('{trimmed}') requires at least one modifier (Alt/Ctrl/Shift/Meta) for non-function keys."
+        )));
+    }
+    mods.sort_unstable();
+    let mut out = Vec::with_capacity(mods.len() + 1);
+    out.extend(mods.into_iter().map(String::from));
+    out.push(key);
+    Ok(out.join("+"))
 }
 
 impl AppConfig {
@@ -497,10 +602,6 @@ impl AppConfig {
                     .into(),
             ));
         }
-        validate_hotkey_field("save_replay", &self.hotkeys.save_replay)?;
-        validate_hotkey_field("toggle_recording", &self.hotkeys.toggle_recording)?;
-        validate_hotkey_field("drop_bookmark", &self.hotkeys.drop_bookmark)?;
-        validate_hotkey_field("toggle_privacy_mode", &self.hotkeys.toggle_privacy_mode)?;
         let mut seen_hotkeys = std::collections::HashSet::new();
         for (label, raw) in [
             ("save_replay", &self.hotkeys.save_replay),
@@ -508,7 +609,7 @@ impl AppConfig {
             ("drop_bookmark", &self.hotkeys.drop_bookmark),
             ("toggle_privacy_mode", &self.hotkeys.toggle_privacy_mode),
         ] {
-            let norm = normalize_hotkey_combo(raw);
+            let norm = parse_and_normalize_hotkey(label, raw)?;
             if !seen_hotkeys.insert(norm) {
                 return Err(ConfigError::Validation(format!(
                     "Duplicate hotkey binding detected for '{label}' ('{}'). Each action must use a unique shortcut.",
@@ -587,46 +688,6 @@ impl AppConfig {
         cfg.validate()?;
         Ok(cfg)
     }
-}
-
-fn normalize_hotkey_combo(raw: &str) -> String {
-    let mut mods: Vec<&'static str> = Vec::new();
-    let mut keys: Vec<String> = Vec::new();
-    for part in raw.split('+') {
-        let tok = part.trim().to_ascii_uppercase();
-        if tok.is_empty() {
-            continue;
-        }
-        match tok.as_str() {
-            "ALT" | "OPTION" => {
-                if !mods.contains(&"ALT") {
-                    mods.push("ALT");
-                }
-            }
-            "CTRL" | "CONTROL" => {
-                if !mods.contains(&"CTRL") {
-                    mods.push("CTRL");
-                }
-            }
-            "SHIFT" => {
-                if !mods.contains(&"SHIFT") {
-                    mods.push("SHIFT");
-                }
-            }
-            "WIN" | "SUPER" | "META" | "CMD" | "COMMAND" => {
-                if !mods.contains(&"META") {
-                    mods.push("META");
-                }
-            }
-            "PRINTSCREEN" | "SNAPSHOT" => keys.push("PRINTSCREEN".to_string()),
-            other => keys.push(other.to_string()),
-        }
-    }
-    mods.sort_unstable();
-    let mut out = Vec::with_capacity(mods.len() + keys.len());
-    out.extend(mods.into_iter().map(String::from));
-    out.extend(keys);
-    out.join("+")
 }
 
 fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {

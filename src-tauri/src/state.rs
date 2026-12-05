@@ -98,8 +98,25 @@ pub(crate) fn has_no_symlink_ancestors(path: &Path) -> bool {
 }
 
 pub(crate) fn path_is_within_canonical(child: &Path, parent: &Path) -> bool {
+    let strip_verbatim = |p: &Path| -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            let s = p.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                let b = rest.as_bytes();
+                if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+        p.to_path_buf()
+    };
     let norm = |p: &Path| -> Vec<String> {
-        p.components()
+        strip_verbatim(p)
+            .components()
             .map(|c| {
                 let s = c.as_os_str().to_string_lossy().into_owned();
                 if cfg!(target_os = "windows") {

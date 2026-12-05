@@ -2,9 +2,36 @@ use chrono::{DateTime, Local};
 use std::path::{Path, PathBuf};
 
 const WINDOWS_RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
-    "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{00B9}",
+    "COM\u{00B2}",
+    "COM\u{00B3}",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
     "LPT9",
+    "LPT\u{00B9}",
+    "LPT\u{00B2}",
+    "LPT\u{00B3}",
 ];
 
 // Byte caps stay safely under macOS APFS / Linux ext4 NAME_MAX (255 UTF-8 bytes) even for
@@ -155,6 +182,13 @@ pub fn render_clip_path(
         let after_open = &rest[open + 1..];
         if let Some(close) = after_open.find('}') {
             let key = &after_open[..close];
+            if let Some(inner) = key.find('{') {
+                // Unmatched `{` before a subsequent `{placeholder}`: emit literal prefix and
+                // resume parsing at the inner `{` so `{game}`/`{date}` still expand cleanly.
+                rendered.push_str(&rest[open..open + 1 + inner]);
+                rest = &after_open[inner..];
+                continue;
+            }
             match key {
                 "game" => rendered.push_str(&game),
                 "date" => rendered.push_str(&date),

@@ -153,21 +153,69 @@ fn verify_pipe_server_same_user(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn open_named_pipe_client(
+    endpoint: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::NamedPipeClient;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    // Request exact client read/write/attribute/owner-query rights without FILE_CREATE_PIPE_INSTANCE
+    // (0x0004) so a Medium-IL UI cleanly connects to an elevated High-IL daemon whose DACL withholds
+    // 0x0004 from the non-elevated user SID. Limit server impersonation to SECURITY_IDENTIFICATION.
+    const PIPE_CLIENT_ACCESS: u32 = 0x0012_0183;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    let wide: Vec<u16> = endpoint.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            PIPE_CLIENT_ACCESS,
+            0,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    match unsafe { NamedPipeClient::from_raw_handle(handle) } {
+        Ok(client) => Ok(client),
+        Err(err) => {
+            unsafe {
+                CloseHandle(handle);
+            }
+            Err(err)
+        }
+    }
+}
+
 async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse, String> {
     #[cfg(target_os = "windows")]
     {
-        use tokio::net::windows::named_pipe::ClientOptions;
-
-        // Limit pipe server impersonation to SECURITY_IDENTIFICATION (never SECURITY_IMPERSONATION).
-        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
-        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
-
         // Retry transiently when ERROR_PIPE_BUSY (231) occurs while the server recycles pipe instances.
         let mut client = loop {
-            match ClientOptions::new()
-                .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
-                .open(endpoint)
-            {
+            match open_named_pipe_client(endpoint) {
                 Ok(c) => break c,
                 Err(err) if err.raw_os_error() == Some(231) => {
                     tokio::time::sleep(Duration::from_millis(15)).await;

@@ -39,14 +39,22 @@ pub fn run() {
             }
             if let Ok(cfg) = AppConfig::load_or_default(state.config_path()) {
                 if state::has_no_symlink_ancestors(&cfg.output_dir) {
-                    if let Ok(canon_out) = std::fs::canonicalize(&cfg.output_dir) {
+                    if let Ok(resolved_out) =
+                        commands::resolve_path_with_existing_ancestor(&cfg.output_dir)
+                    {
                         let overlaps_data =
-                            state::path_is_within_canonical(&canon_out, &canon_data)
-                                || state::path_is_within_canonical(&canon_data, &canon_out);
+                            state::path_is_within_canonical(&resolved_out, &canon_data)
+                                || state::path_is_within_canonical(&canon_data, &resolved_out);
+                        let existing_non_dir =
+                            std::fs::symlink_metadata(&resolved_out).is_ok_and(|m| !m.is_dir());
                         if !overlaps_data
-                            && !truongclips_core::config::is_unc_or_network_path(&canon_out)
+                            && !existing_non_dir
+                            && !commands::is_bare_filesystem_root(&resolved_out)
+                            && !truongclips_core::config::is_unc_or_network_path(&resolved_out)
                         {
-                            let _ = app.asset_protocol_scope().allow_directory(&canon_out, true);
+                            let _ = app
+                                .asset_protocol_scope()
+                                .allow_directory(&resolved_out, true);
                         }
                     }
                 }

@@ -71,7 +71,7 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
     }
 }
 
-fn is_bare_filesystem_root(path: &Path) -> bool {
+pub(crate) fn is_bare_filesystem_root(path: &Path) -> bool {
     !path.components().any(|c| matches!(c, Component::Normal(_)))
 }
 
@@ -119,7 +119,7 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
 
 /// Resolves the nearest existing ancestor via `fs::canonicalize` and rejects mapped network/SMB drives
 /// (whose canonical path becomes `\\?\UNC\...`), then reattaches any non-existent trailing components.
-fn resolve_path_with_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_path_with_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = Some(path);
     while let Some(cur) = cursor {
@@ -757,6 +757,9 @@ pub async fn update_config(
     config.validate().map_err(|e| e.to_string())?;
     verify_no_symlink_ancestors(&config.output_dir)?;
     let resolved_out = resolve_path_with_existing_ancestor(&config.output_dir)?;
+    if fs::symlink_metadata(&resolved_out).is_ok_and(|m| !m.is_dir()) {
+        return Err("Clip output folder path already exists as a non-directory file.".into());
+    }
     let canon_data = canonical_data_dir(&state);
     if is_bare_filesystem_root(&resolved_out) || paths_overlap(&resolved_out, &canon_data) {
         return Err(
@@ -921,7 +924,40 @@ pub async fn import_folder(
             if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                 return Err("App is updating or shutting down; folder import canceled.".to_string());
             }
-            let game_name = path
+            // Re-verify each discovered file immediately before probing/scoping to defeat
+            // symlink/junction swaps between directory walk and asset-scope registration.
+            if verify_no_symlink_ancestors(&path).is_err() {
+                continue;
+            }
+            let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !sym_meta.is_file() || sym_meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if is_unc_or_network_path(&canon) {
+                continue;
+            }
+            let stripped = strip_win_verbatim_prefix(&canon);
+            let ext_ok = stripped
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "mp4" | "mkv" | "mov" | "webm"
+                    )
+                });
+            if !ext_ok
+                || !path_is_within_dir(&stripped, &root)
+                || path_is_within_dir(&stripped, &skip_data_dir)
+            {
+                continue;
+            }
+            let game_name = stripped
                 .parent()
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
@@ -929,16 +965,17 @@ pub async fn import_folder(
                 .to_string();
 
             let drive_uuid = detector
-                .resolve_volume_for_path(&path)
+                .resolve_volume_for_path(&stripped)
                 .ok()
                 .flatten()
                 .map(|v| v.drive_uuid);
 
-            let probed = truongclips_media::probe_clip_cancellable(&path, Some(&cancel_flag)).ok();
+            let probed =
+                truongclips_media::probe_clip_cancellable(&stripped, Some(&cancel_flag)).ok();
             if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                 return Err("App is updating or shutting down; folder import canceled.".to_string());
             }
-            let meta = fs::metadata(&path).ok();
+            let meta = fs::symlink_metadata(&stripped).ok();
             let file_size_bytes = meta.as_ref().map_or(0, |m| m.len() as i64);
             let created_at = meta
                 .and_then(|m| m.modified().ok())
@@ -946,7 +983,7 @@ pub async fn import_folder(
                 .map_or_else(|| Utc::now().timestamp(), |d| d.as_secs() as i64);
 
             results.push(NewClip {
-                file_path: normalize_clip_path(&path),
+                file_path: normalize_clip_path(&stripped),
                 drive_uuid,
                 game_name,
                 session_id: Some(format!("import-{}", created_at / 14_400)),
@@ -1584,6 +1621,7 @@ pub async fn replace_original_lossless_trim(
         probed.is_hdr,
         probed.file_size_bytes,
         &tracks_json,
+        Some((&edit, clip.duration_ms)),
     )
     .map_err(|e| format!("Clip replaced on disk, but failed to update database: {e}"))?;
     Ok(format!(
@@ -1945,6 +1983,12 @@ pub async fn stitch_montage(
     if state.is_quiescing_or_shutting_down() {
         return Err("App is updating or shutting down; montage stitch canceled.".into());
     }
+    if clip_ids.is_empty() {
+        return Err("Select at least one clip to stitch a montage.".into());
+    }
+    if clip_ids.len() > 64 {
+        return Err("A montage can contain at most 64 clips.".into());
+    }
     // Acquire per-clip operation locks in deterministic sorted order to prevent delete/replace races.
     let mut sorted_unique_ids = clip_ids.clone();
     sorted_unique_ids.sort();
@@ -1969,15 +2013,47 @@ pub async fn stitch_montage(
         paths.push(validate_media_input_path(&raw)?);
     }
     let work_dir = state.data_dir().join("montage_work");
+    static MONTAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = MONTAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out_ext = out_pb.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let mut tmp_os = out_pb.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp.{out_ext}", std::process::id(), seq));
+    let tmp_out = PathBuf::from(tmp_os);
     let out_for_task = out_pb.clone();
     let cancel_flag = state.cancel_flag();
     let (probed, size, drive_uuid) = tokio::task::spawn_blocking(move || {
+        struct MontageTempGuard(Option<PathBuf>);
+        impl Drop for MontageTempGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let mut tmp_guard = MontageTempGuard(Some(tmp_out.clone()));
+        if let Some(parent) = out_for_task.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create montage output directory: {e}"))?;
+        }
         truongclips_media::stitch_montage_clips_cancellable(
             &paths,
-            &out_for_task,
+            &tmp_out,
             &work_dir,
             Some(&cancel_flag),
-        )?;
+        )
+        .map_err(|e| e.to_string())?;
+        if fs::symlink_metadata(&out_for_task).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("Refusing to overwrite symlink montage destination.".into());
+        }
+        if fs::rename(&tmp_out, &out_for_task).is_err() {
+            if fs::symlink_metadata(&out_for_task).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err("Refusing to overwrite symlink montage destination.".into());
+            }
+            let _ = fs::remove_file(&out_for_task);
+            fs::rename(&tmp_out, &out_for_task)
+                .map_err(|e| format!("Failed to commit stitched montage atomically: {e}"))?;
+        }
+        tmp_guard.0 = None;
         let probed = truongclips_media::probe_clip(&out_for_task).ok();
         let size = fs::metadata(&out_for_task).map_or(0, |m| m.len() as i64);
         let drive_uuid = platform_detector()
@@ -1985,11 +2061,10 @@ pub async fn stitch_montage(
             .ok()
             .flatten()
             .map(|v| v.drive_uuid);
-        Ok::<_, truongclips_media::MediaError>((probed, size, drive_uuid))
+        Ok::<_, String>((probed, size, drive_uuid))
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())??;
 
     let _ = app.asset_protocol_scope().allow_file(&out_pb);
 

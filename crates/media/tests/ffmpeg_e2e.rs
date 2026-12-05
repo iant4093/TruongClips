@@ -394,7 +394,7 @@ fn real_ffmpeg_end_to_end_pipeline() {
                 info.duration_ms,
                 info.tracks.len(),
                 &ClipEditPayload::default(),
-                ExportPreset::Discord10Mb,
+                ExportPreset::Discord50Mb,
                 &[EncoderBackend::SvtAv1, EncoderBackend::X264],
                 &[VideoCodec::Av1, VideoCodec::H264],
                 true,
@@ -402,9 +402,42 @@ fn real_ffmpeg_end_to_end_pipeline() {
                 true,
             );
             assert_eq!(av1_plan.selected_encoder, "libsvtav1");
-            run_ffmpeg(&av1_plan.args).expect("SVT-AV1 Discord 10 MB export");
+            run_ffmpeg(&av1_plan.args).expect("SVT-AV1 Discord 50 MB 3s preview export");
             let av1_info = probe_clip(&av1_out).expect("probe svtav1 export");
             assert!(av1_info.file_size_bytes > 1000);
         }
     }
+
+    // 16. Pure digital silence + loudnorm must not produce NaN/Inf and crash AAC or MP3 encoders
+    let silent_edit = ClipEditPayload {
+        auto_normalize_lufs: Some(-14.0),
+        tracks: vec![TrackEditSettings {
+            track_index: 0,
+            volume: 0.0,
+            muted: false,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let silent_mp4 = dir.path().join("silent_loudnorm.mp4");
+    let silent_plan = build_export_plan(
+        &src_clip,
+        &silent_mp4,
+        info.duration_ms,
+        info.tracks.len(),
+        &silent_edit,
+        ExportPreset::Discord10Mb,
+        &[EncoderBackend::X264],
+        &[VideoCodec::H264],
+        true,
+        None,
+        true,
+    );
+    run_ffmpeg(&silent_plan.args).expect("silent loudnorm AAC export must succeed");
+    assert!(fs::metadata(&silent_mp4).expect("silent mp4").len() > 1000);
+
+    // 17. Frame grab past EOF for PNG must trigger `-sseof -0.1` fallback and write a non-empty file
+    let eof_png = dir.path().join("eof_frame.png");
+    extract_frame_grab(&src_clip, 99_000, &eof_png).expect("past-EOF PNG frame grab fallback");
+    assert!(fs::metadata(&eof_png).expect("eof png").len() > 100);
 }

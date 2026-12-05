@@ -296,12 +296,13 @@ pub fn locate_bundled_daemon() -> Option<PathBuf> {
 }
 
 /// Computes target video bitrate (kbps) to fit within a Discord file-size budget (10/25/50 MB).
+/// Capped at 95,000 kbps so SVT-AV1 (which hard-errors above 100,000 kbps) never rejects short clips.
 pub fn calculate_target_video_kbps(duration_secs: f64, target_mb: u32, audio_kbps: u32) -> u32 {
     let safe_dur = duration_secs.max(1.0);
     // Reserve 6% for container overhead & rate-control overshoot safety.
     let budget_bits = f64::from(target_mb) * 1024.0 * 1024.0 * 8.0 * 0.94;
     let total_kbps = (budget_bits / safe_dur / 1000.0).floor() as i64;
-    let video_kbps = (total_kbps - i64::from(audio_kbps)).max(250);
+    let video_kbps = (total_kbps - i64::from(audio_kbps)).clamp(250, 95_000);
     video_kbps as u32
 }
 
@@ -391,6 +392,17 @@ pub fn encoder_quality_args(
     }
 }
 
+fn backend_supports_codec(backend: EncoderBackend, codec: VideoCodec) -> bool {
+    match backend {
+        EncoderBackend::X264 => codec == VideoCodec::H264,
+        EncoderBackend::SvtAv1 => codec == VideoCodec::Av1,
+        EncoderBackend::VideoToolbox
+        | EncoderBackend::Nvenc
+        | EncoderBackend::Amf
+        | EncoderBackend::Qsv => true,
+    }
+}
+
 /// Selects the best encoder for a preset (AV1-first for Discord/Archive, with HEVC -> H.264 -> x264 fallback).
 pub fn choose_export_encoder(
     preset: ExportPreset,
@@ -406,7 +418,10 @@ pub fn choose_export_encoder(
 
     for &codec in codec_order {
         if supported_codecs.contains(&codec) {
-            if let Some(&backend) = available_backends.first() {
+            if let Some(&backend) = available_backends
+                .iter()
+                .find(|&&b| backend_supports_codec(b, codec))
+            {
                 return (backend, codec);
             }
         }
@@ -554,10 +569,12 @@ pub fn build_export_plan(
         .iter()
         .map(|(s, e)| e.saturating_sub(*s).max(0))
         .fold(0i64, |acc, d| acc.saturating_add(d));
-    let mut effective_duration_secs = (total_kept_ms.max(200) as f64) / 1000.0;
-    if preview_3s_only {
-        effective_duration_secs = effective_duration_secs.min(3.0);
-    }
+    let full_kept_duration_secs = (total_kept_ms.max(200) as f64) / 1000.0;
+    let effective_duration_secs = if preview_3s_only {
+        full_kept_duration_secs.min(3.0)
+    } else {
+        full_kept_duration_secs
+    };
 
     // If a single kept interval resulted after leading/trailing cuts, adjust seek directly
     let (seek_ms, span_secs) = if !has_middle_cuts {
@@ -1049,7 +1066,11 @@ pub fn build_export_plan(
     );
     if backend == EncoderBackend::Qsv {
         args.extend(["-pix_fmt".into(), "nv12".into()]);
-    } else if codec == VideoCodec::H264 || is_discord || edit.hdr_to_sdr {
+    } else if codec == VideoCodec::H264
+        || encoder_name == "libx264"
+        || is_discord
+        || edit.hdr_to_sdr
+    {
         args.extend(["-pix_fmt".into(), "yuv420p".into()]);
     }
 
@@ -1062,8 +1083,10 @@ pub fn build_export_plan(
                 _ => 10,
             };
             let audio_kbps = if muted_all_audio { 0u32 } else { 128u32 };
+            // Compute Discord bitrate against the full kept duration (not the 3s preview cap)
+            // so 3s preview samples accurately reflect the real export bitrate.
             let video_kbps =
-                calculate_target_video_kbps(effective_duration_secs, target_mb, audio_kbps);
+                calculate_target_video_kbps(full_kept_duration_secs, target_mb, audio_kbps);
             target_video_kbps = Some(video_kbps);
             if encoder_name == "libsvtav1" {
                 // SVT-AV1 rejects `-maxrate` in VBR (`-b:v`) mode; use `-preset 8 -b:v -bufsize`.
@@ -1151,9 +1174,10 @@ fn build_post_concat_audio_mastering(
     }
     if let Some(raw_lufs) = edit.auto_normalize_lufs {
         let lufs = sanitize_finite(raw_lufs, -14.0).clamp(-30.0, -5.0);
-        // `loudnorm` internally upsamples to 192 kHz; resample back to 48 kHz for AAC/WAV compatibility.
+        // `loudnorm` internally upsamples to 192 kHz and can emit NaN/Inf on pure digital silence
+        // (crashing `aac` / `libmp3lame`); resample to 48 kHz and zero any non-finite samples.
         ops.push(format!(
-            "loudnorm=I={lufs:.1}:TP=-1.0:LRA=11,aresample=48000"
+            "loudnorm=I={lufs:.1}:TP=-1.0:LRA=11,aresample=48000,aeval='if(isnan(val(ch))+isinf(val(ch)),0,val(ch))':c=same"
         ));
     }
     if ops.is_empty() {
@@ -1191,7 +1215,7 @@ fn build_audio_filtergraph(
                 let lufs = sanitize_finite(edit.auto_normalize_lufs.unwrap_or(-14.0), -14.0)
                     .clamp(-30.0, -5.0);
                 return AudioGraphResult::Filter(format!(
-                    "[0:a:0]loudnorm=I={lufs:.1}:TP=-1.0:LRA=11,aresample=48000[aout]"
+                    "[0:a:0]loudnorm=I={lufs:.1}:TP=-1.0:LRA=11,aresample=48000,aeval='if(isnan(val(ch))+isinf(val(ch)),0,val(ch))':c=same[aout]"
                 ));
             }
             return AudioGraphResult::Passthrough;
@@ -1306,7 +1330,7 @@ fn build_audio_filtergraph(
         if let Some(raw_lufs) = edit.auto_normalize_lufs {
             let lufs = sanitize_finite(raw_lufs, -14.0).clamp(-30.0, -5.0);
             post.push(format!(
-                "loudnorm=I={lufs:.1}:TP=-1.0:LRA=11,aresample=48000"
+                "loudnorm=I={lufs:.1}:TP=-1.0:LRA=11,aresample=48000,aeval='if(isnan(val(ch))+isinf(val(ch)),0,val(ch))':c=same"
             ));
         }
     }
@@ -1338,11 +1362,26 @@ pub fn probe_clip(path: &Path) -> Result<ProbedClipInfo, MediaError> {
     probe_clip_cancellable(path, None)
 }
 
+struct StitchStreamSig {
+    coded_width: i32,
+    coded_height: i32,
+    rotation: i64,
+    pix_fmt: String,
+    audio_codec_names: Vec<String>,
+}
+
 /// Cancellable variant of `probe_clip`.
 pub fn probe_clip_cancellable(
     path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<ProbedClipInfo, MediaError> {
+    probe_clip_with_sig_cancellable(path, cancel).map(|(info, _)| info)
+}
+
+fn probe_clip_with_sig_cancellable(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(ProbedClipInfo, StitchStreamSig), MediaError> {
     if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(MediaError::CommandFailed {
             status: -1,
@@ -1386,10 +1425,15 @@ pub fn probe_clip_cancellable(
 
     let mut width = 0i32;
     let mut height = 0i32;
+    let mut coded_width = 0i32;
+    let mut coded_height = 0i32;
+    let mut rotation = 0i64;
+    let mut pix_fmt = String::new();
     let mut fps = 60.0f64;
     let mut codec = "h264".to_string();
     let mut is_hdr = false;
     let mut tracks = Vec::new();
+    let mut audio_codec_names = Vec::new();
     let mut audio_idx = 0u32;
 
     let mut max_stream_dur = 0.0f64;
@@ -1415,6 +1459,8 @@ pub fn probe_clip_cancellable(
                 {
                     let mut raw_w = s["width"].as_i64().unwrap_or(0) as i32;
                     let mut raw_h = s["height"].as_i64().unwrap_or(0) as i32;
+                    coded_width = raw_w;
+                    coded_height = raw_h;
                     let rot = s["tags"]["rotate"]
                         .as_str()
                         .and_then(|r| r.parse::<i64>().ok())
@@ -1424,11 +1470,13 @@ pub fn probe_clip_cancellable(
                                 .and_then(|arr| arr.iter().find_map(|sd| sd["rotation"].as_i64()))
                         })
                         .unwrap_or(0);
+                    rotation = rot.rem_euclid(360);
                     if rot.abs() % 180 == 90 {
                         std::mem::swap(&mut raw_w, &mut raw_h);
                     }
                     width = raw_w;
                     height = raw_h;
+                    pix_fmt = s["pix_fmt"].as_str().unwrap_or("").to_string();
                     codec = s["codec_name"].as_str().unwrap_or("h264").to_string();
                     let avg_fps = s["avg_frame_rate"]
                         .as_str()
@@ -1460,11 +1508,13 @@ pub fn probe_clip_cancellable(
                             AudioTrackRole::Mic => "Microphone".into(),
                             AudioTrackRole::SystemOther => format!("Track {}", audio_idx + 1),
                         });
-                    let audio_codec = if s["codec_name"].as_str() == Some("opus") {
+                    let raw_audio_codec = s["codec_name"].as_str().unwrap_or("").to_string();
+                    let audio_codec = if raw_audio_codec == "opus" {
                         AudioCodec::Opus
                     } else {
                         AudioCodec::Aac
                     };
+                    audio_codec_names.push(raw_audio_codec);
                     let sample_rate_hz = s["sample_rate"]
                         .as_str()
                         .and_then(|v| v.parse::<u32>().ok())
@@ -1488,16 +1538,25 @@ pub fn probe_clip_cancellable(
         duration_secs = max_stream_dur;
     }
 
-    Ok(ProbedClipInfo {
-        duration_ms: (duration_secs * 1000.0).round() as i64,
-        width,
-        height,
-        fps,
-        codec,
-        is_hdr,
-        file_size_bytes,
-        tracks,
-    })
+    Ok((
+        ProbedClipInfo {
+            duration_ms: (duration_secs * 1000.0).round() as i64,
+            width,
+            height,
+            fps,
+            codec,
+            is_hdr,
+            file_size_bytes,
+            tracks,
+        },
+        StitchStreamSig {
+            coded_width,
+            coded_height,
+            rotation,
+            pix_fmt,
+            audio_codec_names,
+        },
+    ))
 }
 
 /// Runs an FFmpeg command synchronously with a bounded stderr capture, timeout, and optional
@@ -1866,6 +1925,25 @@ pub fn extract_frame_grab_cancellable(
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png");
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = output_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp.{ext}", std::process::id(), seq));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    struct FrameTempGuard(Option<PathBuf>);
+    impl Drop for FrameTempGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let mut tmp_guard = FrameTempGuard(Some(tmp_path.clone()));
+
     let ts_secs = (timestamp_ms.max(0) as f64) / 1000.0;
     let args = vec![
         "-y".into(),
@@ -1877,12 +1955,15 @@ pub fn extract_frame_grab_cancellable(
         input_path.to_string_lossy().into_owned(),
         "-frames:v".into(),
         "1".into(),
-        output_path.to_string_lossy().into_owned(),
+        tmp_path.to_string_lossy().into_owned(),
     ];
-    run_ffmpeg_cancellable(&args, Duration::from_secs(120), cancel).or_else(|err| {
+    let first_res = run_ffmpeg_cancellable(&args, Duration::from_secs(120), cancel);
+    let first_wrote_frame = first_res.is_ok() && fs::metadata(&tmp_path).is_ok_and(|m| m.len() > 0);
+    if !first_wrote_frame {
         if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
-            return Err(err);
+            return Err(first_res.err().unwrap_or(MediaError::Cancelled));
         }
+        let _ = fs::remove_file(&tmp_path);
         let eof_args = vec![
             "-y".into(),
             "-v".into(),
@@ -1893,14 +1974,36 @@ pub fn extract_frame_grab_cancellable(
             input_path.to_string_lossy().into_owned(),
             "-frames:v".into(),
             "1".into(),
-            output_path.to_string_lossy().into_owned(),
+            tmp_path.to_string_lossy().into_owned(),
         ];
-        run_ffmpeg_cancellable(&eof_args, Duration::from_secs(120), cancel)
-    })
+        run_ffmpeg_cancellable(&eof_args, Duration::from_secs(120), cancel)?;
+        if !fs::metadata(&tmp_path).is_ok_and(|m| m.len() > 0) {
+            return Err(MediaError::InvalidInput(
+                "Frame grab produced no video frame.".into(),
+            ));
+        }
+    }
+
+    if fs::symlink_metadata(output_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(MediaError::InvalidInput(
+            "Refusing to overwrite symlink frame grab destination.".into(),
+        ));
+    }
+    if fs::rename(&tmp_path, output_path).is_err() {
+        if fs::symlink_metadata(output_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(MediaError::InvalidInput(
+                "Refusing to overwrite symlink frame grab destination.".into(),
+            ));
+        }
+        let _ = fs::remove_file(output_path);
+        fs::rename(&tmp_path, output_path)?;
+    }
+    tmp_guard.0 = None;
+    Ok(())
 }
 
-fn clips_stream_copy_compatible(probes: &[Option<ProbedClipInfo>]) -> bool {
-    let Some(Some(first)) = probes.first() else {
+fn clips_stream_copy_compatible(probes: &[Option<(ProbedClipInfo, StitchStreamSig)>]) -> bool {
+    let Some(Some((first, first_sig))) = probes.first() else {
         return false;
     };
     if first.width <= 0 || first.height <= 0 {
@@ -1908,15 +2011,20 @@ fn clips_stream_copy_compatible(probes: &[Option<ProbedClipInfo>]) -> bool {
     }
     let first_fps = first.fps.round() as i64;
     probes.iter().all(|item| {
-        let Some(p) = item else {
+        let Some((p, sig)) = item else {
             return false;
         };
         p.codec == first.codec
             && p.is_hdr == first.is_hdr
             && p.width == first.width
             && p.height == first.height
+            && sig.coded_width == first_sig.coded_width
+            && sig.coded_height == first_sig.coded_height
+            && sig.rotation == first_sig.rotation
+            && sig.pix_fmt == first_sig.pix_fmt
             && (p.fps.round() as i64 - first_fps).abs() <= 1
             && p.tracks.len() == first.tracks.len()
+            && sig.audio_codec_names == first_sig.audio_codec_names
             && p.tracks.iter().zip(first.tracks.iter()).all(|(a, b)| {
                 a.codec == b.codec
                     && a.sample_rate_hz == b.sample_rate_hz
@@ -1967,8 +2075,17 @@ pub fn stitch_montage_clips_cancellable(
         fs::create_dir_all(parent)?;
     }
 
-    let probes: Vec<Option<ProbedClipInfo>> =
-        input_paths.iter().map(|p| probe_clip(p).ok()).collect();
+    let mut probes: Vec<Option<(ProbedClipInfo, StitchStreamSig)>> =
+        Vec::with_capacity(input_paths.len());
+    for p in input_paths {
+        if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(MediaError::CommandFailed {
+                status: -1,
+                stderr: "Montage stitch cancelled".into(),
+            });
+        }
+        probes.push(probe_clip_with_sig_cancellable(p, cancel).ok());
+    }
     if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(MediaError::CommandFailed {
             status: -1,
@@ -2028,7 +2145,7 @@ pub fn stitch_montage_clips_cancellable(
     let mut fc_args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
     let any_has_audio = probes
         .iter()
-        .any(|p| p.as_ref().is_some_and(|i| !i.tracks.is_empty()));
+        .any(|p| p.as_ref().is_some_and(|(i, _)| !i.tracks.is_empty()));
 
     for p in input_paths {
         fc_args.extend(["-i".into(), p.to_string_lossy().into_owned()]);
@@ -2042,7 +2159,7 @@ pub fn stitch_montage_clips_cancellable(
         ));
         concat_inputs.push_str(&format!("[v{idx}]"));
         if any_has_audio {
-            let has_audio = probe.as_ref().is_some_and(|i| !i.tracks.is_empty());
+            let has_audio = probe.as_ref().is_some_and(|(i, _)| !i.tracks.is_empty());
             if has_audio {
                 fc_parts.push(format!(
                     "[{idx}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
@@ -2050,7 +2167,7 @@ pub fn stitch_montage_clips_cancellable(
             } else {
                 let dur_secs = probe
                     .as_ref()
-                    .map(|i| (i.duration_ms.max(200) as f64) / 1000.0)
+                    .map(|(i, _)| (i.duration_ms.max(200) as f64) / 1000.0)
                     .unwrap_or(1.0);
                 fc_parts.push(format!(
                     "anullsrc=r=48000:cl=stereo,atrim=0:{dur_secs:.3},asetpts=PTS-STARTPTS[a{idx}]"
@@ -2562,5 +2679,69 @@ mod tests {
             pos_inner < pos_post_cut,
             "cues must be monotonically sorted:\n{srt}"
         );
+    }
+
+    #[test]
+    fn discord_preview_uses_full_duration_bitrate_and_caps_svtav1_ceiling() {
+        assert!(calculate_target_video_kbps(1.0, 50, 128) <= 95_000);
+        let edit = ClipEditPayload::default();
+        let full_plan = build_export_plan(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            60_000,
+            1,
+            &edit,
+            ExportPreset::Discord50Mb,
+            &[EncoderBackend::VideoToolbox, EncoderBackend::X264],
+            &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            false,
+            None,
+            false,
+        );
+        let preview_plan = build_export_plan(
+            Path::new("in.mp4"),
+            Path::new("preview.mp4"),
+            60_000,
+            1,
+            &edit,
+            ExportPreset::Discord50Mb,
+            &[EncoderBackend::VideoToolbox, EncoderBackend::X264],
+            &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            true,
+            None,
+            false,
+        );
+        assert_eq!(preview_plan.selected_encoder, "libsvtav1");
+        assert_eq!(preview_plan.target_video_kbps, full_plan.target_video_kbps);
+        assert!(preview_plan.target_video_kbps.unwrap_or(0) <= 95_000);
+    }
+
+    #[test]
+    fn choose_export_encoder_respects_backend_codec_compatibility_and_mov_yuv420p() {
+        let (backend, codec) = choose_export_encoder(
+            ExportPreset::OriginalQuality,
+            &[EncoderBackend::SvtAv1, EncoderBackend::X264],
+            &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+        );
+        assert_eq!((backend, codec), (EncoderBackend::X264, VideoCodec::H264));
+
+        let mov_plan = build_export_plan(
+            Path::new("in.mp4"),
+            Path::new("out.mov"),
+            10_000,
+            1,
+            &ClipEditPayload::default(),
+            ExportPreset::OriginalQuality,
+            &[EncoderBackend::SvtAv1, EncoderBackend::X264],
+            &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            false,
+            None,
+            false,
+        );
+        assert_eq!(mov_plan.selected_encoder, "libx264");
+        assert!(mov_plan
+            .args
+            .windows(2)
+            .any(|w| w == ["-pix_fmt", "yuv420p"]));
     }
 }

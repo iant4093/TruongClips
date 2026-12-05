@@ -1,4 +1,4 @@
-use crate::types::StorageBreakdownEntry;
+use crate::types::{ClipEditPayload, StorageBreakdownEntry, TimeRangeMs};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -356,51 +356,60 @@ impl Database {
     }
 
     pub fn insert_clip(&self, clip: &NewClip) -> Result<ClipRecord, DbError> {
-        let id = Uuid::new_v4().to_string();
-        self.conn.execute(
-            "INSERT INTO clips (
-                id, file_path, drive_uuid, game_name, session_id, created_at,
-                duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, NULL)",
-            params![
+        self.with_immediate_tx(|| {
+            if self.path_exists_in_db(&clip.file_path)? {
+                return Err(DbError::InvalidInput(format!(
+                    "Clip path already exists in database: {}",
+                    clip.file_path
+                )));
+            }
+            let id = Uuid::new_v4().to_string();
+            let safe_fps = sanitize_fps(clip.fps);
+            self.conn.execute(
+                "INSERT INTO clips (
+                    id, file_path, drive_uuid, game_name, session_id, created_at,
+                    duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
+                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, NULL)",
+                params![
+                    id,
+                    clip.file_path,
+                    clip.drive_uuid,
+                    clip.game_name,
+                    clip.session_id,
+                    clip.created_at,
+                    clip.duration_ms.max(0),
+                    clip.width.max(0),
+                    clip.height.max(0),
+                    safe_fps,
+                    clip.codec,
+                    i32::from(clip.is_hdr),
+                    clip.file_size_bytes.max(0),
+                    clip.tracks_json,
+                    clip.health_json,
+                ],
+            )?;
+            Ok(ClipRecord {
                 id,
-                clip.file_path,
-                clip.drive_uuid,
-                clip.game_name,
-                clip.session_id,
-                clip.created_at,
-                clip.duration_ms.max(0),
-                clip.width.max(0),
-                clip.height.max(0),
-                sanitize_fps(clip.fps),
-                clip.codec,
-                i32::from(clip.is_hdr),
-                clip.file_size_bytes.max(0),
-                clip.tracks_json,
-                clip.health_json,
-            ],
-        )?;
-        Ok(ClipRecord {
-            id,
-            file_path: clip.file_path.clone(),
-            drive_uuid: clip.drive_uuid.clone(),
-            game_name: clip.game_name.clone(),
-            session_id: clip.session_id.clone(),
-            created_at: clip.created_at,
-            duration_ms: clip.duration_ms.max(0),
-            width: clip.width.max(0),
-            height: clip.height.max(0),
-            fps: clip.fps.max(0.0),
-            codec: clip.codec.clone(),
-            is_hdr: clip.is_hdr,
-            file_size_bytes: clip.file_size_bytes.max(0),
-            cover_frame_ms: None,
-            tracks_json: clip.tracks_json.clone(),
-            health_json: clip.health_json.clone(),
-            watched_at: None,
-            is_favorite: false,
-            deleted_at: None,
+                file_path: clip.file_path.clone(),
+                drive_uuid: clip.drive_uuid.clone(),
+                game_name: clip.game_name.clone(),
+                session_id: clip.session_id.clone(),
+                created_at: clip.created_at,
+                duration_ms: clip.duration_ms.max(0),
+                width: clip.width.max(0),
+                height: clip.height.max(0),
+                fps: safe_fps,
+                codec: clip.codec.clone(),
+                is_hdr: clip.is_hdr,
+                file_size_bytes: clip.file_size_bytes.max(0),
+                cover_frame_ms: None,
+                tracks_json: clip.tracks_json.clone(),
+                health_json: clip.health_json.clone(),
+                watched_at: None,
+                is_favorite: false,
+                deleted_at: None,
+            })
         })
     }
 
@@ -778,7 +787,8 @@ impl Database {
     }
 
     /// Atomically updates all probed clip metadata after a lossless trim replace, resets stale
-    /// `clip_edits` / `cover_frame_ms` / `transcripts` / `transcripts_fts`, and prunes out-of-bounds bookmarks.
+    /// `clip_edits` / `cover_frame_ms` / `transcripts` / `transcripts_fts`, and remaps surviving
+    /// bookmarks onto the trimmed timeline (deleting bookmarks that fell outside kept intervals).
     #[allow(clippy::too_many_arguments)]
     pub fn update_clip_after_replace(
         &self,
@@ -791,6 +801,7 @@ impl Database {
         is_hdr: bool,
         file_size_bytes: i64,
         tracks_json: &str,
+        trim_context: Option<(&ClipEditPayload, i64)>,
     ) -> Result<bool, DbError> {
         self.with_immediate_tx(|| {
             let safe_dur = duration_ms.max(0);
@@ -822,8 +833,6 @@ impl Database {
                 "DELETE FROM clip_edits WHERE clip_id = ?1",
                 params![clip_id],
             )?;
-            // Pre-trim transcripts and bookmarks beyond the new duration are invalidated on rewrite,
-            // while surviving bookmarks retain both their rows and their FTS5 search entries.
             self.conn.execute(
                 "DELETE FROM transcripts WHERE clip_id = ?1",
                 params![clip_id],
@@ -832,16 +841,63 @@ impl Database {
                 "DELETE FROM transcripts_fts WHERE clip_id = ?1 AND source_kind = 'transcript'",
                 params![clip_id],
             )?;
-            self.conn.execute(
-                "DELETE FROM transcripts_fts
-                 WHERE source_kind = 'bookmark'
-                   AND source_id IN (SELECT id FROM bookmarks WHERE clip_id = ?1 AND timestamp_ms > ?2)",
-                params![clip_id, safe_dur],
-            )?;
-            self.conn.execute(
-                "DELETE FROM bookmarks WHERE clip_id = ?1 AND timestamp_ms > ?2",
-                params![clip_id, safe_dur],
-            )?;
+            if let Some((edit, orig_dur_ms)) = trim_context {
+                let kept_abs = compute_kept_intervals_abs(
+                    edit.trim_start_ms,
+                    edit.trim_end_ms,
+                    orig_dur_ms,
+                    &edit.middle_cuts,
+                );
+                let existing_bms: Vec<(String, i64)> = {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT id, timestamp_ms FROM bookmarks WHERE clip_id = ?1")?;
+                    let rows = stmt
+                        .query_map(params![clip_id], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows
+                };
+                for (bm_id, ts) in existing_bms {
+                    let mut prior_kept = 0i64;
+                    let mut remapped: Option<i64> = None;
+                    for &(s, e) in &kept_abs {
+                        if ts >= s && ts <= e {
+                            let shifted = prior_kept.saturating_add(ts.saturating_sub(s));
+                            remapped = Some(shifted.clamp(0, safe_dur));
+                            break;
+                        }
+                        prior_kept = prior_kept.saturating_add(e.saturating_sub(s).max(0));
+                    }
+                    if let Some(new_ts) = remapped {
+                        self.conn.execute(
+                            "UPDATE bookmarks SET timestamp_ms = ?1 WHERE id = ?2",
+                            params![new_ts, bm_id],
+                        )?;
+                    } else {
+                        self.conn.execute(
+                            "DELETE FROM transcripts_fts WHERE source_kind = 'bookmark' AND source_id = ?1",
+                            params![bm_id],
+                        )?;
+                        self.conn.execute(
+                            "DELETE FROM bookmarks WHERE id = ?1",
+                            params![bm_id],
+                        )?;
+                    }
+                }
+            } else {
+                self.conn.execute(
+                    "DELETE FROM transcripts_fts
+                     WHERE source_kind = 'bookmark'
+                       AND source_id IN (SELECT id FROM bookmarks WHERE clip_id = ?1 AND timestamp_ms > ?2)",
+                    params![clip_id, safe_dur],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM bookmarks WHERE clip_id = ?1 AND timestamp_ms > ?2",
+                    params![clip_id, safe_dur],
+                )?;
+            }
             Ok(updated > 0)
         })
     }
@@ -852,18 +908,46 @@ impl Database {
         new_path: &str,
         drive_uuid: Option<&str>,
     ) -> Result<bool, DbError> {
-        let updated = if let Some(uuid) = drive_uuid {
-            self.conn.execute(
-                "UPDATE clips SET file_path = ?1, drive_uuid = ?2 WHERE id = ?3",
-                params![new_path, uuid, clip_id],
-            )?
-        } else {
-            self.conn.execute(
-                "UPDATE clips SET file_path = ?1 WHERE id = ?2",
-                params![new_path, clip_id],
-            )?
-        };
-        Ok(updated > 0)
+        self.with_immediate_tx(|| {
+            #[cfg(target_os = "windows")]
+            let collision: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM clips
+                     WHERE id != ?1
+                       AND LOWER(REPLACE(file_path, '/', '\\')) = LOWER(REPLACE(?2, '/', '\\'))
+                     LIMIT 1",
+                    params![clip_id, new_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            #[cfg(not(target_os = "windows"))]
+            let collision: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM clips WHERE id != ?1 AND file_path = ?2 LIMIT 1",
+                    params![clip_id, new_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if collision.is_some() {
+                return Err(DbError::InvalidInput(format!(
+                    "Cannot update clip path: another clip already references '{new_path}'"
+                )));
+            }
+            let updated = if let Some(uuid) = drive_uuid {
+                self.conn.execute(
+                    "UPDATE clips SET file_path = ?1, drive_uuid = ?2 WHERE id = ?3",
+                    params![new_path, uuid, clip_id],
+                )?
+            } else {
+                self.conn.execute(
+                    "UPDATE clips SET file_path = ?1 WHERE id = ?2",
+                    params![new_path, clip_id],
+                )?
+            };
+            Ok(updated > 0)
+        })
     }
 
     /// Re-links clips whose drive mount prefix changed (e.g., Windows E:\ -> F:\) using matching Volume UUID.
@@ -1734,6 +1818,55 @@ CREATE INDEX IF NOT EXISTS idx_clip_tags_tag ON clip_tags (tag_id);
 CREATE INDEX IF NOT EXISTS idx_export_jobs_clip ON export_jobs (clip_id);
 "#;
 
+fn compute_kept_intervals_abs(
+    trim_start_ms: i64,
+    trim_end_ms: Option<i64>,
+    orig_dur_ms: i64,
+    middle_cuts: &[TimeRangeMs],
+) -> Vec<(i64, i64)> {
+    let start = trim_start_ms.max(0);
+    let end = match trim_end_ms {
+        Some(e) if orig_dur_ms > 0 => e.min(orig_dur_ms).max(start),
+        Some(e) => e.max(start),
+        None if orig_dur_ms > 0 => orig_dur_ms.max(start),
+        None => i64::MAX / 4,
+    };
+    let mut cuts: Vec<(i64, i64)> = middle_cuts
+        .iter()
+        .take(64)
+        .filter_map(|c| {
+            let cs = c.start_ms.clamp(start, end);
+            let ce = c.end_ms.clamp(start, end);
+            (ce > cs).then_some((cs, ce))
+        })
+        .collect();
+    cuts.sort_by_key(|c| c.0);
+
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (cs, ce) in cuts {
+        if let Some(last) = merged.last_mut() {
+            if cs <= last.1 {
+                last.1 = last.1.max(ce);
+                continue;
+            }
+        }
+        merged.push((cs, ce));
+    }
+
+    let mut kept = Vec::new();
+    let mut cursor = start;
+    for (cs, ce) in merged {
+        if cs > cursor {
+            kept.push((cursor, cs));
+        }
+        cursor = cursor.max(ce);
+    }
+    if end > cursor || (kept.is_empty() && end == start) {
+        kept.push((cursor, end));
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1919,11 +2052,11 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].clip_id, clip.id);
 
-        // Replacing clip with shorter duration (10s) prunes the 15s bookmark & its FTS entry,
-        // while keeping the 2s bookmark searchable in FTS5!
+        // Replacing clip with shorter duration (10s) without trim_context prunes the 15s bookmark
+        // & its FTS entry, while keeping the 2s bookmark searchable in FTS5!
         assert!(db
             .update_clip_after_replace(
-                &clip.id, 10_000, 1920, 1080, 60.0, "h264", false, 2_500_000, "[]"
+                &clip.id, 10_000, 1920, 1080, 60.0, "h264", false, 2_500_000, "[]", None,
             )
             .expect("replace"));
         let surviving_bms = db.list_bookmarks(&clip.id).expect("bms");
@@ -1931,5 +2064,75 @@ mod tests {
         assert_eq!(surviving_bms[0].note, "early ace clutch");
         assert_eq!(db.search_fts("early", 10).expect("fts early").len(), 1);
         assert!(db.search_fts("whiff", 10).expect("fts whiff").is_empty());
+    }
+
+    #[test]
+    fn update_clip_after_replace_remaps_bookmarks_across_leading_trim_and_middle_cut() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let clip = db
+            .insert_clip_with_bookmarks(
+                &NewClip {
+                    file_path: "C:\\Clips\\Valorant\\remap_test.mp4".into(),
+                    drive_uuid: None,
+                    game_name: "Valorant".into(),
+                    session_id: None,
+                    created_at: 1_795_725_000,
+                    duration_ms: 20_000,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60.0,
+                    codec: "h264".into(),
+                    is_hdr: false,
+                    file_size_bytes: 5_000_000,
+                    tracks_json: "[]".into(),
+                    health_json: "{}".into(),
+                },
+                &[
+                    (1_000, "before trim start".into(), "manual".into(), 1),
+                    (5_000, "first kept segment".into(), "manual".into(), 2),
+                    (9_000, "inside middle cut".into(), "manual".into(), 3),
+                    (14_000, "after middle cut".into(), "voice".into(), 4),
+                    (19_000, "after trim end".into(), "manual".into(), 5),
+                ],
+            )
+            .expect("insert")
+            .expect("clip");
+
+        // Keep [3000, 8000] (5000ms) and [12000, 17000] (5000ms) -> 10_000ms output.
+        let edit = ClipEditPayload {
+            trim_start_ms: 3_000,
+            trim_end_ms: Some(17_000),
+            middle_cuts: vec![TimeRangeMs {
+                start_ms: 8_000,
+                end_ms: 12_000,
+            }],
+            ..ClipEditPayload::default()
+        };
+        assert!(db
+            .update_clip_after_replace(
+                &clip.id,
+                10_000,
+                1920,
+                1080,
+                60.0,
+                "h264",
+                false,
+                2_500_000,
+                "[]",
+                Some((&edit, 20_000)),
+            )
+            .expect("replace"));
+
+        let bms = db.list_bookmarks(&clip.id).expect("bms");
+        assert_eq!(bms.len(), 2);
+        assert_eq!(bms[0].note, "first kept segment");
+        assert_eq!(bms[0].timestamp_ms, 2_000); // 5000 - 3000
+        assert_eq!(bms[1].note, "after middle cut");
+        assert_eq!(bms[1].timestamp_ms, 7_000); // 5000 (first segment) + (14000 - 12000)
+
+        assert_eq!(db.search_fts("kept", 10).expect("fts kept").len(), 1);
+        assert_eq!(db.search_fts("after", 10).expect("fts after").len(), 1);
+        assert!(db.search_fts("inside", 10).expect("fts cut").is_empty());
+        assert!(db.search_fts("before", 10).expect("fts before").is_empty());
     }
 }
