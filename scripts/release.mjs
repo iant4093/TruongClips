@@ -168,6 +168,7 @@ if (process.env.npm_execpath) {
   execFileSync(isWin ? 'npm.cmd' : 'npm', ['run', 'build'], {
     cwd: root,
     env: buildEnv,
+    shell: isWin,
     stdio: 'inherit',
   });
 }

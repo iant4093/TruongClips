@@ -1861,8 +1861,11 @@ fn compute_kept_intervals_abs(
         }
         cursor = cursor.max(ce);
     }
-    if end > cursor || (kept.is_empty() && end == start) {
+    if end > cursor {
         kept.push((cursor, end));
+    }
+    if kept.is_empty() {
+        kept.push((start, end));
     }
     kept
 }
