@@ -561,6 +561,7 @@ pub fn build_export_plan(
             end.min(clip_duration_ms.max(min_end_ms)).max(min_end_ms)
         }
         Some(end) => end.max(min_end_ms),
+        None if clip_duration_ms <= 0 && preview_3s_only => trim_start_ms.saturating_add(3_000),
         None => clip_duration_ms.max(min_end_ms),
     };
 
@@ -2753,6 +2754,25 @@ mod tests {
             plan.args.windows(2).any(|w| w == ["-t", "14.000"]),
             "explicit trim_end_ms must not be truncated to 200ms when clip_duration_ms == 0: {:?}",
             plan.args
+        );
+
+        let preview_plan = build_export_plan(
+            Path::new("in.mkv"),
+            Path::new("preview.mp4"),
+            0,
+            1,
+            &ClipEditPayload::default(),
+            ExportPreset::Discord10Mb,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            None,
+            true,
+        );
+        assert!(
+            preview_plan.args.windows(2).any(|w| w == ["-t", "3.000"]),
+            "3s preview on unknown-duration clip must emit -t 3.000, not 0.200: {:?}",
+            preview_plan.args
         );
     }
 

@@ -411,10 +411,17 @@ export const EditorView: React.FC = () => {
     }
   }, [tracks.length, exportPreset]);
 
-  const maxDurationMs = Math.max(clipDurationMs, mediaDurationMs, 1000);
+  const knownDurationMs = Math.max(clipDurationMs, mediaDurationMs);
+  const maxDurationMs = Math.max(
+    knownDurationMs,
+    edit.trim_end_ms ?? 0,
+    edit.trim_start_ms + 250,
+    1000,
+  );
   const rawTrimEnd = edit.trim_end_ms ?? maxDurationMs;
   const trimEnd = Math.min(maxDurationMs, Math.max(rawTrimEnd, Math.min(maxDurationMs, 250)));
   const trimStart = Math.min(Math.max(0, edit.trim_start_ms), Math.max(0, trimEnd - 250));
+  const trimEndUnbounded = knownDurationMs === 0 && edit.trim_end_ms === null;
 
   // Editor keyboard transport shortcuts (Space, J/K/L, I/O, Left/Right) safely ignored inside inputs/modals
   useEffect(() => {
@@ -556,7 +563,7 @@ export const EditorView: React.FC = () => {
   const normalizedEdit: ClipEditPayload = {
     ...edit,
     trim_start_ms: trimStart,
-    trim_end_ms: trimEnd,
+    trim_end_ms: trimEndUnbounded ? null : trimEnd,
   };
 
   const handleSaveNonDestructive = async () => {
@@ -907,7 +914,7 @@ export const EditorView: React.FC = () => {
             <div className="row-wrap" style={{ gap: 8 }}>
               <span className="badge tabular">Playhead {formatMs(currentMs)}</span>
               <span className="badge tabular">
-                Trim {formatMs(trimStart)} – {formatMs(trimEnd)}
+                Trim {formatMs(trimStart)} – {trimEndUnbounded ? 'End' : formatMs(trimEnd)}
               </span>
               <span className="badge tabular">{edit.middle_cuts.length} middle-cuts</span>
               <span className="muted" style={{ fontSize: 11 }}>

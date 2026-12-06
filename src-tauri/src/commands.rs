@@ -1682,6 +1682,24 @@ pub async fn replace_original_lossless_trim(
     let tracks_json = serde_json::to_string(&probed.tracks).unwrap_or_else(|_| "[]".into());
     let file_size_bytes = probed.file_size_bytes;
     let orig_dur_ms = clip.duration_ms;
+    let mut bookmark_edit = edit;
+    if !smart_cut && !bookmark_edit.middle_cuts.is_empty() {
+        let trim_start = bookmark_edit.trim_start_ms.max(0);
+        let min_end = trim_start.saturating_add(200);
+        let raw_end = match bookmark_edit.trim_end_ms {
+            Some(end) if orig_dur_ms > 0 => end.min(orig_dur_ms.max(min_end)).max(min_end),
+            Some(end) => end.max(min_end),
+            None => orig_dur_ms.max(min_end),
+        };
+        let bounded_cuts = &bookmark_edit.middle_cuts[..bookmark_edit.middle_cuts.len().min(64)];
+        let kept_rel =
+            truongclips_media::compute_kept_intervals_rel(trim_start, raw_end, bounded_cuts);
+        if kept_rel.len() >= 2 {
+            // Keyframe-copy stream-copies the contiguous [trim_start, raw_end] range without
+            // removing interior middle cuts; preserve bookmarks across those intact segments.
+            bookmark_edit.middle_cuts.clear();
+        }
+    }
     tokio::task::spawn_blocking(move || {
         let st = app.state::<AppState>();
         let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
@@ -1695,7 +1713,7 @@ pub async fn replace_original_lossless_trim(
             probed.is_hdr,
             probed.file_size_bytes,
             &tracks_json,
-            Some((&edit, orig_dur_ms)),
+            Some((&bookmark_edit, orig_dur_ms)),
         )
         .map_err(|e| format!("Clip replaced on disk, but failed to update database: {e}"))
     })
