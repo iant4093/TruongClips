@@ -60,21 +60,22 @@ impl Drop for JobGuard {
     }
 }
 
-struct AtomicFlagGuard(Arc<AtomicBool>);
+struct AtomicFlagGuard(Arc<AtomicUsize>);
 impl AtomicFlagGuard {
-    fn acquire(flag: &Arc<AtomicBool>) -> Self {
-        flag.store(true, Ordering::Release);
-        Self(Arc::clone(flag))
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
     }
-    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        counter
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| Self(Arc::clone(flag)))
+            .map(|_| Self(Arc::clone(counter)))
     }
 }
 impl Drop for AtomicFlagGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -116,7 +117,7 @@ pub struct DaemonState {
     shutting_down: bool,
     sensitive_paused: bool,
     low_disk_paused: bool,
-    session_finalizing: Arc<AtomicBool>,
+    session_finalizing: Arc<AtomicUsize>,
     in_flight_jobs: Arc<AtomicUsize>,
     cancel_snapshots: Arc<AtomicBool>,
     cancel_remux: Arc<AtomicBool>,
@@ -165,7 +166,7 @@ impl DaemonState {
             shutting_down: false,
             sensitive_paused: false,
             low_disk_paused: false,
-            session_finalizing: Arc::new(AtomicBool::new(false)),
+            session_finalizing: Arc::new(AtomicUsize::new(0)),
             in_flight_jobs: Arc::new(AtomicUsize::new(0)),
             cancel_snapshots: Arc::new(AtomicBool::new(false)),
             cancel_remux: Arc::new(AtomicBool::new(false)),
@@ -1480,6 +1481,7 @@ async fn dispatch_request(
                     monitors,
                     preprobed,
                 } => {
+                    let mut start_guard = Some(_start_guard);
                     // Reserve unique path + spawn FFmpeg + acquire SleepGuard completely off-lock.
                     let prevent_sleep = config.daemon.prevent_sleep_while_active;
                     let spawned_res = tokio::task::spawn_blocking(move || {
@@ -1558,6 +1560,7 @@ async fn dispatch_request(
                                 guard.session_dest_reservation = Some(dest_res);
                                 guard.sleep_guard = Some(sleep_guard);
                                 guard.play_chime(ChimeKind::RecordingStarted);
+                                drop(start_guard.take());
                                 None
                             }
                         } else {
@@ -1565,6 +1568,7 @@ async fn dispatch_request(
                             guard.session_dest_reservation = Some(dest_res);
                             guard.sleep_guard = Some(sleep_guard);
                             guard.play_chime(ChimeKind::RecordingStarted);
+                            drop(start_guard.take());
                             None
                         }
                     };

@@ -1849,11 +1849,14 @@ pub async fn enqueue_and_run_export(
                     {
                         truongclips_media::render_srt_shifted(&segs, trim_start)
                     } else {
-                        let raw_end = stage_edit
-                            .trim_end_ms
-                            .unwrap_or(stage_clip.duration_ms)
-                            .min(stage_clip.duration_ms.max(trim_start.saturating_add(200)))
-                            .max(trim_start.saturating_add(200));
+                        let min_end = trim_start.saturating_add(200);
+                        let raw_end = match stage_edit.trim_end_ms {
+                            Some(end) if stage_clip.duration_ms > 0 => {
+                                end.min(stage_clip.duration_ms.max(min_end)).max(min_end)
+                            }
+                            Some(end) => end.max(min_end),
+                            None => stage_clip.duration_ms.max(min_end),
+                        };
                         let bounded_cuts =
                             &stage_edit.middle_cuts[..stage_edit.middle_cuts.len().min(64)];
                         let kept_rel = truongclips_media::compute_kept_intervals_rel(

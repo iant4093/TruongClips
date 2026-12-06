@@ -556,11 +556,13 @@ pub fn build_export_plan(
 
     let trim_start_ms = edit.trim_start_ms.max(0);
     let min_end_ms = trim_start_ms.saturating_add(200);
-    let raw_end_ms = edit
-        .trim_end_ms
-        .unwrap_or(clip_duration_ms)
-        .min(clip_duration_ms.max(min_end_ms))
-        .max(min_end_ms);
+    let raw_end_ms = match edit.trim_end_ms {
+        Some(end) if clip_duration_ms > 0 => {
+            end.min(clip_duration_ms.max(min_end_ms)).max(min_end_ms)
+        }
+        Some(end) => end.max(min_end_ms),
+        None => clip_duration_ms.max(min_end_ms),
+    };
 
     let bounded_cuts = &edit.middle_cuts[..edit.middle_cuts.len().min(64)];
     let kept_rel = compute_kept_intervals_rel(trim_start_ms, raw_end_ms, bounded_cuts);
@@ -2717,13 +2719,41 @@ mod tests {
             ExportPreset::Discord50Mb,
             &[EncoderBackend::VideoToolbox, EncoderBackend::X264],
             &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            false,
+            None,
             true,
+        );
+        assert_eq!(preview_plan.selected_encoder, "libsvtav1");
+        assert!(preview_plan.args.windows(2).any(|w| w == ["-t", "3.000"]));
+        assert_eq!(preview_plan.target_video_kbps, full_plan.target_video_kbps);
+        assert!(preview_plan.target_video_kbps.unwrap_or(0) <= 95_000);
+    }
+
+    #[test]
+    fn unknown_zero_duration_clip_respects_explicit_trim_end_ms() {
+        let edit = ClipEditPayload {
+            trim_start_ms: 1_000,
+            trim_end_ms: Some(15_000),
+            ..Default::default()
+        };
+        let plan = build_export_plan(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            0,
+            1,
+            &edit,
+            ExportPreset::OriginalQuality,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
             None,
             false,
         );
-        assert_eq!(preview_plan.selected_encoder, "libsvtav1");
-        assert_eq!(preview_plan.target_video_kbps, full_plan.target_video_kbps);
-        assert!(preview_plan.target_video_kbps.unwrap_or(0) <= 95_000);
+        assert!(
+            plan.args.windows(2).any(|w| w == ["-t", "14.000"]),
+            "explicit trim_end_ms must not be truncated to 200ms when clip_duration_ms == 0: {:?}",
+            plan.args
+        );
     }
 
     #[test]
