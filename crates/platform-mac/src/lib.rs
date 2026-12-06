@@ -547,8 +547,12 @@ impl AppDetector for MacAppDetector {
                 return Ok(None);
             }
             let lower_bundle = bundle_id.to_ascii_lowercase();
-            let is_lock_screen =
-                lower_bundle.contains("loginwindow") || lower_bundle.contains("screensaverengine");
+            let lower_name = display_name.to_ascii_lowercase();
+            let is_lock_screen = lower_bundle.contains("loginwindow")
+                || lower_bundle.contains("screensaver.engine")
+                || lower_bundle.contains("screensaverengine")
+                || lower_name == "loginwindow"
+                || lower_name == "screensaverengine";
             Ok(Some(ForegroundApp {
                 pid,
                 executable_or_bundle_id: bundle_id,

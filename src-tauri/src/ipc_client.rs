@@ -249,7 +249,6 @@ fn open_named_pipe_client(
             dw_flags_and_attributes: u32,
             h_template_file: *mut c_void,
         ) -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
     // Request exact client read/write/attribute/owner-query rights without FILE_CREATE_PIPE_INSTANCE
@@ -277,15 +276,9 @@ fn open_named_pipe_client(
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return Err(std::io::Error::last_os_error());
     }
-    match unsafe { NamedPipeClient::from_raw_handle(handle) } {
-        Ok(client) => Ok(client),
-        Err(err) => {
-            unsafe {
-                CloseHandle(handle);
-            }
-            Err(err)
-        }
-    }
+    // `NamedPipeClient::from_raw_handle` transfers handle ownership to `mio::sys::windows::Handle`
+    // unconditionally before `PollEvented::new`, so Tokio/Mio closes `handle` even on `Err`.
+    unsafe { NamedPipeClient::from_raw_handle(handle) }
 }
 
 async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse, String> {
