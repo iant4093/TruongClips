@@ -55,6 +55,34 @@ fn verify_pipe_server_same_user(
             ppsecurity_descriptor: *mut *mut c_void,
         ) -> u32;
         fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
+        fn GetAce(p_acl: *mut c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
+        fn IsValidSid(p_sid: *mut c_void) -> i32;
+        fn GetSidIdentifierAuthority(p_sid: *mut c_void) -> *const [u8; 6];
+        fn GetSidSubAuthorityCount(p_sid: *mut c_void) -> *const u8;
+        fn GetSidSubAuthority(p_sid: *mut c_void, n_sub_authority: u32) -> *const u32;
+    }
+
+    #[repr(C)]
+    struct WinAcl {
+        acl_revision: u8,
+        sbz1: u8,
+        acl_size: u16,
+        ace_count: u16,
+        sbz2: u16,
+    }
+
+    #[repr(C)]
+    struct WinAceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    struct WinMandatoryLabelAce {
+        header: WinAceHeader,
+        mask: u32,
+        sid_start: u32,
     }
 
     struct OwnedHandle(*mut c_void);
@@ -118,23 +146,29 @@ fn verify_pipe_server_same_user(
         Ok(buf)
     }
 
-    // Query the kernel object owner SID directly on the open pipe handle (eliminating PID-reuse
-    // TOCTOU and succeeding even when daemon runs at High integrity and UI runs at Medium integrity).
+    // Query both the kernel object owner SID and Mandatory Integrity Label directly on the open
+    // pipe handle (eliminating PID-reuse TOCTOU, supporting High-IL daemon <-> Medium-IL UI, and
+    // blocking Low-IL same-user sandboxed processes from pre-squatting/spoofing the pipe).
     const SE_KERNEL_OBJECT: u32 = 6;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const LABEL_SECURITY_INFORMATION: u32 = 0x0000_0010;
     const ERROR_SUCCESS: u32 = 0;
+    const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
+    const SECURITY_MANDATORY_LABEL_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 16];
+    const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x0000_2000;
 
     let mut owner_sid: *mut c_void = std::ptr::null_mut();
+    let mut sacl: *mut c_void = std::ptr::null_mut();
     let mut sd: *mut c_void = std::ptr::null_mut();
     let status = unsafe {
         GetSecurityInfo(
             pipe.as_raw_handle(),
             SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
             &mut owner_sid,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            &mut sacl,
             &mut sd,
         )
     };
@@ -148,6 +182,50 @@ fn verify_pipe_server_same_user(
     if self_sid.is_null() || unsafe { EqualSid(self_sid, owner_sid) } == 0 {
         return Err(
             "Refusing IPC connection: Named Pipe owner SID does not match current user".into(),
+        );
+    }
+
+    if sacl.is_null() {
+        return Err(
+            "Refusing IPC connection: Named Pipe is missing an explicit Mandatory Integrity Label"
+                .into(),
+        );
+    }
+    let ace_count = unsafe { (*(sacl.cast::<WinAcl>())).ace_count };
+    let mut verified_medium_or_higher = false;
+    for idx in 0..u32::from(ace_count) {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(sacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            continue;
+        }
+        let header = unsafe { &*(ace_ptr.cast::<WinAceHeader>()) };
+        if header.ace_type != SYSTEM_MANDATORY_LABEL_ACE_TYPE
+            || usize::from(header.ace_size) < std::mem::size_of::<WinMandatoryLabelAce>()
+        {
+            continue;
+        }
+        let label_sid = unsafe { (ace_ptr.cast::<u8>().add(8)).cast::<c_void>() };
+        if unsafe { IsValidSid(label_sid) } == 0 {
+            continue;
+        }
+        let auth_ptr = unsafe { GetSidIdentifierAuthority(label_sid) };
+        let count_ptr = unsafe { GetSidSubAuthorityCount(label_sid) };
+        if auth_ptr.is_null() || count_ptr.is_null() {
+            continue;
+        }
+        let sub_count = unsafe { *count_ptr };
+        if sub_count == 0 || unsafe { *auth_ptr } != SECURITY_MANDATORY_LABEL_AUTHORITY {
+            continue;
+        }
+        let rid_ptr = unsafe { GetSidSubAuthority(label_sid, u32::from(sub_count - 1)) };
+        if !rid_ptr.is_null() && unsafe { *rid_ptr } >= SECURITY_MANDATORY_MEDIUM_RID {
+            verified_medium_or_higher = true;
+            break;
+        }
+    }
+    if !verified_medium_or_higher {
+        return Err(
+            "Refusing IPC connection: Named Pipe Mandatory Integrity Level is below Medium".into(),
         );
     }
     Ok(())
@@ -257,5 +335,101 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
         read_frame(&mut client)
             .await
             .map_err(|err| format!("IPC read failed: {err}"))
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    #[repr(C)]
+    struct TestSecAttr {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    fn create_test_pipe_with_sddl(endpoint: &str, sddl: &str) -> NamedPipeServer {
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd_ptr: *mut c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                1,
+                &mut sd_ptr,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(ok != 0 && !sd_ptr.is_null(), "valid test SDDL");
+        let mut sa = TestSecAttr {
+            n_length: std::mem::size_of::<TestSecAttr>() as u32,
+            lp_security_descriptor: sd_ptr,
+            b_inherit_handle: 0,
+        };
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(true).reject_remote_clients(true);
+        let server = unsafe {
+            opts.create_with_security_attributes_raw(
+                endpoint,
+                (&mut sa as *mut TestSecAttr).cast::<c_void>(),
+            )
+        }
+        .expect("create test pipe");
+        unsafe {
+            LocalFree(sd_ptr);
+        }
+        server
+    }
+
+    #[tokio::test]
+    async fn verifies_explicit_medium_il_sacl_and_rejects_low_il_or_missing_sacl() {
+        let pid = std::process::id();
+
+        // 1. Hardened Medium-IL SDDL with OWNER_RIGHTS (matches daemon) must pass
+        let ep_med = format!(r"\\.\pipe\truongclips-test-med-{pid}");
+        let _srv_med = create_test_pipe_with_sddl(
+            &ep_med,
+            "D:P(A;;RC;;;OW)(A;;0x0012019f;;;AU)(A;;GA;;;SY)S:(ML;;NRNW;;;ME)",
+        );
+        let client_med = open_named_pipe_client(&ep_med).expect("open medium pipe");
+        verify_pipe_server_same_user(&client_med).expect("Medium-IL pipe must pass verification");
+
+        // 2. Low-IL SDDL pipe (sandbox squatter) must be rejected
+        let ep_low = format!(r"\\.\pipe\truongclips-test-low-{pid}");
+        let _srv_low = create_test_pipe_with_sddl(&ep_low, "S:(ML;;NW;;;LW)");
+        let client_low = open_named_pipe_client(&ep_low).expect("open low pipe");
+        assert!(
+            verify_pipe_server_same_user(&client_low).is_err(),
+            "Low-IL pipe must be rejected"
+        );
+
+        // 3. Pipe with no explicit SACL must be rejected
+        let ep_none = format!(r"\\.\pipe\truongclips-test-nosacl-{pid}");
+        let _srv_none = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&ep_none)
+            .expect("create default pipe");
+        let client_none = open_named_pipe_client(&ep_none).expect("open default pipe");
+        assert!(
+            verify_pipe_server_same_user(&client_none).is_err(),
+            "Pipe without explicit Mandatory Integrity Label must be rejected"
+        );
     }
 }

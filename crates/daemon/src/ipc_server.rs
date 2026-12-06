@@ -2119,12 +2119,13 @@ pub async fn run_ipc_server(
             first_instance: bool,
         ) -> std::io::Result<NamedPipeServer> {
             // Restrict pipe access explicitly to the current user's TokenUser SID + SYSTEM
-            // without WRITE_DAC/WRITE_OWNER/DELETE, and enforce a Medium-IL NO_READ_UP +
+            // without WRITE_DAC/WRITE_OWNER/DELETE (including `(A;;RC;;;OW)` OWNER_RIGHTS to
+            // suppress Windows' implicit owner WRITE_DAC), and enforce a Medium-IL NO_READ_UP +
             // NO_WRITE_UP mandatory label (blocking Low-IL/AppContainer read-only DoS and
             // other local users). When the daemon runs elevated (High IL), withhold
             // FILE_CREATE_PIPE_INSTANCE (0x0004) from the non-elevated user SID (0x0012019b)
             // while granting Administrators (BA) + SYSTEM (SY) full pipe creation rights so
-            // a Medium-IL process cannot squat additional server instances on the same pipe.
+            // a Medium-IL process cannot squat additional server instances or alter the DACL.
             const SDDL_REVISION_1: u32 = 1;
             let sid = current_user_sid_string().ok_or_else(|| {
                 std::io::Error::new(
@@ -2134,10 +2135,12 @@ pub async fn run_ipc_server(
             })?;
             let sddl_str = if is_current_process_elevated() {
                 format!(
-                    "O:{sid}D:P(A;;0x0012019b;;;{sid})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0"
+                    "O:{sid}D:P(A;;RC;;;OW)(A;;0x0012019b;;;{sid})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0"
                 )
             } else {
-                format!("O:{sid}D:P(A;;0x0012019f;;;{sid})(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0")
+                format!(
+                    "O:{sid}D:P(A;;RC;;;OW)(A;;0x0012019f;;;{sid})(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0"
+                )
             };
             let sddl: Vec<u16> = sddl_str.encode_utf16().collect();
             let mut sd_ptr: *mut c_void = std::ptr::null_mut();
