@@ -42,6 +42,40 @@ impl PreprobedCaptureDevices {
     }
 }
 
+/// Spawns the full-session FFmpeg recording child completely off-lock inside `spawn_blocking`
+/// so directory creation, binary lookup, and process spawning never stall `DaemonState` locks.
+pub fn spawn_session_recording_off_lock(
+    dest_mp4: PathBuf,
+    game_name: String,
+    config: &AppConfig,
+    gpu: &GpuCapabilities,
+    monitors: &[MonitorInfo],
+    preprobed: &PreprobedCaptureDevices,
+) -> Result<(Child, PathBuf, PathBuf, String), String> {
+    let Some(ffmpeg) = locate_binary("ffmpeg") else {
+        return Err("FFmpeg binary not found for full-session recording.".into());
+    };
+    if let Some(parent) = dest_mp4.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let temp_mkv = dest_mp4.with_extension("session.mkv");
+    let args = build_single_file_capture_args(&temp_mkv, config, gpu, monitors, preprobed);
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start session recording: {e}"))?;
+    Ok((child, temp_mkv, dest_mp4, game_name))
+}
+
 /// Probes platform capture device indices (AVFoundation on macOS; no-op elsewhere).
 pub fn probe_capture_devices(
     target: &CaptureTarget,
@@ -435,40 +469,14 @@ impl LiveCaptureSupervisor {
         remux_staged_segments_to_mp4(&stage_dir, &segments, dest_mp4, None)
     }
 
-    pub fn start_session_recording(
+    pub fn install_session_recording(
         &mut self,
-        dest_mp4: PathBuf,
-        game_name: String,
-        config: &AppConfig,
-        gpu: &GpuCapabilities,
-        monitors: &[MonitorInfo],
-        preprobed: &PreprobedCaptureDevices,
-    ) -> Result<(), String> {
+        handle: (Child, PathBuf, PathBuf, String),
+    ) -> Result<(), Box<(Child, PathBuf, PathBuf, String)>> {
         if self.session_child.is_some() {
-            return Err("A full-session recording is already active.".into());
+            return Err(Box::new(handle));
         }
-        let Some(ffmpeg) = locate_binary("ffmpeg") else {
-            return Err("FFmpeg binary not found for full-session recording.".into());
-        };
-        if let Some(parent) = dest_mp4.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-
-        let temp_mkv = dest_mp4.with_extension("session.mkv");
-        let args = build_single_file_capture_args(&temp_mkv, config, gpu, monitors, preprobed);
-
-        let mut cmd = Command::new(ffmpeg);
-        cmd.args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to start session recording: {e}"))?;
-        self.session_child = Some((child, temp_mkv, dest_mp4, game_name));
+        self.session_child = Some(handle);
         Ok(())
     }
 

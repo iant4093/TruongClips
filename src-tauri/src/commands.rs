@@ -1715,6 +1715,7 @@ pub fn list_export_jobs(state: State<'_, AppState>) -> Result<Vec<ExportJobRecor
 
 #[tauri::command]
 pub async fn enqueue_and_run_export(
+    app: AppHandle,
     state: State<'_, AppState>,
     clip_id: String,
     preset: ExportPreset,
@@ -1725,42 +1726,43 @@ pub async fn enqueue_and_run_export(
         return Err("App is updating or shutting down; export canceled.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
-    let out_path = validate_output_path(
-        &output_path,
-        allowed_exts_for_preset(preset),
-        state.data_dir(),
-    )?;
-    let now = Utc::now().timestamp();
-    let cfg = {
-        let _cfg_lock = state
-            .config_lock()
-            .lock()
-            .map_err(|_| "Config mutex poisoned".to_string())?;
-        AppConfig::load_or_default(state.config_path()).unwrap_or_default()
-    };
-    let (clip, job) = {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        let clip = db
-            .get_clip(&clip_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Clip not found".to_string())?;
-        let job = db
-            .enqueue_export_job(&clip_id, preset.as_str(), &out_path.to_string_lossy(), now)
-            .map_err(|e| e.to_string())?;
-        (clip, job)
-    };
 
-    let mark_job_failed = |msg: &str| {
-        if let Ok(db) = state.db().lock() {
-            let _ = db.update_export_job_status(
-                &job.id,
-                "failed",
-                0.0,
-                Some(msg),
-                Utc::now().timestamp(),
-            );
-        }
-    };
+    // Offload validation, config load, and job enqueue onto a blocking thread so SQLite/FS I/O
+    // never stalls Tokio async worker threads.
+    let prep_app = app.clone();
+    let prep_clip_id = clip_id.clone();
+    let (out_path, cfg, clip, job) = tokio::task::spawn_blocking(move || {
+        let st = prep_app.state::<AppState>();
+        let out_path =
+            validate_output_path(&output_path, allowed_exts_for_preset(preset), st.data_dir())?;
+        let now = Utc::now().timestamp();
+        let cfg = {
+            let _cfg_lock = st
+                .config_lock()
+                .lock()
+                .map_err(|_| "Config mutex poisoned".to_string())?;
+            AppConfig::load_or_default(st.config_path()).unwrap_or_default()
+        };
+        let (clip, job) = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            let clip = db
+                .get_clip(&prep_clip_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Clip not found".to_string())?;
+            let job = db
+                .enqueue_export_job(
+                    &prep_clip_id,
+                    preset.as_str(),
+                    &out_path.to_string_lossy(),
+                    now,
+                )
+                .map_err(|e| e.to_string())?;
+            (clip, job)
+        };
+        Ok::<_, String>((out_path, cfg, clip, job))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     // Pause background export if a fullscreen game is currently active
     if cfg.export.pause_queue_on_game_launch {
@@ -1768,14 +1770,21 @@ pub async fn enqueue_and_run_export(
             ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::GetStatus).await
         {
             if status.active_game.is_some() {
-                let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-                let _ = db.update_export_job_status(
-                    &job.id,
-                    "paused",
-                    0.0,
-                    Some("Paused automatically while a game is running"),
-                    Utc::now().timestamp(),
-                );
+                let pause_app = app.clone();
+                let pause_job_id = job.id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let st = pause_app.state::<AppState>();
+                    if let Ok(db) = st.db().lock() {
+                        let _ = db.update_export_job_status(
+                            &pause_job_id,
+                            "paused",
+                            0.0,
+                            Some("Paused automatically while a game is running"),
+                            Utc::now().timestamp(),
+                        );
+                    };
+                })
+                .await;
                 return Ok(ExportJobRecord {
                     status: "paused".into(),
                     error_message: Some("Paused automatically while a game is running".into()),
@@ -1786,85 +1795,115 @@ pub async fn enqueue_and_run_export(
     }
 
     let caps = state.gpu_caps();
-    let input_path = match validate_media_input_path(&clip.file_path) {
-        Ok(p) => p,
-        Err(err) => {
-            mark_job_failed(&err);
-            return Err(err);
-        }
-    };
-    if let Some(parent) = out_path.parent() {
-        if let Err(err) = fs::create_dir_all(parent) {
-            let msg = err.to_string();
-            mark_job_failed(&msg);
-            return Err(msg);
-        }
-    }
-
-    struct TempFileGuard(Option<PathBuf>);
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            if let Some(p) = self.0.take() {
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
-
-    // Optional SRT temp file if burn_captions is enabled on a video-reencoding preset
-    // (remapped across trim & bounded middle cuts; DB lock released BEFORE disk I/O).
     let can_burn_subs = !matches!(
         preset,
         ExportPreset::AudioMp3 | ExportPreset::AudioWav | ExportPreset::LosslessKeyframeCopy
     );
-    let mut srt_temp_guard = TempFileGuard(None);
-    if edit.burn_captions && can_burn_subs {
-        let transcript_opt = {
-            let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-            db.get_transcript(&clip_id).ok().flatten()
+
+    // Prepare media input, output directory, and optional burned-in SRT file completely off-lock.
+    let stage_app = app.clone();
+    let stage_clip = clip.clone();
+    let stage_edit = edit.clone();
+    let stage_out_path = out_path.clone();
+    let stage_job_id = job.id.clone();
+    let stage_clip_id = clip_id.clone();
+    let (input_path, srt_temp_path) = tokio::task::spawn_blocking(move || {
+        let st = stage_app.state::<AppState>();
+        let mark_failed = |msg: &str| {
+            if let Ok(db) = st.db().lock() {
+                let _ = db.update_export_job_status(
+                    &stage_job_id,
+                    "failed",
+                    0.0,
+                    Some(msg),
+                    Utc::now().timestamp(),
+                );
+            }
         };
-        if let Some(tr) = transcript_opt {
-            if let Ok(segs) = serde_json::from_str::<Vec<CaptionSegment>>(&tr.segments_json) {
-                let trim_start = edit.trim_start_ms.max(0);
-                let rendered = if clip.duration_ms <= 0
-                    && edit.trim_end_ms.is_none()
-                    && edit.middle_cuts.is_empty()
-                {
-                    truongclips_media::render_srt_shifted(&segs, trim_start)
-                } else {
-                    let raw_end = edit
-                        .trim_end_ms
-                        .unwrap_or(clip.duration_ms)
-                        .min(clip.duration_ms.max(trim_start.saturating_add(200)))
-                        .max(trim_start.saturating_add(200));
-                    let bounded_cuts = &edit.middle_cuts[..edit.middle_cuts.len().min(64)];
-                    let kept_rel = truongclips_media::compute_kept_intervals_rel(
-                        trim_start,
-                        raw_end,
-                        bounded_cuts,
-                    );
-                    truongclips_media::render_srt_for_intervals(&segs, trim_start, &kept_rel)
-                };
-                if !rendered.is_empty() {
-                    let p = state.data_dir().join(format!("burn_{}.srt", job.id));
-                    if let Err(err) = fs::write(&p, rendered) {
-                        let msg = err.to_string();
-                        mark_job_failed(&msg);
-                        return Err(msg);
+        let input_path = match validate_media_input_path(&stage_clip.file_path) {
+            Ok(p) => p,
+            Err(err) => {
+                mark_failed(&err);
+                return Err(err);
+            }
+        };
+        if let Some(parent) = stage_out_path.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                let msg = err.to_string();
+                mark_failed(&msg);
+                return Err(msg);
+            }
+        }
+        let mut srt_path_opt: Option<PathBuf> = None;
+        if stage_edit.burn_captions && can_burn_subs {
+            let transcript_opt = {
+                let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+                db.get_transcript(&stage_clip_id).ok().flatten()
+            };
+            if let Some(tr) = transcript_opt {
+                if let Ok(segs) = serde_json::from_str::<Vec<CaptionSegment>>(&tr.segments_json) {
+                    let trim_start = stage_edit.trim_start_ms.max(0);
+                    let rendered = if stage_clip.duration_ms <= 0
+                        && stage_edit.trim_end_ms.is_none()
+                        && stage_edit.middle_cuts.is_empty()
+                    {
+                        truongclips_media::render_srt_shifted(&segs, trim_start)
+                    } else {
+                        let raw_end = stage_edit
+                            .trim_end_ms
+                            .unwrap_or(stage_clip.duration_ms)
+                            .min(stage_clip.duration_ms.max(trim_start.saturating_add(200)))
+                            .max(trim_start.saturating_add(200));
+                        let bounded_cuts =
+                            &stage_edit.middle_cuts[..stage_edit.middle_cuts.len().min(64)];
+                        let kept_rel = truongclips_media::compute_kept_intervals_rel(
+                            trim_start,
+                            raw_end,
+                            bounded_cuts,
+                        );
+                        truongclips_media::render_srt_for_intervals(&segs, trim_start, &kept_rel)
+                    };
+                    if !rendered.is_empty() {
+                        let p = st.data_dir().join(format!("burn_{}.srt", stage_job_id));
+                        if let Err(err) = fs::write(&p, rendered) {
+                            let msg = err.to_string();
+                            mark_failed(&msg);
+                            return Err(msg);
+                        }
+                        srt_path_opt = Some(p);
                     }
-                    srt_temp_guard.0 = Some(p);
                 }
             }
         }
-    }
+        Ok::<(PathBuf, Option<PathBuf>), String>((input_path, srt_path_opt))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     let input_audio_tracks =
         resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await;
     if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
     {
         let msg = "This clip has no audio tracks to export as MP3/WAV.".to_string();
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        let _ =
-            db.update_export_job_status(&job.id, "failed", 0.0, Some(&msg), Utc::now().timestamp());
+        let fail_app = app.clone();
+        let fail_job_id = job.id.clone();
+        let fail_msg = msg.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(p) = srt_temp_path {
+                let _ = fs::remove_file(p);
+            }
+            let st = fail_app.state::<AppState>();
+            if let Ok(db) = st.db().lock() {
+                let _ = db.update_export_job_status(
+                    &fail_job_id,
+                    "failed",
+                    0.0,
+                    Some(&fail_msg),
+                    Utc::now().timestamp(),
+                );
+            };
+        })
+        .await;
         return Err(msg);
     }
 
@@ -1877,7 +1916,6 @@ pub async fn enqueue_and_run_export(
     let mut tmp_os = out_path.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.{}.tmp.{out_ext}", std::process::id(), seq));
     let tmp_out_path = PathBuf::from(tmp_os);
-    let mut out_tmp_guard = TempFileGuard(Some(tmp_out_path.clone()));
 
     let plan = truongclips_media::build_export_plan(
         &input_path,
@@ -1889,48 +1927,90 @@ pub async fn enqueue_and_run_export(
         &caps.available_backends,
         &caps.supported_codecs,
         cfg.export.strip_metadata_on_share,
-        srt_temp_guard.0.as_deref(),
+        srt_temp_path.as_deref(),
         false,
     );
 
-    {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        let _ = db.update_export_job_status(&job.id, "running", 15.0, None, Utc::now().timestamp());
-    }
-
     let cancel_flag = state.cancel_flag();
-    let tmp_for_commit = tmp_out_path.clone();
+    let run_app = app.clone();
+    let run_job_id = job.id.clone();
     let final_for_commit = out_path.clone();
     let join_res = tokio::task::spawn_blocking(move || {
-        truongclips_media::run_ffmpeg_cancellable(
-            &plan.args,
-            std::time::Duration::from_secs(30 * 60),
-            Some(&cancel_flag),
-        )
-        .map_err(|e| e.to_string())?;
-        if fs::rename(&tmp_for_commit, &final_for_commit).is_err() {
-            let _ = fs::remove_file(&final_for_commit);
-            fs::rename(&tmp_for_commit, &final_for_commit).map_err(|e| e.to_string())?;
+        struct BlockingTempGuard(Option<PathBuf>);
+        impl Drop for BlockingTempGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_file(p);
+                }
+            }
         }
-        Ok::<(), String>(())
+        let _srt_guard = BlockingTempGuard(srt_temp_path);
+        let mut out_tmp_guard = BlockingTempGuard(Some(tmp_out_path.clone()));
+
+        let st = run_app.state::<AppState>();
+        {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            let _ = db.update_export_job_status(
+                &run_job_id,
+                "running",
+                15.0,
+                None,
+                Utc::now().timestamp(),
+            );
+        }
+
+        let exec_res = (|| -> Result<(), String> {
+            truongclips_media::run_ffmpeg_cancellable(
+                &plan.args,
+                std::time::Duration::from_secs(30 * 60),
+                Some(&cancel_flag),
+            )
+            .map_err(|e| e.to_string())?;
+            if fs::rename(&tmp_out_path, &final_for_commit).is_err() {
+                let _ = fs::remove_file(&final_for_commit);
+                fs::rename(&tmp_out_path, &final_for_commit).map_err(|e| e.to_string())?;
+            }
+            out_tmp_guard.0 = None;
+            Ok(())
+        })();
+
+        let updated_at = Utc::now().timestamp();
+        match exec_res {
+            Ok(()) => {
+                if let Ok(db) = st.db().lock() {
+                    let _ = db.update_export_job_status(
+                        &run_job_id,
+                        "completed",
+                        100.0,
+                        None,
+                        updated_at,
+                    );
+                }
+                Ok(updated_at)
+            }
+            Err(msg) => {
+                if let Ok(db) = st.db().lock() {
+                    let _ = db.update_export_job_status(
+                        &run_job_id,
+                        "failed",
+                        0.0,
+                        Some(&msg),
+                        updated_at,
+                    );
+                }
+                Err(msg)
+            }
+        }
     })
     .await;
 
-    drop(srt_temp_guard);
-
-    let updated_at = Utc::now().timestamp();
     let res = match join_res {
         Ok(inner) => inner,
         Err(join_err) => Err(join_err.to_string()),
     };
 
     match res {
-        Ok(()) => {
-            out_tmp_guard.0 = None;
-            {
-                let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-                let _ = db.update_export_job_status(&job.id, "completed", 100.0, None, updated_at);
-            }
+        Ok(updated_at) => {
             // Release per-clip lock before best-effort OS clipboard copy so a slow clipboard helper
             // never holds `_clip_guard` or blocks update quiesce.
             drop(_clip_guard);
@@ -1958,11 +2038,7 @@ pub async fn enqueue_and_run_export(
                 ..job
             })
         }
-        Err(msg) => {
-            let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-            let _ = db.update_export_job_status(&job.id, "failed", 0.0, Some(&msg), updated_at);
-            Err(msg)
-        }
+        Err(msg) => Err(msg),
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::capture_engine::{
     finalize_session_recording, probe_capture_devices, remux_staged_segments_to_mp4,
-    salvage_session_mkv, stage_remux_segments_off_lock, stop_child_blocking, LiveCaptureSupervisor,
-    PreprobedCaptureDevices,
+    salvage_session_mkv, spawn_session_recording_off_lock, stage_remux_segments_off_lock,
+    stop_child_blocking, LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
@@ -66,6 +66,11 @@ impl AtomicFlagGuard {
         flag.store(true, Ordering::Release);
         Self(Arc::clone(flag))
     }
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
 }
 impl Drop for AtomicFlagGuard {
     fn drop(&mut self) {
@@ -96,6 +101,7 @@ struct WatcherSideEffects {
     sleep_guard_to_drop: Option<SleepGuard>,
     session_to_finalize: Option<(Child, PathBuf, PathBuf, String)>,
     crashed_session_to_salvage: Option<(Option<Child>, PathBuf, PathBuf, String)>,
+    session_dest_reservation: Option<DestReservation>,
     bookmarks: Vec<PendingBookmark>,
     saved_at: Instant,
     meta: (u32, u32, u32, u64, u32),
@@ -115,6 +121,7 @@ pub struct DaemonState {
     cancel_snapshots: Arc<AtomicBool>,
     cancel_remux: Arc<AtomicBool>,
     reserved_dest_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    session_dest_reservation: Option<DestReservation>,
     on_battery_cached: bool,
     last_slow_poll: Option<Instant>,
     monitors_cached: Vec<MonitorInfo>,
@@ -163,6 +170,7 @@ impl DaemonState {
             cancel_snapshots: Arc::new(AtomicBool::new(false)),
             cancel_remux: Arc::new(AtomicBool::new(false)),
             reserved_dest_paths: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            session_dest_reservation: None,
             on_battery_cached: false,
             last_slow_poll: None,
             monitors_cached,
@@ -193,6 +201,7 @@ impl DaemonState {
             sleep_guard_to_drop: None,
             session_to_finalize: None,
             crashed_session_to_salvage: None,
+            session_dest_reservation: None,
             bookmarks: Vec::new(),
             saved_at: Instant::now(),
             meta: (
@@ -273,6 +282,7 @@ impl DaemonState {
                 effects.bookmarks = self.pending_bookmarks.drain(..).collect();
                 effects.saved_at = Instant::now();
                 effects.crashed_session_to_salvage = Some(salvage);
+                effects.session_dest_reservation = self.session_dest_reservation.take();
             }
         }
 
@@ -286,6 +296,7 @@ impl DaemonState {
                 if effects.session_to_finalize.is_some() {
                     effects.bookmarks = self.pending_bookmarks.drain(..).collect();
                     effects.saved_at = Instant::now();
+                    effects.session_dest_reservation = self.session_dest_reservation.take();
                 }
                 if effects.sleep_guard_to_drop.is_none() {
                     effects.sleep_guard_to_drop = self.sleep_guard.take();
@@ -371,101 +382,13 @@ impl DaemonState {
             competing_recorders: self.competing_recorders.clone(),
         }
     }
-
-    fn start_full_session_recording(&mut self, preprobed: &PreprobedCaptureDevices) -> IpcResponse {
-        if self.shutting_down {
-            return IpcResponse::Error {
-                code: "shutting_down".into(),
-                message: "Daemon is shutting down or updating.".into(),
-            };
-        }
-        if self.session_finalizing.load(Ordering::Acquire) {
-            return IpcResponse::Error {
-                code: "session_busy".into(),
-                message: "Previous full-session recording is still finalizing; try again shortly."
-                    .into(),
-            };
-        }
-        if self.low_disk_paused {
-            self.play_chime(ChimeKind::Warning);
-            return IpcResponse::Error {
-                code: "low_disk".into(),
-                message: "Low-disk safety brake is active. Free up space on the recording drive before starting a full-session recording."
-                    .into(),
-            };
-        }
-        let game = self
-            .active_game
-            .clone()
-            .unwrap_or_else(|| "Desktop".to_string());
-        let mut ctx = NamingContext::new(&game, Local::now());
-        ctx.tag = Some("Session".into());
-        let dest = deduplicate_dest_path(render_clip_path(
-            &self.config.output_dir,
-            self.config.nvidia_folder_structure,
-            &self.config.naming_template,
-            &ctx,
-        ));
-        if !cfg!(test) {
-            if let Err(err) = self.capture.start_session_recording(
-                dest,
-                game,
-                &self.config,
-                &self.gpu,
-                &self.monitors_cached,
-                preprobed,
-            ) {
-                self.play_chime(ChimeKind::Warning);
-                return IpcResponse::Error {
-                    code: "session_start_failed".into(),
-                    message: err,
-                };
-            }
-        }
-        self.recorder_state = RecorderState::RecordingSession;
-        self.sleep_guard = Some(SleepGuard::acquire(
-            self.config.daemon.prevent_sleep_while_active,
-            "TruongClips active recording",
-        ));
-        self.play_chime(ChimeKind::RecordingStarted);
-        IpcResponse::Ack {
-            message: "Full-session recording started.".into(),
-        }
-    }
 }
 
 fn path_occupied(path: &std::path::Path) -> bool {
-    // Use symlink_metadata so even dangling symlinks are treated as occupied (never overwritten).
+    // Use symlink_metadata so even dangling symlinks AND preserved `.session.mkv` siblings are
+    // treated as occupied (never overwritten by Save Replay or a new full-session recording).
     std::fs::symlink_metadata(path).is_ok()
-}
-
-fn deduplicate_dest_path(mut path: PathBuf) -> PathBuf {
-    if !path_occupied(&path) {
-        return path;
-    }
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip")
-        .to_string();
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4")
-        .to_string();
-    for idx in 1..=999 {
-        path.set_file_name(format!("{stem}_{idx}.{ext}"));
-        if !path_occupied(&path) {
-            return path;
-        }
-    }
-    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    path.set_file_name(format!("{stem}_{}_{}.{ext}", nanos, seq));
-    path
+        || std::fs::symlink_metadata(path.with_extension("session.mkv")).is_ok()
 }
 
 struct DestReservation {
@@ -705,12 +628,15 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         .await;
     }
     let mut bookmarks_opt = Some(effects.bookmarks);
+    let mut session_res_opt = effects.session_dest_reservation;
     let saved_at = effects.saved_at;
     if let Some(session_handle) = effects.session_to_finalize {
         let (w, h, fps, dropped, target_fps) = effects.meta;
         let bms = bookmarks_opt.take().unwrap_or_default();
+        let res_guard = session_res_opt.take();
         let cancel_flag = Arc::clone(&cancel_remux);
         let _ = tokio::task::spawn_blocking(move || {
+            let _dest_res = res_guard;
             if let Ok(Some((dest, game))) =
                 finalize_session_recording(session_handle, Some(&cancel_flag))
             {
@@ -733,8 +659,10 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
     if let Some((fatal_child, temp_mkv, dest_mp4, game)) = effects.crashed_session_to_salvage {
         let (w, h, fps, dropped, target_fps) = effects.meta;
         let bms = bookmarks_opt.take().unwrap_or_default();
+        let res_guard = session_res_opt.take();
         let cancel_flag = Arc::clone(&cancel_remux);
         let _ = tokio::task::spawn_blocking(move || {
+            let _dest_res = res_guard;
             if let Some(child) = fatal_child {
                 stop_child_blocking(child);
             }
@@ -1414,7 +1342,35 @@ async fn dispatch_request(
                 PreprobedCaptureDevices::default()
             };
 
-            let (_job, _fin_guard, stop_payload) = loop {
+            enum TogglePlan {
+                Stop {
+                    _job: JobGuard,
+                    _fin_guard: AtomicFlagGuard,
+                    handle: Option<(Child, PathBuf, PathBuf, String)>,
+                    dest_res: Option<DestReservation>,
+                    sleep_guard: Option<SleepGuard>,
+                    w: u32,
+                    h: u32,
+                    fps: u32,
+                    dropped: u64,
+                    target_fps: u32,
+                    bookmarks: Vec<PendingBookmark>,
+                    cancel_remux: Arc<AtomicBool>,
+                },
+                Start {
+                    _job: JobGuard,
+                    _start_guard: AtomicFlagGuard,
+                    raw_dest: PathBuf,
+                    reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+                    game: String,
+                    config: Box<AppConfig>,
+                    gpu: GpuCapabilities,
+                    monitors: Vec<MonitorInfo>,
+                    preprobed: PreprobedCaptureDevices,
+                },
+            }
+
+            let plan = loop {
                 let reprobe_target = {
                     let mut guard = state.write().await;
                     if guard.shutting_down {
@@ -1431,31 +1387,76 @@ async fn dispatch_request(
                         let job_guard = JobGuard::acquire(&guard.in_flight_jobs);
                         let fin_guard = AtomicFlagGuard::acquire(&guard.session_finalizing);
                         let handle = guard.capture.take_session_recording();
+                        let dest_res = guard.session_dest_reservation.take();
                         let sleep_guard = guard.sleep_guard.take();
                         let bookmarks: Vec<PendingBookmark> =
                             guard.pending_bookmarks.drain(..).collect();
                         let cancel_remux = Arc::clone(&guard.cancel_remux);
-                        break (
-                            job_guard,
-                            fin_guard,
-                            Some((
-                                handle,
-                                sleep_guard,
-                                guard.config.recording.width,
-                                guard.config.recording.height,
-                                guard.config.recording.fps,
-                                guard.cfr_pacer.dropped_frames(),
-                                guard.cfr_pacer.target_fps(),
-                                bookmarks,
-                                cancel_remux,
-                            )),
-                        );
+                        break TogglePlan::Stop {
+                            _job: job_guard,
+                            _fin_guard: fin_guard,
+                            handle,
+                            dest_res,
+                            sleep_guard,
+                            w: guard.config.recording.width,
+                            h: guard.config.recording.height,
+                            fps: guard.config.recording.fps,
+                            dropped: guard.cfr_pacer.dropped_frames(),
+                            target_fps: guard.cfr_pacer.target_fps(),
+                            bookmarks,
+                            cancel_remux,
+                        };
                     } else if !preprobed.is_populated() {
                         // Session exited between the read and write lock; probe off-lock so we
                         // never run `ffmpeg -list_devices` while holding `state.write().await`.
                         guard.capture_target.clone()
                     } else {
-                        return (guard.start_full_session_recording(&preprobed), false);
+                        let Some(start_guard) =
+                            AtomicFlagGuard::try_acquire(&guard.session_finalizing)
+                        else {
+                            return (
+                                IpcResponse::Error {
+                                    code: "session_busy".into(),
+                                    message: "Previous full-session recording is still starting or finalizing; try again shortly."
+                                        .into(),
+                                },
+                                false,
+                            );
+                        };
+                        if guard.low_disk_paused {
+                            guard.play_chime(ChimeKind::Warning);
+                            return (
+                                IpcResponse::Error {
+                                    code: "low_disk".into(),
+                                    message: "Low-disk safety brake is active. Free up space on the recording drive before starting a full-session recording."
+                                        .into(),
+                                },
+                                false,
+                            );
+                        }
+                        let game = guard
+                            .active_game
+                            .clone()
+                            .unwrap_or_else(|| "Desktop".to_string());
+                        let mut ctx = NamingContext::new(&game, Local::now());
+                        ctx.tag = Some("Session".into());
+                        let raw_dest = render_clip_path(
+                            &guard.config.output_dir,
+                            guard.config.nvidia_folder_structure,
+                            &guard.config.naming_template,
+                            &ctx,
+                        );
+                        break TogglePlan::Start {
+                            _job: JobGuard::acquire(&guard.in_flight_jobs),
+                            _start_guard: start_guard,
+                            raw_dest,
+                            reserved: Arc::clone(&guard.reserved_dest_paths),
+                            game,
+                            config: Box::new(guard.config.clone()),
+                            gpu: guard.gpu.clone(),
+                            monitors: guard.monitors_cached.clone(),
+                            preprobed,
+                        };
                     }
                 };
                 let c = Arc::clone(&cancel_probe);
@@ -1467,65 +1468,204 @@ async fn dispatch_request(
             };
             drop(_probe_job);
 
-            let saved_at = Instant::now();
-            let resp = if let Some((
-                Some(handle),
-                sleep_guard,
-                w,
-                h,
-                fps,
-                dropped,
-                target_fps,
-                bookmarks,
-                cancel_remux,
-            )) = stop_payload
-            {
-                let res = tokio::task::spawn_blocking(move || {
-                    let _keep_awake = sleep_guard;
-                    let out = finalize_session_recording(handle, Some(&cancel_remux))?;
-                    if let Some((ref dest, ref game)) = out {
-                        index_saved_clip_detached(
-                            dest,
-                            game,
-                            w,
-                            h,
-                            fps,
-                            dropped,
-                            target_fps,
-                            bookmarks,
-                            saved_at,
-                            Some(&cancel_remux),
+            match plan {
+                TogglePlan::Start {
+                    _job,
+                    _start_guard,
+                    raw_dest,
+                    reserved,
+                    game,
+                    config,
+                    gpu,
+                    monitors,
+                    preprobed,
+                } => {
+                    // Reserve unique path + spawn FFmpeg + acquire SleepGuard completely off-lock.
+                    let prevent_sleep = config.daemon.prevent_sleep_while_active;
+                    let spawned_res = tokio::task::spawn_blocking(move || {
+                        let dest_res = reserve_unique_dest_path(raw_dest, &reserved);
+                        let handle = if cfg!(test) {
+                            None
+                        } else {
+                            Some(spawn_session_recording_off_lock(
+                                dest_res.path.clone(),
+                                game,
+                                &config,
+                                &gpu,
+                                &monitors,
+                                &preprobed,
+                            )?)
+                        };
+                        let sleep_guard =
+                            SleepGuard::acquire(prevent_sleep, "TruongClips active recording");
+                        Ok::<_, String>((handle, dest_res, sleep_guard))
+                    })
+                    .await;
+
+                    let (handle, dest_res, sleep_guard) = match spawned_res {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(err)) => {
+                            state.read().await.play_chime(ChimeKind::Warning);
+                            return (
+                                IpcResponse::Error {
+                                    code: "session_start_failed".into(),
+                                    message: err,
+                                },
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            state.read().await.play_chime(ChimeKind::Warning);
+                            return (
+                                IpcResponse::Error {
+                                    code: "session_start_failed".into(),
+                                    message: err.to_string(),
+                                },
+                                false,
+                            );
+                        }
+                    };
+
+                    let abort_payload = {
+                        let mut guard = state.write().await;
+                        if guard.shutting_down || guard.low_disk_paused {
+                            Some((
+                                handle,
+                                sleep_guard,
+                                dest_res,
+                                if guard.shutting_down {
+                                    ("shutting_down", "Daemon is shutting down or updating.")
+                                } else {
+                                    (
+                                        "low_disk",
+                                        "Low-disk safety brake is active. Free up space on the recording drive before starting a full-session recording.",
+                                    )
+                                },
+                            ))
+                        } else if let Some(h) = handle {
+                            if let Err(dup) = guard.capture.install_session_recording(h) {
+                                Some((
+                                    Some(*dup),
+                                    sleep_guard,
+                                    dest_res,
+                                    (
+                                        "session_start_failed",
+                                        "A full-session recording is already active.",
+                                    ),
+                                ))
+                            } else {
+                                guard.recorder_state = RecorderState::RecordingSession;
+                                guard.session_dest_reservation = Some(dest_res);
+                                guard.sleep_guard = Some(sleep_guard);
+                                guard.play_chime(ChimeKind::RecordingStarted);
+                                None
+                            }
+                        } else {
+                            guard.recorder_state = RecorderState::RecordingSession;
+                            guard.session_dest_reservation = Some(dest_res);
+                            guard.sleep_guard = Some(sleep_guard);
+                            guard.play_chime(ChimeKind::RecordingStarted);
+                            None
+                        }
+                    };
+
+                    if let Some((handle_opt, sg, res_guard, (code, msg))) = abort_payload {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Some((child, temp_mkv, _, _)) = handle_opt {
+                                stop_child_blocking(child);
+                                let _ = std::fs::remove_file(&temp_mkv);
+                            }
+                            drop(sg);
+                            drop(res_guard);
+                        })
+                        .await;
+                        return (
+                            IpcResponse::Error {
+                                code: code.into(),
+                                message: msg.into(),
+                            },
+                            false,
                         );
                     }
-                    Ok::<Option<(PathBuf, String)>, String>(out)
-                })
-                .await;
-                state.read().await.play_chime(ChimeKind::RecordingStopped);
-                match res {
-                    Ok(Ok(Some((dest, _)))) => IpcResponse::Ack {
-                        message: format!("Saved full-session recording to {}", dest.display()),
-                    },
-                    Ok(Ok(None)) => IpcResponse::Ack {
-                        message: "Full-session recording stopped; returned to replay buffer."
-                            .into(),
-                    },
-                    Ok(Err(err)) => IpcResponse::Error {
-                        code: "session_stop_failed".into(),
-                        message: err,
-                    },
-                    Err(err) => IpcResponse::Error {
-                        code: "session_stop_failed".into(),
-                        message: err.to_string(),
-                    },
-                }
-            } else {
-                state.read().await.play_chime(ChimeKind::RecordingStopped);
-                IpcResponse::Ack {
-                    message: "Full-session recording stopped; returned to replay buffer.".into(),
-                }
-            };
 
-            (resp, false)
+                    (
+                        IpcResponse::Ack {
+                            message: "Full-session recording started.".into(),
+                        },
+                        false,
+                    )
+                }
+                TogglePlan::Stop {
+                    _job,
+                    _fin_guard,
+                    handle,
+                    dest_res,
+                    sleep_guard,
+                    w,
+                    h,
+                    fps,
+                    dropped,
+                    target_fps,
+                    bookmarks,
+                    cancel_remux,
+                } => {
+                    let saved_at = Instant::now();
+                    let resp = if let Some(handle) = handle {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let _keep_awake = sleep_guard;
+                            let _dest_res = dest_res;
+                            let out = finalize_session_recording(handle, Some(&cancel_remux))?;
+                            if let Some((ref dest, ref game)) = out {
+                                index_saved_clip_detached(
+                                    dest,
+                                    game,
+                                    w,
+                                    h,
+                                    fps,
+                                    dropped,
+                                    target_fps,
+                                    bookmarks,
+                                    saved_at,
+                                    Some(&cancel_remux),
+                                );
+                            }
+                            Ok::<Option<(PathBuf, String)>, String>(out)
+                        })
+                        .await;
+                        state.read().await.play_chime(ChimeKind::RecordingStopped);
+                        match res {
+                            Ok(Ok(Some((dest, _)))) => IpcResponse::Ack {
+                                message: format!(
+                                    "Saved full-session recording to {}",
+                                    dest.display()
+                                ),
+                            },
+                            Ok(Ok(None)) => IpcResponse::Ack {
+                                message:
+                                    "Full-session recording stopped; returned to replay buffer."
+                                        .into(),
+                            },
+                            Ok(Err(err)) => IpcResponse::Error {
+                                code: "session_stop_failed".into(),
+                                message: err,
+                            },
+                            Err(err) => IpcResponse::Error {
+                                code: "session_stop_failed".into(),
+                                message: err.to_string(),
+                            },
+                        }
+                    } else {
+                        drop(sleep_guard);
+                        drop(dest_res);
+                        state.read().await.play_chime(ChimeKind::RecordingStopped);
+                        IpcResponse::Ack {
+                            message: "Full-session recording stopped; returned to replay buffer."
+                                .into(),
+                        }
+                    };
+                    (resp, false)
+                }
+            }
         }
         IpcRequest::QuiesceForUpdate | IpcRequest::Shutdown => {
             let is_update = matches!(request, IpcRequest::QuiesceForUpdate);
@@ -1533,6 +1673,7 @@ async fn dispatch_request(
             let (
                 ring_child,
                 session_handle,
+                session_dest_res,
                 sleep_guard,
                 hk_controller,
                 bookmarks,
@@ -1547,6 +1688,7 @@ async fn dispatch_request(
                 guard.recorder_state = RecorderState::Idle;
                 let rc = guard.capture.set_paused(true);
                 let sh = guard.capture.take_session_recording();
+                let sr = guard.session_dest_reservation.take();
                 let sg = guard.sleep_guard.take();
                 let hk = guard.hotkey_controller.take();
                 let bms: Vec<PendingBookmark> = if sh.is_some() {
@@ -1567,6 +1709,7 @@ async fn dispatch_request(
                 (
                     rc,
                     sh,
+                    sr,
                     sg,
                     hk,
                     bms,
@@ -1581,6 +1724,7 @@ async fn dispatch_request(
             let cancel_for_cleanup = Arc::clone(&cancel_remux);
             let teardown_handle = tokio::task::spawn_blocking(move || {
                 let _job = cleanup_job;
+                let _dest_res = session_dest_res;
                 if let Some(hk) = hk_controller {
                     hk.shutdown();
                 }
@@ -1854,6 +1998,7 @@ async fn finalize_daemon_shutdown(
     let (
         ring_child,
         session_handle,
+        session_dest_res,
         sleep_guard,
         hk_controller,
         bookmarks,
@@ -1868,6 +2013,7 @@ async fn finalize_daemon_shutdown(
         guard.recorder_state = RecorderState::Idle;
         let rc = guard.capture.set_paused(true);
         let sh = guard.capture.take_session_recording();
+        let sr = guard.session_dest_reservation.take();
         let sg = guard.sleep_guard.take();
         let hk = guard.hotkey_controller.take();
         let bms: Vec<PendingBookmark> = if sh.is_some() {
@@ -1888,6 +2034,7 @@ async fn finalize_daemon_shutdown(
         (
             rc,
             sh,
+            sr,
             sg,
             hk,
             bms,
@@ -1903,6 +2050,7 @@ async fn finalize_daemon_shutdown(
     let cancel_for_fin = Arc::clone(&cancel_remux);
     let teardown_handle = tokio::task::spawn_blocking(move || {
         let _job = teardown_job;
+        let _dest_res = session_dest_res;
         if let Some(hk) = hk_controller {
             hk.shutdown();
         }
@@ -2215,10 +2363,23 @@ pub async fn run_ipc_server(
                 }
                 res = server.connect() => {
                     let connected = server_opt.take().expect("pipe server owned");
+                    // Create the replacement listening instance BEFORE spawning or dropping `connected`
+                    // so NPFS.SYS never sees 0 server handles (which would destroy the pipe name and
+                    // cause transient ERROR_FILE_NOT_FOUND, skipped QuiesceForUpdate, or dual daemons).
+                    match create_secure_named_pipe(&endpoint, false) {
+                        Ok(next) => server_opt = Some(next),
+                        Err(err) if err.raw_os_error() == Some(231) => {
+                            // Transient ERROR_PIPE_BUSY when at max instances; handled on next loop tick.
+                        }
+                        Err(err) => {
+                            drop(connected);
+                            fatal_err = Some(err.into());
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                    }
                     match res {
                         Ok(()) => {
-                            // Acquire semaphore permit BEFORE creating the next listener instance so
-                            // rejected overflow clients drop immediately and never trigger ERROR_PIPE_BUSY.
                             if let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() {
                                 let state_clone = Arc::clone(&state);
                                 let tx_clone = shutdown_tx.clone();
@@ -2233,8 +2394,15 @@ pub async fn run_ipc_server(
                         }
                         Err(err) => {
                             drop(connected);
-                            warn!("Transient Named Pipe connect error: {err}; recreating pipe instance");
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            warn!("Transient Named Pipe connect error: {err}; recreated pipe instance");
+                            tokio::select! {
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
                         }
                     }
                 }
