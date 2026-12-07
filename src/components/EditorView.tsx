@@ -470,26 +470,33 @@ export const EditorView: React.FC = () => {
       } else if (e.key.toLowerCase() === 'l' || e.key === 'ArrowRight') {
         e.preventDefault();
         const delta = e.key === 'ArrowRight' ? 1 : 2.5;
-        v.currentTime = Math.min(maxDurationMs / 1000, v.currentTime + delta);
+        const nextSec = v.currentTime + delta;
+        v.currentTime = knownDurationMs > 0 ? Math.min(knownDurationMs / 1000, nextSec) : nextSec;
       } else if (e.key.toLowerCase() === 'i') {
         e.preventDefault();
         const ms = Math.round(v.currentTime * 1000);
         setEdit((prev) => {
+          if (knownDurationMs === 0 && prev.trim_end_ms === null) {
+            return { ...prev, trim_start_ms: Math.max(0, ms) };
+          }
           const end = prev.trim_end_ms ?? maxDurationMs;
           return { ...prev, trim_start_ms: Math.min(ms, Math.max(0, end - 250)) };
         });
       } else if (e.key.toLowerCase() === 'o') {
         e.preventDefault();
         const ms = Math.round(v.currentTime * 1000);
-        setEdit((prev) => ({
-          ...prev,
-          trim_end_ms: Math.max(ms, Math.min(maxDurationMs, prev.trim_start_ms + 250)),
-        }));
+        setEdit((prev) => {
+          const minEnd =
+            knownDurationMs > 0
+              ? Math.min(knownDurationMs, prev.trim_start_ms + 250)
+              : prev.trim_start_ms + 250;
+          return { ...prev, trim_end_ms: Math.max(ms, minEnd) };
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [clipId, maxDurationMs, confirmReplace]);
+  }, [clipId, knownDurationMs, maxDurationMs, confirmReplace]);
 
   if (!clip) {
     return (
@@ -515,7 +522,8 @@ export const EditorView: React.FC = () => {
   }
 
   const seekTo = (ms: number) => {
-    const clamped = Math.max(0, Math.min(maxDurationMs, ms));
+    const clamped =
+      knownDurationMs > 0 ? Math.max(0, Math.min(knownDurationMs, ms)) : Math.max(0, ms);
     setCurrentMs(clamped);
     if (videoRef.current) {
       videoRef.current.currentTime = clamped / 1000;
@@ -543,12 +551,16 @@ export const EditorView: React.FC = () => {
       }
     }
 
-    if (abLoop && (targetMs < trimStart || targetMs >= trimEnd)) {
+    if (abLoop && (targetMs < trimStart || (!trimEndUnbounded && targetMs >= trimEnd))) {
       targetMs = trimStart;
     }
 
     if (targetMs !== ms) {
-      v.currentTime = Math.min(maxDurationMs, Math.max(0, targetMs)) / 1000;
+      const clampedTarget =
+        knownDurationMs > 0
+          ? Math.min(knownDurationMs, Math.max(0, targetMs))
+          : Math.max(0, targetMs);
+      v.currentTime = clampedTarget / 1000;
     }
   };
 
@@ -604,7 +616,7 @@ export const EditorView: React.FC = () => {
 
   const handleAddMiddleCut = () => {
     const start = Math.max(trimStart, currentMs);
-    const end = Math.min(trimEnd, start + 2500);
+    const end = trimEndUnbounded ? start + 2500 : Math.min(trimEnd, start + 2500);
     if (end <= start) return;
     setEdit((prev) => ({
       ...prev,
@@ -1000,7 +1012,7 @@ export const EditorView: React.FC = () => {
               />
             </label>
             <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Trim End ({formatMs(trimEnd)})</span>
+              <span>Trim End ({trimEndUnbounded ? 'End' : formatMs(trimEnd)})</span>
               <input
                 type="range"
                 min={Math.min(maxDurationMs, trimStart + 250)}
@@ -1480,7 +1492,8 @@ export const EditorView: React.FC = () => {
             <h3 id="replace-modal-title">Replace Original Clip?</h3>
             <p>
               This will trim <strong>{clip.game_name}</strong> ({formatMs(trimStart)} –{' '}
-              {formatMs(trimEnd)}) and overwrite the original file using atomic write-verify-swap.
+              {trimEndUnbounded ? 'End' : formatMs(trimEnd)}) and overwrite the original file using
+              atomic write-verify-swap.
               The replacement is verified via FFprobe before swapping, and cannot be undone once
               complete.
             </p>

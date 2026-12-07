@@ -1689,6 +1689,7 @@ pub async fn replace_original_lossless_trim(
         let raw_end = match bookmark_edit.trim_end_ms {
             Some(end) if orig_dur_ms > 0 => end.min(orig_dur_ms.max(min_end)).max(min_end),
             Some(end) => end.max(min_end),
+            None if orig_dur_ms <= 0 => (i64::MAX / 4).max(min_end),
             None => orig_dur_ms.max(min_end),
         };
         let bounded_cuts = &bookmark_edit.middle_cuts[..bookmark_edit.middle_cuts.len().min(64)];
@@ -1873,6 +1874,7 @@ pub async fn enqueue_and_run_export(
                                 end.min(stage_clip.duration_ms.max(min_end)).max(min_end)
                             }
                             Some(end) => end.max(min_end),
+                            None if stage_clip.duration_ms <= 0 => (i64::MAX / 4).max(min_end),
                             None => stage_clip.duration_ms.max(min_end),
                         };
                         let bounded_cuts =

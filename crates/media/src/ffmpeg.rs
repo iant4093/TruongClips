@@ -554,29 +554,45 @@ pub fn build_export_plan(
         "error".into(),
     ];
 
+    const UNBOUNDED_END_MS: i64 = i64::MAX / 4;
+
     let trim_start_ms = edit.trim_start_ms.max(0);
     let min_end_ms = trim_start_ms.saturating_add(200);
+    let unbounded_end = clip_duration_ms <= 0 && edit.trim_end_ms.is_none() && !preview_3s_only;
     let raw_end_ms = match edit.trim_end_ms {
         Some(end) if clip_duration_ms > 0 => {
             end.min(clip_duration_ms.max(min_end_ms)).max(min_end_ms)
         }
         Some(end) => end.max(min_end_ms),
         None if clip_duration_ms <= 0 && preview_3s_only => trim_start_ms.saturating_add(3_000),
+        None if unbounded_end => UNBOUNDED_END_MS.max(min_end_ms),
         None => clip_duration_ms.max(min_end_ms),
     };
 
     let bounded_cuts = &edit.middle_cuts[..edit.middle_cuts.len().min(64)];
     let kept_rel = compute_kept_intervals_rel(trim_start_ms, raw_end_ms, bounded_cuts);
     let has_middle_cuts = kept_rel.len() >= 2;
+    let open_tail_rel_ms = raw_end_ms.saturating_sub(trim_start_ms);
+    let is_open_tail = |e_ms: i64| unbounded_end && e_ms >= open_tail_rel_ms;
     let total_kept_ms: i64 = kept_rel
         .iter()
         .map(|(s, e)| e.saturating_sub(*s).max(0))
         .fold(0i64, |acc, d| acc.saturating_add(d));
-    let full_kept_duration_secs = (total_kept_ms.max(200) as f64) / 1000.0;
+    // Avoid using the synthetic `UNBOUNDED_END_MS` sentinel for bitrate budgeting or audio fade-out.
+    let full_kept_duration_secs = if unbounded_end {
+        30.0
+    } else {
+        (total_kept_ms.max(200) as f64) / 1000.0
+    };
     let effective_duration_secs = if preview_3s_only {
         full_kept_duration_secs.min(3.0)
     } else {
         full_kept_duration_secs
+    };
+    let known_duration_secs = if unbounded_end {
+        None
+    } else {
+        Some(effective_duration_secs)
     };
 
     // If a single kept interval resulted after leading/trailing cuts, adjust seek directly
@@ -601,10 +617,7 @@ pub fn build_export_plan(
         args.extend(["-ss".into(), format!("{trim_start_secs:.3}")]);
     }
     args.extend(["-i".into(), input_path.to_string_lossy().into_owned()]);
-    let omit_duration_cap = clip_duration_ms <= 0
-        && edit.trim_end_ms.is_none()
-        && edit.middle_cuts.is_empty()
-        && !preview_3s_only;
+    let omit_duration_cap = !has_middle_cuts && is_open_tail(kept_rel[0].1);
     if !has_middle_cuts && !omit_duration_cap {
         args.extend(["-t".into(), format!("{span_secs:.3}")]);
     }
@@ -630,13 +643,13 @@ pub fn build_export_plan(
     let audio_graph = build_audio_filtergraph(
         edit,
         seek_ms,
-        effective_duration_secs,
+        known_duration_secs,
         input_audio_tracks,
         !has_middle_cuts,
         force_mix_multitrack,
     );
     let post_concat_audio_chain = if has_middle_cuts {
-        build_post_concat_audio_mastering(edit, effective_duration_secs, input_audio_tracks)
+        build_post_concat_audio_mastering(edit, known_duration_secs, input_audio_tracks)
     } else {
         None
     };
@@ -647,12 +660,10 @@ pub fn build_export_plan(
             args.push("-vn".into());
             if has_middle_cuts {
                 if matches!(audio_graph, AudioGraphResult::MuteAll) {
-                    args.extend([
-                        "-t".into(),
-                        format!("{effective_duration_secs:.3}"),
-                        "-af".into(),
-                        "volume=0".into(),
-                    ]);
+                    if let Some(dur) = known_duration_secs {
+                        args.extend(["-t".into(), format!("{dur:.3}")]);
+                    }
+                    args.extend(["-af".into(), "volume=0".into()]);
                 } else {
                     let mut fc_parts: Vec<String> = Vec::new();
                     let seg_audio_labels: Vec<String> = match audio_graph {
@@ -675,11 +686,18 @@ pub fn build_export_plan(
                     let mut concat_inputs = String::new();
                     for (i, (s_ms, e_ms)) in kept_rel.iter().enumerate() {
                         let s = (*s_ms as f64) / 1000.0;
-                        let e = (*e_ms as f64) / 1000.0;
-                        fc_parts.push(format!(
-                            "{}atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[aseg{i}]",
-                            seg_audio_labels[i]
-                        ));
+                        if is_open_tail(*e_ms) {
+                            fc_parts.push(format!(
+                                "{}atrim=start={s:.3},asetpts=PTS-STARTPTS[aseg{i}]",
+                                seg_audio_labels[i]
+                            ));
+                        } else {
+                            let e = (*e_ms as f64) / 1000.0;
+                            fc_parts.push(format!(
+                                "{}atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[aseg{i}]",
+                                seg_audio_labels[i]
+                            ));
+                        }
                         concat_inputs.push_str(&format!("[aseg{i}]"));
                     }
                     fc_parts.push(format!(
@@ -741,7 +759,7 @@ pub fn build_export_plan(
             }
         }
         ExportPreset::LosslessKeyframeCopy => {
-            if has_middle_cuts {
+            if has_middle_cuts && !unbounded_end {
                 // Stream-copy cannot run middle-cut filters; still bound to [trim_start, trim_end].
                 args.extend(["-t".into(), format!("{span_secs:.3}")]);
             }
@@ -823,10 +841,16 @@ pub fn build_export_plan(
             let mut concat_inputs = String::new();
             for (i, (s_ms, e_ms)) in kept_rel.iter().enumerate() {
                 let s = (*s_ms as f64) / 1000.0;
-                let e = (*e_ms as f64) / 1000.0;
-                fc_parts.push(format!(
-                    "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
-                ));
+                if is_open_tail(*e_ms) {
+                    fc_parts.push(format!(
+                        "[0:v:0]trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                    ));
+                } else {
+                    let e = (*e_ms as f64) / 1000.0;
+                    fc_parts.push(format!(
+                        "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                    ));
+                }
                 concat_inputs.push_str(&format!("[vseg{i}]"));
             }
             fc_parts.push(format!(
@@ -880,10 +904,16 @@ pub fn build_export_plan(
             let mut concat_inputs = String::new();
             for (i, (s_ms, e_ms)) in kept_rel.iter().enumerate() {
                 let s = (*s_ms as f64) / 1000.0;
-                let e = (*e_ms as f64) / 1000.0;
-                fc_parts.push(format!(
-                    "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
-                ));
+                if is_open_tail(*e_ms) {
+                    fc_parts.push(format!(
+                        "[0:v:0]trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                    ));
+                } else {
+                    let e = (*e_ms as f64) / 1000.0;
+                    fc_parts.push(format!(
+                        "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                    ));
+                }
                 concat_inputs.push_str(&format!("[vseg{i}]"));
             }
             fc_parts.push(format!(
@@ -955,16 +985,31 @@ pub fn build_export_plan(
         let mut concat_inputs = String::new();
         for (i, (s_ms, e_ms)) in kept_rel.iter().enumerate() {
             let s = (*s_ms as f64) / 1000.0;
-            let e = (*e_ms as f64) / 1000.0;
-            fc_parts.push(format!(
-                "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
-            ));
+            let open_tail = is_open_tail(*e_ms);
+            if open_tail {
+                fc_parts.push(format!(
+                    "[0:v:0]trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                ));
+            } else {
+                let e = (*e_ms as f64) / 1000.0;
+                fc_parts.push(format!(
+                    "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                ));
+            }
             concat_inputs.push_str(&format!("[vseg{i}]"));
             if let Some(ref alabels) = seg_audio_labels {
-                fc_parts.push(format!(
-                    "{}atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[aseg{i}]",
-                    alabels[i]
-                ));
+                if open_tail {
+                    fc_parts.push(format!(
+                        "{}atrim=start={s:.3},asetpts=PTS-STARTPTS[aseg{i}]",
+                        alabels[i]
+                    ));
+                } else {
+                    let e = (*e_ms as f64) / 1000.0;
+                    fc_parts.push(format!(
+                        "{}atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[aseg{i}]",
+                        alabels[i]
+                    ));
+                }
                 concat_inputs.push_str(&format!("[aseg{i}]"));
             }
         }
@@ -1143,7 +1188,7 @@ pub fn build_export_plan(
 
 fn build_post_concat_audio_mastering(
     edit: &ClipEditPayload,
-    duration_secs: f64,
+    known_duration_secs: Option<f64>,
     input_audio_tracks: usize,
 ) -> Option<String> {
     if input_audio_tracks == 0 {
@@ -1167,13 +1212,16 @@ fn build_post_concat_audio_mastering(
         .max()
         .unwrap_or(0);
     if max_fade_in_ms > 0 {
-        let d = ((max_fade_in_ms as f64) / 1000.0).min(duration_secs.max(0.001));
+        let raw_d = (max_fade_in_ms as f64) / 1000.0;
+        let d = known_duration_secs.map_or(raw_d, |dur| raw_d.min(dur.max(0.001)));
         ops.push(format!("afade=t=in:st=0:d={d:.3}"));
     }
     if max_fade_out_ms > 0 {
-        let d = ((max_fade_out_ms as f64) / 1000.0).min(duration_secs.max(0.001));
-        let st = (duration_secs - d).max(0.0);
-        ops.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
+        if let Some(duration_secs) = known_duration_secs {
+            let d = ((max_fade_out_ms as f64) / 1000.0).min(duration_secs.max(0.001));
+            let st = (duration_secs - d).max(0.0);
+            ops.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
+        }
     }
     if let Some(raw_lufs) = edit.auto_normalize_lufs {
         let lufs = sanitize_finite(raw_lufs, -14.0).clamp(-30.0, -5.0);
@@ -1193,7 +1241,7 @@ fn build_post_concat_audio_mastering(
 fn build_audio_filtergraph(
     edit: &ClipEditPayload,
     trim_start_ms: i64,
-    duration_secs: f64,
+    known_duration_secs: Option<f64>,
     input_audio_tracks: usize,
     include_post_mastering: bool,
     force_mix_multitrack: bool,
@@ -1274,13 +1322,16 @@ fn build_audio_filtergraph(
         }
         if include_post_mastering {
             if trk.fade_in_ms > 0 {
-                let d = ((trk.fade_in_ms as f64) / 1000.0).min(duration_secs.max(0.001));
+                let raw_d = (trk.fade_in_ms as f64) / 1000.0;
+                let d = known_duration_secs.map_or(raw_d, |dur| raw_d.min(dur.max(0.001)));
                 ops.push(format!("afade=t=in:st=0:d={d:.3}"));
             }
             if trk.fade_out_ms > 0 {
-                let d = ((trk.fade_out_ms as f64) / 1000.0).min(duration_secs.max(0.001));
-                let st = (duration_secs - d).max(0.0);
-                ops.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
+                if let Some(duration_secs) = known_duration_secs {
+                    let d = ((trk.fade_out_ms as f64) / 1000.0).min(duration_secs.max(0.001));
+                    let st = (duration_secs - d).max(0.0);
+                    ops.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
+                }
             }
         }
         let label = format!("[a{idx}]");
@@ -2774,6 +2825,75 @@ mod tests {
             "3s preview on unknown-duration clip must emit -t 3.000, not 0.200: {:?}",
             preview_plan.args
         );
+
+        // Unknown-duration unbounded clip with an interior middle cut must leave the tail open-ended
+        // (no synthetic :end=0.200 or -t 0.200) and omit unknown-tail fade-out while keeping fade-in.
+        let mc_unbounded_edit = ClipEditPayload {
+            trim_start_ms: 0,
+            trim_end_ms: None,
+            middle_cuts: vec![TimeRangeMs {
+                start_ms: 2_000,
+                end_ms: 4_000,
+            }],
+            tracks: vec![TrackEditSettings {
+                track_index: 0,
+                fade_in_ms: 600,
+                fade_out_ms: 500,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mc_unbounded = build_export_plan(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            0,
+            1,
+            &mc_unbounded_edit,
+            ExportPreset::Discord10Mb,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            None,
+            false,
+        );
+        let fc = mc_unbounded
+            .args
+            .iter()
+            .find(|a| a.contains("concat=n=2"))
+            .expect("must build 2-segment concat");
+        assert!(fc.contains("[0:v:0]trim=start=0.000:end=2.000,setpts=PTS-STARTPTS[vseg0]"));
+        assert!(fc.contains("[0:v:0]trim=start=4.000,setpts=PTS-STARTPTS[vseg1]"));
+        assert!(fc.contains("atrim=start=4.000,asetpts=PTS-STARTPTS[aseg1]"));
+        assert!(fc.contains("afade=t=in:st=0:d=0.600"));
+        assert!(!fc.contains("afade=t=out"));
+        assert!(mc_unbounded.target_video_kbps.unwrap_or(0) > 1_000);
+        assert!(!mc_unbounded.args.iter().any(|a| a == "-t"));
+
+        // Unknown-duration unbounded clip with leading middle cut emits -ss 2.000 and NO -t.
+        let leading_cut_edit = ClipEditPayload {
+            trim_start_ms: 0,
+            trim_end_ms: None,
+            middle_cuts: vec![TimeRangeMs {
+                start_ms: 0,
+                end_ms: 2_000,
+            }],
+            ..Default::default()
+        };
+        let leading_plan = build_export_plan(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            0,
+            1,
+            &leading_cut_edit,
+            ExportPreset::LosslessKeyframeCopy,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            None,
+            false,
+        );
+        assert!(leading_plan.args.windows(2).any(|w| w == ["-ss", "2.000"]));
+        assert!(!leading_plan.args.iter().any(|a| a == "-t"));
     }
 
     #[test]
