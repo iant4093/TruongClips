@@ -558,13 +558,12 @@ pub fn build_export_plan(
 
     let trim_start_ms = edit.trim_start_ms.max(0);
     let min_end_ms = trim_start_ms.saturating_add(200);
-    let unbounded_end = clip_duration_ms <= 0 && edit.trim_end_ms.is_none() && !preview_3s_only;
+    let unbounded_end = clip_duration_ms <= 0 && edit.trim_end_ms.is_none();
     let raw_end_ms = match edit.trim_end_ms {
         Some(end) if clip_duration_ms > 0 => {
             end.min(clip_duration_ms.max(min_end_ms)).max(min_end_ms)
         }
         Some(end) => end.max(min_end_ms),
-        None if clip_duration_ms <= 0 && preview_3s_only => trim_start_ms.saturating_add(3_000),
         None if unbounded_end => UNBOUNDED_END_MS.max(min_end_ms),
         None => clip_duration_ms.max(min_end_ms),
     };
@@ -617,7 +616,7 @@ pub fn build_export_plan(
         args.extend(["-ss".into(), format!("{trim_start_secs:.3}")]);
     }
     args.extend(["-i".into(), input_path.to_string_lossy().into_owned()]);
-    let omit_duration_cap = !has_middle_cuts && is_open_tail(kept_rel[0].1);
+    let omit_duration_cap = !has_middle_cuts && is_open_tail(kept_rel[0].1) && !preview_3s_only;
     if !has_middle_cuts && !omit_duration_cap {
         args.extend(["-t".into(), format!("{span_secs:.3}")]);
     }
@@ -660,7 +659,9 @@ pub fn build_export_plan(
             args.push("-vn".into());
             if has_middle_cuts {
                 if matches!(audio_graph, AudioGraphResult::MuteAll) {
-                    if let Some(dur) = known_duration_secs {
+                    if preview_3s_only {
+                        args.extend(["-t".into(), format!("{effective_duration_secs:.3}")]);
+                    } else if let Some(dur) = known_duration_secs {
                         args.extend(["-t".into(), format!("{dur:.3}")]);
                     }
                     args.extend(["-af".into(), "volume=0".into()]);
@@ -759,7 +760,7 @@ pub fn build_export_plan(
             }
         }
         ExportPreset::LosslessKeyframeCopy => {
-            if has_middle_cuts && !unbounded_end {
+            if has_middle_cuts && (!unbounded_end || preview_3s_only) {
                 // Stream-copy cannot run middle-cut filters; still bound to [trim_start, trim_end].
                 args.extend(["-t".into(), format!("{span_secs:.3}")]);
             }
@@ -2807,6 +2808,19 @@ mod tests {
             plan.args
         );
 
+        let full_unknown_discord = build_export_plan(
+            Path::new("in.mkv"),
+            Path::new("full.mp4"),
+            0,
+            1,
+            &ClipEditPayload::default(),
+            ExportPreset::Discord10Mb,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            None,
+            false,
+        );
         let preview_plan = build_export_plan(
             Path::new("in.mkv"),
             Path::new("preview.mp4"),
@@ -2824,6 +2838,91 @@ mod tests {
             preview_plan.args.windows(2).any(|w| w == ["-t", "3.000"]),
             "3s preview on unknown-duration clip must emit -t 3.000, not 0.200: {:?}",
             preview_plan.args
+        );
+        assert_eq!(
+            preview_plan.target_video_kbps, full_unknown_discord.target_video_kbps,
+            "3s preview on unknown-duration Discord clip must match full-export bitrate budget"
+        );
+
+        // 3s preview on unknown-duration clip with leading middle cut [0..5000] must skip the cut
+        // and emit -ss 5.000 -t 3.000 rather than previewing the cut region.
+        let leading_preview_edit = ClipEditPayload {
+            trim_start_ms: 0,
+            trim_end_ms: None,
+            middle_cuts: vec![TimeRangeMs {
+                start_ms: 0,
+                end_ms: 5_000,
+            }],
+            ..Default::default()
+        };
+        let leading_preview_plan = build_export_plan(
+            Path::new("in.mkv"),
+            Path::new("preview_lead.mp4"),
+            0,
+            1,
+            &leading_preview_edit,
+            ExportPreset::Discord10Mb,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            None,
+            true,
+        );
+        assert!(leading_preview_plan
+            .args
+            .windows(2)
+            .any(|w| w == ["-ss", "5.000"]));
+        assert!(leading_preview_plan
+            .args
+            .windows(2)
+            .any(|w| w == ["-t", "3.000"]));
+
+        // 3s preview on unknown-duration clip with interior middle cut [1000..4000] + fade_out must
+        // keep concat=n=2, omit afade=t=out, and cap output with -t 3.000.
+        let interior_preview_edit = ClipEditPayload {
+            trim_start_ms: 0,
+            trim_end_ms: None,
+            middle_cuts: vec![TimeRangeMs {
+                start_ms: 1_000,
+                end_ms: 4_000,
+            }],
+            tracks: vec![TrackEditSettings {
+                track_index: 0,
+                fade_in_ms: 500,
+                fade_out_ms: 500,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let interior_preview_plan = build_export_plan(
+            Path::new("in.mkv"),
+            Path::new("preview_mid.mp4"),
+            0,
+            1,
+            &interior_preview_edit,
+            ExportPreset::Discord10Mb,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            None,
+            true,
+        );
+        let pfc = interior_preview_plan
+            .args
+            .iter()
+            .find(|a| a.contains("concat=n=2"))
+            .expect("3s preview with early interior cut must keep 2-segment concat");
+        assert!(pfc.contains("[0:v:0]trim=start=0.000:end=1.000,setpts=PTS-STARTPTS[vseg0]"));
+        assert!(pfc.contains("[0:v:0]trim=start=4.000,setpts=PTS-STARTPTS[vseg1]"));
+        assert!(pfc.contains("afade=t=in:st=0:d=0.500"));
+        assert!(!pfc.contains("afade=t=out"));
+        assert!(interior_preview_plan
+            .args
+            .windows(2)
+            .any(|w| w == ["-t", "3.000"]));
+        assert_eq!(
+            interior_preview_plan.target_video_kbps,
+            full_unknown_discord.target_video_kbps
         );
 
         // Unknown-duration unbounded clip with an interior middle cut must leave the tail open-ended
