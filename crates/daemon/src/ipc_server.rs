@@ -1,7 +1,7 @@
 use crate::capture_engine::{
     finalize_session_recording, probe_capture_devices, remux_staged_segments_to_mp4,
     salvage_session_mkv, spawn_session_recording_off_lock, stage_remux_segments_off_lock,
-    stop_child_blocking, LiveCaptureSupervisor, PreprobedCaptureDevices,
+    stop_child_blocking, DetachedRingChild, LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
@@ -97,8 +97,8 @@ impl Drop for TempFileGuard {
 }
 
 struct WatcherSideEffects {
-    ring_child_to_stop: Option<Child>,
-    orphaned_ring_child: Option<Child>,
+    ring_child_to_stop: Option<DetachedRingChild>,
+    orphaned_ring_child: Option<DetachedRingChild>,
     sleep_guard_to_drop: Option<SleepGuard>,
     session_to_finalize: Option<(Child, PathBuf, PathBuf, String)>,
     crashed_session_to_salvage: Option<(Option<Child>, PathBuf, PathBuf, String)>,
@@ -619,10 +619,10 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         let sg = effects.sleep_guard_to_drop;
         let _ = tokio::task::spawn_blocking(move || {
             if let Some(child) = c1 {
-                stop_child_blocking(child);
+                child.stop_blocking();
             }
             if let Some(child) = c2 {
-                stop_child_blocking(child);
+                child.stop_blocking();
             }
             drop(sg);
         })
@@ -897,7 +897,7 @@ async fn dispatch_request(
                 (prev, job)
             };
             if let Some(child) = prev_child {
-                let _ = tokio::task::spawn_blocking(move || stop_child_blocking(child)).await;
+                let _ = tokio::task::spawn_blocking(move || child.stop_blocking()).await;
             }
             (
                 IpcResponse::Ack {
@@ -952,7 +952,7 @@ async fn dispatch_request(
                 (prev, job)
             };
             if let Some(child) = prev_child {
-                let _ = tokio::task::spawn_blocking(move || stop_child_blocking(child)).await;
+                let _ = tokio::task::spawn_blocking(move || child.stop_blocking()).await;
             }
             (
                 IpcResponse::Ack {
@@ -1023,7 +1023,7 @@ async fn dispatch_request(
                 (prev, job)
             };
             if let Some(child) = prev_child {
-                let _ = tokio::task::spawn_blocking(move || stop_child_blocking(child)).await;
+                let _ = tokio::task::spawn_blocking(move || child.stop_blocking()).await;
             }
             (
                 IpcResponse::Ack {
@@ -1733,7 +1733,7 @@ async fn dispatch_request(
                     hk.shutdown();
                 }
                 if let Some(c) = ring_child {
-                    stop_child_blocking(c);
+                    c.stop_blocking();
                 }
                 if let Some(sh) = session_handle {
                     let (w, h, fps, dropped, target_fps) = meta;
@@ -2059,7 +2059,7 @@ async fn finalize_daemon_shutdown(
             hk.shutdown();
         }
         if let Some(c) = ring_child {
-            stop_child_blocking(c);
+            c.stop_blocking();
         }
         if let Some(sh) = session_handle {
             let (w, h, fps, dropped, target_fps) = meta;

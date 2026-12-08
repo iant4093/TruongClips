@@ -435,7 +435,7 @@ impl Database {
         Ok(found.is_some())
     }
 
-    fn find_clip_id_by_path(&self, file_path: &str) -> Result<Option<String>, DbError> {
+    pub fn find_clip_id_by_path(&self, file_path: &str) -> Result<Option<String>, DbError> {
         #[cfg(target_os = "windows")]
         {
             self.conn

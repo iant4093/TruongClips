@@ -1563,6 +1563,39 @@ pub async fn grab_frame(
     Ok(out_for_ret)
 }
 
+fn should_fallback_to_x264(selected_encoder: &str) -> bool {
+    !matches!(
+        selected_encoder,
+        "libx264" | "copy" | "gif" | "libwebp" | "libmp3lame" | "pcm_s16le"
+    )
+}
+
+fn run_export_plan_with_x264_fallback(
+    primary_plan: &truongclips_media::ExportPlan,
+    build_fallback: impl FnOnce() -> truongclips_media::ExportPlan,
+    tmp_output: &Path,
+    timeout: std::time::Duration,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> Result<(), truongclips_media::MediaError> {
+    match truongclips_media::run_ffmpeg_cancellable(&primary_plan.args, timeout, Some(cancel_flag))
+    {
+        Ok(()) => Ok(()),
+        Err(truongclips_media::MediaError::CommandFailed { .. })
+            if !cancel_flag.load(std::sync::atomic::Ordering::Acquire)
+                && should_fallback_to_x264(&primary_plan.selected_encoder) =>
+        {
+            let _ = fs::remove_file(tmp_output);
+            let fallback_plan = build_fallback();
+            truongclips_media::run_ffmpeg_cancellable(
+                &fallback_plan.args,
+                timeout,
+                Some(cancel_flag),
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn cached_clip_audio_tracks(clip: &ClipRecord) -> Option<usize> {
     let arr = serde_json::from_str::<Vec<serde_json::Value>>(&clip.tracks_json).ok()?;
     if !arr.is_empty() || clip.duration_ms > 0 {
@@ -1666,12 +1699,30 @@ pub async fn replace_original_lossless_trim(
 
     let orig_for_swap = orig.clone();
     let tmp_for_swap = tmp.clone();
+    let edit_for_fallback = edit.clone();
+    let clip_dur_for_fallback = clip.duration_ms;
     let cancel_flag = state.cancel_flag();
     let probed = tokio::task::spawn_blocking(move || {
-        if let Err(err) = truongclips_media::run_ffmpeg_cancellable(
-            &plan.args,
+        if let Err(err) = run_export_plan_with_x264_fallback(
+            &plan,
+            || {
+                truongclips_media::build_export_plan(
+                    &orig_for_swap,
+                    &tmp_for_swap,
+                    clip_dur_for_fallback,
+                    input_audio_tracks,
+                    &edit_for_fallback,
+                    preset,
+                    &[truongclips_core::EncoderBackend::X264],
+                    &[truongclips_core::VideoCodec::H264],
+                    false,
+                    None,
+                    false,
+                )
+            },
+            &tmp_for_swap,
             std::time::Duration::from_secs(30 * 60),
-            Some(&cancel_flag),
+            &cancel_flag,
         ) {
             let _ = fs::remove_file(&tmp_for_swap);
             return Err(err);
@@ -1778,6 +1829,22 @@ pub async fn enqueue_and_run_export(
                 .get_clip(&prep_clip_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "Clip not found".to_string())?;
+            let norm_out = normalize_clip_path(&out_path);
+            let clip_pb = PathBuf::from(&clip.file_path);
+            let clip_canon = fs::canonicalize(&clip_pb)
+                .map(|p| strip_win_verbatim_prefix(&p))
+                .unwrap_or(clip_pb);
+            if normalized_components(&out_path) == normalized_components(&clip_canon)
+                || db
+                    .find_clip_id_by_path(&norm_out)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+            {
+                return Err(
+                    "Output path cannot overwrite an existing library clip. Choose a different filename or use 'Replace Original with Lossless Trim'."
+                        .into(),
+                );
+            }
             let job = db
                 .enqueue_export_job(
                     &prep_clip_id,
@@ -1991,6 +2058,8 @@ pub async fn enqueue_and_run_export(
     let run_app = app.clone();
     let run_job_id = job.id.clone();
     let final_for_commit = out_path.clone();
+    let strip_meta = cfg.export.strip_metadata_on_share;
+    let clip_dur_for_export = clip.duration_ms;
     let join_res = tokio::task::spawn_blocking(move || {
         struct BlockingTempGuard(Option<PathBuf>);
         impl Drop for BlockingTempGuard {
@@ -2000,7 +2069,7 @@ pub async fn enqueue_and_run_export(
                 }
             }
         }
-        let _srt_guard = BlockingTempGuard(srt_temp_path);
+        let srt_guard = BlockingTempGuard(srt_temp_path);
         let mut out_tmp_guard = BlockingTempGuard(Some(tmp_out_path.clone()));
 
         let st = run_app.state::<AppState>();
@@ -2016,10 +2085,26 @@ pub async fn enqueue_and_run_export(
         }
 
         let exec_res = (|| -> Result<(), String> {
-            truongclips_media::run_ffmpeg_cancellable(
-                &plan.args,
+            run_export_plan_with_x264_fallback(
+                &plan,
+                || {
+                    truongclips_media::build_export_plan(
+                        &input_path,
+                        &tmp_out_path,
+                        clip_dur_for_export,
+                        input_audio_tracks,
+                        &edit,
+                        preset,
+                        &[truongclips_core::EncoderBackend::X264],
+                        &[truongclips_core::VideoCodec::H264],
+                        strip_meta,
+                        srt_guard.0.as_deref(),
+                        false,
+                    )
+                },
+                &tmp_out_path,
                 std::time::Duration::from_secs(30 * 60),
-                Some(&cancel_flag),
+                &cancel_flag,
             )
             .map_err(|e| e.to_string())?;
             if fs::rename(&tmp_out_path, &final_for_commit).is_err() {
@@ -2168,11 +2253,28 @@ pub async fn preview_export_sample(
     let cancel_flag = state.cancel_flag();
     let tmp_for_task = tmp_path.clone();
     let final_for_task = final_path.clone();
+    let clip_dur_for_preview = clip.duration_ms;
     tokio::task::spawn_blocking(move || {
-        let res = truongclips_media::run_ffmpeg_cancellable(
-            &plan.args,
+        let res = run_export_plan_with_x264_fallback(
+            &plan,
+            || {
+                truongclips_media::build_export_plan(
+                    &input_path,
+                    &tmp_for_task,
+                    clip_dur_for_preview,
+                    input_audio_tracks,
+                    &edit,
+                    preset,
+                    &[truongclips_core::EncoderBackend::X264],
+                    &[truongclips_core::VideoCodec::H264],
+                    true,
+                    None,
+                    true,
+                )
+            },
+            &tmp_for_task,
             std::time::Duration::from_secs(120),
-            Some(&cancel_flag),
+            &cancel_flag,
         );
         if let Err(err) = res {
             let _ = fs::remove_file(&tmp_for_task);
@@ -2220,19 +2322,34 @@ pub async fn stitch_montage(
     let (out_pb, paths) = tokio::task::spawn_blocking(move || {
         let st = prep_app.state::<AppState>();
         let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"], st.data_dir())?;
-        let raw_paths: Vec<String> = {
+        let (raw_paths, existing_out_clip) = {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            let existing = db
+                .find_clip_id_by_path(&normalize_clip_path(&out_pb))
+                .map_err(|e| e.to_string())?;
             let mut out = Vec::new();
             for id in &clip_ids {
                 if let Some(clip) = db.get_clip(id).map_err(|e| e.to_string())? {
                     out.push(clip.file_path);
                 }
             }
-            out
+            (out, existing)
         };
+        if existing_out_clip.is_some() {
+            return Err(
+                "Montage output path cannot overwrite an existing library clip. Choose a different filename."
+                    .into(),
+            );
+        }
         let mut paths = Vec::with_capacity(raw_paths.len());
         for raw in raw_paths {
             paths.push(validate_media_input_path(&raw)?);
+        }
+        if paths
+            .iter()
+            .any(|p| normalized_components(p) == normalized_components(&out_pb))
+        {
+            return Err("Montage output path cannot overwrite one of its source clips.".into());
         }
         Ok::<(PathBuf, Vec<PathBuf>), String>((out_pb, paths))
     })
@@ -2567,5 +2684,36 @@ mod tests {
             cached_clip_audio_tracks(&sample_clip(10_000, "not-json")),
             None
         );
+    }
+
+    #[test]
+    fn x264_fallback_triggers_only_for_hw_and_svtav1_encoders() {
+        for enc in [
+            "h264_nvenc",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "h264_amf",
+            "hevc_qsv",
+            "h264_videotoolbox",
+            "libsvtav1",
+        ] {
+            assert!(
+                should_fallback_to_x264(enc),
+                "{enc} should fall back to libx264 on encoder failure"
+            );
+        }
+        for enc in [
+            "libx264",
+            "copy",
+            "gif",
+            "libwebp",
+            "libmp3lame",
+            "pcm_s16le",
+        ] {
+            assert!(
+                !should_fallback_to_x264(enc),
+                "{enc} should not trigger redundant libx264 retry"
+            );
+        }
     }
 }

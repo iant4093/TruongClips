@@ -6,7 +6,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use truongclips_capture_traits::MonitorInfo;
@@ -110,12 +111,39 @@ pub struct RingStats {
     pub segments: Vec<PathBuf>,
 }
 
+/// RAII wrapper around a detached ring-capture `ffmpeg` child process.
+/// Keeps `LiveCaptureSupervisor::stopping_ring_children > 0` until the child has been fully
+/// stopped and reaped, ensuring concurrent `remux_snapshot()` calls continue excluding the
+/// still-flushing newest `.mkv` segment.
+pub struct DetachedRingChild {
+    child: Option<Child>,
+    stopping_counter: Arc<AtomicUsize>,
+}
+
+impl DetachedRingChild {
+    pub fn stop_blocking(mut self) {
+        if let Some(mut child) = self.child.take() {
+            graceful_stop_ffmpeg(&mut child);
+        }
+    }
+}
+
+impl Drop for DetachedRingChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            graceful_stop_ffmpeg(&mut child);
+        }
+        self.stopping_counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub struct LiveCaptureSupervisor {
     ring_dir: PathBuf,
     segment_secs: u32,
     max_duration_secs: u32,
     generation: u64,
     child: Option<Child>,
+    stopping_ring_children: Arc<AtomicUsize>,
     started_at: Option<Instant>,
     profiles: Vec<CaptureProfile>,
     active_profile_idx: usize,
@@ -145,6 +173,7 @@ impl LiveCaptureSupervisor {
             max_duration_secs,
             generation,
             child: None,
+            stopping_ring_children: Arc::new(AtomicUsize::new(0)),
             started_at: None,
             profiles,
             active_profile_idx: 0,
@@ -164,9 +193,16 @@ impl LiveCaptureSupervisor {
     }
 
     /// Detaches the active ring-capture child so callers can stop it off-lock in `spawn_blocking`.
-    pub fn take_ring_child(&mut self) -> Option<Child> {
+    /// Increments `stopping_ring_children` until the returned `DetachedRingChild` is stopped/dropped.
+    pub fn take_ring_child(&mut self) -> Option<DetachedRingChild> {
         self.started_at = None;
-        self.child.take()
+        self.child.take().map(|child| {
+            self.stopping_ring_children.fetch_add(1, Ordering::AcqRel);
+            DetachedRingChild {
+                child: Some(child),
+                stopping_counter: Arc::clone(&self.stopping_ring_children),
+            }
+        })
     }
 
     /// Checks whether an active full-session `ffmpeg` process exited unexpectedly on its own.
@@ -209,7 +245,7 @@ impl LiveCaptureSupervisor {
         gpu: &GpuCapabilities,
         monitors: &[MonitorInfo],
         preprobed: &PreprobedCaptureDevices,
-    ) -> Option<Child> {
+    ) -> Option<DetachedRingChild> {
         let prev = self.take_ring_child();
         // Bump generation immediately so `ring_stats()` ignores segments from the dying child;
         // stale previous-generation files are safely swept by `prune_old_segments()` once handles close.
@@ -223,7 +259,7 @@ impl LiveCaptureSupervisor {
         prev
     }
 
-    pub fn set_paused(&mut self, paused: bool) -> Option<Child> {
+    pub fn set_paused(&mut self, paused: bool) -> Option<DetachedRingChild> {
         if self.paused == paused {
             return None;
         }
@@ -249,14 +285,14 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    pub fn tick(&mut self) -> Option<Child> {
+    pub fn tick(&mut self) -> Option<DetachedRingChild> {
         self.prune_old_segments();
 
         if self.paused || capture_disabled_by_env() {
             return None;
         }
 
-        let mut orphaned_child: Option<Child> = None;
+        let mut orphaned_child: Option<DetachedRingChild> = None;
         if let Some(ref mut child) = self.child {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -309,8 +345,7 @@ impl LiveCaptureSupervisor {
                     return None;
                 }
                 Err(_) => {
-                    orphaned_child = self.child.take();
-                    self.started_at = None;
+                    orphaned_child = self.take_ring_child();
                 }
             }
         }
@@ -454,7 +489,8 @@ impl LiveCaptureSupervisor {
             generation: self.generation,
             segment_secs: self.segment_secs,
             max_duration_secs: self.max_duration_secs,
-            is_capturing: self.child.is_some(),
+            is_capturing: self.child.is_some()
+                || self.stopping_ring_children.load(Ordering::Acquire) > 0,
         }
     }
 
