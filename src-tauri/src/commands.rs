@@ -1563,21 +1563,31 @@ pub async fn grab_frame(
     Ok(out_for_ret)
 }
 
+fn cached_clip_audio_tracks(clip: &ClipRecord) -> Option<usize> {
+    let arr = serde_json::from_str::<Vec<serde_json::Value>>(&clip.tracks_json).ok()?;
+    if !arr.is_empty() || clip.duration_ms > 0 {
+        Some(arr.len())
+    } else {
+        None
+    }
+}
+
 async fn resolve_clip_audio_tracks(
     clip: &ClipRecord,
     validated_path: &Path,
     cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> usize {
-    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&clip.tracks_json) {
-        return arr.len();
+) -> Result<usize, String> {
+    if let Some(count) = cached_clip_audio_tracks(clip) {
+        return Ok(count);
     }
     let path = validated_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         truongclips_media::probe_clip_cancellable(&path, Some(&cancel_flag))
-            .map_or(0, |p| p.tracks.len())
+            .map(|p| p.tracks.len())
+            .map_err(|e| format!("Failed to probe clip audio tracks: {e}"))
     })
     .await
-    .unwrap_or(0)
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1638,7 +1648,7 @@ pub async fn replace_original_lossless_trim(
     } else {
         ExportPreset::LosslessKeyframeCopy
     };
-    let input_audio_tracks = resolve_clip_audio_tracks(&clip, &orig, state.cancel_flag()).await;
+    let input_audio_tracks = resolve_clip_audio_tracks(&clip, &orig, state.cancel_flag()).await?;
     let caps = state.gpu_caps();
     let plan = truongclips_media::build_export_plan(
         &orig,
@@ -1903,32 +1913,55 @@ pub async fn enqueue_and_run_export(
     .await
     .map_err(|e| e.to_string())??;
 
-    let input_audio_tracks =
-        resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await;
-    if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
-    {
-        let msg = "This clip has no audio tracks to export as MP3/WAV.".to_string();
-        let fail_app = app.clone();
-        let fail_job_id = job.id.clone();
-        let fail_msg = msg.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(p) = srt_temp_path {
-                let _ = fs::remove_file(p);
-            }
-            let st = fail_app.state::<AppState>();
-            if let Ok(db) = st.db().lock() {
-                let _ = db.update_export_job_status(
-                    &fail_job_id,
-                    "failed",
-                    0.0,
-                    Some(&fail_msg),
-                    Utc::now().timestamp(),
-                );
-            };
-        })
-        .await;
-        return Err(msg);
-    }
+    let audio_tracks_res = resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await;
+    let input_audio_tracks = match audio_tracks_res {
+        Ok(n) if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && n == 0 => {
+            let msg = "This clip has no audio tracks to export as MP3/WAV.".to_string();
+            let fail_app = app.clone();
+            let fail_job_id = job.id.clone();
+            let fail_msg = msg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(p) = srt_temp_path {
+                    let _ = fs::remove_file(p);
+                }
+                let st = fail_app.state::<AppState>();
+                if let Ok(db) = st.db().lock() {
+                    let _ = db.update_export_job_status(
+                        &fail_job_id,
+                        "failed",
+                        0.0,
+                        Some(&fail_msg),
+                        Utc::now().timestamp(),
+                    );
+                };
+            })
+            .await;
+            return Err(msg);
+        }
+        Ok(n) => n,
+        Err(msg) => {
+            let fail_app = app.clone();
+            let fail_job_id = job.id.clone();
+            let fail_msg = msg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(p) = srt_temp_path {
+                    let _ = fs::remove_file(p);
+                }
+                let st = fail_app.state::<AppState>();
+                if let Ok(db) = st.db().lock() {
+                    let _ = db.update_export_job_status(
+                        &fail_job_id,
+                        "failed",
+                        0.0,
+                        Some(&fail_msg),
+                        Utc::now().timestamp(),
+                    );
+                };
+            })
+            .await;
+            return Err(msg);
+        }
+    };
 
     static EXPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2094,7 +2127,7 @@ pub async fn preview_export_sample(
     .await
     .map_err(|e| e.to_string())??;
     let input_audio_tracks =
-        resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await;
+        resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await?;
     if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
     {
         return Err("This clip has no audio tracks to preview as MP3/WAV.".into());
@@ -2423,7 +2456,7 @@ pub async fn generate_captions(
     .await
     .map_err(|e| e.to_string())??;
 
-    let audio_tracks = resolve_clip_audio_tracks(&clip, &clip_path, state.cancel_flag()).await;
+    let audio_tracks = resolve_clip_audio_tracks(&clip, &clip_path, state.cancel_flag()).await?;
     if audio_tracks == 0 {
         return Err("This clip has no audio tracks to transcribe.".into());
     }
@@ -2488,5 +2521,51 @@ fn platform_detector() -> Box<dyn AppDetector> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         Box::new(truongclips_platform_win::WinAppDetector::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_clip(duration_ms: i64, tracks_json: &str) -> ClipRecord {
+        ClipRecord {
+            id: "clip-1".into(),
+            file_path: "sample.mp4".into(),
+            drive_uuid: None,
+            game_name: "Game".into(),
+            session_id: None,
+            created_at: 0,
+            duration_ms,
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            codec: "h264".into(),
+            is_hdr: false,
+            file_size_bytes: 1024,
+            cover_frame_ms: None,
+            tracks_json: tracks_json.into(),
+            health_json: "{}".into(),
+            watched_at: None,
+            is_favorite: false,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn cached_audio_tracks_requires_probe_for_unprobed_zero_duration_clips() {
+        assert_eq!(cached_clip_audio_tracks(&sample_clip(0, "[]")), None);
+        assert_eq!(
+            cached_clip_audio_tracks(&sample_clip(10_000, "[]")),
+            Some(0)
+        );
+        assert_eq!(
+            cached_clip_audio_tracks(&sample_clip(0, r#"[{"index":0},{"index":1}]"#)),
+            Some(2)
+        );
+        assert_eq!(
+            cached_clip_audio_tracks(&sample_clip(10_000, "not-json")),
+            None
+        );
     }
 }

@@ -625,9 +625,15 @@ pub fn build_export_plan(
         args.extend(["-map_metadata".into(), "-1".into()]);
     }
 
+    let capped_audio_tracks = input_audio_tracks.min(16);
+    let ducking_active = edit.ducking.enabled
+        && edit.ducking.trigger_track_index != edit.ducking.target_track_index
+        && (edit.ducking.trigger_track_index as usize) < capped_audio_tracks
+        && (edit.ducking.target_track_index as usize) < capped_audio_tracks;
     let force_mix_multitrack = input_audio_tracks > 1
         && (has_middle_cuts
             || edit.auto_normalize_lufs.is_some()
+            || ducking_active
             || matches!(
                 preset,
                 ExportPreset::Discord10Mb
@@ -3022,5 +3028,41 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w == ["-pix_fmt", "yuv420p"]));
+    }
+
+    #[test]
+    fn sidechain_ducking_applies_with_empty_tracks_on_original_and_smart_cut() {
+        let edit = ClipEditPayload {
+            ducking: truongclips_core::DuckingSettings {
+                enabled: true,
+                trigger_track_index: 1,
+                target_track_index: 0,
+                attenuation_db: -10.0,
+            },
+            ..Default::default()
+        };
+        for preset in [
+            ExportPreset::OriginalQuality,
+            ExportPreset::LosslessSmartCut,
+        ] {
+            let plan = build_export_plan(
+                Path::new("in.mp4"),
+                Path::new("out.mp4"),
+                10_000,
+                2,
+                &edit,
+                preset,
+                &[EncoderBackend::X264],
+                &[VideoCodec::H264],
+                false,
+                None,
+                false,
+            );
+            assert!(
+                plan.args.iter().any(|a| a.contains("sidechaincompress=")),
+                "sidechain ducking must apply even when edit.tracks is empty for {preset:?}: {:?}",
+                plan.args
+            );
+        }
     }
 }
