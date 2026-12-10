@@ -41,6 +41,9 @@ function parseClipTracks(tracksJson: string | undefined): ClipTrackMeta[] {
 }
 
 function defaultEdit(durationMs: number, tracks: ClipTrackMeta[]): ClipEditPayload {
+  // New recordings put a game + mic mix first (what players play) and keep game and mic as
+  // separate tracks; exports mix the separate tracks, so the mix starts muted.
+  const hasMix = tracks.length > 1 && tracks[0]?.role === 'mix';
   const micTrack =
     tracks.find((t) => t.role === 'mic') ??
     tracks.find((t) => t.role === 'voice') ??
@@ -57,7 +60,7 @@ function defaultEdit(durationMs: number, tracks: ClipTrackMeta[]): ClipEditPaylo
     tracks: tracks.map((t) => ({
       track_index: t.index,
       volume: 1.0,
-      muted: false,
+      muted: hasMix && t.role === 'mix',
       sync_offset_ms: 0,
       fade_in_ms: 0,
       fade_out_ms: 0,
