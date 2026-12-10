@@ -101,6 +101,8 @@ export interface DaemonStatus {
   health: HealthSnapshot;
   gpu: GpuCapabilities;
   competing_recorders: CompetingRecorderSummary[];
+  /** Clips the daemon has saved to the library since it started (absent on older daemons). */
+  clips_saved?: number;
 }
 
 export interface LiveBufferInfo {

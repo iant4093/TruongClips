@@ -63,7 +63,7 @@ pub struct BufferConfig {
 impl Default for BufferConfig {
     fn default() -> Self {
         Self {
-            mode: BufferMode::RamOnly,
+            mode: BufferMode::CrashSafeDisk,
             duration_secs: 120,
             ram_cap_mb: 2048,
             disk_segment_secs: 5,

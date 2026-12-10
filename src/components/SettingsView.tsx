@@ -3,7 +3,7 @@ import { open as openShellUrl } from '@tauri-apps/plugin-shell';
 import { AlertTriangle, Download, ExternalLink, FolderOpen, Save, Shield, Upload } from 'lucide-react';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
-import type { AppConfig, BufferMode } from '../types/ipc';
+import type { AppConfig } from '../types/ipc';
 import { UpdateCard } from './UpdateCard';
 
 export const SettingsView: React.FC = () => {
@@ -241,34 +241,8 @@ export const SettingsView: React.FC = () => {
       <div className="section-title">Capture &amp; Ring Buffer</div>
       <div className="card">
         <div className="card-body stack-md">
-          <div className="row-between">
-            <div>
-              <div style={{ fontWeight: 500 }}>Replay Buffer Mode</div>
-              <div className="muted">
-                RAM-Only avoids SSD wear; Crash-Safe Disk supports multi-hour lookbacks
-              </div>
-            </div>
-            <div className="segmented-control">
-              {(
-                [
-                  ['ram_only', 'RAM-Only'],
-                  ['crash_safe_disk', 'Crash-Safe Disk'],
-                ] as Array<[BufferMode, string]>
-              ).map(([mode, label]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  className="button"
-                  disabled={!draft}
-                  aria-pressed={(draft?.buffer.mode ?? 'ram_only') === mode}
-                  onClick={() =>
-                    draft && setDraft({ ...draft, buffer: { ...draft.buffer, mode } })
-                  }
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+          <div className="muted">
+            The replay buffer is kept on disk as short rolling files, so it uses very little memory.
           </div>
 
           <div className="grid-3">
@@ -297,34 +271,6 @@ export const SettingsView: React.FC = () => {
                   const val = clampInt(e.target.value, 5, 3600, draft.buffer.duration_secs);
                   setNumDrafts((prev) => ({ ...prev, duration_secs: String(val) }));
                   setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: val } });
-                }}
-              />
-            </label>
-            <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>RAM Cap (MB)</span>
-              <input
-                type="number"
-                step={1}
-                min={64}
-                max={32768}
-                disabled={!draft}
-                className="text-input"
-                value={numDrafts.ram_cap_mb}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setNumDrafts((prev) => ({ ...prev, ram_cap_mb: raw }));
-                  if (/^\d+$/.test(raw.trim())) {
-                    const n = Math.trunc(Number(raw));
-                    if (draft && n >= 64 && n <= 32768) {
-                      setDraft({ ...draft, buffer: { ...draft.buffer, ram_cap_mb: n } });
-                    }
-                  }
-                }}
-                onBlur={(e) => {
-                  if (!draft) return;
-                  const val = clampInt(e.target.value, 64, 32768, draft.buffer.ram_cap_mb);
-                  setNumDrafts((prev) => ({ ...prev, ram_cap_mb: String(val) }));
-                  setDraft({ ...draft, buffer: { ...draft.buffer, ram_cap_mb: val } });
                 }}
               />
             </label>
@@ -446,8 +392,8 @@ export const SettingsView: React.FC = () => {
         </div>
         {appInfo?.platform === 'mac_os' && (
           <div className="card-body muted" style={{ fontSize: 12 }}>
-            OS-wide global hotkeys are currently supported on Windows. On macOS, trigger Save
-            Replay and Recording from the Studio UI.
+            macOS asks once to allow Input Monitoring for TruongClips so these keys work in any
+            app. On a laptop keyboard, hold Fn for the F-keys.
           </div>
         )}
       </div>

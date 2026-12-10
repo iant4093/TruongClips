@@ -83,7 +83,7 @@ describe('TruongClips Studio Shell', () => {
       expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument();
     });
     expect(screen.getByText('Alt+F10')).toBeInTheDocument();
-    expect(screen.getByText('RAM-Only')).toBeInTheDocument();
+    expect(screen.getByText(/kept on disk as short rolling files/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Check for Updates/i })).toBeInTheDocument();
   });
 

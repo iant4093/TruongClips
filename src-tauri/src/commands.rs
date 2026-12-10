@@ -781,14 +781,20 @@ pub async fn update_config(
         );
     }
     let save_app = app.clone();
-    let cfg_to_save = config.clone();
-    tokio::task::spawn_blocking(move || {
+    let mut cfg_to_save = config;
+    let saved = tokio::task::spawn_blocking(move || {
         let st = save_app.state::<AppState>();
         {
             let _lock = st
                 .config_lock()
                 .lock()
                 .map_err(|_| "Config mutex poisoned".to_string())?;
+            // Privacy mode and the capture target are changed outside Settings (hotkey, live
+            // view) and saved by the daemon; keep those values instead of the form's copy.
+            if let Ok(current) = AppConfig::load_or_default(st.config_path()) {
+                cfg_to_save.audio.privacy_mode_active = current.audio.privacy_mode_active;
+                cfg_to_save.recording.capture_target = current.recording.capture_target;
+            }
             cfg_to_save
                 .save_atomic(st.config_path())
                 .map_err(|e| e.to_string())?;
@@ -804,10 +810,10 @@ pub async fn update_config(
                 .config_lock()
                 .lock()
                 .map_err(|_| "Config mutex poisoned".to_string())?;
-            AppConfig::load_or_default(st.config_path()).unwrap_or(cfg_to_save)
+            AppConfig::load_or_default(st.config_path()).unwrap_or_else(|_| cfg_to_save.clone())
         };
         sync_daemon_autostart(&latest_cfg);
-        Ok::<(), String>(())
+        Ok::<AppConfig, String>(cfg_to_save)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -820,7 +826,7 @@ pub async fn update_config(
         std::time::Duration::from_secs(10),
     )
     .await;
-    Ok(config)
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -1721,7 +1727,7 @@ pub async fn replace_original_lossless_trim(
                 )
             },
             &tmp_for_swap,
-            std::time::Duration::from_secs(30 * 60),
+            truongclips_media::encode_timeout_for(clip_dur_for_fallback),
             &cancel_flag,
         ) {
             let _ = fs::remove_file(&tmp_for_swap);
@@ -1860,12 +1866,22 @@ pub async fn enqueue_and_run_export(
     .await
     .map_err(|e| e.to_string())??;
 
-    // Pause background export if a fullscreen game is currently active
+    // Hold the export while a fullscreen game is running, then run it once the game is gone.
     if cfg.export.pause_queue_on_game_launch {
-        if let Ok(IpcResponse::Status(status)) =
-            ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::GetStatus).await
-        {
-            if status.active_game.is_some() {
+        let mut marked_paused = false;
+        loop {
+            if state.is_quiescing_or_shutting_down() {
+                return Err("App is updating or shutting down; export canceled.".into());
+            }
+            let game_running = matches!(
+                ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::GetStatus).await,
+                Ok(IpcResponse::Status(status)) if status.active_game.is_some()
+            );
+            if !game_running {
+                break;
+            }
+            if !marked_paused {
+                marked_paused = true;
                 let pause_app = app.clone();
                 let pause_job_id = job.id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1875,18 +1891,14 @@ pub async fn enqueue_and_run_export(
                             &pause_job_id,
                             "paused",
                             0.0,
-                            Some("Paused automatically while a game is running"),
+                            Some("Waiting for the game to close"),
                             Utc::now().timestamp(),
                         );
                     };
                 })
                 .await;
-                return Ok(ExportJobRecord {
-                    status: "paused".into(),
-                    error_message: Some("Paused automatically while a game is running".into()),
-                    ..job
-                });
             }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     }
 
@@ -2103,7 +2115,7 @@ pub async fn enqueue_and_run_export(
                     )
                 },
                 &tmp_out_path,
-                std::time::Duration::from_secs(30 * 60),
+                truongclips_media::encode_timeout_for(clip_dur_for_export),
                 &cancel_flag,
             )
             .map_err(|e| e.to_string())?;

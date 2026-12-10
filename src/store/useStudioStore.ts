@@ -243,12 +243,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         api.detectCompetingRecorders().catch(() => get().competingRecorders),
       ]);
       if (seq !== daemonReqSeq) return;
+      const prevSaved = get().daemonStatus?.clips_saved;
+      const nextSaved = daemon.status?.clips_saved;
       set({
         daemonConnected: daemon.connected,
         daemonStatus: daemon.status,
         daemonError: daemon.error,
         competingRecorders,
       });
+      // A hotkey save by the daemon bumps clips_saved; pull the new clip into the library.
+      if (prevSaved !== undefined && nextSaved !== undefined && nextSaved !== prevSaved) {
+        void get().refreshLibrary();
+      }
     } catch (err) {
       if (seq !== daemonReqSeq) return;
       set({

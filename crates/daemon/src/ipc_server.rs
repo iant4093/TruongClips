@@ -1,7 +1,8 @@
 use crate::capture_engine::{
     finalize_session_recording, probe_capture_devices, remux_staged_segments_to_mp4,
     salvage_session_mkv, spawn_session_recording_off_lock, stage_remux_segments_off_lock,
-    stop_child_blocking, DetachedRingChild, LiveCaptureSupervisor, PreprobedCaptureDevices,
+    stop_child_blocking, CaptureProfile, DetachedRingChild, LiveCaptureSupervisor,
+    PreprobedCaptureDevices,
 };
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
@@ -18,9 +19,9 @@ use truongclips_capture_traits::{AppDetector, ForegroundApp, MonitorInfo, Volume
 use truongclips_core::config::{default_config_path, default_data_dir, default_db_path};
 use truongclips_core::{
     normalize_clip_path, read_frame, render_clip_path, write_frame, AppConfig, AudioDeviceSummary,
-    BufferStatus, CaptureTarget, CompetingRecorderSummary, DaemonStatus, Database, GpuCapabilities,
-    HealthSnapshot, IpcRequest, IpcResponse, LiveBufferInfo, MacPermissionStatus, MonitorSummary,
-    NamingContext, NewClip, PlatformKind, RecorderState, IPC_PROTOCOL_VERSION,
+    BufferMode, BufferStatus, CaptureTarget, CompetingRecorderSummary, DaemonStatus, Database,
+    GpuCapabilities, HealthSnapshot, IpcRequest, IpcResponse, LiveBufferInfo, MacPermissionStatus,
+    MonitorSummary, NamingContext, NewClip, PlatformKind, RecorderState, IPC_PROTOCOL_VERSION,
 };
 use truongclips_media::{synthesize_chime_wav, CfrPacer, ChimeKind};
 
@@ -141,6 +142,23 @@ pub struct DaemonState {
     saved_replay_count: u64,
 }
 
+/// Clips added to the library since the daemon started.
+static CLIPS_SAVED: AtomicU64 = AtomicU64::new(0);
+
+/// Saves a setting the daemon changes itself (privacy mode, capture target) so it survives a
+/// restart. Best effort: a failure only means the old value returns after restart.
+fn persist_config_change(path: &std::path::Path, change: impl FnOnce(&mut AppConfig)) {
+    match AppConfig::load_or_default(path) {
+        Ok(mut cfg) => {
+            change(&mut cfg);
+            if let Err(e) = cfg.save_atomic(path) {
+                warn!("Could not save settings: {e}");
+            }
+        }
+        Err(e) => warn!("Could not read settings to save a change: {e}"),
+    }
+}
+
 impl DaemonState {
     pub fn new(config_path: PathBuf) -> Self {
         let data_dir = default_data_dir();
@@ -148,6 +166,7 @@ impl DaemonState {
         let gpu = probe_platform_gpu();
         let monitors_cached = platform_detector().list_monitors().unwrap_or_default();
         let privacy_mode = config.audio.privacy_mode_active;
+        crate::audio_feed::set_mic_muted(privacy_mode);
         let capture_target = config.recording.capture_target.clone();
         let capture = LiveCaptureSupervisor::new(
             data_dir.join("ring_segments"),
@@ -238,7 +257,12 @@ impl DaemonState {
 
             self.sensitive_paused = blacklisted;
             if !blacklisted {
-                if fg.is_fullscreen {
+                // TruongClips itself in full screen is not a game (it would hold exports back).
+                let own_app = {
+                    let id = fg.executable_or_bundle_id.to_ascii_lowercase();
+                    id.contains("truongclips") || id == "com.truong.clips"
+                };
+                if fg.is_fullscreen && !own_app {
                     self.active_game = Some(fg.display_name);
                     self.last_game_seen_at = Some(Instant::now());
                 } else if let Some(last) = self.last_game_seen_at {
@@ -363,7 +387,8 @@ impl DaemonState {
             capture_target: self.capture_target.clone(),
             privacy_mode_active: self.privacy_mode,
             buffer: BufferStatus {
-                mode: self.config.buffer.mode,
+                // Capture always writes rolling segments to disk.
+                mode: BufferMode::CrashSafeDisk,
                 buffered_secs: stats.buffered_secs,
                 target_secs: self.config.buffer.duration_secs,
                 memory_bytes: 0,
@@ -381,6 +406,7 @@ impl DaemonState {
             },
             gpu: self.gpu.clone(),
             competing_recorders: self.competing_recorders.clone(),
+            clips_saved: CLIPS_SAVED.load(Ordering::Relaxed),
         }
     }
 }
@@ -524,7 +550,11 @@ fn index_saved_clip_detached(
         match Database::open(&db_path)
             .and_then(|db| db.insert_clip_with_bookmarks(&new_clip, &bm_rows))
         {
-            Ok(_) => return,
+            Ok(_) => {
+                // Lets the app refresh its library when a clip is saved from a hotkey.
+                CLIPS_SAVED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             Err(err) => {
                 if attempt < 3 {
                     std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
@@ -879,6 +909,7 @@ async fn dispatch_request(
                     );
                 }
                 guard.privacy_mode = cfg.audio.privacy_mode_active;
+                crate::audio_feed::set_mic_muted(guard.privacy_mode);
                 guard.capture_target = cfg.recording.capture_target.clone();
                 guard.cfr_pacer = CfrPacer::new(cfg.recording.fps);
                 guard.monitors_cached = mons;
@@ -907,29 +938,7 @@ async fn dispatch_request(
             )
         }
         IpcRequest::SetPrivacyMode { enabled } => {
-            let (target, _probe_job, cancel_probe) = {
-                let guard = state.read().await;
-                if guard.shutting_down {
-                    return (
-                        IpcResponse::Error {
-                            code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
-                        },
-                        false,
-                    );
-                }
-                (
-                    guard.capture_target.clone(),
-                    JobGuard::acquire(&guard.in_flight_jobs),
-                    Arc::clone(&guard.cancel_snapshots),
-                )
-            };
-            let preprobed = tokio::task::spawn_blocking(move || {
-                probe_capture_devices(&target, Some(&cancel_probe))
-            })
-            .await
-            .unwrap_or_default();
-            let (prev_child, _stop_job) = {
+            let config_path = {
                 let mut guard = state.write().await;
                 if guard.shutting_down {
                     return (
@@ -940,20 +949,17 @@ async fn dispatch_request(
                         false,
                     );
                 }
+                // The mic feed goes silent right away; the capture keeps running, so the
+                // replay buffer is kept.
                 guard.privacy_mode = enabled;
                 guard.config.audio.privacy_mode_active = enabled;
-                let cfg = guard.config.clone();
-                let gpu = guard.gpu.clone();
-                let mons = guard.monitors_cached.clone();
-                let prev = guard.capture.reconfigure(&cfg, &gpu, &mons, &preprobed);
-                let job = prev
-                    .as_ref()
-                    .map(|_| JobGuard::acquire(&guard.in_flight_jobs));
-                (prev, job)
+                crate::audio_feed::set_mic_muted(enabled);
+                guard.config_path.clone()
             };
-            if let Some(child) = prev_child {
-                let _ = tokio::task::spawn_blocking(move || child.stop_blocking()).await;
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                persist_config_change(&config_path, |c| c.audio.privacy_mode_active = enabled)
+            })
+            .await;
             (
                 IpcResponse::Ack {
                     message: if enabled {
@@ -999,7 +1005,7 @@ async fn dispatch_request(
             })
             .await
             .unwrap_or_default();
-            let (prev_child, _stop_job) = {
+            let prev_child = {
                 let mut guard = state.write().await;
                 if guard.shutting_down {
                     return (
@@ -1011,7 +1017,7 @@ async fn dispatch_request(
                     );
                 }
                 guard.capture_target = target.clone();
-                guard.config.recording.capture_target = target;
+                guard.config.recording.capture_target = target.clone();
                 guard.monitors_cached = mons;
                 let cfg = guard.config.clone();
                 let gpu = guard.gpu.clone();
@@ -1020,11 +1026,16 @@ async fn dispatch_request(
                 let job = prev
                     .as_ref()
                     .map(|_| JobGuard::acquire(&guard.in_flight_jobs));
-                (prev, job)
+                (prev, job, guard.config_path.clone())
             };
-            if let Some(child) = prev_child {
-                let _ = tokio::task::spawn_blocking(move || child.stop_blocking()).await;
-            }
+            let (prev_child, _stop_job, config_path) = prev_child;
+            let _ = tokio::task::spawn_blocking(move || {
+                persist_config_change(&config_path, |c| c.recording.capture_target = target);
+                if let Some(child) = prev_child {
+                    child.stop_blocking();
+                }
+            })
+            .await;
             (
                 IpcResponse::Ack {
                     message: "Capture target updated.".into(),
@@ -1101,7 +1112,8 @@ async fn dispatch_request(
 
             // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
             let staged_res =
-                tokio::task::spawn_blocking(move || stage_remux_segments_off_lock(&snap)).await;
+                tokio::task::spawn_blocking(move || stage_remux_segments_off_lock(&snap, true))
+                    .await;
             let (stage_dir, segments) = match staged_res {
                 Ok(Ok((dir, segs, _))) => (dir, segs),
                 Ok(Err(err)) => {
@@ -1268,7 +1280,8 @@ async fn dispatch_request(
                 )
             };
             let res = tokio::task::spawn_blocking(move || {
-                let (stage_dir, segments, buffered_secs) = stage_remux_segments_off_lock(&snap)?;
+                let (stage_dir, segments, buffered_secs) =
+                    stage_remux_segments_off_lock(&snap, false)?;
                 let _ = std::fs::create_dir_all(&snap_dir);
                 let snap_path = snap_dir.join("live_buffer_latest.mp4");
                 let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1364,6 +1377,7 @@ async fn dispatch_request(
                     raw_dest: PathBuf,
                     reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
                     game: String,
+                    profile: Option<CaptureProfile>,
                     config: Box<AppConfig>,
                     gpu: GpuCapabilities,
                     monitors: Vec<MonitorInfo>,
@@ -1453,6 +1467,7 @@ async fn dispatch_request(
                             raw_dest,
                             reserved: Arc::clone(&guard.reserved_dest_paths),
                             game,
+                            profile: guard.capture.active_profile().cloned(),
                             config: Box::new(guard.config.clone()),
                             gpu: guard.gpu.clone(),
                             monitors: guard.monitors_cached.clone(),
@@ -1476,6 +1491,7 @@ async fn dispatch_request(
                     raw_dest,
                     reserved,
                     game,
+                    profile,
                     config,
                     gpu,
                     monitors,
@@ -1492,6 +1508,7 @@ async fn dispatch_request(
                             Some(spawn_session_recording_off_lock(
                                 dest_res.path.clone(),
                                 game,
+                                profile,
                                 &config,
                                 &gpu,
                                 &monitors,

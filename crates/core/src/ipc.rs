@@ -105,6 +105,10 @@ pub struct DaemonStatus {
     pub health: HealthSnapshot,
     pub gpu: GpuCapabilities,
     pub competing_recorders: Vec<CompetingRecorderSummary>,
+    /// Clips added to the library since the daemon started, so the app can refresh when a
+    /// hotkey saves one.
+    #[serde(default)]
+    pub clips_saved: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

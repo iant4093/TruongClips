@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+// scripts/build-whisper.mjs
+// Builds `whisper-cli` (whisper.cpp) from a pinned release and stages it into
+// src-tauri/resources/bin/ so offline captions work without any extra install.
+// whisper.cpp publishes no ready-made macOS command-line binary, so both platforms build from
+// source: a single static executable (no DLLs, no OpenMP runtime, static MSVC runtime on Windows),
+// AVX2 on Windows x64 so it runs on any gaming PC from the last decade, Metal on Apple Silicon.
+
+import { execFileSync } from 'node:child_process';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { cpus, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const WHISPER_REPO = 'https://github.com/ggml-org/whisper.cpp';
+const WHISPER_TAG = 'v1.9.6';
+// Commit the tag points to; the build stops if the clone does not match.
+const WHISPER_COMMIT = '96ec4d9823e9d0211944172da35f9f29134af990';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const targetDir = join(root, 'src-tauri', 'resources', 'bin');
+const isWin = process.platform === 'win32';
+const isMac = process.platform === 'darwin';
+const exeName = isWin ? 'whisper-cli.exe' : 'whisper-cli';
+const dest = join(targetDir, exeName);
+// Kept outside resources/bin so it is not bundled into the app.
+const marker = join(root, 'target', 'whisper-cli-version');
+
+if (!isWin && !isMac) {
+  console.log(`[whisper] Skipping on unsupported platform: ${process.platform}`);
+  process.exit(0);
+}
+
+mkdirSync(targetDir, { recursive: true });
+if (
+  existsSync(dest) &&
+  existsSync(marker) &&
+  readFileSync(marker, 'utf8').trim() === WHISPER_COMMIT &&
+  !process.argv.includes('--force')
+) {
+  console.log(`[whisper] Already staged: ${dest} (${WHISPER_TAG})`);
+  process.exit(0);
+}
+
+// Local builds without CMake still work (captions just stay unavailable); CI passes --required.
+try {
+  execFileSync('cmake', ['--version'], { stdio: 'ignore' });
+} catch {
+  if (process.argv.includes('--required')) {
+    throw new Error('CMake is required to build whisper-cli');
+  }
+  console.warn('[whisper] CMake not found; skipping whisper-cli (offline captions unavailable).');
+  process.exit(0);
+}
+
+const work = mkdtempSync(join(tmpdir(), 'truongclips-whisper-'));
+const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: 'inherit', ...opts });
+
+function findFile(dir, name) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const hit = findFile(full, name);
+      if (hit) return hit;
+    } else if (entry.isFile() && entry.name === name) {
+      return full;
+    }
+  }
+  return null;
+}
+
+try {
+  const src = join(work, 'src');
+  const build = join(work, 'build');
+  run('git', ['-c', 'advice.detachedHead=false', 'clone', '--depth', '1', '--branch', WHISPER_TAG, WHISPER_REPO, src]);
+  const head = execFileSync('git', ['-C', src, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  if (head !== WHISPER_COMMIT) {
+    throw new Error(`whisper.cpp ${WHISPER_TAG} is at ${head}, expected ${WHISPER_COMMIT}`);
+  }
+
+  const common = [
+    '-DCMAKE_BUILD_TYPE=Release',
+    '-DBUILD_SHARED_LIBS=OFF',
+    '-DWHISPER_BUILD_EXAMPLES=ON',
+    '-DWHISPER_BUILD_TESTS=OFF',
+    '-DWHISPER_BUILD_SERVER=OFF',
+    '-DWHISPER_SDL2=OFF',
+    '-DWHISPER_CURL=OFF',
+    '-DGGML_NATIVE=OFF',
+    '-DGGML_OPENMP=OFF',
+  ];
+  const platformFlags = isWin
+    ? [
+        '-DGGML_AVX=ON',
+        '-DGGML_AVX2=ON',
+        '-DGGML_FMA=ON',
+        '-DGGML_F16C=ON',
+        '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
+        '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+      ]
+    : ['-DGGML_METAL=ON', '-DGGML_METAL_EMBED_LIBRARY=ON', '-DCMAKE_OSX_ARCHITECTURES=arm64'];
+  run('cmake', ['-S', src, '-B', build, ...common, ...platformFlags]);
+  run('cmake', [
+    '--build',
+    build,
+    '--config',
+    'Release',
+    '--target',
+    'whisper-cli',
+    '--parallel',
+    String(Math.max(2, cpus().length)),
+  ]);
+
+  const built = findFile(build, exeName);
+  if (!built) throw new Error(`Build finished but ${exeName} was not found`);
+  if (isMac) {
+    chmodSync(built, 0o755);
+    run('codesign', ['--force', '--sign', '-', built]);
+  }
+  // Health check: `--help` exits 0 and needs no model.
+  execFileSync(built, ['--help'], { stdio: 'ignore' });
+
+  const tmpDest = `${dest}.${process.pid}.tmp`;
+  copyFileSync(built, tmpDest);
+  if (!isWin) chmodSync(tmpDest, 0o755);
+  renameSync(tmpDest, dest);
+  mkdirSync(dirname(marker), { recursive: true });
+  writeFileSync(marker, `${WHISPER_COMMIT}\n`);
+  console.log(`[whisper] Staged ${dest} (${WHISPER_TAG})`);
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}

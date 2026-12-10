@@ -299,11 +299,32 @@ pub fn locate_bundled_daemon() -> Option<PathBuf> {
 /// Capped at 95,000 kbps so SVT-AV1 (which hard-errors above 100,000 kbps) never rejects short clips.
 pub fn calculate_target_video_kbps(duration_secs: f64, target_mb: u32, audio_kbps: u32) -> u32 {
     let safe_dur = duration_secs.max(1.0);
-    // Reserve 6% for container overhead & rate-control overshoot safety.
-    let budget_bits = f64::from(target_mb) * 1024.0 * 1024.0 * 8.0 * 0.94;
+    // Budget in decimal megabytes (the smaller reading of Discord's limit) and keep 8% back for
+    // container overhead and hardware rate-control overshoot.
+    let budget_bits = f64::from(target_mb) * 1_000_000.0 * 8.0 * 0.92;
     let total_kbps = (budget_bits / safe_dur / 1000.0).floor() as i64;
-    let video_kbps = (total_kbps - i64::from(audio_kbps)).clamp(250, 95_000);
+    let video_kbps = (total_kbps - i64::from(audio_kbps)).clamp(100, 95_000);
     video_kbps as u32
+}
+
+/// Audio bitrate for a Discord export: smaller for tight budgets so long clips still fit.
+pub fn discord_audio_kbps(duration_secs: f64, target_mb: u32) -> u32 {
+    let total_kbps = f64::from(target_mb) * 8_000.0 * 0.92 / duration_secs.max(1.0);
+    if total_kbps < 1_000.0 {
+        64
+    } else if target_mb <= 10 {
+        96
+    } else {
+        128
+    }
+}
+
+fn discord_target_mb(preset: ExportPreset) -> u32 {
+    match preset {
+        ExportPreset::Discord25Mb => 25,
+        ExportPreset::Discord50Mb => 50,
+        _ => 10,
+    }
 }
 
 /// Maps hardware backend + codec preference to FFmpeg encoder name.
@@ -403,7 +424,7 @@ fn backend_supports_codec(backend: EncoderBackend, codec: VideoCodec) -> bool {
     }
 }
 
-/// Selects the best encoder for a preset (AV1-first for Discord/Archive, with HEVC -> H.264 -> x264 fallback).
+/// Selects the best encoder for a preset (H.264 for Discord; HEVC -> H.264 -> AV1 otherwise, x264 fallback).
 pub fn choose_export_encoder(
     preset: ExportPreset,
     available_backends: &[EncoderBackend],
@@ -411,7 +432,8 @@ pub fn choose_export_encoder(
 ) -> (EncoderBackend, VideoCodec) {
     let codec_order: &[VideoCodec] = match preset {
         ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb => {
-            &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+            // H.264 is the only codec Discord previews play on every client (phones and browsers).
+            &[VideoCodec::H264]
         }
         _ => &[VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
     };
@@ -639,6 +661,7 @@ pub fn build_export_plan(
                 ExportPreset::Discord10Mb
                     | ExportPreset::Discord25Mb
                     | ExportPreset::Discord50Mb
+                    | ExportPreset::OriginalQuality
                     | ExportPreset::AudioMp3
                     | ExportPreset::AudioWav
             ));
@@ -963,6 +986,20 @@ pub fn build_export_plan(
     if edit.crop.preset == CropPreset::None {
         vfilters.insert(0, "scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
     }
+    // Discord budgets are small: cap the height so the bitrate goes into detail, not pixels.
+    if matches!(
+        preset,
+        ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb
+    ) {
+        let target_mb = discord_target_mb(preset);
+        let kbps = calculate_target_video_kbps(
+            full_kept_duration_secs,
+            target_mb,
+            discord_audio_kbps(full_kept_duration_secs, target_mb),
+        );
+        let max_h = if kbps < 3_000 { 720 } else { 1080 };
+        vfilters.push(format!("scale=-2:'min(ih,{max_h})':flags=lanczos"));
+    }
 
     // Combine middle cuts + video filters + audio filtergraph cleanly without conflicting -vf/-filter_complex
     let mut muted_all_audio = false;
@@ -1131,38 +1168,25 @@ pub fn build_export_plan(
 
     match preset {
         ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb => {
-            let target_mb = match preset {
-                ExportPreset::Discord10Mb => 10,
-                ExportPreset::Discord25Mb => 25,
-                ExportPreset::Discord50Mb => 50,
-                _ => 10,
+            let target_mb = discord_target_mb(preset);
+            let audio_kbps = if muted_all_audio {
+                0u32
+            } else {
+                discord_audio_kbps(full_kept_duration_secs, target_mb)
             };
-            let audio_kbps = if muted_all_audio { 0u32 } else { 128u32 };
             // Compute Discord bitrate against the full kept duration (not the 3s preview cap)
             // so 3s preview samples accurately reflect the real export bitrate.
             let video_kbps =
                 calculate_target_video_kbps(full_kept_duration_secs, target_mb, audio_kbps);
             target_video_kbps = Some(video_kbps);
-            if encoder_name == "libsvtav1" {
-                // SVT-AV1 rejects `-maxrate` in VBR (`-b:v`) mode; use `-preset 8 -b:v -bufsize`.
-                args.extend([
-                    "-preset".into(),
-                    "8".into(),
-                    "-b:v".into(),
-                    format!("{video_kbps}k"),
-                    "-bufsize".into(),
-                    format!("{}k", video_kbps * 2),
-                ]);
-            } else {
-                args.extend([
-                    "-b:v".into(),
-                    format!("{video_kbps}k"),
-                    "-maxrate".into(),
-                    format!("{}k", (video_kbps as f32 * 1.15) as u32),
-                    "-bufsize".into(),
-                    format!("{}k", video_kbps * 2),
-                ]);
-            }
+            args.extend([
+                "-b:v".into(),
+                format!("{video_kbps}k"),
+                "-maxrate".into(),
+                format!("{}k", (video_kbps as f32 * 1.15) as u32),
+                "-bufsize".into(),
+                format!("{}k", video_kbps * 2),
+            ]);
             if !muted_all_audio {
                 args.extend([
                     "-c:a".into(),
@@ -1559,8 +1583,21 @@ fn probe_clip_with_sig_cancellable(
                         3 => AudioTrackRole::Mic,
                         _ => AudioTrackRole::SystemOther,
                     };
-                    let label = s["tags"]["title"]
-                        .as_str()
+                    // MKV keeps track names in `title`, MP4 in `handler_name` (whose default
+                    // values are generic and ignored).
+                    let named = s["tags"]["title"].as_str().or_else(|| {
+                        s["tags"]["handler_name"].as_str().filter(|n| {
+                            !n.is_empty()
+                                && !n.contains("SoundHandler")
+                                && !n.contains("Core Media")
+                        })
+                    });
+                    let role = match named {
+                        Some("Microphone") => AudioTrackRole::Mic,
+                        Some("Game / System audio") => AudioTrackRole::Game,
+                        _ => role,
+                    };
+                    let label = named
                         .map(ToString::to_string)
                         .unwrap_or_else(|| match role {
                             AudioTrackRole::Game => "Game".into(),
@@ -1638,6 +1675,13 @@ pub fn run_ffmpeg_cancellable(
         });
     }
     Ok(())
+}
+
+/// Safety timeout for a re-encode of `duration_ms` of media: at least 30 minutes, and long enough
+/// for a slow software encode (about six times the clip length) so long recordings are not killed.
+pub fn encode_timeout_for(duration_ms: i64) -> Duration {
+    let secs = u64::try_from(duration_ms.max(0) / 1000).unwrap_or(0);
+    Duration::from_secs((secs.saturating_mul(6) + 10 * 60).max(30 * 60))
 }
 
 /// Runs an FFmpeg command synchronously with a 30-minute safety timeout (designed to run inside `spawn_blocking`).
@@ -2163,7 +2207,18 @@ pub fn stitch_montage_clips_cancellable(
             stderr: "Montage stitch cancelled".into(),
         });
     }
-    let can_stream_copy = clips_stream_copy_compatible(&probes);
+    let total_ms: i64 = probes
+        .iter()
+        .flatten()
+        .map(|(info, _)| info.duration_ms.max(0))
+        .sum();
+    let montage_timeout = encode_timeout_for(total_ms);
+    // Clips with separate game and mic tracks are re-encoded so the montage gets one mixed track
+    // that every player plays.
+    let can_stream_copy = clips_stream_copy_compatible(&probes)
+        && probes
+            .iter()
+            .all(|p| p.as_ref().is_some_and(|(i, _)| i.tracks.len() <= 1));
 
     if can_stream_copy {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2200,7 +2255,7 @@ pub fn stitch_montage_clips_cancellable(
         }
         copy_args.push(output_path.to_string_lossy().into_owned());
 
-        let copy_res = run_ffmpeg_cancellable(&copy_args, Duration::from_secs(30 * 60), cancel);
+        let copy_res = run_ffmpeg_cancellable(&copy_args, montage_timeout, cancel);
         let _ = fs::remove_file(&manifest);
         if copy_res.is_ok() {
             return Ok(());
@@ -2230,8 +2285,13 @@ pub fn stitch_montage_clips_cancellable(
         ));
         concat_inputs.push_str(&format!("[v{idx}]"));
         if any_has_audio {
-            let has_audio = probe.as_ref().is_some_and(|(i, _)| !i.tracks.is_empty());
-            if has_audio {
+            let track_count = probe.as_ref().map_or(0, |(i, _)| i.tracks.len().min(8));
+            if track_count > 1 {
+                let ins: String = (0..track_count).map(|t| format!("[{idx}:a:{t}]")).collect();
+                fc_parts.push(format!(
+                    "{ins}amix=inputs={track_count}:duration=longest:normalize=0,aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
+                ));
+            } else if track_count == 1 {
                 fc_parts.push(format!(
                     "[{idx}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
                 ));
@@ -2280,7 +2340,7 @@ pub fn stitch_montage_clips_cancellable(
         fc_args.extend(["-movflags".into(), "+faststart".into()]);
     }
     fc_args.push(output_path.to_string_lossy().into_owned());
-    let res = run_ffmpeg_cancellable(&fc_args, Duration::from_secs(30 * 60), cancel);
+    let res = run_ffmpeg_cancellable(&fc_args, montage_timeout, cancel);
     if res.is_err() && cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         let _ = fs::remove_file(output_path);
     }
@@ -2432,13 +2492,18 @@ mod tests {
 
     #[test]
     fn discord_bitrate_calculator_fits_target_budget() {
-        let kbps = calculate_target_video_kbps(30.0, 10, 128);
-        // 10 MB over 30s ≈ 2,600 kbps total minus 128k audio
-        assert!((2200..=2650).contains(&kbps));
+        let kbps = calculate_target_video_kbps(30.0, 10, 96);
+        // 10 MB over 30s ≈ 2,450 kbps total after the reserve, minus 96k audio
+        assert!((2200..=2400).contains(&kbps));
+        // A five-minute clip still fits 10 MB: 300 s × (video + 64k audio) stays under the budget.
+        let audio = discord_audio_kbps(300.0, 10);
+        assert_eq!(audio, 64);
+        let video = calculate_target_video_kbps(300.0, 10, audio);
+        assert!(f64::from(video + audio) * 300.0 / 8.0 < 10_000_000.0 / 1000.0);
     }
 
     #[test]
-    fn export_plan_prefers_av1_for_discord_and_applies_tonemapping() {
+    fn export_plan_uses_h264_for_discord_and_applies_tonemapping() {
         let mut edit = ClipEditPayload {
             hdr_to_sdr: true,
             ..Default::default()
@@ -2457,7 +2522,7 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(plan.selected_encoder, "av1_nvenc");
+        assert_eq!(plan.selected_encoder, "h264_nvenc");
         assert!(plan.target_video_kbps.is_some());
         assert!(plan
             .args
@@ -2753,7 +2818,7 @@ mod tests {
     }
 
     #[test]
-    fn discord_preview_uses_full_duration_bitrate_and_caps_svtav1_ceiling() {
+    fn discord_preview_uses_full_duration_bitrate_and_caps_ceiling() {
         assert!(calculate_target_video_kbps(1.0, 50, 128) <= 95_000);
         let edit = ClipEditPayload::default();
         let full_plan = build_export_plan(
@@ -2782,7 +2847,7 @@ mod tests {
             None,
             true,
         );
-        assert_eq!(preview_plan.selected_encoder, "libsvtav1");
+        assert_eq!(preview_plan.selected_encoder, "h264_videotoolbox");
         assert!(preview_plan.args.windows(2).any(|w| w == ["-t", "3.000"]));
         assert_eq!(preview_plan.target_video_kbps, full_plan.target_video_kbps);
         assert!(preview_plan.target_video_kbps.unwrap_or(0) <= 95_000);

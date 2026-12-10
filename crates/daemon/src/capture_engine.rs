@@ -2,6 +2,8 @@
 //! Runs zero-injection OS capture (DXGI ddagrab / gdigrab on Windows, AVFoundation on macOS)
 //! into crash-safe rolling `.mkv` segments with automatic encoder fallback and watchdog recovery.
 
+use crate::audio_feed::{AudioAnchor, AudioFeeds};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -45,9 +47,12 @@ impl PreprobedCaptureDevices {
 
 /// Spawns the full-session FFmpeg recording child completely off-lock inside `spawn_blocking`
 /// so directory creation, binary lookup, and process spawning never stall `DaemonState` locks.
+/// It records with the same capture method as the replay buffer (`profile`, when the buffer is
+/// running), with game/system audio and microphone tracks.
 pub fn spawn_session_recording_off_lock(
     dest_mp4: PathBuf,
     game_name: String,
+    profile: Option<CaptureProfile>,
     config: &AppConfig,
     gpu: &GpuCapabilities,
     monitors: &[MonitorInfo],
@@ -56,12 +61,27 @@ pub fn spawn_session_recording_off_lock(
     let Some(ffmpeg) = locate_binary("ffmpeg") else {
         return Err("FFmpeg binary not found for full-session recording.".into());
     };
+    let Some(profile) = profile.or_else(|| {
+        build_capture_profiles(config, gpu, monitors, preprobed)
+            .into_iter()
+            .next()
+    }) else {
+        return Err("No screen capture method is available on this system.".into());
+    };
     if let Some(parent) = dest_mp4.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
     let temp_mkv = dest_mp4.with_extension("session.mkv");
-    let args = build_single_file_capture_args(&temp_mkv, config, gpu, monitors, preprobed);
+    let feeds = AudioFeeds::start(profile.anchor)
+        .map_err(|e| format!("Failed to start audio capture: {e}"))?;
+    let mut args = vec!["-y".to_string()];
+    args.extend(assemble_capture_args(
+        &profile,
+        &feeds,
+        config.audio.bitrate_kbps,
+    ));
+    args.push(temp_mkv.to_string_lossy().into_owned());
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args(&args)
@@ -71,9 +91,10 @@ pub fn spawn_session_recording_off_lock(
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start session recording: {e}"))?;
+    let child = cmd.spawn().map_err(|e| {
+        feeds.stop();
+        format!("Failed to start session recording: {e}")
+    })?;
     Ok((child, temp_mkv, dest_mp4, game_name))
 }
 
@@ -95,12 +116,34 @@ pub fn probe_capture_devices(
     }
 }
 
+/// One way to capture the screen: FFmpeg inputs and video encoding. Audio inputs and the
+/// output are added per run (see `assemble_capture_args`).
 #[derive(Debug, Clone)]
 pub struct CaptureProfile {
     pub label: String,
-    pub args: Vec<String>,
+    /// Global options and video input(s), plus `-filter_complex` for filter-source capture.
+    pub input_args: Vec<String>,
+    /// Number of `-i` inputs in `input_args`; the two audio feeds are the next inputs.
+    pub video_inputs: usize,
+    /// What `-map` selects for video (`[v]` for a filter-graph output, else `0:v`).
+    pub video_map: String,
+    pub video_args: Vec<String>,
+    pub anchor: AudioAnchor,
     pub backend: EncoderBackend,
     pub codec: VideoCodec,
+}
+
+impl CaptureProfile {
+    /// Identifies the exact encoded stream layout; segments from runs with the same signature
+    /// can be joined into one clip.
+    fn signature(&self, audio_kbps: u32) -> String {
+        format!(
+            "{}|{}|{}|{audio_kbps}",
+            self.label,
+            self.input_args.join(" "),
+            self.video_args.join(" ")
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -137,16 +180,26 @@ impl Drop for DetachedRingChild {
     }
 }
 
+/// How long a capture method that failed on startup is skipped before it is tried again.
+const FAILED_PROFILE_RETRY: Duration = Duration::from_secs(10 * 60);
+
 pub struct LiveCaptureSupervisor {
     ring_dir: PathBuf,
     segment_secs: u32,
     max_duration_secs: u32,
+    audio_kbps: u32,
     generation: u64,
+    /// Earlier capture runs whose segments match the current run's stream layout, so a restart
+    /// (pause/resume, watchdog, settings save) keeps the replay buffer instead of emptying it.
+    kept_gens: Vec<u64>,
+    last_spawn_sig: Option<String>,
     child: Option<Child>,
+    feed_stop: Option<Arc<AtomicBool>>,
     stopping_ring_children: Arc<AtomicUsize>,
     started_at: Option<Instant>,
     profiles: Vec<CaptureProfile>,
     active_profile_idx: usize,
+    failed_profiles: HashMap<String, Instant>,
     consecutive_failures: u32,
     next_retry_at: Option<Instant>,
     paused: bool,
@@ -162,21 +215,23 @@ impl LiveCaptureSupervisor {
     ) -> Self {
         let _ = fs::create_dir_all(&ring_dir);
         sweep_ring_dir(&ring_dir);
-        let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
-        let max_duration_secs = config.buffer.duration_secs.max(15);
-        let generation = 0;
         let preprobed = probe_capture_devices(&config.recording.capture_target, None);
-        let profiles = build_capture_profiles(segment_secs, config, gpu, monitors, &preprobed);
+        let profiles = build_capture_profiles(config, gpu, monitors, &preprobed);
         Self {
             ring_dir,
-            segment_secs,
-            max_duration_secs,
-            generation,
+            segment_secs: config.buffer.disk_segment_secs.clamp(2, 5),
+            max_duration_secs: config.buffer.duration_secs.max(15),
+            audio_kbps: config.audio.bitrate_kbps,
+            generation: 0,
+            kept_gens: Vec::new(),
+            last_spawn_sig: None,
             child: None,
+            feed_stop: None,
             stopping_ring_children: Arc::new(AtomicUsize::new(0)),
             started_at: None,
             profiles,
             active_profile_idx: 0,
+            failed_profiles: HashMap::new(),
             consecutive_failures: 0,
             next_retry_at: None,
             paused: false,
@@ -239,6 +294,8 @@ impl LiveCaptureSupervisor {
         }
     }
 
+    /// Applies new settings. The capture is only restarted when the recorded stream itself
+    /// changes, and the existing buffer is kept whenever the new stream can be joined to it.
     pub fn reconfigure(
         &mut self,
         config: &AppConfig,
@@ -246,13 +303,23 @@ impl LiveCaptureSupervisor {
         monitors: &[MonitorInfo],
         preprobed: &PreprobedCaptureDevices,
     ) -> Option<DetachedRingChild> {
-        let prev = self.take_ring_child();
-        // Bump generation immediately so `ring_stats()` ignores segments from the dying child;
-        // stale previous-generation files are safely swept by `prune_old_segments()` once handles close.
-        self.generation = self.generation.saturating_add(1);
-        self.segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
+        let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
+        let audio_kbps = config.audio.bitrate_kbps;
+        let profiles = build_capture_profiles(config, gpu, monitors, preprobed);
         self.max_duration_secs = config.buffer.duration_secs.max(15);
-        self.profiles = build_capture_profiles(self.segment_secs, config, gpu, monitors, preprobed);
+        let same_stream = segment_secs == self.segment_secs
+            && profiles.len() == self.profiles.len()
+            && profiles
+                .iter()
+                .zip(&self.profiles)
+                .all(|(a, b)| a.signature(audio_kbps) == b.signature(self.audio_kbps));
+        if same_stream {
+            return None;
+        }
+        let prev = self.take_ring_child();
+        self.segment_secs = segment_secs;
+        self.audio_kbps = audio_kbps;
+        self.profiles = profiles;
         self.active_profile_idx = 0;
         self.consecutive_failures = 0;
         self.next_retry_at = None;
@@ -271,17 +338,6 @@ impl LiveCaptureSupervisor {
             self.consecutive_failures = 0;
             self.next_retry_at = None;
             None
-        }
-    }
-
-    fn clear_ring_segments(&self) {
-        if let Ok(entries) = fs::read_dir(&self.ring_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("mkv") {
-                    let _ = fs::remove_file(p);
-                }
-            }
         }
     }
 
@@ -308,17 +364,24 @@ impl LiveCaptureSupervisor {
                     );
                     self.child = None;
                     self.started_at = None;
+                    if let Some(stop) = self.feed_stop.take() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
 
                     if ran_for < Duration::from_secs(6) {
+                        if let Some(p) = self.active_profile() {
+                            self.failed_profiles.insert(p.label.clone(), Instant::now());
+                        }
                         if self.active_profile_idx + 1 < self.profiles.len() {
                             self.active_profile_idx += 1;
-                            self.clear_ring_segments();
                             info!(
                                 "Falling back to capture profile: {}",
                                 self.profiles[self.active_profile_idx].label
                             );
                         } else {
+                            // Every method failed: retry them all after a backoff.
                             self.active_profile_idx = 0;
+                            self.failed_profiles.clear();
                             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                             let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
                             self.next_retry_at =
@@ -365,9 +428,29 @@ impl LiveCaptureSupervisor {
         let Some(ffmpeg) = locate_binary("ffmpeg") else {
             return;
         };
+        // Skip methods that recently failed to start (unless all of them did).
+        self.failed_profiles
+            .retain(|_, at| at.elapsed() < FAILED_PROFILE_RETRY);
+        if let Some(idx) = (self.active_profile_idx..self.profiles.len())
+            .find(|&i| !self.failed_profiles.contains_key(&self.profiles[i].label))
+        {
+            self.active_profile_idx = idx;
+        }
         let Some(profile) = self.profiles.get(self.active_profile_idx) else {
             return;
         };
+
+        // Keep earlier segments only if this run produces the exact same stream layout, so a
+        // saved clip can join them with stream copy.
+        let sig = profile.signature(self.audio_kbps);
+        if self.last_spawn_sig.as_deref() == Some(sig.as_str()) {
+            if self.generation > 0 {
+                self.kept_gens.push(self.generation);
+            }
+        } else {
+            self.kept_gens.clear();
+        }
+        self.last_spawn_sig = Some(sig);
 
         // Always advance generation on every worker spawn (including pause/resume and watchdog
         // restarts) so new `seg_g<gen>_000000.mkv` files never collide with or mis-sort against
@@ -376,11 +459,24 @@ impl LiveCaptureSupervisor {
         self.generation = self.generation.saturating_add(1);
         let pattern = format!("seg_g{:06}_%06d.mkv", self.generation);
 
+        let feeds = match AudioFeeds::start(profile.anchor) {
+            Ok(f) => f,
+            Err(err) => {
+                warn!("Failed to start audio capture: {err}");
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
+                self.next_retry_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
+                return;
+            }
+        };
+        let mut args = assemble_capture_args(profile, &feeds, self.audio_kbps);
+        args.extend(segment_output_args(self.segment_secs));
+        args.push(pattern);
+
         let _ = fs::create_dir_all(&self.ring_dir);
         let mut cmd = Command::new(ffmpeg);
         cmd.current_dir(&self.ring_dir)
-            .args(&profile.args)
-            .arg(&pattern)
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -396,9 +492,11 @@ impl LiveCaptureSupervisor {
                     profile.label
                 );
                 self.child = Some(child);
+                self.feed_stop = Some(feeds.stop_handle());
                 self.started_at = Some(Instant::now());
             }
             Err(err) => {
+                feeds.stop();
                 warn!("Failed to spawn capture worker '{}': {err}", profile.label);
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
@@ -414,33 +512,17 @@ impl LiveCaptureSupervisor {
         self.started_at = None;
     }
 
-    fn current_generation_prefix(&self) -> String {
-        format!("seg_g{:06}_", self.generation)
+    /// Generations whose segments belong to the buffer, oldest first.
+    fn live_generations(&self) -> Vec<u64> {
+        let mut gens = self.kept_gens.clone();
+        gens.push(self.generation);
+        gens
     }
 
     pub fn ring_stats(&self) -> RingStats {
-        let gen_prefix = self.current_generation_prefix();
-        let mut segs: Vec<(u64, String, PathBuf, u64)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&self.ring_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("mkv") {
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    let Some(seq) = parse_segment_seq(name, &gen_prefix) else {
-                        continue;
-                    };
-                    if let Ok(meta) = entry.metadata() {
-                        segs.push((seq, name.to_string(), path, meta.len()));
-                    }
-                }
-            }
-        }
-        // Sort numerically by segment sequence number so sorting stays monotonic past 1,000,000.
-        segs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let total_bytes: u64 = segs.iter().map(|(_, _, _, sz)| *sz).sum();
-        let segments: Vec<PathBuf> = segs.into_iter().map(|(_, _, p, _)| p).collect();
+        let segs = list_ring_segments(&self.ring_dir, &self.live_generations());
+        let total_bytes: u64 = segs.iter().map(|s| s.bytes).sum();
+        let segments: Vec<PathBuf> = segs.into_iter().map(|s| s.path).collect();
         let count = segments.len();
         let buffered_secs =
             (count as f32 * self.segment_secs as f32).min(self.max_duration_secs as f32);
@@ -453,32 +535,46 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    fn prune_old_segments(&self) {
-        let gen_prefix = self.current_generation_prefix();
-        // Best-effort cleanup of stale segments from prior generations once old FFmpeg exits.
+    fn prune_old_segments(&mut self) {
+        let gens = self.live_generations();
+        // Best-effort cleanup of segments from runs that are not part of the buffer, once
+        // their FFmpeg has let go of them.
         if let Ok(entries) = fs::read_dir(&self.ring_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("mkv") {
-                    let matches_current = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(&gen_prefix));
-                    if !matches_current {
-                        let _ = fs::remove_file(path);
-                    }
+                if path.extension().and_then(|e| e.to_str()) != Some("mkv") {
+                    continue;
+                }
+                let live = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(parse_segment_name)
+                    .is_some_and(|(g, _)| gens.contains(&g));
+                if !live {
+                    let _ = fs::remove_file(path);
                 }
             }
         }
 
-        let stats = self.ring_stats();
+        let segs = list_ring_segments(&self.ring_dir, &gens);
         let max_keep = ((self.max_duration_secs / self.segment_secs).max(2) + 2) as usize;
-        if stats.segments.len() > max_keep {
-            let to_drop = stats.segments.len() - max_keep;
-            for old in stats.segments.iter().take(to_drop) {
-                let _ = fs::remove_file(old);
+        // Segments from earlier runs that are older than the buffer length (for example from
+        // before a long pause) no longer belong in a replay.
+        let max_age = Duration::from_secs(u64::from(self.max_duration_secs + self.segment_secs));
+        let excess = segs.len().saturating_sub(max_keep);
+        for (i, seg) in segs.iter().enumerate() {
+            let stale = seg.generation != self.generation
+                && seg
+                    .modified
+                    .is_some_and(|m| m.elapsed().unwrap_or_default() > max_age);
+            if i < excess || stale {
+                let _ = fs::remove_file(&seg.path);
             }
         }
+        // Forget runs that have no segments left.
+        let remaining = list_ring_segments(&self.ring_dir, &gens);
+        self.kept_gens
+            .retain(|g| remaining.iter().any(|s| s.generation == *g));
     }
 
     /// Captures lightweight metadata so segment scanning and hard-link/copy staging can run
@@ -486,7 +582,7 @@ impl LiveCaptureSupervisor {
     pub fn remux_snapshot(&self) -> RemuxSnapshot {
         RemuxSnapshot {
             ring_dir: self.ring_dir.clone(),
-            generation: self.generation,
+            generations: self.live_generations(),
             segment_secs: self.segment_secs,
             max_duration_secs: self.max_duration_secs,
             is_capturing: self.child.is_some()
@@ -497,7 +593,7 @@ impl LiveCaptureSupervisor {
     /// Stages finalized segments into a dedicated temp directory via hard-links (fallback copy)
     /// so live pruning or profile reconfiguration cannot delete files while off-lock remux runs.
     pub fn stage_remux_segments(&self) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
-        stage_remux_segments_off_lock(&self.remux_snapshot())
+        stage_remux_segments_off_lock(&self.remux_snapshot(), false)
     }
 
     pub fn remux_ring_to_mp4(&self, dest_mp4: &Path) -> Result<usize, String> {
@@ -542,59 +638,116 @@ impl Drop for LiveCaptureSupervisor {
 #[derive(Debug, Clone)]
 pub struct RemuxSnapshot {
     pub ring_dir: PathBuf,
-    pub generation: u64,
+    /// Capture runs whose segments make up the buffer, oldest first.
+    pub generations: Vec<u64>,
     pub segment_secs: u32,
     pub max_duration_secs: u32,
     pub is_capturing: bool,
 }
 
-fn parse_segment_seq(name: &str, gen_prefix: &str) -> Option<u64> {
-    let rest = name.strip_prefix(gen_prefix)?;
-    let num = rest.strip_suffix(".mkv")?;
-    num.parse::<u64>().ok()
+/// Parses `seg_g<gen>_<seq>.mkv`.
+fn parse_segment_name(name: &str) -> Option<(u64, u64)> {
+    let rest = name.strip_prefix("seg_g")?.strip_suffix(".mkv")?;
+    let (generation, seq) = rest.split_once('_')?;
+    Some((generation.parse().ok()?, seq.parse().ok()?))
 }
 
-/// Scans `ring_dir` for finalized segments matching `snap.generation` and stages them into a
-/// dedicated temp directory via hard-links (fallback copy), safe to invoke inside `spawn_blocking`.
-pub fn stage_remux_segments_off_lock(
-    snap: &RemuxSnapshot,
-) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
-    let gen_prefix = format!("seg_g{:06}_", snap.generation);
-    let mut segs: Vec<(u64, String, PathBuf)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&snap.ring_dir) {
+struct RingSegment {
+    generation: u64,
+    seq: u64,
+    path: PathBuf,
+    bytes: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Segments of the given capture runs, in recording order.
+fn list_ring_segments(ring_dir: &Path, generations: &[u64]) -> Vec<RingSegment> {
+    let mut segs = Vec::new();
+    if let Ok(entries) = fs::read_dir(ring_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("mkv") {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if let Some(seq) = parse_segment_seq(name, &gen_prefix) {
-                        segs.push((seq, name.to_string(), path));
-                    }
-                }
+            let Some((generation, seq)) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(parse_segment_name)
+            else {
+                continue;
+            };
+            if !generations.contains(&generation) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                segs.push(RingSegment {
+                    generation,
+                    seq,
+                    path,
+                    bytes: meta.len(),
+                    modified: meta.modified().ok(),
+                });
             }
         }
     }
-    segs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let segments: Vec<PathBuf> = segs.into_iter().map(|(_, _, p)| p).collect();
-    let buffered_secs =
-        (segments.len() as f32 * snap.segment_secs as f32).min(snap.max_duration_secs as f32);
+    let order = |g: u64| generations.iter().position(|&x| x == g).unwrap_or(0);
+    segs.sort_by_key(|s| (order(s.generation), s.generation, s.seq));
+    segs
+}
 
+/// Collects the buffer's finished segments and stages them into a dedicated temp directory via
+/// hard-links (fallback copy); safe to invoke inside `spawn_blocking`.
+///
+/// While capture runs, the newest segment is still being written. With
+/// `wait_for_current_segment`, this waits (up to one segment length) for FFmpeg to finish it so
+/// the saved clip reaches the moment the user asked to save; otherwise it is left out.
+pub fn stage_remux_segments_off_lock(
+    snap: &RemuxSnapshot,
+    wait_for_current_segment: bool,
+) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
+    let list = || -> Vec<PathBuf> {
+        list_ring_segments(&snap.ring_dir, &snap.generations)
+            .into_iter()
+            .map(|s| s.path)
+            .collect()
+    };
+    let mut segments = list();
     if segments.is_empty() {
         return Err("No captured ring-buffer segments available yet.".into());
     }
 
-    let usable: &[PathBuf] = if snap.is_capturing {
-        if segments.len() < 2 {
-            return Err(
-                "Waiting for the first finalized ring-buffer segment. Try again in 2–5 seconds."
-                    .into(),
-            );
+    if snap.is_capturing {
+        let in_progress = segments.last().cloned();
+        let mut finished = false;
+        if wait_for_current_segment {
+            let deadline = Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                let now = list();
+                // FFmpeg opens the next segment only after closing the current one.
+                if let Some(pos) = in_progress
+                    .as_ref()
+                    .and_then(|p| now.iter().position(|s| s == p))
+                {
+                    if pos + 1 < now.len() {
+                        segments = now[..=pos].to_vec();
+                        finished = true;
+                        break;
+                    }
+                }
+            }
         }
-        &segments[..segments.len() - 1]
-    } else {
-        &segments[..]
-    };
+        if !finished {
+            if segments.len() < 2 {
+                return Err(
+                    "Waiting for the first finalized ring-buffer segment. Try again in 2–5 seconds."
+                        .into(),
+                );
+            }
+            segments.pop();
+        }
+    }
+    let buffered_secs =
+        (segments.len() as f32 * snap.segment_secs as f32).min(snap.max_duration_secs as f32);
 
-    let non_empty: Vec<&PathBuf> = usable
+    let non_empty: Vec<&PathBuf> = segments
         .iter()
         .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 1024))
         .collect();
@@ -975,8 +1128,109 @@ fn capture_pixel_format(backend: EncoderBackend) -> &'static str {
     }
 }
 
+fn base_args() -> Vec<String> {
+    vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()]
+}
+
+/// Frame pacing, the encoder and its quality options, and a 1-second GOP (which divides every
+/// segment length so segments split on schedule).
+fn video_encode_args(
+    vf: Option<String>,
+    fps: u32,
+    encoder: &str,
+    quality: Vec<String>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(vf) = vf {
+        args.extend(["-vf".into(), vf]);
+    }
+    args.extend([
+        "-fps_mode".into(),
+        "cfr".into(),
+        "-r".into(),
+        fps.to_string(),
+        "-c:v".into(),
+        encoder.into(),
+    ]);
+    args.extend(quality);
+    args.extend(["-g".into(), fps.to_string(), "-bf".into(), "0".into()]);
+    args
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn x264_quality(cqp: u8) -> Vec<String> {
+    vec![
+        "-preset".into(),
+        "ultrafast".into(),
+        "-crf".into(),
+        cqp.to_string(),
+    ]
+}
+
+fn segment_output_args(segment_secs: u32) -> Vec<String> {
+    vec![
+        "-f".into(),
+        "segment".into(),
+        "-segment_time".into(),
+        segment_secs.to_string(),
+        "-reset_timestamps".into(),
+        "1".into(),
+        "-segment_format".into(),
+        "matroska".into(),
+    ]
+}
+
+/// Video inputs/encoding plus the two daemon audio feeds, ready for an output to be appended.
+/// Every recording gets the same two audio tracks so segments from any capture run stitch.
+fn assemble_capture_args(
+    profile: &CaptureProfile,
+    feeds: &AudioFeeds,
+    audio_kbps: u32,
+) -> Vec<String> {
+    let mut args = profile.input_args.clone();
+    args.extend(feeds.input_args());
+    let first_audio = profile.video_inputs;
+    args.extend([
+        "-map".into(),
+        profile.video_map.clone(),
+        "-map".into(),
+        format!("{first_audio}:a"),
+        "-map".into(),
+        format!("{}:a", first_audio + 1),
+    ]);
+    args.extend(profile.video_args.iter().cloned());
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{}k", audio_kbps.clamp(64, 320)),
+        // `title` names the tracks in MKV, `handler_name` survives the copy to MP4.
+        "-metadata:s:a:0".into(),
+        "title=Game / System audio".into(),
+        "-metadata:s:a:0".into(),
+        "handler_name=Game / System audio".into(),
+        "-metadata:s:a:1".into(),
+        "title=Microphone".into(),
+        "-metadata:s:a:1".into(),
+        "handler_name=Microphone".into(),
+    ]);
+    args
+}
+
+/// Largest even size with the monitor's aspect ratio that fits in `max_w x max_h`, or `None`
+/// when the monitor already fits.
+#[cfg(any(target_os = "windows", test))]
+fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 || (src_w <= max_w && src_h <= max_h) {
+        return None;
+    }
+    let scale = (f64::from(max_w) / f64::from(src_w)).min(f64::from(max_h) / f64::from(src_h));
+    let w = ((f64::from(src_w) * scale) as u32 & !1).max(2);
+    let h = ((f64::from(src_h) * scale) as u32 & !1).max(2);
+    Some((w, h))
+}
+
 fn build_capture_profiles(
-    segment_secs: u32,
     config: &AppConfig,
     gpu: &GpuCapabilities,
     monitors: &[MonitorInfo],
@@ -985,118 +1239,64 @@ fn build_capture_profiles(
     #[cfg(not(target_os = "macos"))]
     let _ = preprobed;
     let fps = config.recording.fps.clamp(15, 240);
-    // 1-second GOP divides every segment_secs (2..=15) cleanly so segments split on schedule.
-    let gop = fps;
     let cqp = config.recording.cqp.clamp(14, 38);
+    let codec = pick_preferred_codec(config, gpu);
     let mut profiles = Vec::new();
 
     if std::env::var("TRUONGCLIPS_SYNTHETIC_CAPTURE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
     {
+        let mut input_args = base_args();
+        input_args.extend([
+            "-re".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("testsrc2=size=1920x1080:rate={fps}"),
+        ]);
         let hw_backend = gpu
             .available_backends
             .iter()
             .copied()
             .find(|b| is_hardware_encoder_backend(*b));
-        let codec = pick_preferred_codec(config, gpu);
         if let Some(backend) = hw_backend {
             let enc = ffmpeg_video_encoder_name(backend, codec);
-            let pix_fmt = capture_pixel_format(backend);
-            let mut args = vec![
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "warning".into(),
-                "-re".into(),
-                "-f".into(),
-                "lavfi".into(),
-                "-i".into(),
-                format!("testsrc2=size=1920x1080:rate={fps}"),
-                "-f".into(),
-                "lavfi".into(),
-                "-i".into(),
-                "sine=frequency=440:sample_rate=48000".into(),
-                "-fps_mode".into(),
-                "cfr".into(),
-                "-r".into(),
-                fps.to_string(),
-                "-pix_fmt".into(),
-                pix_fmt.into(),
-                "-c:v".into(),
-                enc.into(),
-            ];
-            args.extend(encoder_quality_args(backend, codec, cqp, true));
-            args.extend([
-                "-g".into(),
-                gop.to_string(),
-                "-bf".into(),
-                "0".into(),
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "192k".into(),
-                "-f".into(),
-                "segment".into(),
-                "-segment_time".into(),
-                segment_secs.to_string(),
-                "-reset_timestamps".into(),
-                "1".into(),
-                "-segment_format".into(),
-                "matroska".into(),
-            ]);
             profiles.push(CaptureProfile {
-                label: format!("Synthetic 1080p60 + {enc}"),
+                label: format!("Synthetic 1080p + {enc}"),
+                input_args: input_args.clone(),
+                video_inputs: 1,
+                video_map: "0:v".into(),
+                video_args: video_encode_args(
+                    Some(format!("format={}", capture_pixel_format(backend))),
+                    fps,
+                    enc,
+                    encoder_quality_args(backend, codec, cqp, true),
+                ),
+                anchor: AudioAnchor::InputOpen,
                 backend,
                 codec,
-                args,
             });
         }
         profiles.push(CaptureProfile {
-            label: "Synthetic 1080p60 + CPU x264".into(),
+            label: "Synthetic 1080p + CPU x264".into(),
+            input_args,
+            video_inputs: 1,
+            video_map: "0:v".into(),
+            video_args: video_encode_args(
+                Some("format=yuv420p".into()),
+                fps,
+                "libx264",
+                vec![
+                    "-preset".into(),
+                    "ultrafast".into(),
+                    "-crf".into(),
+                    cqp.to_string(),
+                ],
+            ),
+            anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
-            args: vec![
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "warning".into(),
-                "-re".into(),
-                "-f".into(),
-                "lavfi".into(),
-                "-i".into(),
-                format!("testsrc2=size=1920x1080:rate={fps}"),
-                "-f".into(),
-                "lavfi".into(),
-                "-i".into(),
-                "sine=frequency=440:sample_rate=48000".into(),
-                "-fps_mode".into(),
-                "cfr".into(),
-                "-r".into(),
-                fps.to_string(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-c:v".into(),
-                "libx264".into(),
-                "-preset".into(),
-                "ultrafast".into(),
-                "-crf".into(),
-                cqp.to_string(),
-                "-g".into(),
-                gop.to_string(),
-                "-bf".into(),
-                "0".into(),
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "192k".into(),
-                "-f".into(),
-                "segment".into(),
-                "-segment_time".into(),
-                segment_secs.to_string(),
-                "-reset_timestamps".into(),
-                "1".into(),
-                "-segment_format".into(),
-                "matroska".into(),
-            ],
         });
         return profiles;
     }
@@ -1108,157 +1308,33 @@ fn build_capture_profiles(
             .iter()
             .copied()
             .find(|b| is_hardware_encoder_backend(*b));
-        let codec = pick_preferred_codec(config, gpu);
         let target_w = config.recording.width.max(640) & !1;
         let target_h = config.recording.height.max(360) & !1;
-        let x264_scale_vf = if config.recording.gpu_downscale {
-            format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
-        } else {
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
+        let downscale = config.recording.gpu_downscale;
+        let cpu_scale_vf = |pix_fmt: &str| {
+            if downscale {
+                format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format={pix_fmt}")
+            } else {
+                format!("scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix_fmt}")
+            }
         };
-        let gdi_input = gdigrab_input_spec(&config.recording.capture_target);
         let is_window_target = matches!(
             config.recording.capture_target,
             CaptureTarget::Window { .. }
         );
         let selected_mon = resolve_windows_monitor(monitors, &config.recording.capture_target);
-
-        if let Some(backend) = hw_backend {
-            let enc = ffmpeg_video_encoder_name(backend, codec);
-            let hw_pix_fmt = capture_pixel_format(backend);
-            let hw_scale_vf = if config.recording.gpu_downscale {
-                format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format={hw_pix_fmt}")
-            } else {
-                format!("scale=trunc(iw/2)*2:trunc(ih/2)*2,format={hw_pix_fmt}")
-            };
-
-            if !is_window_target {
-                let (adapter_idx, output_idx) = selected_mon
-                    .and_then(|(_, m)| {
-                        truongclips_platform_win::dxgi_adapter_and_output_for_device(&m.id)
-                    })
-                    .unwrap_or_else(|| (0, selected_mon.map_or(0, |(idx, _)| idx as u32)));
-                let dda_filter = if config.recording.gpu_downscale {
-                    format!(
-                        "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format={hw_pix_fmt}"
-                    )
-                } else {
-                    format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2,format={hw_pix_fmt}")
-                };
-                let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
-                if adapter_idx > 0 {
-                    args.extend([
-                        "-init_hw_device".into(),
-                        format!("d3d11va=dda:{adapter_idx}"),
-                        "-filter_hw_device".into(),
-                        "dda".into(),
-                    ]);
-                }
-                args.extend([
-                    "-filter_complex".into(),
-                    dda_filter,
-                    "-fps_mode".into(),
-                    "cfr".into(),
-                    "-r".into(),
-                    fps.to_string(),
-                    "-c:v".into(),
-                    enc.into(),
-                ]);
-                args.extend(encoder_quality_args(backend, codec, cqp, true));
-                args.extend([
-                    "-g".into(),
-                    gop.to_string(),
-                    "-bf".into(),
-                    "0".into(),
-                    "-f".into(),
-                    "segment".into(),
-                    "-segment_time".into(),
-                    segment_secs.to_string(),
-                    "-reset_timestamps".into(),
-                    "1".into(),
-                    "-segment_format".into(),
-                    "matroska".into(),
-                ]);
-                profiles.push(CaptureProfile {
-                    label: format!("Windows DXGI ddagrab (monitor {output_idx}) + {enc}"),
-                    backend,
-                    codec,
-                    args,
-                });
-            }
-
-            let mut gdi_args = vec![
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "warning".into(),
-                "-f".into(),
-                "gdigrab".into(),
-                "-framerate".into(),
-                fps.to_string(),
-                "-draw_mouse".into(),
-                "1".into(),
-            ];
-            if !is_window_target {
-                if let Some((_, m)) = selected_mon {
-                    gdi_args.extend([
-                        "-offset_x".into(),
-                        m.offset_x.to_string(),
-                        "-offset_y".into(),
-                        m.offset_y.to_string(),
-                        "-video_size".into(),
-                        format!("{}x{}", m.width.max(640), m.height.max(360)),
-                    ]);
-                }
-            }
-            gdi_args.extend([
-                "-i".into(),
-                gdi_input.clone(),
-                "-vf".into(),
-                hw_scale_vf,
-                "-fps_mode".into(),
-                "cfr".into(),
-                "-r".into(),
-                fps.to_string(),
-                "-c:v".into(),
-                enc.into(),
-            ]);
-            gdi_args.extend(encoder_quality_args(backend, codec, cqp, true));
-            gdi_args.extend([
-                "-g".into(),
-                gop.to_string(),
-                "-bf".into(),
-                "0".into(),
-                "-f".into(),
-                "segment".into(),
-                "-segment_time".into(),
-                segment_secs.to_string(),
-                "-reset_timestamps".into(),
-                "1".into(),
-                "-segment_format".into(),
-                "matroska".into(),
-            ]);
-            profiles.push(CaptureProfile {
-                label: format!("Windows gdigrab + {enc}"),
-                backend,
-                codec,
-                args: gdi_args,
-            });
-        }
-
-        let mut x264_args = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "warning".into(),
+        let mut gdi_input_args = base_args();
+        gdi_input_args.extend([
             "-f".into(),
             "gdigrab".into(),
             "-framerate".into(),
             fps.to_string(),
             "-draw_mouse".into(),
             "1".into(),
-        ];
+        ]);
         if !is_window_target {
             if let Some((_, m)) = selected_mon {
-                x264_args.extend([
+                gdi_input_args.extend([
                     "-offset_x".into(),
                     m.offset_x.to_string(),
                     "-offset_y".into(),
@@ -1268,46 +1344,124 @@ fn build_capture_profiles(
                 ]);
             }
         }
-        x264_args.extend([
+        gdi_input_args.extend([
             "-i".into(),
-            gdi_input,
-            "-vf".into(),
-            x264_scale_vf,
-            "-fps_mode".into(),
-            "cfr".into(),
-            "-r".into(),
-            fps.to_string(),
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "ultrafast".into(),
-            "-crf".into(),
-            cqp.to_string(),
-            "-g".into(),
-            gop.to_string(),
-            "-bf".into(),
-            "0".into(),
-            "-f".into(),
-            "segment".into(),
-            "-segment_time".into(),
-            segment_secs.to_string(),
-            "-reset_timestamps".into(),
-            "1".into(),
-            "-segment_format".into(),
-            "matroska".into(),
+            gdigrab_input_spec(&config.recording.capture_target),
         ]);
+
+        if let Some(backend) = hw_backend {
+            let enc = ffmpeg_video_encoder_name(backend, codec);
+            let hw_pix_fmt = capture_pixel_format(backend);
+
+            if !is_window_target {
+                let (adapter_idx, output_idx) = selected_mon
+                    .and_then(|(_, m)| {
+                        truongclips_platform_win::dxgi_adapter_and_output_for_device(&m.id)
+                    })
+                    .unwrap_or_else(|| (0, selected_mon.map_or(0, |(idx, _)| idx as u32)));
+                let mut dda_args = base_args();
+                if adapter_idx > 0 {
+                    dda_args.extend([
+                        "-init_hw_device".into(),
+                        format!("d3d11va=dda:{adapter_idx}"),
+                        "-filter_hw_device".into(),
+                        "dda".into(),
+                    ]);
+                }
+                let grab = format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1");
+
+                // Fastest path: frames stay on the GPU from capture to encoder.
+                if matches!(backend, EncoderBackend::Nvenc | EncoderBackend::Amf) {
+                    let mut filter = grab.clone();
+                    if downscale {
+                        if let Some((w, h)) = selected_mon
+                            .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h))
+                        {
+                            filter.push_str(&format!(
+                                ",scale_d3d11=width={w}:height={h}:format=nv12"
+                            ));
+                        }
+                    }
+                    filter.push_str("[v]");
+                    let mut input_args = dda_args.clone();
+                    input_args.extend(["-filter_complex".into(), filter]);
+                    profiles.push(CaptureProfile {
+                        label: format!("Windows DXGI ddagrab GPU (monitor {output_idx}) + {enc}"),
+                        input_args,
+                        video_inputs: 0,
+                        video_map: "[v]".into(),
+                        video_args: video_encode_args(
+                            None,
+                            fps,
+                            enc,
+                            encoder_quality_args(backend, codec, cqp, true),
+                        ),
+                        anchor: AudioAnchor::FfmpegStart,
+                        backend,
+                        codec,
+                    });
+                }
+
+                let filter = format!(
+                    "{grab},hwdownload,format=bgra,{}[v]",
+                    cpu_scale_vf(hw_pix_fmt)
+                );
+                let mut input_args = dda_args;
+                input_args.extend(["-filter_complex".into(), filter]);
+                profiles.push(CaptureProfile {
+                    label: format!("Windows DXGI ddagrab (monitor {output_idx}) + {enc}"),
+                    input_args,
+                    video_inputs: 0,
+                    video_map: "[v]".into(),
+                    video_args: video_encode_args(
+                        None,
+                        fps,
+                        enc,
+                        encoder_quality_args(backend, codec, cqp, true),
+                    ),
+                    anchor: AudioAnchor::FfmpegStart,
+                    backend,
+                    codec,
+                });
+            }
+
+            profiles.push(CaptureProfile {
+                label: format!("Windows gdigrab + {enc}"),
+                input_args: gdi_input_args.clone(),
+                video_inputs: 1,
+                video_map: "0:v".into(),
+                video_args: video_encode_args(
+                    Some(cpu_scale_vf(hw_pix_fmt)),
+                    fps,
+                    enc,
+                    encoder_quality_args(backend, codec, cqp, true),
+                ),
+                anchor: AudioAnchor::InputOpen,
+                backend,
+                codec,
+            });
+        }
+
         profiles.push(CaptureProfile {
             label: "Windows gdigrab + CPU x264 ultrafast".into(),
+            input_args: gdi_input_args,
+            video_inputs: 1,
+            video_map: "0:v".into(),
+            video_args: video_encode_args(
+                Some(cpu_scale_vf("yuv420p")),
+                fps,
+                "libx264",
+                x264_quality(cqp),
+            ),
+            anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
-            args: x264_args,
         });
     }
 
     #[cfg(target_os = "macos")]
     {
         let _ = monitors;
-        let codec = pick_preferred_codec(config, gpu);
         let vt_enc = ffmpeg_video_encoder_name(EncoderBackend::VideoToolbox, codec);
         let target_w = config.recording.width.max(640) & !1;
         let target_h = config.recording.height.max(360) & !1;
@@ -1316,73 +1470,15 @@ fn build_capture_profiles(
         } else {
             "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
         };
-        let (screen_idx, audio_idx) = preprobed
+        let screen_idx = preprobed
             .avfoundation
             .clone()
-            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target, None));
-
-        if !config.audio.privacy_mode_active {
-            if let Some(ref a_idx) = audio_idx {
-                let av_input = format!("{screen_idx}:{a_idx}");
-                let mut vt_args = vec![
-                    "-hide_banner".into(),
-                    "-loglevel".into(),
-                    "warning".into(),
-                    "-f".into(),
-                    "avfoundation".into(),
-                    "-framerate".into(),
-                    fps.to_string(),
-                    "-capture_cursor".into(),
-                    "1".into(),
-                    "-i".into(),
-                    av_input,
-                    "-vf".into(),
-                    scale_vf.clone(),
-                    "-fps_mode".into(),
-                    "cfr".into(),
-                    "-r".into(),
-                    fps.to_string(),
-                    "-c:v".into(),
-                    vt_enc.into(),
-                ];
-                vt_args.extend(encoder_quality_args(
-                    EncoderBackend::VideoToolbox,
-                    codec,
-                    cqp,
-                    true,
-                ));
-                vt_args.extend([
-                    "-c:a".into(),
-                    "aac".into(),
-                    "-b:a".into(),
-                    "192k".into(),
-                    "-g".into(),
-                    gop.to_string(),
-                    "-bf".into(),
-                    "0".into(),
-                    "-f".into(),
-                    "segment".into(),
-                    "-segment_time".into(),
-                    segment_secs.to_string(),
-                    "-reset_timestamps".into(),
-                    "1".into(),
-                    "-segment_format".into(),
-                    "matroska".into(),
-                ]);
-                profiles.push(CaptureProfile {
-                    label: format!("macOS AVFoundation + {vt_enc}"),
-                    backend: EncoderBackend::VideoToolbox,
-                    codec,
-                    args: vt_args,
-                });
-            }
-        }
-
-        let av_video_only = format!("{screen_idx}:none");
-        let mut vt_no_audio = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "warning".into(),
+            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target, None))
+            .0;
+        // Sound comes from the daemon's own feeds (FFmpeg's AVFoundation input cannot record
+        // system audio), so the screen is opened video-only.
+        let mut input_args = base_args();
+        input_args.extend([
             "-f".into(),
             "avfoundation".into(),
             "-framerate".into(),
@@ -1390,241 +1486,186 @@ fn build_capture_profiles(
             "-capture_cursor".into(),
             "1".into(),
             "-i".into(),
-            av_video_only.clone(),
-            "-vf".into(),
-            scale_vf.clone(),
-            "-fps_mode".into(),
-            "cfr".into(),
-            "-r".into(),
-            fps.to_string(),
-            "-c:v".into(),
-            vt_enc.into(),
-        ];
-        vt_no_audio.extend(encoder_quality_args(
-            EncoderBackend::VideoToolbox,
-            codec,
-            cqp,
-            true,
-        ));
-        vt_no_audio.extend([
-            "-g".into(),
-            gop.to_string(),
-            "-bf".into(),
-            "0".into(),
-            "-f".into(),
-            "segment".into(),
-            "-segment_time".into(),
-            segment_secs.to_string(),
-            "-reset_timestamps".into(),
-            "1".into(),
-            "-segment_format".into(),
-            "matroska".into(),
+            format!("{screen_idx}:none"),
         ]);
         profiles.push(CaptureProfile {
-            label: format!("macOS AVFoundation (video-only) + {vt_enc}"),
+            label: format!("macOS AVFoundation + {vt_enc}"),
+            input_args: input_args.clone(),
+            video_inputs: 1,
+            video_map: "0:v".into(),
+            video_args: video_encode_args(
+                Some(scale_vf.clone()),
+                fps,
+                vt_enc,
+                encoder_quality_args(EncoderBackend::VideoToolbox, codec, cqp, true),
+            ),
+            anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::VideoToolbox,
             codec,
-            args: vt_no_audio,
         });
-
         profiles.push(CaptureProfile {
             label: "macOS AVFoundation + CPU x264".into(),
+            input_args,
+            video_inputs: 1,
+            video_map: "0:v".into(),
+            video_args: video_encode_args(Some(scale_vf), fps, "libx264", x264_quality(cqp)),
+            anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
-            args: vec![
-                "-hide_banner".into(),
-                "-loglevel".into(),
-                "warning".into(),
-                "-f".into(),
-                "avfoundation".into(),
-                "-framerate".into(),
-                fps.to_string(),
-                "-capture_cursor".into(),
-                "1".into(),
-                "-i".into(),
-                av_video_only,
-                "-vf".into(),
-                scale_vf,
-                "-fps_mode".into(),
-                "cfr".into(),
-                "-r".into(),
-                fps.to_string(),
-                "-c:v".into(),
-                "libx264".into(),
-                "-preset".into(),
-                "ultrafast".into(),
-                "-crf".into(),
-                cqp.to_string(),
-                "-g".into(),
-                gop.to_string(),
-                "-bf".into(),
-                "0".into(),
-                "-f".into(),
-                "segment".into(),
-                "-segment_time".into(),
-                segment_secs.to_string(),
-                "-reset_timestamps".into(),
-                "1".into(),
-                "-segment_format".into(),
-                "matroska".into(),
-            ],
         });
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (
-            fps,
-            gop,
-            cqp,
-            config,
-            gpu,
-            monitors,
-            pick_preferred_codec,
-            ffmpeg_video_encoder_name,
-            encoder_quality_args,
-        );
+        let _ = (cqp, monitors, encoder_quality_args);
     }
 
     profiles
 }
 
-fn build_single_file_capture_args(
-    dest_mkv: &Path,
-    config: &AppConfig,
-    gpu: &GpuCapabilities,
-    monitors: &[MonitorInfo],
-    preprobed: &PreprobedCaptureDevices,
-) -> Vec<String> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = preprobed;
-    let fps = config.recording.fps.clamp(15, 240);
-    let gop = fps;
-    let cqp = config.recording.cqp.clamp(14, 38);
-    let codec = pick_preferred_codec(config, gpu);
-    let backend = gpu
-        .available_backends
-        .first()
-        .copied()
-        .unwrap_or(EncoderBackend::X264);
-    let enc = ffmpeg_video_encoder_name(backend, codec);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    #[cfg(target_os = "windows")]
-    {
-        let pix_fmt = capture_pixel_format(backend);
-        let target_w = config.recording.width.max(640) & !1;
-        let target_h = config.recording.height.max(360) & !1;
-        let scale_vf = if config.recording.gpu_downscale {
-            format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format={pix_fmt}")
-        } else {
-            format!("scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix_fmt}")
-        };
-        let gdi_input = gdigrab_input_spec(&config.recording.capture_target);
-        let is_window_target = matches!(
-            config.recording.capture_target,
-            CaptureTarget::Window { .. }
+    #[test]
+    fn fit_within_keeps_aspect_and_even_sizes() {
+        assert_eq!(fit_within(2560, 1440, 1920, 1080), Some((1920, 1080)));
+        assert_eq!(fit_within(3440, 1440, 1920, 1080), Some((1920, 802)));
+        assert_eq!(fit_within(1920, 1080, 1920, 1080), None);
+        assert_eq!(fit_within(1280, 720, 1920, 1080), None);
+    }
+
+    #[test]
+    fn segment_names_parse_and_sort_across_runs() {
+        assert_eq!(parse_segment_name("seg_g000012_000034.mkv"), Some((12, 34)));
+        assert_eq!(parse_segment_name("seg_g000012_000034.txt"), None);
+        assert_eq!(parse_segment_name("other.mkv"), None);
+
+        let dir = std::env::temp_dir().join(format!("tc_ring_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "seg_g000003_000000.mkv",
+            "seg_g000002_000010.mkv",
+            "seg_g000002_000009.mkv",
+            "seg_g000001_000000.mkv",
+        ] {
+            fs::write(dir.join(name), vec![0u8; 2048]).unwrap();
+        }
+        let names: Vec<String> = list_ring_segments(&dir, &[2, 3])
+            .into_iter()
+            .map(|s| s.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "seg_g000002_000009.mkv",
+                "seg_g000002_000010.mkv",
+                "seg_g000003_000000.mkv"
+            ]
         );
-        let selected_mon = resolve_windows_monitor(monitors, &config.recording.capture_target);
 
-        let mut args = vec![
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "warning".into(),
-            "-f".into(),
-            "gdigrab".into(),
-            "-framerate".into(),
-            fps.to_string(),
-            "-draw_mouse".into(),
-            "1".into(),
-        ];
-        if !is_window_target {
-            if let Some((_, m)) = selected_mon {
-                args.extend([
-                    "-offset_x".into(),
-                    m.offset_x.to_string(),
-                    "-offset_y".into(),
-                    m.offset_y.to_string(),
-                    "-video_size".into(),
-                    format!("{}x{}", m.width.max(640), m.height.max(360)),
-                ]);
-            }
-        }
-        args.extend([
-            "-i".into(),
-            gdi_input,
-            "-vf".into(),
-            scale_vf,
-            "-fps_mode".into(),
-            "cfr".into(),
-            "-r".into(),
-            fps.to_string(),
-            "-c:v".into(),
-            enc.into(),
-        ]);
-        args.extend(encoder_quality_args(backend, codec, cqp, true));
-        args.extend([
-            "-g".into(),
-            gop.to_string(),
-            dest_mkv.to_string_lossy().into_owned(),
-        ]);
-        args
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = monitors;
-        let target_w = config.recording.width.max(640) & !1;
-        let target_h = config.recording.height.max(360) & !1;
-        let scale_vf = if config.recording.gpu_downscale {
-            format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
-        } else {
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
+        // While capturing, the newest segment is still being written and is left out when the
+        // caller does not wait for it.
+        let snap = RemuxSnapshot {
+            ring_dir: dir.clone(),
+            generations: vec![2, 3],
+            segment_secs: 2,
+            max_duration_secs: 60,
+            is_capturing: true,
         };
-        let (screen_idx, audio_idx) = preprobed
-            .avfoundation
-            .clone()
-            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target, None));
-        let av_input = match (config.audio.privacy_mode_active, audio_idx) {
-            (false, Some(a)) => format!("{screen_idx}:{a}"),
-            _ => format!("{screen_idx}:none"),
-        };
-        let include_audio = !av_input.ends_with(":none");
-        let mut args = vec![
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "warning".into(),
-            "-f".into(),
-            "avfoundation".into(),
-            "-framerate".into(),
-            fps.to_string(),
-            "-capture_cursor".into(),
-            "1".into(),
-            "-i".into(),
-            av_input,
-            "-vf".into(),
-            scale_vf,
-            "-fps_mode".into(),
-            "cfr".into(),
-            "-r".into(),
-            fps.to_string(),
-            "-c:v".into(),
-            enc.into(),
-        ];
-        args.extend(encoder_quality_args(backend, codec, cqp, true));
-        if include_audio {
-            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
-        }
-        args.extend([
-            "-g".into(),
-            gop.to_string(),
-            dest_mkv.to_string_lossy().into_owned(),
-        ]);
-        args
+        let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
+        assert_eq!(staged.len(), 2);
+        let _ = fs::remove_dir_all(stage);
+
+        // Waiting picks up the in-progress segment once FFmpeg starts the next one.
+        let dir2 = dir.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            fs::write(dir2.join("seg_g000003_000001.mkv"), vec![0u8; 2048]).unwrap();
+        });
+        let (stage, staged, _) = stage_remux_segments_off_lock(&snap, true).unwrap();
+        writer.join().unwrap();
+        assert_eq!(staged.len(), 3);
+        let _ = fs::remove_dir_all(stage);
+        let _ = fs::remove_dir_all(&dir);
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = (fps, gop, cqp, enc, backend, codec, dest_mkv, monitors);
-        Vec::new()
+
+    /// End-to-end check with a real FFmpeg: synthetic video plus the two audio feeds, saved
+    /// across two capture runs. Run with `cargo test -- --ignored` on a machine with FFmpeg.
+    #[test]
+    #[ignore]
+    fn synthetic_capture_saves_clip_with_two_audio_tracks() {
+        let ffmpeg = locate_binary("ffmpeg").expect("ffmpeg");
+        let dir = std::env::temp_dir().join(format!("tc_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let profile = CaptureProfile {
+            label: "test".into(),
+            input_args: vec![
+                "-hide_banner".into(),
+                "-re".into(),
+                "-f".into(),
+                "lavfi".into(),
+                "-i".into(),
+                "testsrc2=size=640x360:rate=30".into(),
+            ],
+            video_inputs: 1,
+            video_map: "0:v".into(),
+            video_args: video_encode_args(
+                Some("format=yuv420p".into()),
+                30,
+                "libx264",
+                vec!["-preset".into(), "ultrafast".into()],
+            ),
+            anchor: AudioAnchor::InputOpen,
+            backend: EncoderBackend::X264,
+            codec: VideoCodec::H264,
+        };
+        for generation in 1..=2u64 {
+            let feeds = AudioFeeds::start(profile.anchor).unwrap();
+            let mut args = assemble_capture_args(&profile, &feeds, 128);
+            args.extend(segment_output_args(2));
+            args.push(format!("seg_g{generation:06}_%06d.mkv"));
+            let mut child = Command::new(&ffmpeg)
+                .current_dir(&dir)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            graceful_stop_ffmpeg(&mut child);
+        }
+        let snap = RemuxSnapshot {
+            ring_dir: dir.clone(),
+            generations: vec![1, 2],
+            segment_secs: 2,
+            max_duration_secs: 60,
+            is_capturing: false,
+        };
+        let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
+        let out = dir.join("clip.mp4");
+        remux_staged_segments_to_mp4(&stage, &staged, &out, None).unwrap();
+        let probe = Command::new(locate_binary("ffprobe").expect("ffprobe"))
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration:stream_tags=handler_name",
+                "-of",
+                "compact",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&probe.stdout);
+        println!("{text}");
+        assert_eq!(text.matches("codec_type=audio").count(), 2, "{text}");
+        assert!(text.contains("handler_name=Microphone"), "{text}");
+        // Two 5-second runs: nearly all of both made it into the clip.
+        assert!(text.contains("codec_type=video|duration=9."), "{text}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

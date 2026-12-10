@@ -61,7 +61,7 @@ export const ExportsAndStorageView: React.FC = () => {
           <Download size={26} />
           <div className="empty-state-title">Export queue is empty</div>
           <div className="empty-state-description">
-            Open any clip in the Editor to queue Discord 10/25/50 MB AV1 exports, HDR-to-SDR
+            Open any clip in the Editor to queue Discord 10/25/50 MB exports, HDR-to-SDR
             tonemapped videos, GIFs, or soundboard audio.
           </div>
         </div>

@@ -202,6 +202,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
     .expect("montage stitch");
     let montage_info = probe_clip(&montage).expect("probe montage");
     assert!(montage_info.duration_ms >= 5500);
+    // Game and mic tracks are mixed into one track every player plays.
+    assert_eq!(montage_info.tracks.len(), 1);
 
     // 9. Atomic Write-Verify-Swap Lossless Trim Replace
     let replace_target = dir.path().join("replace_me.mp4");
@@ -380,33 +382,26 @@ fn real_ffmpeg_end_to_end_pipeline() {
     run_ffmpeg(&mov_plan.args).expect("MOV export falling back off AV1");
     assert!(fs::metadata(&mov_out).expect("mov meta").len() > 1000);
 
-    // 15. SVT-AV1 Discord export (if bundled ffmpeg supports libsvtav1) must not fail with -maxrate
-    if let Some(ffmpeg_bin) = locate_binary("ffmpeg") {
-        let has_svtav1 = std::process::Command::new(ffmpeg_bin)
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libsvtav1"));
-        if has_svtav1 {
-            let av1_out = dir.path().join("discord_svtav1.mp4");
-            let av1_plan = build_export_plan(
-                &src_clip,
-                &av1_out,
-                info.duration_ms,
-                info.tracks.len(),
-                &ClipEditPayload::default(),
-                ExportPreset::Discord50Mb,
-                &[EncoderBackend::SvtAv1, EncoderBackend::X264],
-                &[VideoCodec::Av1, VideoCodec::H264],
-                true,
-                None,
-                true,
-            );
-            assert_eq!(av1_plan.selected_encoder, "libsvtav1");
-            run_ffmpeg(&av1_plan.args).expect("SVT-AV1 Discord 50 MB 3s preview export");
-            let av1_info = probe_clip(&av1_out).expect("probe svtav1 export");
-            assert!(av1_info.file_size_bytes > 1000);
-        }
-    }
+    // 15. Discord exports use H.264 even when AV1 is available, and stay inside the size budget
+    let discord_out = dir.path().join("discord_h264.mp4");
+    let discord_plan = build_export_plan(
+        &src_clip,
+        &discord_out,
+        info.duration_ms,
+        info.tracks.len(),
+        &ClipEditPayload::default(),
+        ExportPreset::Discord10Mb,
+        &[EncoderBackend::SvtAv1, EncoderBackend::X264],
+        &[VideoCodec::Av1, VideoCodec::H264],
+        true,
+        None,
+        false,
+    );
+    assert_eq!(discord_plan.selected_encoder, "libx264");
+    run_ffmpeg(&discord_plan.args).expect("Discord 10 MB H.264 export");
+    let discord_info = probe_clip(&discord_out).expect("probe discord export");
+    assert!(discord_info.file_size_bytes > 1000);
+    assert!(discord_info.file_size_bytes < 10_000_000);
 
     // 16. Pure digital silence + loudnorm must not produce NaN/Inf and crash AAC or MP3 encoders
     let silent_edit = ClipEditPayload {

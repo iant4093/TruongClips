@@ -510,7 +510,13 @@ pub fn transcribe_clip_track(
         "pcm_s16le".into(),
         wav_path.to_string_lossy().into_owned(),
     ];
-    run_ffmpeg_cancellable(&extract_args, Duration::from_secs(120), cancel)?;
+    run_ffmpeg_cancellable(&extract_args, Duration::from_secs(10 * 60), cancel)?;
+    // 16 kHz mono 16-bit PCM is 32,000 bytes per second of audio. Allow slow CPUs about three
+    // times real time (at least 15 minutes) so long recordings are not cut off mid-transcription.
+    let audio_secs = fs::metadata(&wav_path)
+        .map(|m| m.len() / 32_000)
+        .unwrap_or(0);
+    let whisper_timeout = Duration::from_secs((audio_secs.saturating_mul(3) + 5 * 60).max(15 * 60));
 
     let threads = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(1, 4))
@@ -534,7 +540,7 @@ pub fn transcribe_clip_track(
     let (status, stdout, stderr) = run_binary_cancellable(
         &whisper_bin,
         &whisper_args,
-        Duration::from_secs(15 * 60),
+        whisper_timeout,
         cancel,
         64 * 1024,
         64 * 1024,

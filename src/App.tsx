@@ -66,6 +66,7 @@ export const App: React.FC = () => {
     setActiveView,
     hydrate,
     refreshDaemon,
+    refreshLibrary,
     dismissToast,
     dismissMacPostUpdateModal,
     pushToast,
@@ -119,6 +120,22 @@ export const App: React.FC = () => {
       window.clearTimeout(timerId);
     };
   }, [activeView, refreshDaemon]);
+
+  // Pick up clips saved while the window was in the background (throttled)
+  useEffect(() => {
+    let lastRefresh = Date.now();
+    const onFocus = () => {
+      if (document.hidden || Date.now() - lastRefresh < 5000) return;
+      lastRefresh = Date.now();
+      void refreshLibrary();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [refreshLibrary]);
 
   // Escape dismisses macOS TCC modal
   useEffect(() => {
