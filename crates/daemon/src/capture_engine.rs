@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use truongclips_capture_traits::MonitorInfo;
-use truongclips_core::{AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec};
+use truongclips_core::{
+    AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec, MIX_TRACK_NAME,
+};
 use truongclips_media::{encoder_quality_args, ffmpeg_video_encoder_name, locate_binary};
 
 #[cfg(target_os = "windows")]
@@ -1181,7 +1183,8 @@ fn segment_output_args(segment_secs: u32) -> Vec<String> {
 }
 
 /// Video inputs/encoding plus the two daemon audio feeds, ready for an output to be appended.
-/// Every recording gets the same two audio tracks so segments from any capture run stitch.
+/// Every recording gets the same three audio tracks (mix, game, mic) so segments from any
+/// capture run stitch.
 fn assemble_capture_args(
     profile: &CaptureProfile,
     feeds: &AudioFeeds,
@@ -1189,14 +1192,21 @@ fn assemble_capture_args(
 ) -> Vec<String> {
     let mut args = profile.input_args.clone();
     args.extend(feeds.input_args());
-    let first_audio = profile.video_inputs;
+    let game = profile.video_inputs;
+    let mic = game + 1;
     args.extend([
+        // Track 1 mixes game and mic, because players (the app's own, Discord, browsers) only
+        // play the first track. Tracks 2 and 3 keep them apart for the editor.
+        "-filter_complex".into(),
+        format!("[{game}:a][{mic}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[mixa]"),
         "-map".into(),
         profile.video_map.clone(),
         "-map".into(),
-        format!("{first_audio}:a"),
+        "[mixa]".into(),
         "-map".into(),
-        format!("{}:a", first_audio + 1),
+        format!("{game}:a"),
+        "-map".into(),
+        format!("{mic}:a"),
     ]);
     args.extend(profile.video_args.iter().cloned());
     args.extend([
@@ -1206,12 +1216,16 @@ fn assemble_capture_args(
         format!("{}k", audio_kbps.clamp(64, 320)),
         // `title` names the tracks in MKV, `handler_name` survives the copy to MP4.
         "-metadata:s:a:0".into(),
-        "title=Game / System audio".into(),
+        format!("title={MIX_TRACK_NAME}"),
         "-metadata:s:a:0".into(),
+        format!("handler_name={MIX_TRACK_NAME}"),
+        "-metadata:s:a:1".into(),
+        "title=Game / System audio".into(),
+        "-metadata:s:a:1".into(),
         "handler_name=Game / System audio".into(),
-        "-metadata:s:a:1".into(),
+        "-metadata:s:a:2".into(),
         "title=Microphone".into(),
-        "-metadata:s:a:1".into(),
+        "-metadata:s:a:2".into(),
         "handler_name=Microphone".into(),
     ]);
     args
@@ -1595,7 +1609,7 @@ mod tests {
     /// across two capture runs. Run with `cargo test -- --ignored` on a machine with FFmpeg.
     #[test]
     #[ignore]
-    fn synthetic_capture_saves_clip_with_two_audio_tracks() {
+    fn synthetic_capture_saves_clip_with_mix_game_and_mic_tracks() {
         let ffmpeg = locate_binary("ffmpeg").expect("ffmpeg");
         let dir = std::env::temp_dir().join(format!("tc_e2e_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1662,7 +1676,8 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&probe.stdout);
         println!("{text}");
-        assert_eq!(text.matches("codec_type=audio").count(), 2, "{text}");
+        assert_eq!(text.matches("codec_type=audio").count(), 3, "{text}");
+        assert!(text.contains("handler_name=Game + Microphone"), "{text}");
         assert!(text.contains("handler_name=Microphone"), "{text}");
         // Two 5-second runs: nearly all of both made it into the clip.
         assert!(text.contains("codec_type=video|duration=9."), "{text}");

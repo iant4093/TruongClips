@@ -89,6 +89,9 @@ pub enum CaptureTarget {
     Window { handle_id: u64, title: String },
 }
 
+/// Name of the first audio track of a recording: game and mic mixed, so every player plays both.
+pub const MIX_TRACK_NAME: &str = "Game + Microphone";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioTrackRole {
@@ -97,6 +100,8 @@ pub enum AudioTrackRole {
     Music,
     Mic,
     SystemOther,
+    /// Game and mic mixed together: the track players play by default.
+    Mix,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

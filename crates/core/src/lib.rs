@@ -20,5 +20,5 @@ pub use types::{
     AudioCodec, AudioTrackRole, BufferMode, CaptionSegment, CaptureTarget, ClipEditPayload,
     ClipHealth, ClipTrackMeta, CropPreset, CropSettings, DuckingSettings, EncoderBackend,
     ExportPreset, MacPermissionStatus, PlatformKind, StorageBreakdownEntry, TccGrantState,
-    TimeRangeMs, TrackEditSettings, VideoCodec,
+    TimeRangeMs, TrackEditSettings, VideoCodec, MIX_TRACK_NAME,
 };

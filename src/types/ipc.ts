@@ -154,7 +154,7 @@ export interface ImportFolderResult {
 
 export interface ClipTrackMeta {
   index: number;
-  role: 'game' | 'voice' | 'music' | 'mic' | 'system_other';
+  role: 'game' | 'voice' | 'music' | 'mic' | 'system_other' | 'mix';
   label: string;
   codec: AudioCodec;
   sample_rate_hz: number;

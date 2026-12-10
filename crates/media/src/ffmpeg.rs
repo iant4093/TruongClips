@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use truongclips_core::{
     AudioCodec, AudioTrackRole, CaptionSegment, ClipEditPayload, ClipTrackMeta, CropPreset,
-    EncoderBackend, ExportPreset, TimeRangeMs, VideoCodec,
+    EncoderBackend, ExportPreset, TimeRangeMs, VideoCodec, MIX_TRACK_NAME,
 };
 
 #[cfg(target_os = "windows")]
@@ -1595,6 +1595,7 @@ fn probe_clip_with_sig_cancellable(
                     let role = match named {
                         Some("Microphone") => AudioTrackRole::Mic,
                         Some("Game / System audio") => AudioTrackRole::Game,
+                        Some(MIX_TRACK_NAME) => AudioTrackRole::Mix,
                         _ => role,
                     };
                     let label = named
@@ -1605,6 +1606,7 @@ fn probe_clip_with_sig_cancellable(
                             AudioTrackRole::Music => "Music".into(),
                             AudioTrackRole::Mic => "Microphone".into(),
                             AudioTrackRole::SystemOther => format!("Track {}", audio_idx + 1),
+                            AudioTrackRole::Mix => MIX_TRACK_NAME.into(),
                         });
                     let raw_audio_codec = s["codec_name"].as_str().unwrap_or("").to_string();
                     let audio_codec = if raw_audio_codec == "opus" {
@@ -2285,7 +2287,17 @@ pub fn stitch_montage_clips_cancellable(
         ));
         concat_inputs.push_str(&format!("[v{idx}]"));
         if any_has_audio {
-            let track_count = probe.as_ref().map_or(0, |(i, _)| i.tracks.len().min(8));
+            // A clip whose first track is already the game + mic mix uses just that track.
+            let track_count = probe.as_ref().map_or(0, |(i, _)| {
+                if i.tracks
+                    .first()
+                    .is_some_and(|t| t.role == AudioTrackRole::Mix)
+                {
+                    1
+                } else {
+                    i.tracks.len().min(8)
+                }
+            });
             if track_count > 1 {
                 let ins: String = (0..track_count).map(|t| format!("[{idx}:a:{t}]")).collect();
                 fc_parts.push(format!(
