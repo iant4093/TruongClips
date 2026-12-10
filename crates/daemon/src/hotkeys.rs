@@ -29,6 +29,8 @@ pub struct HotkeyController {
     handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     #[cfg(target_os = "windows")]
     stopped: AtomicBool,
+    #[cfg(target_os = "macos")]
+    mac: Option<mac::MacHotkeys>,
 }
 
 impl HotkeyController {
@@ -57,13 +59,21 @@ impl HotkeyController {
                 }
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        if let Some(mac) = &self.mac {
+            mac.reload(&config);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             let _ = config;
         }
     }
 
     pub fn shutdown(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(mac) = &self.mac {
+            mac.shutdown();
+        }
         #[cfg(target_os = "windows")]
         {
             if self.stopped.swap(true, Ordering::AcqRel) {
@@ -339,9 +349,437 @@ pub fn spawn_global_hotkeys(
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        HotkeyController {
+            mac: Some(mac::MacHotkeys::spawn(&hotkeys, tx)),
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (hotkeys, tx);
         HotkeyController::default()
+    }
+}
+
+/// Splits a combo like `Cmd+Shift+F10` into modifier bits (Alt 1, Ctrl 2, Shift 4, Cmd/Win 8) and
+/// the upper-cased key name. Returns `None` for an empty token or more than one non-modifier key.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn split_combo(combo: &str) -> Option<(u32, String)> {
+    let mut mods = 0u32;
+    let mut key: Option<String> = None;
+    for raw in combo.split('+') {
+        let tok = raw.trim().to_ascii_uppercase();
+        match tok.as_str() {
+            "" => return None,
+            "ALT" | "OPTION" => mods |= 1,
+            "CTRL" | "CONTROL" => mods |= 2,
+            "SHIFT" => mods |= 4,
+            "WIN" | "SUPER" | "META" | "CMD" | "COMMAND" => mods |= 8,
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(tok);
+            }
+        }
+    }
+    Some((mods, key?))
+}
+
+/// macOS virtual key code (ANSI layout) for a key name, and whether it may be used alone.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn mac_keycode(key: &str) -> Option<(u16, bool)> {
+    const LETTERS: [(u8, u16); 36] = [
+        (b'A', 0),
+        (b'S', 1),
+        (b'D', 2),
+        (b'F', 3),
+        (b'H', 4),
+        (b'G', 5),
+        (b'Z', 6),
+        (b'X', 7),
+        (b'C', 8),
+        (b'V', 9),
+        (b'B', 11),
+        (b'Q', 12),
+        (b'W', 13),
+        (b'E', 14),
+        (b'R', 15),
+        (b'Y', 16),
+        (b'T', 17),
+        (b'1', 18),
+        (b'2', 19),
+        (b'3', 20),
+        (b'4', 21),
+        (b'6', 22),
+        (b'5', 23),
+        (b'9', 25),
+        (b'7', 26),
+        (b'8', 28),
+        (b'0', 29),
+        (b'O', 31),
+        (b'U', 32),
+        (b'I', 34),
+        (b'P', 35),
+        (b'L', 37),
+        (b'J', 38),
+        (b'K', 40),
+        (b'N', 45),
+        (b'M', 46),
+    ];
+    if key.len() == 1 {
+        let b = key.as_bytes()[0];
+        return LETTERS
+            .iter()
+            .find(|(c, _)| *c == b)
+            .map(|&(_, code)| (code, false));
+    }
+    let code = match key {
+        "F1" => 122,
+        "F2" => 120,
+        "F3" => 99,
+        "F4" => 118,
+        "F5" => 96,
+        "F6" => 97,
+        "F7" => 98,
+        "F8" => 100,
+        "F9" => 101,
+        "F10" => 109,
+        "F11" => 103,
+        "F12" => 111,
+        "F13" => 105,
+        "F14" => 107,
+        "F15" => 113,
+        "F16" => 106,
+        "F17" => 64,
+        "F18" => 79,
+        "F19" => 80,
+        "F20" => 90,
+        "SPACE" => 49,
+        "INSERT" | "HELP" => 114,
+        "DELETE" => 117,
+        "HOME" => 115,
+        "END" => 119,
+        "PAGEUP" => 116,
+        "PAGEDOWN" => 121,
+        "NUMPAD0" => 82,
+        "NUMPAD1" => 83,
+        "NUMPAD2" => 84,
+        "NUMPAD3" => 85,
+        "NUMPAD4" => 86,
+        "NUMPAD5" => 87,
+        "NUMPAD6" => 88,
+        "NUMPAD7" => 89,
+        "NUMPAD8" => 91,
+        "NUMPAD9" => 92,
+        "NUMPADMULTIPLY" => 67,
+        "NUMPADADD" => 69,
+        "NUMPADSUBTRACT" => 78,
+        "NUMPADDECIMAL" => 65,
+        "NUMPADDIVIDE" => 75,
+        _ => return None,
+    };
+    let standalone = key.starts_with('F');
+    Some((code, standalone))
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    //! Global hotkeys through a listen-only Quartz event tap on a dedicated run-loop thread.
+    //! The tap only observes key presses and never changes or swallows them. macOS asks the user
+    //! once to allow Input Monitoring; until they do, the thread checks again every few seconds.
+
+    use super::{mac_keycode, split_combo, HotkeyAction};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+    use tracing::{info, warn};
+    use truongclips_core::config::HotkeyConfig;
+
+    type CallbackFn = extern "C" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> *mut c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: CallbackFn,
+            user_info: *mut c_void,
+        ) -> *mut c_void;
+        fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+        fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+        fn CGEventGetFlags(event: *mut c_void) -> u64;
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFRunLoopCommonModes: *const c_void;
+        fn CFMachPortCreateRunLoopSource(
+            alloc: *const c_void,
+            port: *mut c_void,
+            order: isize,
+        ) -> *mut c_void;
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRun();
+        fn CFRunLoopStop(rl: *mut c_void);
+        fn CFMachPortInvalidate(port: *mut c_void);
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const SESSION_TAP: u32 = 1;
+    const HEAD_INSERT: u32 = 0;
+    const LISTEN_ONLY: u32 = 1;
+    const KEY_DOWN: u32 = 10;
+    const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+    const FIELD_AUTOREPEAT: u32 = 8;
+    const FIELD_KEYCODE: u32 = 9;
+    const FLAG_SHIFT: u64 = 0x0002_0000;
+    const FLAG_CONTROL: u64 = 0x0004_0000;
+    const FLAG_ALT: u64 = 0x0008_0000;
+    const FLAG_COMMAND: u64 = 0x0010_0000;
+
+    type Bindings = Arc<Mutex<Vec<(u64, u16, HotkeyAction)>>>;
+
+    struct TapContext {
+        tap: AtomicUsize,
+        bindings: Bindings,
+        tx: mpsc::Sender<HotkeyAction>,
+    }
+
+    pub struct MacHotkeys {
+        bindings: Bindings,
+        run_loop: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    fn build_bindings(cfg: &HotkeyConfig) -> Vec<(u64, u16, HotkeyAction)> {
+        let entries = [
+            (&cfg.save_replay, HotkeyAction::SaveReplay),
+            (&cfg.toggle_recording, HotkeyAction::ToggleRecording),
+            (&cfg.drop_bookmark, HotkeyAction::DropBookmark),
+            (&cfg.toggle_privacy_mode, HotkeyAction::TogglePrivacyMode),
+        ];
+        let mut out: Vec<(u64, u16, HotkeyAction)> = Vec::new();
+        for (combo, action) in entries {
+            let parsed = split_combo(combo)
+                .and_then(|(mods, key)| mac_keycode(&key).map(|(code, alone)| (mods, code, alone)));
+            match parsed {
+                Some((mods, code, alone)) if mods != 0 || alone => {
+                    let mut flags = 0u64;
+                    if mods & 1 != 0 {
+                        flags |= FLAG_ALT;
+                    }
+                    if mods & 2 != 0 {
+                        flags |= FLAG_CONTROL;
+                    }
+                    if mods & 4 != 0 {
+                        flags |= FLAG_SHIFT;
+                    }
+                    if mods & 8 != 0 {
+                        flags |= FLAG_COMMAND;
+                    }
+                    if out.iter().any(|&(f, c, _)| f == flags && c == code) {
+                        warn!("Duplicate global hotkey binding '{combo}' for {action:?}; skipping");
+                        continue;
+                    }
+                    info!("Global hotkey {combo} -> {action:?}");
+                    out.push((flags, code, action));
+                }
+                _ => warn!("Invalid or unsupported global hotkey binding '{combo}' for {action:?}"),
+            }
+        }
+        out
+    }
+
+    extern "C" fn tap_callback(
+        _proxy: *mut c_void,
+        event_type: u32,
+        event: *mut c_void,
+        user_info: *mut c_void,
+    ) -> *mut c_void {
+        // SAFETY: `user_info` is the `TapContext` owned by the tap thread for the tap's lifetime.
+        let ctx = unsafe { &*(user_info as *const TapContext) };
+        if event_type == TAP_DISABLED_BY_TIMEOUT || event_type == TAP_DISABLED_BY_USER_INPUT {
+            let tap = ctx.tap.load(Ordering::Acquire);
+            if tap != 0 {
+                unsafe { CGEventTapEnable(tap as *mut c_void, true) };
+            }
+            return event;
+        }
+        if event_type != KEY_DOWN || event.is_null() {
+            return event;
+        }
+        if unsafe { CGEventGetIntegerValueField(event, FIELD_AUTOREPEAT) } != 0 {
+            return event;
+        }
+        let code = unsafe { CGEventGetIntegerValueField(event, FIELD_KEYCODE) } as u16;
+        let flags = unsafe { CGEventGetFlags(event) }
+            & (FLAG_SHIFT | FLAG_CONTROL | FLAG_ALT | FLAG_COMMAND);
+        let action = ctx.bindings.lock().ok().and_then(|b| {
+            b.iter()
+                .find(|&&(f, c, _)| f == flags && c == code)
+                .map(|&(_, _, a)| a)
+        });
+        if let Some(action) = action {
+            if let Err(mpsc::error::TrySendError::Full(_)) = ctx.tx.try_send(action) {
+                warn!("Dropping burst hotkey event {action:?} (queue full)");
+            }
+        }
+        event
+    }
+
+    impl MacHotkeys {
+        pub fn spawn(cfg: &HotkeyConfig, tx: mpsc::Sender<HotkeyAction>) -> Self {
+            let bindings: Bindings = Arc::new(Mutex::new(build_bindings(cfg)));
+            let run_loop = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_bindings = Arc::clone(&bindings);
+            let thread_run_loop = Arc::clone(&run_loop);
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::Builder::new()
+                .name("mac-hotkeys".into())
+                .spawn(move || run_tap(thread_bindings, tx, thread_run_loop, thread_stop))
+                .ok();
+            Self {
+                bindings,
+                run_loop,
+                stop,
+                handle: Mutex::new(handle),
+            }
+        }
+
+        pub fn reload(&self, cfg: &HotkeyConfig) {
+            if let Ok(mut b) = self.bindings.lock() {
+                *b = build_bindings(cfg);
+            }
+        }
+
+        pub fn shutdown(&self) {
+            if self.stop.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let Some(handle) = self.handle.lock().ok().and_then(|mut h| h.take()) else {
+                return;
+            };
+            // Keep asking the run loop to stop until the thread ends (it may only just be
+            // starting), but never hold up daemon shutdown for more than a few seconds.
+            for _ in 0..100 {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                    return;
+                }
+                let rl = self.run_loop.load(Ordering::SeqCst);
+                if rl != 0 {
+                    unsafe { CFRunLoopStop(rl as *mut c_void) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn run_tap(
+        bindings: Bindings,
+        tx: mpsc::Sender<HotkeyAction>,
+        run_loop: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+    ) {
+        let mut asked = false;
+        let mut logged_wait = false;
+        while !stop.load(Ordering::Acquire) {
+            if !unsafe { CGPreflightListenEventAccess() } {
+                if !asked {
+                    asked = true;
+                    unsafe { CGRequestListenEventAccess() };
+                }
+                if !logged_wait {
+                    logged_wait = true;
+                    warn!(
+                        "Global hotkeys need Input Monitoring permission (System Settings > Privacy & Security > Input Monitoring)"
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
+
+            let ctx = Box::new(TapContext {
+                tap: AtomicUsize::new(0),
+                bindings: Arc::clone(&bindings),
+                tx: tx.clone(),
+            });
+            let ctx_ptr = Box::into_raw(ctx);
+            let tap = unsafe {
+                CGEventTapCreate(
+                    SESSION_TAP,
+                    HEAD_INSERT,
+                    LISTEN_ONLY,
+                    1u64 << KEY_DOWN,
+                    tap_callback,
+                    ctx_ptr.cast(),
+                )
+            };
+            if tap.is_null() {
+                // SAFETY: the tap was not created, so nothing else holds the context.
+                drop(unsafe { Box::from_raw(ctx_ptr) });
+                if !logged_wait {
+                    logged_wait = true;
+                    warn!("Could not start the global hotkey listener; retrying");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
+            unsafe { (*ctx_ptr).tap.store(tap as usize, Ordering::Release) };
+            let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0) };
+            let rl = unsafe { CFRunLoopGetCurrent() };
+            if !source.is_null() {
+                unsafe {
+                    CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                    CGEventTapEnable(tap, true);
+                }
+                run_loop.store(rl as usize, Ordering::SeqCst);
+                info!("Global hotkey listener started");
+                // `shutdown` may have set `stop` before the run loop was published.
+                if !stop.load(Ordering::SeqCst) {
+                    unsafe { CFRunLoopRun() };
+                }
+                run_loop.store(0, Ordering::SeqCst);
+            }
+            unsafe {
+                CGEventTapEnable(tap, false);
+                CFMachPortInvalidate(tap);
+                if !source.is_null() {
+                    CFRelease(source);
+                }
+                CFRelease(tap);
+                // SAFETY: the tap is invalidated, so its callback can no longer run.
+                drop(Box::from_raw(ctx_ptr));
+            }
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mac_keycode, split_combo};
+
+    #[test]
+    fn parses_mac_default_hotkeys() {
+        assert_eq!(split_combo("Cmd+Shift+F10"), Some((8 | 4, "F10".into())));
+        assert_eq!(mac_keycode("F10"), Some((109, true)));
+        assert_eq!(split_combo("Cmd+Shift+M"), Some((8 | 4, "M".into())));
+        assert_eq!(mac_keycode("M"), Some((46, false)));
+        assert_eq!(split_combo("Alt+F9+F8"), None);
+        assert_eq!(split_combo("Ctrl++A"), None);
+        assert_eq!(mac_keycode("F25"), None);
     }
 }

@@ -23,6 +23,51 @@ function formatDuration(ms: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
+// Mounts the card's <video> only while the card is on (or near) screen, so a library with
+// hundreds of clips doesn't keep hundreds of decoders and metadata loads alive.
+const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [nearViewport, setNearViewport] = useState(
+    () => typeof IntersectionObserver === 'undefined',
+  );
+
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => setNearViewport(entries.some((entry) => entry.isIntersecting)),
+      { root: el.closest('.content-viewport'), rootMargin: '300px 0px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div ref={boxRef} style={{ width: '100%', height: '100%' }}>
+      {nearViewport && (
+        <video
+          src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}`}
+          muted
+          preload="metadata"
+          onLoadedMetadata={(e) => {
+            if (
+              clip.cover_frame_ms &&
+              clip.cover_frame_ms > 0 &&
+              Number.isFinite(e.currentTarget.duration)
+            ) {
+              e.currentTarget.currentTime = Math.min(
+                e.currentTarget.duration,
+                clip.cover_frame_ms / 1000,
+              );
+            }
+          }}
+          style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+        />
+      )}
+    </div>
+  );
+};
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
   if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
@@ -441,24 +486,7 @@ export const LibraryView: React.FC = () => {
                         }
                       }}
                     >
-                      <video
-                        src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}`}
-                        muted
-                        preload="metadata"
-                        onLoadedMetadata={(e) => {
-                          if (
-                            clip.cover_frame_ms &&
-                            clip.cover_frame_ms > 0 &&
-                            Number.isFinite(e.currentTarget.duration)
-                          ) {
-                            e.currentTarget.currentTime = Math.min(
-                              e.currentTarget.duration,
-                              clip.cover_frame_ms / 1000,
-                            );
-                          }
-                        }}
-                        style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                      />
+                      <ClipThumb clip={clip} />
                       <span
                         className="badge tabular"
                         style={{ position: 'absolute', right: 6, bottom: 6 }}

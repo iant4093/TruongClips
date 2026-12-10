@@ -133,6 +133,11 @@ execFileSync(process.execPath, [join(root, 'scripts', 'fetch-sidecars.mjs')], {
   env: buildEnv,
   stdio: 'inherit',
 });
+execFileSync(process.execPath, [join(root, 'scripts', 'build-whisper.mjs')], {
+  cwd: root,
+  env: buildEnv,
+  stdio: 'inherit',
+});
 
 const binDir = join(root, 'src-tauri', 'resources', 'bin');
 mkdirSync(binDir, { recursive: true });

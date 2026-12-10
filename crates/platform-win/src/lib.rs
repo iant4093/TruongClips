@@ -5,6 +5,7 @@
 //! - Win32 Volume GUID matching (`\\?\Volume{GUID}\`) and free-space checks
 //! - Zero-overlay Win32 memory WAV chime playback & HKCU delayed startup registration
 
+pub mod wasapi_capture;
 use std::path::Path;
 use truongclips_capture_traits::{
     AppDetector, AudioDeviceInfo, CaptureError, CompetingRecorder, ForegroundApp, MonitorInfo,

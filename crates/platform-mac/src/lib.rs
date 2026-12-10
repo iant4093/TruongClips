@@ -1,12 +1,16 @@
 //! macOS 14.2+ Apple Silicon platform backend:
 //! - VideoToolbox + Metal / SVT-AV1 / x264 GPU capability probing
 //! - Real Core Audio device enumeration (`system_profiler SPAudioDataType -json`)
-//! - Non-TCC frontmost app detection (`lsappinfo`), display listing (`SPDisplaysDataType`),
-//!   and Volume UUID + free space (`df -k` + `diskutil info`)
+//! - Non-TCC frontmost app detection (`lsappinfo`, details cached per app), fullscreen check from
+//!   window bounds, display listing (`SPDisplaysDataType`), Volume UUID (`df -k` + `diskutil
+//!   info`, cached) and free space (`statfs`)
 //! - Zero-overlay `afplay` audio chime playback & Finder/Discord POSIX file clipboard copy
 //! - Real CoreGraphics Screen Recording TCC preflight + ad-hoc post-update marker check
 //! - `launchd` LaunchAgent plist generator pointing inside `TruongClips.app`
 
+pub mod audio_capture;
+#[cfg(target_os = "macos")]
+mod window_probe;
 use std::path::Path;
 use truongclips_capture_traits::{
     AppDetector, AudioDeviceInfo, CaptureError, CompetingRecorder, ForegroundApp, MonitorInfo,
@@ -507,6 +511,20 @@ impl AppDetector for MacAppDetector {
             if asn.is_empty() {
                 return Ok(None);
             }
+            // The app's details only change when another app comes to the front, so reuse them
+            // and spare a second `lsappinfo` process on every 2-second check.
+            static LAST_FRONT: std::sync::Mutex<Option<(String, ForegroundApp)>> =
+                std::sync::Mutex::new(None);
+            let cached = LAST_FRONT.lock().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|(a, _)| *a == asn)
+                    .map(|(_, app)| app.clone())
+            });
+            if let Some(mut app) = cached {
+                app.is_fullscreen =
+                    !app.is_lock_screen && window_probe::pid_has_fullscreen_window(app.pid);
+                return Ok(Some(app));
+            }
             // Do NOT chain multiple `-only` flags (lsappinfo only honors one `-only` key).
             let info = std::process::Command::new("/usr/bin/lsappinfo")
                 .args(["info", &asn])
@@ -553,14 +571,18 @@ impl AppDetector for MacAppDetector {
                 || lower_bundle.contains("screensaverengine")
                 || lower_name == "loginwindow"
                 || lower_name == "screensaverengine";
-            Ok(Some(ForegroundApp {
+            let app = ForegroundApp {
                 pid,
                 executable_or_bundle_id: bundle_id,
                 display_name: display_name.clone(),
                 window_title: display_name,
-                is_fullscreen: false,
+                is_fullscreen: !is_lock_screen && window_probe::pid_has_fullscreen_window(pid),
                 is_lock_screen,
-            }))
+            };
+            if let Ok(mut g) = LAST_FRONT.lock() {
+                *g = Some((asn, app.clone()));
+            }
+            Ok(Some(app))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -654,6 +676,36 @@ impl AppDetector for MacAppDetector {
                 }
             }
 
+            // Free space comes from `statfs` every time; the volume's identity (two child
+            // processes) is looked up again only once a minute per folder.
+            type VolumeCache = Vec<(std::path::PathBuf, std::time::Instant, VolumeInfo)>;
+            static VOLUMES: std::sync::Mutex<VolumeCache> = std::sync::Mutex::new(Vec::new());
+            let free = window_probe::available_bytes(probe_path);
+            if let Ok(cache) = VOLUMES.lock() {
+                if let Some((_, _, info)) = cache.iter().find(|(p, at, _)| {
+                    p.as_path() == probe_path && at.elapsed() < std::time::Duration::from_secs(60)
+                }) {
+                    if free.is_some() {
+                        return Ok(Some(VolumeInfo {
+                            available_bytes: free,
+                            ..info.clone()
+                        }));
+                    }
+                }
+            }
+            let remember = |info: VolumeInfo| {
+                if let Ok(mut cache) = VOLUMES.lock() {
+                    cache.retain(|(p, _, _)| p.as_path() != probe_path);
+                    cache.truncate(7);
+                    cache.push((
+                        probe_path.to_path_buf(),
+                        std::time::Instant::now(),
+                        info.clone(),
+                    ));
+                }
+                Ok(Some(info))
+            };
+
             // Use POSIX `-kP` for guaranteed single-line output; anchor strictly on the numeric
             // `<digits>%` Capacity column (>= index 3) so filesystems with spaces never shift
             // indices, and slice the raw line after that token to preserve consecutive spaces in
@@ -746,20 +798,20 @@ impl AppDetector for MacAppDetector {
                         }
                     }
                     if let Some(drive_uuid) = uuid {
-                        return Ok(Some(VolumeInfo {
+                        return remember(VolumeInfo {
                             mount_point: mount.unwrap_or(mount_pt),
                             drive_uuid,
                             available_bytes: Some(avail_bytes),
-                        }));
+                        });
                     }
                 }
             }
 
-            Ok(Some(VolumeInfo {
+            remember(VolumeInfo {
                 mount_point: mount_pt,
                 drive_uuid: "macos-root".into(),
                 available_bytes: Some(avail_bytes),
-            }))
+            })
         }
         #[cfg(not(target_os = "macos"))]
         {

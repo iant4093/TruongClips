@@ -84,6 +84,10 @@ jobs:
         shell: bash
         run: node scripts/fetch-sidecars.mjs
 
+      - name: Build bundled whisper-cli (offline captions)
+        shell: bash
+        run: node scripts/build-whisper.mjs --required
+
       - name: Rust format and lint
         # Runs on both OSes so platform-specific cfg(windows) / cfg(target_os = "macos") code is linted.
         shell: bash

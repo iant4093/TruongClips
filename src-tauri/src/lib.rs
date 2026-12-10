@@ -10,14 +10,25 @@ use updater::UpdaterAppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_state = AppState::initialize().expect("failed to initialize TruongClips state");
-
     tauri::Builder::default()
-        .manage(app_state)
+        // Must be the first plugin: a second launch focuses the open window and exits before it
+        // touches the library, the export queue or temp files.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // Created here, after the single-instance check, because start-up housekeeping marks
+            // running exports as failed and sweeps temp files.
+            let app_state = AppState::initialize()
+                .map_err(|e| format!("failed to initialize TruongClips state: {e}"))?;
+            app.manage(app_state);
             // Scope asset protocol strictly to verified preview/snapshot subdirectories (never
             // exposing config.json or library.db), plus validated clip output_dir and indexed clip files.
             let state = app.state::<AppState>();

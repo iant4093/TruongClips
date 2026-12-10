@@ -142,6 +142,15 @@ export const EditorView: React.FC = () => {
   const [exportPreset, setExportPreset] = useState<ExportPreset>('discord10_mb');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [syncDrafts, setSyncDrafts] = useState<Record<number, string>>({});
+  // JSON of the edit/captions as last loaded or saved, used to detect unsaved changes
+  const savedEditJsonRef = useRef('');
+  const savedCaptionsJsonRef = useRef('[]');
+  const latestEditRef = useRef<{
+    clipId: string;
+    edit: ClipEditPayload;
+    normalized: ClipEditPayload;
+    captions: CaptionSegment[];
+  } | null>(null);
 
   // Sync default whisper model when config hydrates after mount
   useEffect(() => {
@@ -199,6 +208,8 @@ export const EditorView: React.FC = () => {
     const parsedTracks = parseClipTracks(clipTracksJson);
     const base = defaultEdit(clipDurationMs, parsedTracks);
     setEdit(base);
+    savedEditJsonRef.current = JSON.stringify(base);
+    savedCaptionsJsonRef.current = '[]';
     setSyncDrafts({});
     setCurrentMs(0);
     setMediaDurationMs(0);
@@ -326,7 +337,7 @@ export const EditorView: React.FC = () => {
               ? savedEdit.trim_end_ms
               : null;
 
-          setEdit({
+          const loadedEdit: ClipEditPayload = {
             trim_start_ms: safeTrimStart,
             trim_end_ms: safeTrimEnd,
             middle_cuts: safeCuts,
@@ -343,8 +354,11 @@ export const EditorView: React.FC = () => {
             ducking: safeDucking,
             hdr_to_sdr: Boolean(parsedTrackCfg.hdr_to_sdr),
             burn_captions: Boolean(parsedTrackCfg.burn_captions),
-          });
+          };
+          savedEditJsonRef.current = JSON.stringify(loadedEdit);
+          setEdit(loadedEdit);
         } catch {
+          savedEditJsonRef.current = JSON.stringify(base);
           setEdit(base);
         }
       }
@@ -352,18 +366,18 @@ export const EditorView: React.FC = () => {
       if (tr) {
         try {
           const parsedCaps: unknown = JSON.parse(tr.segments_json);
-          setCaptions(
-            Array.isArray(parsedCaps)
-              ? parsedCaps.filter(
-                  (seg): seg is CaptionSegment =>
-                    Boolean(seg) &&
-                    typeof seg === 'object' &&
-                    Number.isFinite((seg as { start_ms?: unknown }).start_ms) &&
-                    Number.isFinite((seg as { end_ms?: unknown }).end_ms) &&
-                    typeof (seg as { text?: unknown }).text === 'string',
-                )
-              : [],
-          );
+          const loadedCaps = Array.isArray(parsedCaps)
+            ? parsedCaps.filter(
+                (seg): seg is CaptionSegment =>
+                  Boolean(seg) &&
+                  typeof seg === 'object' &&
+                  Number.isFinite((seg as { start_ms?: unknown }).start_ms) &&
+                  Number.isFinite((seg as { end_ms?: unknown }).end_ms) &&
+                  typeof (seg as { text?: unknown }).text === 'string',
+              )
+            : [];
+          savedCaptionsJsonRef.current = JSON.stringify(loadedCaps);
+          setCaptions(loadedCaps);
         } catch {
           setCaptions([]);
         }
@@ -422,6 +436,57 @@ export const EditorView: React.FC = () => {
   const trimEnd = Math.min(maxDurationMs, Math.max(rawTrimEnd, Math.min(maxDurationMs, 250)));
   const trimStart = Math.min(Math.max(0, edit.trim_start_ms), Math.max(0, trimEnd - 250));
   const trimEndUnbounded = knownDurationMs === 0 && edit.trim_end_ms === null;
+
+  useEffect(() => {
+    latestEditRef.current = clipId
+      ? {
+          clipId,
+          edit,
+          normalized: {
+            ...edit,
+            trim_start_ms: trimStart,
+            trim_end_ms: trimEndUnbounded ? null : trimEnd,
+          },
+          captions,
+        }
+      : null;
+  });
+
+  // Auto-save unsaved edits/captions when leaving the editor, switching clips or reloading.
+  // The cleanup runs before latestEditRef is updated for the next clip, so it saves the old one.
+  useEffect(() => {
+    if (!clipId || !api.isTauriRuntime()) return;
+    const flush = (): boolean => {
+      const latest = latestEditRef.current;
+      if (!latest || latest.clipId !== clipId) return false;
+      const editJson = JSON.stringify(latest.edit);
+      const captionsJson = JSON.stringify(latest.captions);
+      const jobs: Promise<unknown>[] = [];
+      if (editJson !== savedEditJsonRef.current) {
+        savedEditJsonRef.current = editJson;
+        jobs.push(api.saveClipEdit(clipId, latest.normalized));
+      }
+      if (captionsJson !== savedCaptionsJsonRef.current) {
+        savedCaptionsJsonRef.current = captionsJson;
+        jobs.push(api.saveTranscript(clipId, latest.captions));
+      }
+      if (jobs.length === 0) return false;
+      const { pushToast: toast } = useStudioStore.getState();
+      void Promise.all(jobs).then(
+        () => toast('info', 'Unsaved editor changes were saved automatically.'),
+        (err) => toast('error', `Could not auto-save editor changes: ${String(err)}`),
+      );
+      return true;
+    };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (flush()) e.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      flush();
+    };
+  }, [clipId]);
 
   // Editor keyboard transport shortcuts (Space, J/K/L, I/O, Left/Right) safely ignored inside inputs/modals
   useEffect(() => {
@@ -580,8 +645,11 @@ export const EditorView: React.FC = () => {
 
   const handleSaveNonDestructive = async () => {
     setBusyAction('saving');
+    const savedClipId = clip.id;
+    const editJson = JSON.stringify(edit);
     try {
-      await api.saveClipEdit(clip.id, normalizedEdit);
+      await api.saveClipEdit(savedClipId, normalizedEdit);
+      if (activeClipIdRef.current === savedClipId) savedEditJsonRef.current = editJson;
       pushToast('success', 'Non-destructive edits saved to SQLite (zero duplicate files).');
     } catch (err) {
       pushToast('error', String(err));
@@ -754,6 +822,8 @@ export const EditorView: React.FC = () => {
     try {
       const segs = await api.generateCaptions(targetClipId, whisperTrackIdx, selectedWhisperModel);
       if (activeClipIdRef.current === targetClipId) {
+        // generate_captions already stores the transcript
+        savedCaptionsJsonRef.current = JSON.stringify(segs);
         setCaptions(segs);
       }
       pushToast('success', `Generated ${segs.length} editable Whisper captions.`);
@@ -765,8 +835,11 @@ export const EditorView: React.FC = () => {
   };
 
   const handleSaveCaptions = async () => {
+    const savedClipId = clip.id;
+    const captionsJson = JSON.stringify(captions);
     try {
-      await api.saveTranscript(clip.id, captions);
+      await api.saveTranscript(savedClipId, captions);
+      if (activeClipIdRef.current === savedClipId) savedCaptionsJsonRef.current = captionsJson;
       pushToast('success', 'Captions saved and indexed for FTS5 search.');
     } catch (err) {
       pushToast('error', String(err));
@@ -1280,7 +1353,7 @@ export const EditorView: React.FC = () => {
             </label>
 
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Export Preset (AV1-First Discord + Soundboard + GIF)</span>
+              <span>Export Preset (Discord + Soundboard + GIF)</span>
               <div className="segmented-control">
                 {(
                   [

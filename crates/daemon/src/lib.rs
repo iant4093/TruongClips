@@ -1,3 +1,4 @@
+pub mod audio_feed;
 pub mod capture_engine;
 pub mod hotkeys;
 pub mod ipc_server;
