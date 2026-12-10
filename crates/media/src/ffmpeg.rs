@@ -2213,7 +2213,12 @@ pub fn stitch_montage_clips_cancellable(
         .map(|(info, _)| info.duration_ms.max(0))
         .sum();
     let montage_timeout = encode_timeout_for(total_ms);
-    let can_stream_copy = clips_stream_copy_compatible(&probes);
+    // Clips with separate game and mic tracks are re-encoded so the montage gets one mixed track
+    // that every player plays.
+    let can_stream_copy = clips_stream_copy_compatible(&probes)
+        && probes
+            .iter()
+            .all(|p| p.as_ref().is_some_and(|(i, _)| i.tracks.len() <= 1));
 
     if can_stream_copy {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2280,8 +2285,13 @@ pub fn stitch_montage_clips_cancellable(
         ));
         concat_inputs.push_str(&format!("[v{idx}]"));
         if any_has_audio {
-            let has_audio = probe.as_ref().is_some_and(|(i, _)| !i.tracks.is_empty());
-            if has_audio {
+            let track_count = probe.as_ref().map_or(0, |(i, _)| i.tracks.len().min(8));
+            if track_count > 1 {
+                let ins: String = (0..track_count).map(|t| format!("[{idx}:a:{t}]")).collect();
+                fc_parts.push(format!(
+                    "{ins}amix=inputs={track_count}:duration=longest:normalize=0,aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
+                ));
+            } else if track_count == 1 {
                 fc_parts.push(format!(
                     "[{idx}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
                 ));

@@ -159,15 +159,28 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
     let _ = socket2::SockRef::from(&stream).set_send_buffer_size(8192);
     let _ = stream.set_write_timeout(Some(Duration::from_millis(20)));
 
+    // The device is opened and read on its own thread, so a slow or stuck open (a permission
+    // prompt, a device that is switching) can never stop the paced silence FFmpeg needs.
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+    let feed_done = Arc::new(AtomicBool::new(false));
+    {
+        let captured = Arc::clone(&captured);
+        let feed_done = Arc::clone(&feed_done);
+        let spawned = std::thread::Builder::new()
+            .name("audio-capture".into())
+            .spawn(move || run_capture(source, &captured, &feed_done));
+        if let Err(e) = spawned {
+            warn!(
+                "Could not start {} capture (recording silence): {e}",
+                source.label()
+            );
+        }
+    }
+    let _done_guard = SetOnDrop(Arc::clone(&feed_done));
+
     let accepted_at = Instant::now();
     let mut anchor_at = accepted_at;
     let mut produced: u64 = 0;
-    let mut capture: Option<PcmCapture> = None;
-    let mut next_open = accepted_at;
-    let mut next_default_check = accepted_at + DEFAULT_CHECK_EVERY;
-    let mut open_failed_logged = false;
-    let mut converter = Converter::new(RATE, 2);
-    let mut raw: Vec<f32> = Vec::new();
     let mut stereo: Vec<f32> = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
     let mut sent = 0usize;
@@ -179,48 +192,9 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
             return;
         }
         let now = Instant::now();
-        let muted = matches!(source, Source::Mic) && MIC_MUTED.load(Ordering::Relaxed);
-        if muted {
-            capture = None;
-        } else if capture.is_none() && now >= next_open {
-            match source.open() {
-                Ok(c) => {
-                    info!(
-                        "Recording {} at {} Hz, {} ch",
-                        source.label(),
-                        c.sample_rate(),
-                        c.channels()
-                    );
-                    converter = Converter::new(c.sample_rate(), c.channels());
-                    capture = Some(c);
-                    open_failed_logged = false;
-                }
-                Err(e) => {
-                    // Log once per outage so a missing device can't grow the log.
-                    if !open_failed_logged {
-                        warn!("Could not open {} (recording silence): {e}", source.label());
-                        open_failed_logged = true;
-                    }
-                    next_open = now + REOPEN_DELAY;
-                }
-            }
-        }
-
         stereo.clear();
-        if let Some(c) = capture.as_mut() {
-            raw.clear();
-            let mut lost = c.read_into(&mut raw).is_err();
-            if !lost && now >= next_default_check {
-                next_default_check = now + DEFAULT_CHECK_EVERY;
-                lost = c.default_changed();
-            }
-            if lost {
-                info!("Switching {} to the current default device", source.label());
-                capture = None;
-                next_open = now;
-            } else {
-                converter.process(&raw, &mut stereo);
-            }
+        if let Ok(mut buf) = captured.lock() {
+            std::mem::swap(&mut *buf, &mut stereo);
         }
         let mut new_frames = (stereo.len() / 2) as u64;
 
@@ -291,6 +265,85 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
             sent = 0;
         }
 
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Sets the flag when the feed ends, so its capture thread closes the device and exits.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Opens, reads and converts one audio device to 48 kHz stereo, appending to `out`, and follows
+/// default-device changes and mic privacy mode until `done` is set.
+fn run_capture(source: Source, out: &std::sync::Mutex<Vec<f32>>, done: &AtomicBool) {
+    let mut capture: Option<PcmCapture> = None;
+    let mut next_open = Instant::now();
+    let mut next_default_check = next_open + DEFAULT_CHECK_EVERY;
+    let mut open_failed_logged = false;
+    let mut converter = Converter::new(RATE, 2);
+    let mut raw: Vec<f32> = Vec::new();
+    let mut stereo: Vec<f32> = Vec::new();
+    while !done.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        let muted = matches!(source, Source::Mic) && MIC_MUTED.load(Ordering::Relaxed);
+        if muted {
+            capture = None;
+        } else if capture.is_none() && now >= next_open {
+            match source.open() {
+                Ok(c) => {
+                    info!(
+                        "Recording {} at {} Hz, {} ch",
+                        source.label(),
+                        c.sample_rate(),
+                        c.channels()
+                    );
+                    converter = Converter::new(c.sample_rate(), c.channels());
+                    capture = Some(c);
+                    open_failed_logged = false;
+                    next_default_check = Instant::now() + DEFAULT_CHECK_EVERY;
+                }
+                Err(e) => {
+                    // Log once per outage so a missing device can't grow the log.
+                    if !open_failed_logged {
+                        warn!("Could not open {} (recording silence): {e}", source.label());
+                        open_failed_logged = true;
+                    }
+                    next_open = Instant::now() + REOPEN_DELAY;
+                }
+            }
+        }
+        if let Some(c) = capture.as_mut() {
+            raw.clear();
+            let mut lost = c.read_into(&mut raw).is_err();
+            if !lost && now >= next_default_check {
+                next_default_check = now + DEFAULT_CHECK_EVERY;
+                lost = c.default_changed();
+            }
+            if lost {
+                info!("Switching {} to the current default device", source.label());
+                capture = None;
+                next_open = now;
+            } else {
+                stereo.clear();
+                converter.process(&raw, &mut stereo);
+                if !stereo.is_empty() {
+                    if let Ok(mut buf) = out.lock() {
+                        buf.extend_from_slice(&stereo);
+                        // The feed takes this every 10 ms; never hold more than a second.
+                        let max = RATE as usize * 2;
+                        if buf.len() > max {
+                            let extra = buf.len() - max;
+                            buf.drain(..extra);
+                        }
+                    }
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }

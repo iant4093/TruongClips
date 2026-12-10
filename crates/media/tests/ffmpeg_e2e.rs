@@ -202,6 +202,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
     .expect("montage stitch");
     let montage_info = probe_clip(&montage).expect("probe montage");
     assert!(montage_info.duration_ms >= 5500);
+    // Game and mic tracks are mixed into one track every player plays.
+    assert_eq!(montage_info.tracks.len(), 1);
 
     // 9. Atomic Write-Verify-Swap Lossless Trim Replace
     let replace_target = dir.path().join("replace_me.mp4");
