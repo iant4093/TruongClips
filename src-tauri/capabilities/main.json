@@ -41,6 +41,7 @@
     "allow-mark-clip-watched",
     "allow-toggle-favorite",
     "allow-set-cover-frame",
+    "allow-clip-thumbnail",
     "allow-soft-delete-clip",
     "allow-restore-clip",
     "allow-permanently-delete-clip",

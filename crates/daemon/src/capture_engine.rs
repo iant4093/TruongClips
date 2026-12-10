@@ -891,7 +891,7 @@ pub fn remux_staged_segments_to_mp4(
     let tmp_mp4 = make_sibling_temp_mp4(dest_mp4);
     let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
 
-    let args = vec![
+    let mut args: Vec<String> = vec![
         "-y".into(),
         "-v".into(),
         "error".into(),
@@ -909,10 +909,13 @@ pub fn remux_staged_segments_to_mp4(
         "copy".into(),
         "-avoid_negative_ts".into(),
         "make_zero".into(),
+    ];
+    args.extend(truongclips_media::hevc_mp4_tag_args(&segments[0], cancel));
+    args.extend([
         "-movflags".into(),
         "+faststart".into(),
         tmp_mp4.to_string_lossy().into_owned(),
-    ];
+    ]);
 
     truongclips_media::run_ffmpeg_cancellable(&args, Duration::from_secs(30 * 60), cancel)
         .map_err(|e| e.to_string())?;
@@ -933,7 +936,7 @@ pub fn salvage_session_mkv(
         }
         let tmp_mp4 = make_sibling_temp_mp4(&dest_mp4);
         let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
-        let args = vec![
+        let mut args: Vec<String> = vec![
             "-y".into(),
             "-v".into(),
             "error".into(),
@@ -947,10 +950,13 @@ pub fn salvage_session_mkv(
             "copy".into(),
             "-avoid_negative_ts".into(),
             "make_zero".into(),
+        ];
+        args.extend(truongclips_media::hevc_mp4_tag_args(&temp_mkv, cancel));
+        args.extend([
             "-movflags".into(),
             "+faststart".into(),
             tmp_mp4.to_string_lossy().into_owned(),
-        ];
+        ]);
         truongclips_media::run_ffmpeg_cancellable(&args, Duration::from_secs(30 * 60), cancel)
             .map_err(|e| e.to_string())?;
         commit_temp_mp4(&tmp_mp4, &dest_mp4)?;
@@ -1244,6 +1250,40 @@ fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> Option<(u32, u3
     Some((w, h))
 }
 
+/// Largest frame recorded when the user keeps the screen's own size: H.264 hardware encoders
+/// top out around 4096 pixels wide, and bigger frames mostly cost encoder time.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+const NATIVE_MAX_W: u32 = 3840;
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+const NATIVE_MAX_H: u32 = 2160;
+/// The CPU (x264) fallback cannot keep up above 1080p60, so it is always kept at or below it.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const CPU_MAX_W: u32 = 1920;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const CPU_MAX_H: u32 = 1080;
+
+/// The box a recording must fit inside: the user's chosen size, or the screen's own size up to 4K.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn recording_box(config: &AppConfig) -> (u32, u32) {
+    if config.recording.gpu_downscale {
+        (
+            config.recording.width.max(640) & !1,
+            config.recording.height.max(360) & !1,
+        )
+    } else {
+        (NATIVE_MAX_W, NATIVE_MAX_H)
+    }
+}
+
+/// CPU scale filter that only ever shrinks the picture to fit `max_w`x`max_h`, keeps its shape
+/// (no black bars) and keeps both sides even for the encoder.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn shrink_to_fit_vf(max_w: u32, max_h: u32, pix_fmt: &str) -> String {
+    format!(
+        "scale=w='min({max_w},iw)':h='min({max_h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format={pix_fmt}"
+    )
+}
+
 fn build_capture_profiles(
     config: &AppConfig,
     gpu: &GpuCapabilities,
@@ -1322,16 +1362,10 @@ fn build_capture_profiles(
             .iter()
             .copied()
             .find(|b| is_hardware_encoder_backend(*b));
-        let target_w = config.recording.width.max(640) & !1;
-        let target_h = config.recording.height.max(360) & !1;
-        let downscale = config.recording.gpu_downscale;
-        let cpu_scale_vf = |pix_fmt: &str| {
-            if downscale {
-                format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format={pix_fmt}")
-            } else {
-                format!("scale=trunc(iw/2)*2:trunc(ih/2)*2,format={pix_fmt}")
-            }
-        };
+        let (target_w, target_h) = recording_box(config);
+        let cpu_scale_vf = |pix_fmt: &str| shrink_to_fit_vf(target_w, target_h, pix_fmt);
+        let x264_scale_vf =
+            shrink_to_fit_vf(target_w.min(CPU_MAX_W), target_h.min(CPU_MAX_H), "yuv420p");
         let is_window_target = matches!(
             config.recording.capture_target,
             CaptureTarget::Window { .. }
@@ -1387,14 +1421,10 @@ fn build_capture_profiles(
                 // Fastest path: frames stay on the GPU from capture to encoder.
                 if matches!(backend, EncoderBackend::Nvenc | EncoderBackend::Amf) {
                     let mut filter = grab.clone();
-                    if downscale {
-                        if let Some((w, h)) = selected_mon
-                            .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h))
-                        {
-                            filter.push_str(&format!(
-                                ",scale_d3d11=width={w}:height={h}:format=nv12"
-                            ));
-                        }
+                    if let Some((w, h)) = selected_mon
+                        .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h))
+                    {
+                        filter.push_str(&format!(",scale_d3d11=width={w}:height={h}:format=nv12"));
                     }
                     filter.push_str("[v]");
                     let mut input_args = dda_args.clone();
@@ -1461,12 +1491,7 @@ fn build_capture_profiles(
             input_args: gdi_input_args,
             video_inputs: 1,
             video_map: "0:v".into(),
-            video_args: video_encode_args(
-                Some(cpu_scale_vf("yuv420p")),
-                fps,
-                "libx264",
-                x264_quality(cqp),
-            ),
+            video_args: video_encode_args(Some(x264_scale_vf), fps, "libx264", x264_quality(cqp)),
             anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
@@ -1477,13 +1502,12 @@ fn build_capture_profiles(
     {
         let _ = monitors;
         let vt_enc = ffmpeg_video_encoder_name(EncoderBackend::VideoToolbox, codec);
-        let target_w = config.recording.width.max(640) & !1;
-        let target_h = config.recording.height.max(360) & !1;
-        let scale_vf = if config.recording.gpu_downscale {
-            format!("scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
-        } else {
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p".to_string()
-        };
+        let (target_w, target_h) = recording_box(config);
+        // NV12 straight from the screen grabber is VideoToolbox's native format, which skips a
+        // full-frame colour conversion on the CPU for every frame.
+        let scale_vf = shrink_to_fit_vf(target_w, target_h, "nv12");
+        let x264_scale_vf =
+            shrink_to_fit_vf(target_w.min(CPU_MAX_W), target_h.min(CPU_MAX_H), "yuv420p");
         let screen_idx = preprobed
             .avfoundation
             .clone()
@@ -1499,6 +1523,9 @@ fn build_capture_profiles(
             fps.to_string(),
             "-capture_cursor".into(),
             "1".into(),
+            // FFmpeg falls back to a format the screen offers if this one is ever refused.
+            "-pixel_format".into(),
+            "nv12".into(),
             "-i".into(),
             format!("{screen_idx}:none"),
         ]);
@@ -1508,7 +1535,7 @@ fn build_capture_profiles(
             video_inputs: 1,
             video_map: "0:v".into(),
             video_args: video_encode_args(
-                Some(scale_vf.clone()),
+                Some(scale_vf),
                 fps,
                 vt_enc,
                 encoder_quality_args(EncoderBackend::VideoToolbox, codec, cqp, true),
@@ -1522,7 +1549,7 @@ fn build_capture_profiles(
             input_args,
             video_inputs: 1,
             video_map: "0:v".into(),
-            video_args: video_encode_args(Some(scale_vf), fps, "libx264", x264_quality(cqp)),
+            video_args: video_encode_args(Some(x264_scale_vf), fps, "libx264", x264_quality(cqp)),
             anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
@@ -1540,6 +1567,18 @@ fn build_capture_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_keeps_screen_size_unless_user_picks_smaller() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(recording_box(&cfg), (NATIVE_MAX_W, NATIVE_MAX_H));
+        cfg.recording.gpu_downscale = true;
+        cfg.recording.width = 2560;
+        cfg.recording.height = 1440;
+        assert_eq!(recording_box(&cfg), (2560, 1440));
+        let vf = shrink_to_fit_vf(2560, 1440, "yuv420p");
+        assert!(vf.contains("min(2560,iw)") && !vf.contains("pad="));
+    }
 
     #[test]
     fn fit_within_keeps_aspect_and_even_sizes() {

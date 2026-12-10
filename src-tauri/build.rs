@@ -17,6 +17,7 @@ fn main() {
         "stop_competing_recorder",
         "create_live_snapshot",
         "get_mac_permissions",
+        "clip_thumbnail",
         "dismiss_post_update_marker",
         "get_config",
         "update_config",

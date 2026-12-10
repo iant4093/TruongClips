@@ -1,9 +1,33 @@
 import React, { useEffect, useState } from 'react';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
 import { AlertTriangle, Download, ExternalLink, FolderOpen, Save, Shield, Upload } from 'lucide-react';
+import { displayHotkey } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig } from '../types/ipc';
+
+const RESOLUTIONS: Array<{ id: string; label: string; size?: [number, number] }> = [
+  { id: 'native', label: 'Same as my screen (up to 4K)' },
+  { id: '2160', label: '4K (2160p)', size: [3840, 2160] },
+  { id: '1440', label: '1440p', size: [2560, 1440] },
+  { id: '1080', label: '1080p', size: [1920, 1080] },
+  { id: '720', label: '720p (smallest files)', size: [1280, 720] },
+];
+
+const QUALITIES: Array<{ cqp: number; label: string }> = [
+  { cqp: 16, label: 'Best (largest files)' },
+  { cqp: 20, label: 'High (recommended)' },
+  { cqp: 24, label: 'Medium' },
+  { cqp: 28, label: 'Low (small files)' },
+];
+
+function resolutionId(cfg: AppConfig): string {
+  if (!cfg.recording.gpu_downscale) return 'native';
+  const match = RESOLUTIONS.find(
+    (r) => r.size && r.size[0] === cfg.recording.width && r.size[1] === cfg.recording.height,
+  );
+  return match ? match.id : 'custom';
+}
 import { UpdateCard } from './UpdateCard';
 
 export const SettingsView: React.FC = () => {
@@ -14,7 +38,6 @@ export const SettingsView: React.FC = () => {
   const [numDrafts, setNumDrafts] = useState({
     duration_secs: String(config?.buffer.duration_secs ?? 120),
     ram_cap_mb: String(config?.buffer.ram_cap_mb ?? 2048),
-    cqp: String(config?.recording.cqp ?? 22),
   });
   const [portableJson, setPortableJson] = useState('');
   const [saving, setSaving] = useState(false);
@@ -25,7 +48,6 @@ export const SettingsView: React.FC = () => {
       setNumDrafts({
         duration_secs: String(config.buffer.duration_secs),
         ram_cap_mb: String(config.buffer.ram_cap_mb),
-        cqp: String(config.recording.cqp),
       });
     }
   }, [config]);
@@ -42,17 +64,14 @@ export const SettingsView: React.FC = () => {
     if (!draft || saving) return;
     const duration_secs = clampInt(numDrafts.duration_secs, 5, 3600, draft.buffer.duration_secs);
     const ram_cap_mb = clampInt(numDrafts.ram_cap_mb, 64, 32768, draft.buffer.ram_cap_mb);
-    const cqp = clampInt(numDrafts.cqp, 0, 51, draft.recording.cqp);
     const normalized: AppConfig = {
       ...draft,
       buffer: { ...draft.buffer, duration_secs, ram_cap_mb },
-      recording: { ...draft.recording, cqp },
     };
     setDraft(normalized);
     setNumDrafts({
       duration_secs: String(duration_secs),
       ram_cap_mb: String(ram_cap_mb),
-      cqp: String(cqp),
     });
     setSaving(true);
     try {
@@ -79,7 +98,7 @@ export const SettingsView: React.FC = () => {
     try {
       const json = await api.exportPortableConfig();
       setPortableJson(json);
-      pushToast('success', 'Exported portable configuration JSON below.');
+      pushToast('success', 'Your settings backup is in the box below. Copy it somewhere safe.');
     } catch (err) {
       pushToast('error', String(err));
     }
@@ -92,14 +111,25 @@ export const SettingsView: React.FC = () => {
       await importConfig(portableJson);
       pushToast(
         'success',
-        'Imported portable configuration (clips folder and login autostart preserved; monitor pinning reset to auto-follow).',
+        'Settings restored. This computer\'s clips folder and login setting were kept.',
       );
     } catch (err) {
-      pushToast('error', `Invalid config JSON: ${String(err)}`);
+      pushToast('error', `That backup couldn't be restored: ${String(err)}`);
     } finally {
       setSaving(false);
     }
   };
+
+  const isMac = appInfo?.platform === 'mac_os';
+  const unsaved =
+    !!draft &&
+    !!config &&
+    (JSON.stringify(draft) !== JSON.stringify(config) ||
+      numDrafts.duration_secs !== String(config.buffer.duration_secs));
+  const resId = draft ? resolutionId(draft) : 'native';
+  const fpsOptions = Array.from(new Set([30, 60, 120, 144, draft?.recording.fps ?? 60])).sort(
+    (a, b) => a - b,
+  );
 
   const openMacSetting = (url: string) => {
     if (!api.isTauriRuntime()) return;
@@ -112,7 +142,7 @@ export const SettingsView: React.FC = () => {
         <div>
           <h2>Settings</h2>
           <div className="view-subtitle">
-            Portable configuration, capture pipeline, hotkeys, offline AI, and signed updates
+            {unsaved ? 'You have changes that are not saved yet' : 'Changes apply when you press Save'}
           </div>
         </div>
         {draft && (
@@ -120,22 +150,23 @@ export const SettingsView: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
-              disabled={saving}
+              disabled={saving || !unsaved}
               onClick={() => void handleSave()}
             >
-              <Save size={14} /> {saving ? 'Saving…' : 'Save & Sync Daemon'}
+              <Save size={14} /> {saving ? 'Saving…' : unsaved ? 'Save Changes' : 'Saved'}
             </button>
           </div>
         )}
       </div>
 
-      {/* Sidecar Diagnostics */}
+      {/* Only shown when a bundled tool is missing */}
+      {appInfo && (!appInfo.ffmpeg_available || !appInfo.ffprobe_available) && (
       <div className="card" style={{ marginBottom: 14 }}>
         <div className="card-body row-between">
           <div className="stack" style={{ gap: 2 }}>
-            <strong>Bundled Media Runtime</strong>
+            <strong>Video tools are missing</strong>
             <span className="muted">
-              FFmpeg / FFprobe sidecar status for exports, waveforms, and Smart Cut
+              Exports and trimming won&apos;t work until the app is reinstalled.
             </span>
           </div>
           <div className="row" style={{ gap: 6 }}>
@@ -145,22 +176,20 @@ export const SettingsView: React.FC = () => {
             <span className={`badge ${appInfo?.ffprobe_available ? 'badge-ok' : 'badge-warn'}`}>
               ffprobe: {appInfo?.ffprobe_available ? 'Ready' : 'Not Staged'}
             </span>
-            <span className={`badge ${appInfo?.whisper_available ? 'badge-ok' : 'badge-info'}`}>
-              whisper-cli: {appInfo?.whisper_available ? 'Ready' : 'Optional'}
-            </span>
           </div>
         </div>
       </div>
+      )}
 
       {/* macOS Ad-Hoc TCC Permissions Health */}
       {macPermissions && macPermissions.screen_recording !== 'not_applicable' && (
         <>
-          <div className="section-title">macOS Screen &amp; Audio Permissions (TCC)</div>
+          <div className="section-title">Mac Permissions</div>
           <div className="card">
             <div className="folder-row">
               <div className="stack">
-                <strong>Screen Recording (ScreenCaptureKit)</strong>
-                <span className="muted">Required for zero-copy macOS video capture</span>
+                <strong>Screen Recording</strong>
+                <span className="muted">Needed to record your screen</span>
               </div>
               <button
                 type="button"
@@ -172,8 +201,8 @@ export const SettingsView: React.FC = () => {
             </div>
             <div className="folder-row">
               <div className="stack">
-                <strong>System Audio Recording (Core Audio Process Taps)</strong>
-                <span className="muted">Required for per-app audio splitting on macOS 14.2+</span>
+                <strong>System Audio Recording</strong>
+                <span className="muted">Needed to record game sound</span>
               </div>
               <button
                 type="button"
@@ -187,13 +216,105 @@ export const SettingsView: React.FC = () => {
         </>
       )}
 
+      <div className="section-title">Video</div>
+      <div className="card">
+        <div className="card-body stack-md">
+          <div className="grid-3">
+            <label className="settings-field" style={{ marginBottom: 0 }}>
+              <span>Recording size</span>
+              <select
+                className="text-input"
+                disabled={!draft}
+                value={resId}
+                onChange={(e) => {
+                  if (!draft) return;
+                  const pick = RESOLUTIONS.find((r) => r.id === e.target.value);
+                  if (!pick) return;
+                  setDraft({
+                    ...draft,
+                    recording: pick.size
+                      ? {
+                          ...draft.recording,
+                          gpu_downscale: true,
+                          width: pick.size[0],
+                          height: pick.size[1],
+                        }
+                      : { ...draft.recording, gpu_downscale: false },
+                  });
+                }}
+              >
+                {RESOLUTIONS.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.label}
+                  </option>
+                ))}
+                {resId === 'custom' && draft && (
+                  <option value="custom">
+                    {draft.recording.width}×{draft.recording.height}
+                  </option>
+                )}
+              </select>
+            </label>
+            <label className="settings-field" style={{ marginBottom: 0 }}>
+              <span>Frame rate</span>
+              <select
+                className="text-input"
+                disabled={!draft}
+                value={draft?.recording.fps ?? 60}
+                onChange={(e) =>
+                  draft &&
+                  setDraft({
+                    ...draft,
+                    recording: { ...draft.recording, fps: Number(e.target.value) },
+                  })
+                }
+              >
+                {fpsOptions.map((f) => (
+                  <option key={f} value={f}>
+                    {f} fps
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="settings-field" style={{ marginBottom: 0 }}>
+              <span>Quality</span>
+              <select
+                className="text-input"
+                disabled={!draft}
+                value={draft?.recording.cqp ?? 20}
+                onChange={(e) =>
+                  draft &&
+                  setDraft({
+                    ...draft,
+                    recording: { ...draft.recording, cqp: Number(e.target.value) },
+                  })
+                }
+              >
+                {QUALITIES.map((q) => (
+                  <option key={q.cqp} value={q.cqp}>
+                    {q.label}
+                  </option>
+                ))}
+                {draft && !QUALITIES.some((q) => q.cqp === draft.recording.cqp) && (
+                  <option value={draft.recording.cqp}>Custom ({draft.recording.cqp})</option>
+                )}
+              </select>
+            </label>
+          </div>
+          <div className="muted" style={{ fontSize: 12 }}>
+            Higher quality and bigger sizes look sharper but make larger files. Changing these
+            starts the replay over.
+          </div>
+        </div>
+      </div>
+
       <div className="section-title">Storage &amp; Naming</div>
       <div className="card">
         <div className="folder-row">
           <div className="stack">
-            <strong>Clips Directory</strong>
+            <strong>Clips folder</strong>
             <span className="mono muted">
-              {draft?.output_dir ?? 'Default Videos/TruongClips'}
+              {draft?.output_dir ?? 'Videos/TruongClips'}
             </span>
           </div>
           <button
@@ -208,9 +329,9 @@ export const SettingsView: React.FC = () => {
         <div className="card-body stack-md">
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>NVIDIA ShadowPlay Subfolders</div>
+              <div>A folder for each game</div>
               <div className="toggle-description">
-                Organize saved clips into per-game subfolders (e.g. Valorant/, Desktop/)
+                Saves clips into folders named after the game, like Valorant or Desktop
               </div>
             </div>
             <input
@@ -224,7 +345,7 @@ export const SettingsView: React.FC = () => {
             />
           </label>
           <label className="settings-field" style={{ marginBottom: 0 }}>
-            <span>Naming Template ({`{game}, {date}, {time}, {ms}, {tag}`})</span>
+            <span>File name ({`{game}, {date}, {time}, {ms}, {tag}`} fill in automatically)</span>
             <input
               type="text"
               className="text-input mono"
@@ -238,16 +359,16 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
-      <div className="section-title">Capture &amp; Ring Buffer</div>
+      <div className="section-title">Replay &amp; Recorder</div>
       <div className="card">
         <div className="card-body stack-md">
           <div className="muted">
-            The replay buffer is kept on disk as short rolling files, so it uses very little memory.
+            The replay is kept on disk as short rolling files, so it uses very little memory.
           </div>
 
           <div className="grid-3">
             <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Replay Duration (sec)</span>
+              <span>Replay length (seconds)</span>
               <input
                 type="number"
                 step={1}
@@ -274,41 +395,14 @@ export const SettingsView: React.FC = () => {
                 }}
               />
             </label>
-            <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>CQP Quality (lower = sharper)</span>
-              <input
-                type="number"
-                step={1}
-                min={0}
-                max={51}
-                disabled={!draft}
-                className="text-input"
-                value={numDrafts.cqp}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setNumDrafts((prev) => ({ ...prev, cqp: raw }));
-                  if (/^\d+$/.test(raw.trim())) {
-                    const n = Math.trunc(Number(raw));
-                    if (draft && n >= 0 && n <= 51) {
-                      setDraft({ ...draft, recording: { ...draft.recording, cqp: n } });
-                    }
-                  }
-                }}
-                onBlur={(e) => {
-                  if (!draft) return;
-                  const val = clampInt(e.target.value, 0, 51, draft.recording.cqp);
-                  setNumDrafts((prev) => ({ ...prev, cqp: String(val) }));
-                  setDraft({ ...draft, recording: { ...draft.recording, cqp: val } });
-                }}
-              />
-            </label>
           </div>
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Start Headless Daemon on Login</div>
+              <div>Start the recorder when I log in</div>
               <div className="toggle-description">
-                Launches only the lightweight background recorder with a {draft?.daemon.startup_delay_secs ?? 20}s delay for USB/Bluetooth audio init
+                Runs in the background without opening this window. Starts{' '}
+                {draft?.daemon.startup_delay_secs ?? 20}s after login so headsets are ready.
               </div>
             </div>
             <input
@@ -328,9 +422,9 @@ export const SettingsView: React.FC = () => {
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Built-In Mic Soft Limiter</div>
+              <div>Keep my mic from getting too loud</div>
               <div className="toggle-description">
-                Prevents loud voice spikes from clipping past -0.5 dBFS
+                Softens shouts so they don&apos;t distort
               </div>
             </div>
             <input
@@ -350,9 +444,10 @@ export const SettingsView: React.FC = () => {
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Sensitive-Window Auto-Pause</div>
+              <div>Pause on private windows</div>
               <div className="toggle-description">
-                Automatically pauses capture on lock screen, 1Password, Bitwarden, and KeePassXC
+                Stops recording while the lock screen or a password manager (1Password, Bitwarden,
+                KeePassXC) is open
               </div>
             </div>
             <input
@@ -372,23 +467,23 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
-      <div className="section-title">Default Hotkeys</div>
+      <div className="section-title">Hotkeys</div>
       <div className="card">
         <div className="folder-row">
-          <span>Save Instant Replay</span>
-          <span className="badge mono">{draft?.hotkeys.save_replay ?? 'Alt+F10'}</span>
+          <span>Save replay</span>
+          <span className="badge mono">{displayHotkey(draft?.hotkeys.save_replay ?? 'Alt+F10', isMac)}</span>
         </div>
         <div className="folder-row">
-          <span>Toggle Full-Session Recording</span>
-          <span className="badge mono">{draft?.hotkeys.toggle_recording ?? 'Alt+F9'}</span>
+          <span>Start or stop recording</span>
+          <span className="badge mono">{displayHotkey(draft?.hotkeys.toggle_recording ?? 'Alt+F9', isMac)}</span>
         </div>
         <div className="folder-row">
-          <span>Drop Timestamp Bookmark</span>
-          <span className="badge mono">{draft?.hotkeys.drop_bookmark ?? 'Alt+F8'}</span>
+          <span>Bookmark this moment</span>
+          <span className="badge mono">{displayHotkey(draft?.hotkeys.drop_bookmark ?? 'Alt+F8', isMac)}</span>
         </div>
         <div className="folder-row">
-          <span>Audio-Only Privacy Mode</span>
-          <span className="badge mono">{draft?.hotkeys.toggle_privacy_mode ?? 'Alt+Shift+M'}</span>
+          <span>Mute or unmute mic</span>
+          <span className="badge mono">{displayHotkey(draft?.hotkeys.toggle_privacy_mode ?? 'Alt+Shift+M', isMac)}</span>
         </div>
         {appInfo?.platform === 'mac_os' && (
           <div className="card-body muted" style={{ fontSize: 12 }}>
@@ -398,50 +493,22 @@ export const SettingsView: React.FC = () => {
         )}
       </div>
 
-      <div className="section-title">Offline AI &amp; Voice Trigger</div>
-      <div className="card">
-        <div className="card-body stack-md">
-          <label className="toggle-row" style={{ marginBottom: 0 }}>
-            <div>
-              <div>Offline Voice-Activated Clipping (&ldquo;Clip that&rdquo;) — Experimental</div>
-              <div className="toggle-description">
-                Opt-in preference saved for offline voice-trigger support. Note: keeping a Bluetooth
-                headset mic open forces low-bitrate HFP call mode.
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              className="toggle-switch"
-              disabled={!draft}
-              checked={draft?.ai.wake_word_enabled ?? false}
-              onChange={(e) =>
-                draft &&
-                setDraft({
-                  ...draft,
-                  ai: { ...draft.ai, wake_word_enabled: e.target.checked },
-                })
-              }
-            />
-          </label>
-          {(draft?.ai.wake_word_enabled || hasBluetoothHfp) && (
-            <div className="warn-banner" style={{ marginBottom: 0 }}>
-              <span className="row" style={{ gap: 6 }}>
-                <AlertTriangle size={14} />{' '}
-                {hasBluetoothHfp
-                  ? 'Bluetooth HFP microphone detected — avoid keeping it open continuously to preserve A2DP game audio quality.'
-                  : 'Recommended only with wired/USB microphones (avoid Bluetooth HFP headsets).'}
-              </span>
-            </div>
-          )}
+      {hasBluetoothHfp && (
+        <div className="warn-banner" style={{ marginTop: 14 }}>
+          <span className="row" style={{ gap: 6 }}>
+            <AlertTriangle size={14} /> A Bluetooth headset mic is connected. While TruongClips
+            records it, the headset switches to call mode and game sound gets worse. A wired or USB
+            mic avoids this.
+          </span>
         </div>
-      </div>
+      )}
 
-      <div className="section-title">Portable Config Backup &amp; Restore</div>
+      <div className="section-title">Back Up Settings</div>
       <div className="card">
         <div className="card-body stack-md">
           <div className="row" style={{ gap: 8 }}>
             <button type="button" className="button" onClick={() => void handleExportPortable()}>
-              <Download size={13} /> Export Config JSON
+              <Download size={13} /> Show Backup Text
             </button>
             <button
               type="button"
@@ -449,31 +516,30 @@ export const SettingsView: React.FC = () => {
               disabled={!portableJson.trim() || saving}
               onClick={() => void handleImportPortable()}
             >
-              <Upload size={13} /> Import Config JSON
+              <Upload size={13} /> Restore from Text
             </button>
           </div>
           <textarea
             aria-label="Portable configuration JSON"
             className="text-input mono"
             rows={4}
-            placeholder="Exported portable JSON appears here, or paste a backup JSON to restore…"
+            placeholder="Your settings backup appears here. To restore, paste a backup here and press Restore."
             value={portableJson}
             onChange={(e) => setPortableJson(e.target.value)}
           />
           <div className="muted" style={{ fontSize: 12 }}>
-            Machine-local clips folder and login autostart are preserved automatically when
-            importing a portable config; monitor pinning resets to auto-follow.
+            Restoring keeps this computer&apos;s clips folder and login setting.
           </div>
         </div>
       </div>
 
-      <div className="section-title">Anti-Cheat &amp; Privacy</div>
+      <div className="section-title">Anti-Cheat</div>
       <div className="card">
         <div className="card-body row" style={{ gap: 10 }}>
           <Shield size={16} />
           <span className="muted">
-            Strictly user-mode OS capture (WGC/DXGI &amp; ScreenCaptureKit) and process audio
-            loopback. Zero DLL injection, zero hooking, zero overlays.
+            TruongClips records the screen the same way the system&apos;s own screen recorder does.
+            It never touches the game, so it is safe with anti-cheat.
           </span>
         </div>
       </div>

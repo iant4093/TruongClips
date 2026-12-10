@@ -394,7 +394,9 @@ pub fn encoder_quality_args(
                     if realtime { "10" } else { "8" }.into(),
                 ]
             } else {
-                let vt_q = (100u8.saturating_sub(q.saturating_mul(2))).clamp(35, 85);
+                // VideoToolbox `-q:v` runs 1..=100 (higher = better). The old `100 - 2q` mapping
+                // gave 56 at the default and looked soft; this gives 70 at the default (20).
+                let vt_q = (100u8.saturating_sub(q.saturating_mul(3) / 2)).clamp(40, 90);
                 vec!["-q:v".into(), vt_q.to_string()]
             }
         }
@@ -539,6 +541,21 @@ fn sanitize_finite(v: f32, fallback: f32) -> f32 {
         v
     } else {
         fallback
+    }
+}
+
+/// FFmpeg tags HEVC in MP4 as `hev1` by default, which Safari, QuickTime and the app's own
+/// player on macOS refuse to play. `hvc1` plays everywhere.
+const HEVC_MP4_TAG_ARGS: [&str; 2] = ["-tag:v", "hvc1"];
+
+/// Extra output flags so an HEVC video stream copied into MP4 plays on macOS too. Probes
+/// `input` and returns nothing for any other codec (forcing `hvc1` on H.264 would fail).
+pub fn hevc_mp4_tag_args(input: &Path, cancel: Option<&AtomicBool>) -> Vec<String> {
+    match probe_clip_cancellable(input, cancel) {
+        Ok(info) if info.codec.eq_ignore_ascii_case("hevc") => {
+            HEVC_MP4_TAG_ARGS.iter().map(|s| (*s).to_string()).collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1206,6 +1223,9 @@ pub fn build_export_plan(
     }
 
     if supports_mp4_faststart(output_path) {
+        if codec == VideoCodec::Hevc {
+            args.extend(HEVC_MP4_TAG_ARGS.iter().map(|s| (*s).to_string()));
+        }
         args.extend(["-movflags".into(), "+faststart".into()]);
     }
     args.push(output_path.to_string_lossy().into_owned());
@@ -2033,6 +2053,36 @@ pub fn extract_frame_grab_cancellable(
     output_path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), MediaError> {
+    grab_one_frame(input_path, timestamp_ms, output_path, &[], cancel)
+}
+
+/// Writes a small JPEG still (at most `max_width` wide) for the library grid, so the grid
+/// shows pictures instead of keeping a video decoder open per clip. Works for any codec
+/// FFmpeg can decode, even ones the app's web view cannot play.
+pub fn extract_thumbnail_cancellable(
+    input_path: &Path,
+    timestamp_ms: i64,
+    output_path: &Path,
+    max_width: u32,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MediaError> {
+    let max_width = max_width.clamp(64, 1920);
+    let extra = [
+        "-vf".to_string(),
+        format!("scale=w='min({max_width},iw)':h=-2,format=yuvj420p"),
+        "-q:v".to_string(),
+        "5".to_string(),
+    ];
+    grab_one_frame(input_path, timestamp_ms, output_path, &extra, cancel)
+}
+
+fn grab_one_frame(
+    input_path: &Path,
+    timestamp_ms: i64,
+    output_path: &Path,
+    extra_output_args: &[String],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MediaError> {
     if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(MediaError::CommandFailed {
             status: -1,
@@ -2072,8 +2122,10 @@ pub fn extract_frame_grab_cancellable(
         input_path.to_string_lossy().into_owned(),
         "-frames:v".into(),
         "1".into(),
-        tmp_path.to_string_lossy().into_owned(),
     ];
+    let mut args = args;
+    args.extend(extra_output_args.iter().cloned());
+    args.push(tmp_path.to_string_lossy().into_owned());
     let first_res = run_ffmpeg_cancellable(&args, Duration::from_secs(120), cancel);
     let first_wrote_frame = first_res.is_ok() && fs::metadata(&tmp_path).is_ok_and(|m| m.len() > 0);
     if !first_wrote_frame {
@@ -2081,7 +2133,7 @@ pub fn extract_frame_grab_cancellable(
             return Err(first_res.err().unwrap_or(MediaError::Cancelled));
         }
         let _ = fs::remove_file(&tmp_path);
-        let eof_args = vec![
+        let mut eof_args: Vec<String> = vec![
             "-y".into(),
             "-v".into(),
             "error".into(),
@@ -2091,8 +2143,9 @@ pub fn extract_frame_grab_cancellable(
             input_path.to_string_lossy().into_owned(),
             "-frames:v".into(),
             "1".into(),
-            tmp_path.to_string_lossy().into_owned(),
         ];
+        eof_args.extend(extra_output_args.iter().cloned());
+        eof_args.push(tmp_path.to_string_lossy().into_owned());
         run_ffmpeg_cancellable(&eof_args, Duration::from_secs(120), cancel)?;
         if !fs::metadata(&tmp_path).is_ok_and(|m| m.len() > 0) {
             return Err(MediaError::InvalidInput(

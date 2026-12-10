@@ -132,6 +132,8 @@ export const markClipWatched = (clipId: string) =>
   invoke<boolean>('mark_clip_watched', { clipId });
 export const toggleFavorite = (clipId: string) =>
   invoke<boolean>('toggle_favorite', { clipId });
+export const clipThumbnail = (clipId: string) =>
+  isTauriRuntime() ? invoke<string | null>('clip_thumbnail', { clipId }) : Promise.resolve(null);
 export const setCoverFrame = (clipId: string, coverFrameMs: number) =>
   invoke<boolean>('set_cover_frame', { clipId, coverFrameMs });
 export const softDeleteClip = (clipId: string) =>
