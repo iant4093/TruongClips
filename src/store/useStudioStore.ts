@@ -18,6 +18,9 @@ import type {
 
 export type StudioView = 'library' | 'editor' | 'live' | 'exports' | 'trash' | 'settings';
 
+/** Which clips the Clips screen shows: everything, favorites, or one collection (`col:<id>`). */
+export type LibraryScope = 'all' | 'favorites' | `col:${string}`;
+
 export interface ToastItem {
   id: number;
   kind: 'info' | 'success' | 'error';
@@ -26,6 +29,7 @@ export interface ToastItem {
 
 interface StudioState {
   activeView: StudioView;
+  libraryScope: LibraryScope;
   selectedClipId: string | null;
   appInfo: AppInfo | null;
   daemonConnected: boolean;
@@ -47,6 +51,7 @@ interface StudioState {
   toasts: ToastItem[];
 
   setActiveView: (view: StudioView) => void;
+  showLibrary: (scope: LibraryScope) => void;
   openClipInEditor: (clipId: string) => void;
   pushToast: (kind: ToastItem['kind'], message: string) => void;
   dismissToast: (id: number) => void;
@@ -74,6 +79,7 @@ let configReqSeq = 0;
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeView: 'library',
+  libraryScope: 'all',
   selectedClipId: null,
   appInfo: null,
   daemonConnected: false,
@@ -95,6 +101,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   toasts: [],
 
   setActiveView: (view) => set({ activeView: view }),
+
+  showLibrary: (scope) => set({ activeView: 'library', libraryScope: scope }),
 
   openClipInEditor: (clipId) => {
     set({ selectedClipId: clipId, activeView: 'editor' });
@@ -219,7 +227,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const patch: Partial<StudioState> = {};
     if (results[0].status === 'fulfilled') patch.clips = results[0].value;
     if (results[1].status === 'fulfilled') patch.trashedClips = results[1].value;
-    if (results[2].status === 'fulfilled') patch.collections = results[2].value;
+    if (results[2].status === 'fulfilled') {
+      patch.collections = results[2].value;
+      const scope = get().libraryScope;
+      if (scope.startsWith('col:') && !results[2].value.some((c) => `col:${c.id}` === scope)) {
+        patch.libraryScope = 'all';
+      }
+    }
     if (results[3].status === 'fulfilled') patch.tags = results[3].value;
     if (results[4].status === 'fulfilled') patch.storage = results[4].value;
     if (results[5].status === 'fulfilled') patch.exportJobs = results[5].value;

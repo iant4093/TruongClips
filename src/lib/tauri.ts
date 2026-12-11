@@ -156,6 +156,12 @@ export const addClipToCollection = (collectionId: string, clipId: string) =>
   invoke<void>('add_clip_to_collection', { collectionId, clipId });
 export const listCollectionClipIds = (collectionId: string) =>
   invoke<string[]>('list_collection_clip_ids', { collectionId });
+export const renameCollection = (collectionId: string, name: string) =>
+  invoke<void>('rename_collection', { collectionId, name });
+export const deleteCollection = (collectionId: string) =>
+  invoke<void>('delete_collection', { collectionId });
+export const removeClipFromCollection = (collectionId: string, clipId: string) =>
+  invoke<void>('remove_clip_from_collection', { collectionId, clipId });
 
 export const listTags = () =>
   isTauriRuntime() ? invoke<TagRecord[]>('list_tags') : Promise.resolve([]);

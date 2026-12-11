@@ -193,4 +193,27 @@ describe('TruongClips Studio Shell', () => {
     fireEvent.click(screen.getByRole('button', { name: /Delete All Now/i }));
     expect(screen.getByText(/Delete 1 clip for good\?/i)).toBeInTheDocument();
   });
+
+  it('shows collections in the sidebar and opens one with rename and delete', async () => {
+    useStudioStore.setState({
+      clips: [sampleClip],
+      collections: [{ id: 'col-1', name: 'Best Plays', created_at: 1795723200, clip_count: 1 }],
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Best Plays' }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Best Plays' })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Rename/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Delete Collection/ }));
+    expect(screen.getByText(/Only the collection goes away/)).toBeInTheDocument();
+  });
+
+  it('offers the voice phrase in Settings', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    await waitFor(() => {
+      expect(screen.getByText('Save a replay when I say a phrase')).toBeInTheDocument();
+    });
+  });
 });

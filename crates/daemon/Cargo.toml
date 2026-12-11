@@ -17,6 +17,7 @@ socket2 = "0.6"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+truongclips-ai-local.workspace = true
 truongclips-capture-traits.workspace = true
 truongclips-core.workspace = true
 truongclips-media.workspace = true

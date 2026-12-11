@@ -1443,6 +1443,35 @@ pub fn add_clip_to_collection(
 }
 
 #[tauri::command]
+pub fn rename_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+    name: String,
+) -> Result<(), String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.rename_collection(&collection_id, &name)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_collection(state: State<'_, AppState>, collection_id: String) -> Result<(), String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.delete_collection(&collection_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_clip_from_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+    clip_id: String,
+) -> Result<(), String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.remove_clip_from_collection(&collection_id, &clip_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn list_collection_clip_ids(
     state: State<'_, AppState>,
     collection_id: String,
@@ -2592,6 +2621,13 @@ pub async fn download_whisper_model(
     )
     .await
     .map_err(|e| e.to_string())?;
+    // The recorder's voice trigger waits for a model; let it pick up the new one now.
+    let _ = ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::ReloadConfig,
+        std::time::Duration::from_secs(5),
+    )
+    .await;
     Ok(dest.to_string_lossy().into_owned())
 }
 

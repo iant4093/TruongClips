@@ -5018,6 +5018,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "truongclips-ai-local",
  "truongclips-capture-traits",
  "truongclips-core",
  "truongclips-media",

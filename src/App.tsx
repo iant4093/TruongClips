@@ -4,11 +4,13 @@ import {
   Download,
   ExternalLink,
   Film,
+  FolderOpen,
+  Plus,
   Radio,
   RefreshCw,
   RotateCcw,
-  Scissors,
   Settings,
+  Star,
   Trash2,
   X,
 } from 'lucide-react';
@@ -24,21 +26,28 @@ import {
   WindowsCaptionButtons,
 } from './components/WindowControls';
 import { formatSeconds } from './lib/format';
+import * as api from './lib/tauri';
 import { isTauriRuntime } from './lib/tauri';
 import { useStudioStore, type StudioView } from './store/useStudioStore';
 
-const NAV_ITEMS: Array<{
+const OTHER_NAV: Array<{
   id: StudioView;
   label: string;
   icon: React.ComponentType<{ size?: number }>;
 }> = [
-  { id: 'library', label: 'Clips', icon: Film },
-  { id: 'editor', label: 'Editor', icon: Scissors },
   { id: 'live', label: 'Recorder', icon: Radio },
-  { id: 'exports', label: 'Exports & Storage', icon: Download },
-  { id: 'trash', label: 'Recently Deleted', icon: Trash2 },
+  { id: 'exports', label: 'Exports', icon: Download },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
+
+const VIEW_TITLES: Record<StudioView, string> = {
+  library: 'Clips',
+  editor: 'Edit Clip',
+  live: 'Recorder',
+  exports: 'Exports',
+  trash: 'Recently Deleted',
+  settings: 'Settings',
+};
 
 function formatStateLabel(state: string | undefined): string {
   switch (state) {
@@ -60,6 +69,12 @@ function formatStateLabel(state: string | undefined): string {
 export const App: React.FC = () => {
   const {
     activeView,
+    libraryScope,
+    showLibrary,
+    clips,
+    trashedClips,
+    collections,
+    refreshLibrary: reloadLibrary,
     appInfo,
     daemonConnected,
     daemonStatus,
@@ -151,8 +166,52 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [macPermissions?.post_update_regrant_recommended, dismissMacPostUpdateModal]);
 
+  const [newCollectionName, setNewCollectionName] = React.useState<string | null>(null);
+
+  const creatingRef = React.useRef(false);
+  const createCollection = async () => {
+    if (creatingRef.current) return;
+    const name = (newCollectionName ?? '').trim();
+    if (!name) {
+      setNewCollectionName(null);
+      return;
+    }
+    creatingRef.current = true;
+    try {
+      const created = await api.createCollection(name);
+      setNewCollectionName(null);
+      await reloadLibrary();
+      showLibrary(`col:${created.id}`);
+    } catch (err) {
+      pushToast('error', String(err));
+    } finally {
+      creatingRef.current = false;
+    }
+  };
+
   const frameClass = `app-window-frame studio-shell ${isWin ? 'windows-caption' : 'native-titlebar'}`;
-  const currentTitle = NAV_ITEMS.find((n) => n.id === activeView)?.label ?? 'Clips';
+  const currentTitle = VIEW_TITLES[activeView] ?? 'Clips';
+  const favoriteCount = clips.filter((c) => c.is_favorite).length;
+  const libraryItem = (
+    key: string,
+    label: string,
+    icon: React.ReactNode,
+    active: boolean,
+    onClick: () => void,
+    count?: number,
+  ) => (
+    <button
+      key={key}
+      type="button"
+      className={`nav-item nav-sub ${active ? 'is-active' : ''}`}
+      aria-current={active ? 'page' : undefined}
+      onClick={onClick}
+    >
+      {icon}
+      <span className="nav-label">{label}</span>
+      {count !== undefined && count > 0 && <span className="nav-count tabular" aria-hidden="true">{count}</span>}
+    </button>
+  );
 
   return (
     <div className={frameClass}>
@@ -173,7 +232,78 @@ export const App: React.FC = () => {
         </div>
 
         <nav className="sidebar-nav" aria-label="Primary">
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
+          <button
+            type="button"
+            className={`nav-item ${activeView === 'library' && libraryScope === 'all' ? 'is-active' : ''}`}
+            aria-current={activeView === 'library' && libraryScope === 'all' ? 'page' : undefined}
+            onClick={() => showLibrary('all')}
+          >
+            <Film size={15} />
+            <span className="nav-label">Clips</span>
+            {clips.length > 0 && <span className="nav-count tabular" aria-hidden="true">{clips.length}</span>}
+          </button>
+          {libraryItem(
+            'fav',
+            'Favorites',
+            <Star size={13} />,
+            activeView === 'library' && libraryScope === 'favorites',
+            () => showLibrary('favorites'),
+            favoriteCount,
+          )}
+          {collections.map((col) =>
+            libraryItem(
+              col.id,
+              col.name,
+              <FolderOpen size={13} />,
+              activeView === 'library' && libraryScope === `col:${col.id}`,
+              () => showLibrary(`col:${col.id}`),
+              col.clip_count,
+            ),
+          )}
+          {newCollectionName === null ? (
+            <button
+              type="button"
+              className="nav-item nav-sub nav-quiet"
+              onClick={() => setNewCollectionName('')}
+            >
+              <Plus size={13} />
+              <span className="nav-label">New Collection</span>
+            </button>
+          ) : (
+            <form
+              className="nav-sub-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void createCollection();
+              }}
+            >
+              <input
+                autoFocus
+                className="text-input"
+                aria-label="New collection name"
+                placeholder="Collection name"
+                maxLength={80}
+                value={newCollectionName}
+                onChange={(e) => setNewCollectionName(e.target.value)}
+                onBlur={() => void createCollection()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setNewCollectionName(null);
+                }}
+              />
+            </form>
+          )}
+          {libraryItem(
+            'trash',
+            'Recently Deleted',
+            <Trash2 size={13} />,
+            activeView === 'trash',
+            () => setActiveView('trash'),
+            trashedClips.length,
+          )}
+
+          <div className="nav-divider" />
+
+          {OTHER_NAV.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
@@ -182,7 +312,7 @@ export const App: React.FC = () => {
               onClick={() => setActiveView(id)}
             >
               <Icon size={15} />
-              <span>{label}</span>
+              <span className="nav-label">{label}</span>
             </button>
           ))}
 

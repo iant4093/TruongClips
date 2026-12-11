@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   Activity,
   Bookmark,
+  CircleDot,
   MicOff,
   Monitor,
   Play,
@@ -38,6 +39,8 @@ export const LiveBufferView: React.FC = () => {
     monitors,
     audioDevices,
     pingDaemon,
+    startDaemon,
+    toggleRecording,
     togglePrivacyMode,
     refreshDaemon,
     pushToast,
@@ -116,8 +119,23 @@ export const LiveBufferView: React.FC = () => {
         </div>
         <div className="view-actions">
           {!daemonConnected && (
-            <button type="button" className="button" onClick={() => void pingDaemon()}>
-              <Activity size={14} /> Check Again
+            <>
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => void startDaemon()}
+              >
+                Start Recorder
+              </button>
+              <button type="button" className="button" onClick={() => void pingDaemon()}>
+                <Activity size={14} /> Check Again
+              </button>
+            </>
+          )}
+          {daemonConnected && (
+            <button type="button" className="button" onClick={() => void toggleRecording()}>
+              <CircleDot size={14} />
+              {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Record Full Session'}
             </button>
           )}
           <button

@@ -140,6 +140,11 @@ pub struct DaemonState {
     competing_recorders: Vec<CompetingRecorderSummary>,
     pending_bookmarks: Vec<PendingBookmark>,
     saved_replay_count: u64,
+    /// Where the wake phrase listener sends "save a replay".
+    voice_tx: Option<mpsc::Sender<HotkeyAction>>,
+    wake_listener: Option<crate::wake_word::WakeListener>,
+    /// Plain words on the wake phrase's state, for the app.
+    voice_trigger_note: Option<String>,
 }
 
 /// Clips added to the library since the daemon started.
@@ -207,11 +212,71 @@ impl DaemonState {
             competing_recorders: Vec::new(),
             pending_bookmarks: Vec::new(),
             saved_replay_count: 0,
+            voice_tx: None,
+            wake_listener: None,
+            voice_trigger_note: None,
         }
     }
 
     pub fn set_hotkey_controller(&mut self, controller: HotkeyController) {
         self.hotkey_controller = Some(controller);
+    }
+
+    pub fn set_voice_sender(&mut self, tx: mpsc::Sender<HotkeyAction>) {
+        self.voice_tx = Some(tx);
+        self.apply_wake_word();
+    }
+
+    /// Starts, restarts or stops the wake phrase listener to match the settings.
+    fn apply_wake_word(&mut self) {
+        let ai = &self.config.ai;
+        let phrase = ai.wake_word_phrase.trim().to_string();
+        if !ai.wake_word_enabled || phrase.is_empty() || self.shutting_down {
+            self.wake_listener = None;
+            self.voice_trigger_note = None;
+            return;
+        }
+        let Some(model) = truongclips_ai_local::wake_word_model(&self.data_dir.join("models"))
+        else {
+            self.wake_listener = None;
+            self.voice_trigger_note =
+                Some("Download the Tiny voice model in Settings to turn this on.".into());
+            return;
+        };
+        if truongclips_media::locate_binary("whisper-cli").is_none() {
+            self.wake_listener = None;
+            self.voice_trigger_note =
+                Some("The voice runtime is missing. Reinstall TruongClips to fix it.".into());
+            return;
+        }
+        if self
+            .wake_listener
+            .as_ref()
+            .is_some_and(|w| w.phrase == phrase && w.model == model)
+        {
+            return;
+        }
+        let Some(tx) = self.voice_tx.clone() else {
+            return;
+        };
+        // Stop the old one before the new one takes the microphone copy.
+        self.wake_listener = None;
+        let work_dir = self.data_dir.join("voice_work");
+        if let Err(e) = std::fs::create_dir_all(&work_dir) {
+            self.voice_trigger_note = Some(format!("Voice listening couldn't start: {e}"));
+            return;
+        }
+        match crate::wake_word::WakeListener::start(phrase.clone(), model, work_dir, tx) {
+            Ok(listener) => {
+                self.wake_listener = Some(listener);
+                self.voice_trigger_note = Some(format!(
+                    "Listening for \"{phrase}\" while the recorder runs."
+                ));
+            }
+            Err(e) => {
+                self.voice_trigger_note = Some(format!("Voice listening couldn't start: {e}"));
+            }
+        }
     }
 
     fn apply_watcher_probe(&mut self, probe: WatcherProbeResult) -> WatcherSideEffects {
@@ -407,6 +472,7 @@ impl DaemonState {
             gpu: self.gpu.clone(),
             competing_recorders: self.competing_recorders.clone(),
             clips_saved: CLIPS_SAVED.load(Ordering::Relaxed),
+            voice_trigger: self.voice_trigger_note.clone(),
         }
     }
 }
@@ -922,6 +988,7 @@ async fn dispatch_request(
                     .capture
                     .reconfigure(&cfg, &gpu, &mons_cached, &preprobed);
                 guard.config = cfg;
+                guard.apply_wake_word();
                 let job = prev
                     .as_ref()
                     .map(|_| JobGuard::acquire(&guard.in_flight_jobs));
@@ -1707,6 +1774,7 @@ async fn dispatch_request(
             ) = {
                 let mut guard = state.write().await;
                 guard.shutting_down = true;
+                guard.wake_listener = None;
                 guard.cancel_snapshots.store(true, Ordering::Release);
                 guard.recorder_state = RecorderState::Idle;
                 let rc = guard.capture.set_paused(true);
@@ -1936,10 +2004,12 @@ async fn init_daemon_runtime(
 )> {
     let cfg_path = config_path.unwrap_or_else(default_config_path);
     let (hk_tx, mut hk_rx) = mpsc::channel(16);
+    let voice_tx = hk_tx.clone();
     let initial_state = tokio::task::spawn_blocking(move || {
         let mut st = DaemonState::new(cfg_path);
         let hk_controller = spawn_global_hotkeys(st.config.hotkeys.clone(), hk_tx);
         st.set_hotkey_controller(hk_controller);
+        st.set_voice_sender(voice_tx);
         st
     })
     .await
@@ -2032,6 +2102,7 @@ async fn finalize_daemon_shutdown(
     ) = {
         let mut guard = state.write().await;
         guard.shutting_down = true;
+        guard.wake_listener = None;
         guard.cancel_snapshots.store(true, Ordering::Release);
         guard.recorder_state = RecorderState::Idle;
         let rc = guard.capture.set_paused(true);

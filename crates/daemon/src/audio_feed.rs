@@ -26,6 +26,28 @@ pub fn set_mic_muted(muted: bool) {
     MIC_MUTED.store(muted, Ordering::Relaxed);
 }
 
+type VoiceTap = std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Vec<f32>>>>;
+/// Where a copy of the microphone audio goes while the wake phrase listener runs.
+static VOICE_TAP: VoiceTap = std::sync::Mutex::new(None);
+
+pub fn set_voice_tap(tap: Option<std::sync::mpsc::SyncSender<Vec<f32>>>) {
+    if let Ok(mut slot) = VOICE_TAP.lock() {
+        *slot = tap;
+    }
+}
+
+fn send_to_voice_tap(stereo: &[f32]) {
+    if stereo.is_empty() {
+        return;
+    }
+    if let Ok(slot) = VOICE_TAP.lock() {
+        if let Some(tx) = slot.as_ref() {
+            // Never wait: if the listener is busy, it simply misses this bit.
+            let _ = tx.try_send(stereo.to_vec());
+        }
+    }
+}
+
 const RATE: u32 = 48_000;
 const BYTES_PER_FRAME: usize = 8; // stereo f32
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -195,6 +217,9 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
         stereo.clear();
         if let Ok(mut buf) = captured.lock() {
             std::mem::swap(&mut *buf, &mut stereo);
+        }
+        if matches!(source, Source::Mic) {
+            send_to_voice_tap(&stereo);
         }
         let mut new_frames = (stereo.len() / 2) as u64;
 

@@ -832,6 +832,93 @@ fn tokenize_words(input: &str) -> Vec<String> {
     tokens
 }
 
+/// The fastest installed English model for listening for the wake phrase, or `None` when no
+/// small model is downloaded. Bigger models are too slow to run every time the player speaks.
+pub fn wake_word_model(models_dir: &Path) -> Option<PathBuf> {
+    let models = available_whisper_models(Some(models_dir));
+    ["tiny.en", "base.en", "tiny", "base"]
+        .iter()
+        .find_map(|id| {
+            models
+                .iter()
+                .find(|m| m.id == *id && m.installed)
+                .map(|m| models_dir.join(&m.filename))
+        })
+}
+
+/// Turns a few seconds of 16 kHz mono speech into text, tuned for speed over accuracy since it
+/// only has to spot a short phrase. Runs `whisper-cli` on two threads with greedy decoding and a
+/// short audio window.
+pub fn transcribe_wake_snippet(
+    samples_16k: &[f32],
+    model_path: &Path,
+    work_dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, AiError> {
+    let whisper_bin = locate_binary("whisper-cli").ok_or(AiError::RuntimeNotFound)?;
+    verify_safe_dir(work_dir)?;
+    let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let wav_path = work_dir.join(format!("wake_{}_{seq}.wav", std::process::id()));
+    let _guard = TempFileGuard::new(wav_path.clone());
+    fs::write(&wav_path, pcm16_wav_bytes(samples_16k, 16_000))?;
+    let args: Vec<OsString> = vec![
+        "-m".into(),
+        model_path.as_os_str().to_os_string(),
+        "-f".into(),
+        wav_path.as_os_str().to_os_string(),
+        "-l".into(),
+        "en".into(),
+        "-t".into(),
+        "2".into(),
+        "-bs".into(),
+        "1".into(),
+        "-bo".into(),
+        "1".into(),
+        "-ac".into(),
+        "512".into(),
+        "-nf".into(),
+        "-nt".into(),
+        "-np".into(),
+    ];
+    let (status, stdout, stderr) = run_binary_cancellable(
+        &whisper_bin,
+        &args,
+        Duration::from_secs(15),
+        cancel,
+        16 * 1024,
+        16 * 1024,
+    )?;
+    if !status.success() {
+        return Err(AiError::ExecutionFailed(format!(
+            "whisper-cli exited with status {status}: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+fn pcm16_wav_bytes(samples: &[f32], rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
 /// Opt-in offline wake-word trigger coordinator ("Clip that") with cooldown debouncing
 /// and token-level word-boundary matching.
 #[derive(Debug, Clone)]
@@ -922,6 +1009,21 @@ mod tests {
     fn rejects_malformed_or_inverted_srt_timestamps() {
         let bad = "1\n00:99:00,000 --> 00:00:05,000\nBad minute\n\n2\n00:00:05,000 --> 00:00:03,000\nInverted\n\n3\n-00:00:01,000 --> 00:00:02,000\nNegative\n";
         assert!(parse_srt_segments(bad).is_empty());
+    }
+
+    #[test]
+    fn wake_snippet_wav_header_is_valid_pcm16_mono() {
+        let wav = pcm16_wav_bytes(&[0.0, 1.0, -1.0, 2.0], 16_000);
+        assert_eq!(wav.len(), 44 + 8);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
+        assert_eq!(
+            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+            16_000
+        );
+        assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), 32767);
+        assert_eq!(i16::from_le_bytes([wav[50], wav[51]]), 32767);
     }
 
     #[test]
