@@ -5,13 +5,11 @@ import {
   Film,
   FolderPlus,
   Layers,
-  Play,
-  Plus,
-  RotateCcw,
   Search,
   Star,
   Trash2,
 } from 'lucide-react';
+import { displayHotkey, formatBytes, formatSeconds } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { ClipRecord, LibrarySearchHit } from '../types/ipc';
@@ -25,11 +23,18 @@ function formatDuration(ms: number): string {
 
 // Mounts the card's <video> only while the card is on (or near) screen, so a library with
 // hundreds of clips doesn't keep hundreds of decoders and metadata loads alive.
+// Each card shows a small saved still. The video itself loads only while the pointer is on the
+// card, so a library of hundreds of clips never holds hundreds of video decoders.
 const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
   const boxRef = useRef<HTMLDivElement | null>(null);
+  const lastSeekRef = useRef(0);
   const [nearViewport, setNearViewport] = useState(
     () => typeof IntersectionObserver === 'undefined',
   );
+  const [thumb, setThumb] = useState<string | null>(null);
+  const [thumbDone, setThumbDone] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
 
   useEffect(() => {
     const el = boxRef.current;
@@ -42,13 +47,85 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    setThumb(null);
+    setThumbDone(false);
+    setVideoFailed(false);
+  }, [clip.id, clip.file_size_bytes, clip.cover_frame_ms]);
+
+  useEffect(() => {
+    if (!nearViewport || thumbDone) return;
+    let cancelled = false;
+    api
+      .clipThumbnail(clip.id)
+      .then((path) => {
+        if (!cancelled) setThumb(path);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setThumbDone(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [nearViewport, thumbDone, clip.id, clip.file_size_bytes, clip.cover_frame_ms]);
+
+  const showVideo = nearViewport && hovered && !videoFailed;
+  const noPicture = thumbDone && !thumb && (videoFailed || !hovered);
+
   return (
-    <div ref={boxRef} style={{ width: '100%', height: '100%' }}>
-      {nearViewport && (
+    <div
+      ref={boxRef}
+      style={{ position: 'absolute', inset: 0 }}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onMouseMove={(e) => {
+        // Seek at most about 12 times a second while scrubbing, so the decoder can keep up.
+        const now = performance.now();
+        if (now - lastSeekRef.current < 80) return;
+        const video = e.currentTarget.querySelector('video');
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (rect.width > 0 && video && Number.isFinite(video.duration) && video.duration > 0) {
+          lastSeekRef.current = now;
+          const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+          video.currentTime = ratio * video.duration;
+        }
+      }}
+    >
+      {thumb && (
+        <img
+          src={`${api.toAssetUrl(thumb)}`}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          onError={() => setThumb(null)}
+          style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+        />
+      )}
+      {noPicture && (
+        <div
+          className="muted"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            fontSize: 11,
+          }}
+        >
+          <Film size={20} />
+          No preview
+        </div>
+      )}
+      {showVideo && (
         <video
           src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}`}
           muted
           preload="metadata"
+          onError={() => setVideoFailed(true)}
           onLoadedMetadata={(e) => {
             if (
               clip.cover_frame_ms &&
@@ -61,34 +138,53 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
               );
             }
           }}
-          style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+          style={{
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: 'cover',
+          }}
         />
       )}
     </div>
   );
 };
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+function droppedFrames(healthJson: string): number {
+  try {
+    const parsed = JSON.parse(healthJson) as { dropped_frames?: number };
+    return parsed.dropped_frames ?? 0;
+  } catch {
+    return 0;
+  }
 }
 
-function parseHealthBadge(healthJson: string, fps: number): string {
-  try {
-    const parsed = JSON.parse(healthJson) as { dropped_frames?: number; avg_fps?: number };
-    const dropped = parsed.dropped_frames ?? 0;
-    const avg = parsed.avg_fps ?? fps;
-    return `${dropped} dropped · ${avg.toFixed(0)} fps`;
-  } catch {
-    return `${fps.toFixed(0)} fps`;
-  }
+/** "session-20261210" -> "Dec 10, 2026"; other names pass through. */
+function sessionTitle(key: string): string {
+  const m = /^session-(\d{4})(\d{2})(\d{2})$/.exec(key);
+  if (!m) return key;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function formatClipDate(unixSecs: number): string {
+  const d = new Date(unixSecs * 1000);
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    ...(sameYear ? {} : { year: 'numeric' }),
+    hour: 'numeric',
+    minute: '2-digit',
+  });
 }
 
 export const LibraryView: React.FC = () => {
   const {
     clips,
-    collections,
+    config,
+    appInfo,
     daemonConnected,
     daemonStatus,
     competingRecorders,
@@ -96,7 +192,6 @@ export const LibraryView: React.FC = () => {
     refreshLibrary,
     startDaemon,
     pingDaemon,
-    triggerSaveReplay,
     toggleRecording,
     stopCompetingRecorder,
     pushToast,
@@ -109,7 +204,6 @@ export const LibraryView: React.FC = () => {
   const [groupBySession, setGroupBySession] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [stitching, setStitching] = useState(false);
-  const [newCollectionName, setNewCollectionName] = useState('');
   const [importing, setImporting] = useState(false);
   const searchSeqRef = useRef(0);
 
@@ -160,6 +254,10 @@ export const LibraryView: React.FC = () => {
     }
   };
 
+  const saveHint = config
+    ? `Press ${displayHotkey(config.hotkeys.save_replay, appInfo?.platform === 'mac_os')} to save the last ${formatSeconds(config.buffer.duration_secs)}`
+    : '';
+
   const games = useMemo(() => {
     const set = new Set<string>();
     clips.forEach((c) => set.add(c.game_name));
@@ -189,7 +287,7 @@ export const LibraryView: React.FC = () => {
     }
     const map = new Map<string, ClipRecord[]>();
     for (const clip of filteredClips) {
-      const key = clip.session_id ?? 'Ungrouped Session';
+      const key = clip.session_id ?? 'Other clips';
       const arr = map.get(key) ?? [];
       arr.push(clip);
       map.set(key, arr);
@@ -201,30 +299,20 @@ export const LibraryView: React.FC = () => {
     if (importing) return;
     setImporting(true);
     try {
-      const dir = await api.pickFolder('Import Existing NVIDIA / Video Clips Folder');
+      const dir = await api.pickFolder('Choose a folder of clips to add');
       if (!dir) return;
       const res = await api.importFolder(dir);
       pushToast(
         'success',
-        `Imported ${res.imported} clips in place (${res.skipped_existing} already indexed).`,
+        res.imported === 0
+          ? `No new clips found (${res.skipped_existing} already in your library).`
+          : `Added ${res.imported} clips. The files stay where they are.`,
       );
       await refreshLibrary();
     } catch (err) {
       pushToast('error', `Folder import failed: ${String(err)}`);
     } finally {
       setImporting(false);
-    }
-  };
-
-  const handleCreateCollection = async () => {
-    if (!newCollectionName.trim()) return;
-    try {
-      await api.createCollection(newCollectionName.trim());
-      setNewCollectionName('');
-      pushToast('success', 'Collection created.');
-      await refreshLibrary();
-    } catch (err) {
-      pushToast('error', String(err));
     }
   };
 
@@ -254,9 +342,10 @@ export const LibraryView: React.FC = () => {
     <div className="view-content">
       <div className="view-header">
         <div>
-          <h2>Clip Library</h2>
+          <h2>Clips</h2>
           <div className="view-subtitle tabular">
-            {clips.length} indexed clips · SQLite WAL + FTS5 subtitles &amp; bookmarks search
+            {clips.length} {clips.length === 1 ? 'clip' : 'clips'}
+            {saveHint ? ` · ${saveHint}` : ''}
           </div>
         </div>
         <div className="view-actions">
@@ -266,7 +355,7 @@ export const LibraryView: React.FC = () => {
             disabled={importing}
             onClick={() => void handleImportFolder()}
           >
-            <FolderPlus size={14} /> {importing ? 'Scanning…' : 'Import NVIDIA Folder'}
+            <FolderPlus size={14} /> {importing ? 'Adding…' : 'Add Folder'}
           </button>
           <button
             type="button"
@@ -275,31 +364,20 @@ export const LibraryView: React.FC = () => {
             onClick={() => void toggleRecording()}
           >
             <CircleDot size={14} />
-            {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Record Session'}
-          </button>
-          <button
-            type="button"
-            className="button button-primary"
-            disabled={!daemonConnected}
-            onClick={() => void triggerSaveReplay()}
-          >
-            <RotateCcw size={14} /> Save Replay
+            {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Start Recording'}
           </button>
         </div>
       </div>
 
       {!daemonConnected && (
         <div className="warn-banner">
-          <span>
-            Background daemon is offline. Start <code className="mono">truongclips-daemon</code>{' '}
-            for live instant-replay buffering and global hotkeys.
-          </span>
+          <span>The recorder isn&apos;t running, so replays and hotkeys won&apos;t work.</span>
           <div className="row" style={{ gap: 6 }}>
             <button type="button" className="button button-primary" onClick={() => void startDaemon()}>
-              Start Daemon
+              Start Recorder
             </button>
             <button type="button" className="button" onClick={() => void pingDaemon()}>
-              Retry IPC
+              Check Again
             </button>
           </div>
         </div>
@@ -307,7 +385,7 @@ export const LibraryView: React.FC = () => {
 
       {selectedIds.length >= 2 && (
         <div className="ok-banner row-between">
-          <span>{selectedIds.length} clips selected for Quick Montage Stitcher</span>
+          <span>{selectedIds.length} clips selected. They play in the order you picked them.</span>
           <div className="row" style={{ gap: 6 }}>
             <button
               type="button"
@@ -315,7 +393,7 @@ export const LibraryView: React.FC = () => {
               disabled={stitching}
               onClick={() => void handleStitchMontage()}
             >
-              {stitching ? 'Stitching…' : `Stitch ${selectedIds.length} Clips`}
+              {stitching ? 'Joining…' : `Join into One Video`}
             </button>
             <button type="button" className="button" onClick={() => setSelectedIds([])}>
               Clear
@@ -329,9 +407,9 @@ export const LibraryView: React.FC = () => {
           <div className="row" style={{ gap: 8 }}>
             <AlertTriangle size={15} />
             <span>
-              Competing recorder detected:{' '}
-              <strong>{competingRecorders.map((r) => r.name).join(', ')}</strong> (may double-encode
-              on your GPU).
+              Another recorder is running:{' '}
+              <strong>{competingRecorders.map((r) => r.name).join(', ')}</strong>. Running both can
+              slow your game down.
             </span>
           </div>
           <div className="row" style={{ gap: 6 }}>
@@ -367,7 +445,7 @@ export const LibraryView: React.FC = () => {
               aria-label="Search clips, bookmarks, and captions"
               className="text-input"
               style={{ paddingLeft: 30 }}
-              placeholder="Search games, filenames, bookmark notes, or Whisper captions (FTS5)…"
+              placeholder="Search by game, file name, bookmark or caption…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -389,13 +467,13 @@ export const LibraryView: React.FC = () => {
             aria-pressed={groupBySession}
             onClick={() => setGroupBySession((v) => !v)}
           >
-            <Layers size={13} /> Group by Session
+            <Layers size={13} /> Group by Day
           </button>
         </div>
       </div>
 
-      <div className="row-between" style={{ marginBottom: 16, gap: 10 }}>
-        <div className="segmented-control">
+      {games.length > 2 && (
+        <div className="segmented-control" style={{ marginBottom: 16 }}>
           {games.map((g) => (
             <button
               key={g}
@@ -408,40 +486,25 @@ export const LibraryView: React.FC = () => {
             </button>
           ))}
         </div>
-
-        <div className="row" style={{ gap: 6 }}>
-          <input
-            type="text"
-            aria-label="New collection name"
-            className="text-input"
-            style={{ width: 170 }}
-            placeholder="New collection…"
-            value={newCollectionName}
-            onChange={(e) => setNewCollectionName(e.target.value)}
-          />
-          <button type="button" className="button" onClick={() => void handleCreateCollection()}>
-            <Plus size={13} /> Add ({collections.length})
-          </button>
-        </div>
-      </div>
+      )}
 
       {filteredClips.length === 0 ? (
         <div className="empty-state">
           <Film size={28} />
           <div className="empty-state-title">
-            {clips.length === 0 ? 'No clips recorded yet' : 'No matching clips'}
+            {clips.length === 0 ? 'No clips yet' : 'No clips match'}
           </div>
           <div className="empty-state-description">
             {clips.length === 0
-              ? 'Save an instant replay via your hotkey or import an existing NVIDIA ShadowPlay folder in place — zero files are copied or modified.'
-              : 'Try clearing your search query or adjusting the active game/favorites filter.'}
+              ? `${saveHint ? `${saveHint}, or press Save Replay at the top.` : 'Press Save Replay at the top to save what just happened.'} You can also add a folder of clips you already have; the files stay where they are.`
+              : 'Try a different search, or turn off the game or Favorites filter.'}
           </div>
         </div>
       ) : (
         <div className="stack-md">
           {grouped.map(([sectionTitle, list]) => (
             <div key={sectionTitle}>
-              {groupBySession && <div className="section-title">{sectionTitle}</div>}
+              {groupBySession && <div className="section-title">{sessionTitle(sectionTitle)}</div>}
               <div className="grid-3">
                 {list.map((clip) => (
                   <div
@@ -469,22 +532,6 @@ export const LibraryView: React.FC = () => {
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      onMouseMove={(e) => {
-                        const video = e.currentTarget.querySelector('video');
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        if (
-                          rect.width > 0 &&
-                          video &&
-                          video.duration &&
-                          Number.isFinite(video.duration)
-                        ) {
-                          const ratio = Math.min(
-                            1,
-                            Math.max(0, (e.clientX - rect.left) / rect.width),
-                          );
-                          video.currentTime = ratio * video.duration;
-                        }
-                      }}
                     >
                       <ClipThumb clip={clip} />
                       <span
@@ -507,7 +554,8 @@ export const LibraryView: React.FC = () => {
                       <div className="row" style={{ gap: 6 }}>
                         <input
                           type="checkbox"
-                          aria-label={`Select ${clip.game_name} for montage`}
+                          aria-label={`Select ${clip.game_name} to join with other clips`}
+                          title="Select to join with other clips"
                           checked={selectedIds.includes(clip.id)}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleSelectClip(clip.id)}
@@ -540,20 +588,19 @@ export const LibraryView: React.FC = () => {
                     </div>
 
                     <div className="row-between muted tabular" style={{ fontSize: 11 }}>
+                      <span>{formatClipDate(clip.created_at)}</span>
                       <span>
-                        {clip.width}×{clip.height} · {clip.codec.toUpperCase()} ·{' '}
-                        {formatBytes(clip.file_size_bytes)}
-                      </span>
-                      <span className="row" style={{ gap: 4 }}>
-                        <Play size={11} /> Edit
+                        {clip.height}p · {formatBytes(clip.file_size_bytes)}
                       </span>
                     </div>
 
-                    <div className="row-wrap" style={{ gap: 4 }}>
-                      <span className="badge badge-ok">
-                        {parseHealthBadge(clip.health_json, clip.fps)}
-                      </span>
-                    </div>
+                    {droppedFrames(clip.health_json) > 0 && (
+                      <div className="row-wrap" style={{ gap: 4 }}>
+                        <span className="badge badge-warn">
+                          {droppedFrames(clip.health_json)} frames skipped while recording
+                        </span>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

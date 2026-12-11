@@ -6,6 +6,7 @@ import {
   Film,
   Radio,
   RefreshCw,
+  RotateCcw,
   Scissors,
   Settings,
   Trash2,
@@ -22,6 +23,7 @@ import {
   isWindowsPlatform,
   WindowsCaptionButtons,
 } from './components/WindowControls';
+import { formatSeconds } from './lib/format';
 import { isTauriRuntime } from './lib/tauri';
 import { useStudioStore, type StudioView } from './store/useStudioStore';
 
@@ -32,7 +34,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'library', label: 'Clips', icon: Film },
   { id: 'editor', label: 'Editor', icon: Scissors },
-  { id: 'live', label: 'Live Buffer', icon: Radio },
+  { id: 'live', label: 'Recorder', icon: Radio },
   { id: 'exports', label: 'Exports & Storage', icon: Download },
   { id: 'trash', label: 'Recently Deleted', icon: Trash2 },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -41,17 +43,17 @@ const NAV_ITEMS: Array<{
 function formatStateLabel(state: string | undefined): string {
   switch (state) {
     case 'buffering':
-      return 'Replay Ready';
+      return 'Ready';
     case 'recording_session':
       return 'Recording';
     case 'paused_afk':
       return 'Paused (AFK)';
     case 'paused_sensitive_window':
-      return 'Paused (Privacy)';
+      return 'Paused (Private Window)';
     case 'paused_low_disk':
       return 'Paused (Low Disk)';
     default:
-      return 'Idle';
+      return 'Not Recording';
   }
 }
 
@@ -70,6 +72,8 @@ export const App: React.FC = () => {
     dismissToast,
     dismissMacPostUpdateModal,
     pushToast,
+    triggerSaveReplay,
+    config,
   } = useStudioStore();
 
   const isWin = isTauriRuntime() && (appInfo ? appInfo.platform === 'windows' : isWindowsPlatform());
@@ -192,21 +196,13 @@ export const App: React.FC = () => {
             <div className="resource-row">
               <span className="row" style={{ gap: 6 }}>
                 <span className={`ws-dot ${daemonConnected ? 'is-connected' : 'is-warn'}`} />
-                Daemon
+                Recorder
               </span>
-              <span>{daemonConnected ? formatStateLabel(daemonStatus?.state) : 'Offline'}</span>
+              <span>{daemonConnected ? formatStateLabel(daemonStatus?.state) : 'Off'}</span>
             </div>
             <div className="resource-row">
-              <span>Buffer</span>
-              <span>
-                {daemonStatus
-                  ? `${daemonStatus.buffer.mode === 'ram_only' ? 'RAM' : 'Disk'} · ${daemonStatus.buffer.target_secs}s`
-                  : '—'}
-              </span>
-            </div>
-            <div className="resource-row">
-              <span>Encoder</span>
-              <span>{daemonStatus?.health.active_encoder?.toUpperCase() ?? '—'}</span>
+              <span>Replay</span>
+              <span>{daemonStatus ? `Last ${formatSeconds(daemonStatus.buffer.target_secs)}` : '—'}</span>
             </div>
           </button>
         </nav>
@@ -218,17 +214,28 @@ export const App: React.FC = () => {
             {currentTitle}
           </div>
           <div className="workspace-controls">
-            <span className={`badge ${daemonConnected ? 'badge-ok' : 'badge-warn'}`}>
-              {daemonConnected ? 'Daemon Connected' : 'Daemon Offline'}
-            </span>
+            {!daemonConnected && <span className="badge badge-warn">Recorder off</span>}
             <button
               type="button"
               className="button button-quiet"
               onClick={() => void refreshDaemon()}
-              title="Refresh daemon status"
-              aria-label="Refresh daemon status"
+              title="Check recorder status"
+              aria-label="Check recorder status"
             >
               <RefreshCw size={13} />
+            </button>
+            <button
+              type="button"
+              className="button button-primary"
+              disabled={!daemonConnected}
+              title={
+                config?.hotkeys.save_replay
+                  ? `Saves the last ${formatSeconds(config.buffer.duration_secs)} (${config.hotkeys.save_replay})`
+                  : undefined
+              }
+              onClick={() => void triggerSaveReplay()}
+            >
+              <RotateCcw size={13} /> Save Replay
             </button>
           </div>
           {isWin && <WindowsCaptionButtons />}

@@ -1,13 +1,35 @@
 import React, { useEffect, useState } from 'react';
 import { Download, HardDrive, Trash2 } from 'lucide-react';
+import { formatBytes } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { ClipRecord } from '../types/ipc';
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+const PRESET_NAMES: Record<string, string> = {
+  original_quality: 'Full quality',
+  discord10_mb: 'Discord 10 MB',
+  discord25_mb: 'Discord 25 MB',
+  discord50_mb: 'Discord 50 MB',
+  gif: 'GIF',
+  animated_webp: 'WebP',
+  audio_mp3: 'MP3 audio',
+  audio_wav: 'WAV audio',
+  lossless_smart_cut: 'Trim original',
+  lossless_keyframe_copy: 'Trim original',
+};
+
+const STATUS_NAMES: Record<string, string> = {
+  queued: 'Waiting',
+  running: 'Exporting',
+  paused: 'Paused while gaming',
+  completed: 'Done',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+};
+
+function fileName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
 }
 
 export const ExportsAndStorageView: React.FC = () => {
@@ -36,7 +58,7 @@ export const ExportsAndStorageView: React.FC = () => {
   const handleTrashCandidate = async (clipId: string) => {
     try {
       await api.softDeleteClip(clipId);
-      pushToast('info', 'Moved unwatched clip to Recently Deleted.');
+      pushToast('info', 'Moved to Recently Deleted.');
       await refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
@@ -48,21 +70,18 @@ export const ExportsAndStorageView: React.FC = () => {
       <div className="view-header">
         <div>
           <h2>Exports &amp; Storage</h2>
-          <div className="view-subtitle">
-            Persistent SQLite background export queue, per-game storage breakdown, and unwatched
-            cleanup
-          </div>
+          <div className="view-subtitle">Your exports and how much space your clips use</div>
         </div>
       </div>
 
-      <div className="section-title">Background Export Queue</div>
+      <div className="section-title">Exports</div>
       {exportJobs.length === 0 ? (
         <div className="empty-state">
           <Download size={26} />
-          <div className="empty-state-title">Export queue is empty</div>
+          <div className="empty-state-title">No exports yet</div>
           <div className="empty-state-description">
-            Open any clip in the Editor to queue Discord 10/25/50 MB exports, HDR-to-SDR
-            tonemapped videos, GIFs, or soundboard audio.
+            Open a clip and press Export to make a full-quality copy, a Discord-sized video, a GIF
+            or an audio file.
           </div>
         </div>
       ) : (
@@ -70,16 +89,16 @@ export const ExportsAndStorageView: React.FC = () => {
           <table className="data-table">
             <thead>
               <tr>
-                <th>Preset</th>
+                <th>Type</th>
                 <th>Status</th>
                 <th>Progress</th>
-                <th>Output</th>
+                <th>File</th>
               </tr>
             </thead>
             <tbody>
               {exportJobs.map((job) => (
                 <tr key={job.id}>
-                  <td className="mono">{job.preset}</td>
+                  <td>{PRESET_NAMES[job.preset] ?? job.preset}</td>
                   <td>
                     <span
                       className={`badge ${
@@ -92,7 +111,7 @@ export const ExportsAndStorageView: React.FC = () => {
                               : 'badge-info'
                       }`}
                     >
-                      {job.status}
+                      {STATUS_NAMES[job.status] ?? job.status}
                     </span>
                     {job.error_message && (
                       <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
@@ -101,7 +120,9 @@ export const ExportsAndStorageView: React.FC = () => {
                     )}
                   </td>
                   <td className="tabular">{Math.round(job.progress_pct)}%</td>
-                  <td className="mono muted">{job.output_path}</td>
+                  <td className="muted" title={job.output_path}>
+                    {fileName(job.output_path)}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -110,12 +131,12 @@ export const ExportsAndStorageView: React.FC = () => {
       )}
 
       <div className="section-title">
-        Per-Game Storage Breakdown ({formatBytes(totalBytes)} total)
+        Space Used ({formatBytes(totalBytes)} total)
       </div>
       <div className="card">
         {storage.length === 0 ? (
           <div className="card-body muted row" style={{ gap: 8 }}>
-            <HardDrive size={15} /> No clips indexed yet.
+            <HardDrive size={15} /> No clips yet.
           </div>
         ) : (
           storage.map((entry) => {
@@ -141,7 +162,7 @@ export const ExportsAndStorageView: React.FC = () => {
 
       <div className="row-between" style={{ marginTop: 24, marginBottom: 10 }}>
         <div className="section-title" style={{ margin: 0 }}>
-          Unwatched &amp; Unedited Cleanup Filter
+          Old clips you never opened
         </div>
         <div className="segmented-control">
           {[30, 60].map((d) => (
@@ -161,14 +182,16 @@ export const ExportsAndStorageView: React.FC = () => {
       <div className="card">
         {candidates.length === 0 ? (
           <div className="card-body muted">
-            No unwatched, unedited clips older than {cleanupDays} days.
+            No unopened clips older than {cleanupDays} days.
           </div>
         ) : (
           candidates.map((clip) => (
             <div key={clip.id} className="folder-row">
               <div className="stack">
                 <strong>{clip.game_name}</strong>
-                <span className="mono muted">{clip.file_path}</span>
+                <span className="muted" title={clip.file_path}>
+                  {fileName(clip.file_path)}
+                </span>
               </div>
               <div className="row" style={{ gap: 8 }}>
                 <span className="badge tabular">{formatBytes(clip.file_size_bytes)}</span>

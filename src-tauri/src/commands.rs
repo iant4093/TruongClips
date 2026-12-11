@@ -355,7 +355,6 @@ pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
-    let pid = child.id();
     #[cfg(unix)]
     {
         // Reap the spawned daemon child on a lightweight detached thread so it never becomes a
@@ -365,33 +364,38 @@ pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
             let _ = c.wait();
         });
     }
-    Ok(format!(
-        "Started truongclips-daemon (PID {pid}) from {}",
-        bin.display()
-    ))
+    #[cfg(not(unix))]
+    drop(child);
+    Ok("Recorder started.".to_string())
 }
 
 #[tauri::command]
 pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> {
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; cannot start daemon right now.".into());
+        return Err(
+            "App is updating or shutting down; so the recorder can't start right now.".into(),
+        );
     }
     let _start_guard = state.daemon_start_lock().lock().await;
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; cannot start daemon right now.".into());
+        return Err(
+            "App is updating or shutting down; so the recorder can't start right now.".into(),
+        );
     }
     let ping = IpcRequest::Ping {
         client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
             .unwrap_or(env!("CARGO_PKG_VERSION"))
             .into(),
     };
-    if let Ok(IpcResponse::Pong { pid, .. }) =
+    if let Ok(IpcResponse::Pong { .. }) =
         ipc_client::send_request(state.ipc_endpoint(), &ping).await
     {
-        return Ok(format!("Daemon is already running (PID {pid})."));
+        return Ok("The recorder is already running.".to_string());
     }
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; cannot start daemon right now.".into());
+        return Err(
+            "App is updating or shutting down; so the recorder can't start right now.".into(),
+        );
     }
 
     let ep = state.ipc_endpoint().to_string();
@@ -1222,6 +1226,97 @@ fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
+fn clip_thumb_dir(data_dir: &Path, clip_id: &str) -> Option<PathBuf> {
+    let safe_id: String = clip_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_id.is_empty() {
+        return None;
+    }
+    Some(data_dir.join("previews").join("thumbs").join(safe_id))
+}
+
+/// Removes the cached library stills of a clip that is gone for good.
+pub fn remove_clip_thumbnails(data_dir: &Path, clip_id: &str) {
+    if let Some(dir) = clip_thumb_dir(data_dir, clip_id) {
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Returns the path of a small JPEG still for the clip's card in the library, making it once
+/// and reusing it after that. A grid of stills costs far less memory and CPU than a grid of
+/// video players, and still shows a picture for clips the app's player cannot decode.
+#[tauri::command]
+pub async fn clip_thumbnail(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<Option<String>, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Ok(None);
+    }
+    // At most two FFmpeg stills at once, so opening a big library never floods the CPU.
+    static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let _permit = GATE
+        .get_or_init(|| tokio::sync::Semaphore::new(2))
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    let cancel_flag = state.cancel_flag();
+    tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let clip = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            match db.get_clip(&clip_id).map_err(|e| e.to_string())? {
+                Some(c) => c,
+                None => return Ok(None),
+            }
+        };
+        // The canonical folder, because that is the one the viewer is allowed to load from.
+        let Some(dir) = clip_thumb_dir(&canonical_data_dir(&st), &clip.id) else {
+            return Ok(None);
+        };
+        let cover = clip.cover_frame_ms.filter(|ms| *ms > 0);
+        let name = format!(
+            "{}_{}.jpg",
+            clip.file_size_bytes,
+            cover.map_or_else(|| "auto".to_string(), |ms| ms.to_string())
+        );
+        let out = dir.join(&name);
+        if fs::metadata(&out).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Ok(Some(out.to_string_lossy().into_owned()));
+        }
+        let Ok(input) = validate_media_input_path(&clip.file_path) else {
+            return Ok(None);
+        };
+        if !input.is_file() {
+            return Ok(None);
+        }
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(None);
+        }
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // Skip the first moments, which are often a black or half-drawn frame.
+        let ts = cover.unwrap_or_else(|| (clip.duration_ms / 4).clamp(0, 3000));
+        truongclips_media::extract_thumbnail_cancellable(&input, ts, &out, 480, Some(&cancel_flag))
+            .map_err(|e| e.to_string())?;
+        // Drop stills of older versions of this clip (before a trim or a new cover).
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy() != name.as_str() {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(Some(out.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn permanently_delete_clip(
     app: AppHandle,
@@ -1243,6 +1338,7 @@ pub async fn permanently_delete_clip(
         let Some((clip, safe_to_unlink)) = deleted else {
             return Ok(false);
         };
+        remove_clip_thumbnails(st.data_dir(), &clip.id);
         if delete_disk && safe_to_unlink {
             remove_regular_file_if_exists(Path::new(&clip.file_path))?;
         }
@@ -1286,6 +1382,7 @@ pub async fn empty_trash(
             };
             if let Some((row, safe_to_unlink)) = deleted {
                 removed += 1;
+                remove_clip_thumbnails(st.data_dir(), &row.id);
                 if delete_disk && safe_to_unlink {
                     if let Err(err) = remove_regular_file_if_exists(Path::new(&row.file_path)) {
                         errors.push(err);

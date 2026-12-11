@@ -279,13 +279,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const res = await api.pingDaemon();
       if (res.ok) {
-        get().pushToast(
-          'success',
-          `Daemon responded (v${res.daemon_version ?? '?'}, PID ${res.pid ?? '?'})`,
-        );
+        get().pushToast('success', 'The recorder is running.');
         await get().refreshDaemon();
       } else {
-        get().pushToast('error', res.error ?? 'Daemon did not respond.');
+        get().pushToast('error', res.error ?? "The recorder isn't responding.");
       }
     } catch (err) {
       get().pushToast('error', String(err));
@@ -340,7 +337,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (cSeq === configReqSeq) {
         set({ config: saved });
       }
-      get().pushToast('success', 'Settings saved and synced to daemon.');
+      get().pushToast('success', 'Settings saved.');
       await get().refreshDaemon();
     } catch (err) {
       get().pushToast('error', `Could not save settings: ${String(err)}`);

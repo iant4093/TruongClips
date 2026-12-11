@@ -58,8 +58,8 @@ describe('TruongClips Studio Shell', () => {
     await waitFor(() => {
       expect(screen.getByText('TruongClips')).toBeInTheDocument();
     });
-    expect(screen.getByRole('heading', { name: 'Clip Library' })).toBeInTheDocument();
-    expect(screen.getByText('No clips recorded yet')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Clips' })).toBeInTheDocument();
+    expect(screen.getByText('No clips yet')).toBeInTheDocument();
   });
 
   it('opens a clip in the Non-Destructive Editor with multi-track mixer, crop presets, and Whisper captions', async () => {
@@ -69,10 +69,10 @@ describe('TruongClips Studio Shell', () => {
     render(<App />);
     fireEvent.click(screen.getByText('Valorant', { selector: 'strong' }));
     await waitFor(() => {
-      expect(screen.getByText('Multi-Track Audio Mixer')).toBeInTheDocument();
+      expect(screen.getByText('Audio', { selector: 'strong' })).toBeInTheDocument();
     });
-    expect(screen.getByText('9:16 Center')).toBeInTheDocument();
-    expect(screen.getByText('Offline Whisper Captions')).toBeInTheDocument();
+    expect(screen.getByText('Vertical (Center)')).toBeInTheDocument();
+    expect(screen.getByText('Captions', { selector: 'strong' })).toBeInTheDocument();
     expect(screen.getByText('Discord 10 MB')).toBeInTheDocument();
   });
 
@@ -130,10 +130,10 @@ describe('TruongClips Studio Shell', () => {
 
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText('PID 4242')).toBeInTheDocument();
+      expect(screen.getByText(/Recording Counter-Strike 2/)).toBeInTheDocument();
     });
     expect(screen.getByText('NVIDIA RTX 4080')).toBeInTheDocument();
-    expect(screen.getByText('Daemon Connected')).toBeInTheDocument();
+    expect(screen.getByText('Ready to save replays')).toBeInTheDocument();
   });
 
   it('shows macOS Post-Update TCC re-grant modal when recommended', async () => {
@@ -162,18 +162,18 @@ describe('TruongClips Studio Shell', () => {
     });
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText('Zoom 16:9')).toBeInTheDocument();
+      expect(screen.getByText('Zoom')).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByText('Zoom 16:9'));
+    fireEvent.click(screen.getByText('Zoom'));
     expect(screen.getByText(/Zoom Level/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Snip 2\.5s Dead Air/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Cut 2\.5s Here/i }));
     expect(screen.getByRole('button', { name: 'Remove cut 1' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Remove cut 1' }));
     expect(screen.queryByRole('button', { name: 'Remove cut 1' })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Replace Original/i }));
-    expect(screen.getByText('Replace Original Clip?')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Trim Original File/i }));
+    expect(screen.getByText('Trim the original file?')).toBeInTheDocument();
   });
 
   it('requires confirmation before emptying Trash and distinguishes unmatched library search', async () => {
@@ -184,13 +184,13 @@ describe('TruongClips Studio Shell', () => {
     render(<App />);
     const search = screen.getByLabelText('Search clips, bookmarks, and captions');
     fireEvent.change(search, { target: { value: 'zzzz-unmatched' } });
-    expect(screen.getByText('No matching clips')).toBeInTheDocument();
+    expect(screen.getByText('No clips match')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Recently Deleted' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Empty Trash/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Delete All Now/i })).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole('button', { name: /Empty Trash/i }));
-    expect(screen.getByText(/Empty 1 Clip\(s\) from Trash\?/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Delete All Now/i }));
+    expect(screen.getByText(/Delete 1 clip for good\?/i)).toBeInTheDocument();
   });
 });

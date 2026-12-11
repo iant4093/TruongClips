@@ -963,9 +963,9 @@ async fn dispatch_request(
             (
                 IpcResponse::Ack {
                     message: if enabled {
-                        "Audio-Only Privacy Mode enabled (Mic/Voice muted in recordings).".into()
+                        "Mic muted. Your voice won't be in recordings.".into()
                     } else {
-                        "Audio-Only Privacy Mode disabled.".into()
+                        "Mic unmuted.".into()
                     },
                 },
                 false,
@@ -1038,14 +1038,13 @@ async fn dispatch_request(
             .await;
             (
                 IpcResponse::Ack {
-                    message: "Capture target updated.".into(),
+                    message: "Now recording the screen you picked.".into(),
                 },
                 false,
             )
         }
         IpcRequest::DropBookmark { note, source } => {
             let mut guard = state.write().await;
-            let offset_secs = guard.capture.ring_stats().buffered_secs;
             let trimmed_note: String = note.chars().take(MAX_BOOKMARK_NOTE_CHARS).collect();
             let safe_source = if source == "voice" {
                 "voice".to_string()
@@ -1063,7 +1062,7 @@ async fn dispatch_request(
             guard.play_chime(ChimeKind::BookmarkDropped);
             (
                 IpcResponse::Ack {
-                    message: format!("Bookmark dropped at {offset_secs:.1}s: {trimmed_note}"),
+                    message: format!("Bookmark added: {trimmed_note}"),
                 },
                 false,
             )
@@ -1206,13 +1205,16 @@ async fn dispatch_request(
             .await;
 
             match res {
-                Ok(Ok((dest, seg_count))) => {
+                Ok(Ok((dest, _))) => {
                     state.read().await.play_chime(ChimeKind::ReplaySaved);
                     (
                         IpcResponse::Ack {
                             message: format!(
-                                "Saved replay clip ({seg_count} segments) to {}",
-                                dest.display()
+                                "Replay saved: {}",
+                                dest.file_name().map_or_else(
+                                    || dest.display().to_string(),
+                                    |n| n.to_string_lossy().into_owned()
+                                )
                             ),
                         },
                         false,
@@ -1611,7 +1613,7 @@ async fn dispatch_request(
 
                     (
                         IpcResponse::Ack {
-                            message: "Full-session recording started.".into(),
+                            message: "Recording started.".into(),
                         },
                         false,
                     )
@@ -1657,14 +1659,15 @@ async fn dispatch_request(
                         match res {
                             Ok(Ok(Some((dest, _)))) => IpcResponse::Ack {
                                 message: format!(
-                                    "Saved full-session recording to {}",
-                                    dest.display()
+                                    "Recording saved: {}",
+                                    dest.file_name().map_or_else(
+                                        || dest.display().to_string(),
+                                        |n| n.to_string_lossy().into_owned()
+                                    )
                                 ),
                             },
                             Ok(Ok(None)) => IpcResponse::Ack {
-                                message:
-                                    "Full-session recording stopped; returned to replay buffer."
-                                        .into(),
+                                message: "Recording stopped.".into(),
                             },
                             Ok(Err(err)) => IpcResponse::Error {
                                 code: "session_stop_failed".into(),
@@ -1680,8 +1683,7 @@ async fn dispatch_request(
                         drop(dest_res);
                         state.read().await.play_chime(ChimeKind::RecordingStopped);
                         IpcResponse::Ack {
-                            message: "Full-session recording stopped; returned to replay buffer."
-                                .into(),
+                            message: "Recording stopped.".into(),
                         }
                     };
                     (resp, false)

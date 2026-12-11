@@ -6,6 +6,7 @@ import {
   Camera,
   Crop,
   Download,
+  Film,
   Image as ImageIcon,
   Repeat,
   Save,
@@ -128,6 +129,7 @@ export const EditorView: React.FC = () => {
   const [mediaDurationMs, setMediaDurationMs] = useState(0);
   const [mediaVersion, setMediaVersion] = useState(0);
   const [videoSuspended, setVideoSuspended] = useState(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [abLoop, setAbLoop] = useState(false);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [edit, setEdit] = useState<ClipEditPayload>(() =>
@@ -142,7 +144,7 @@ export const EditorView: React.FC = () => {
   const [whisperTrackIdx, setWhisperTrackIdx] = useState<number>(0);
   const [whisperDlText, setWhisperDlText] = useState<string | null>(null);
   const [waveform, setWaveform] = useState<number[]>([]);
-  const [exportPreset, setExportPreset] = useState<ExportPreset>('discord10_mb');
+  const [exportPreset, setExportPreset] = useState<ExportPreset>('original_quality');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [syncDrafts, setSyncDrafts] = useState<Record<number, string>>({});
   // JSON of the edit/captions as last loaded or saved, used to detect unsaved changes
@@ -154,6 +156,11 @@ export const EditorView: React.FC = () => {
     normalized: ClipEditPayload;
     captions: CaptionSegment[];
   } | null>(null);
+
+  // A new clip (or a rewritten file) gets a fresh chance to play
+  useEffect(() => {
+    setPlaybackError(null);
+  }, [clipId, mediaVersion]);
 
   // Sync default whisper model when config hydrates after mount
   useEffect(() => {
@@ -424,7 +431,7 @@ export const EditorView: React.FC = () => {
   // If user switches to a video-only clip while an audio-only preset is selected, reset preset safely
   useEffect(() => {
     if (tracks.length === 0 && (exportPreset === 'audio_mp3' || exportPreset === 'audio_wav')) {
-      setExportPreset('discord10_mb');
+      setExportPreset('original_quality');
     }
   }, [tracks.length, exportPreset]);
 
@@ -573,8 +580,7 @@ export const EditorView: React.FC = () => {
           <Scissors size={28} />
           <div className="empty-state-title">Select a clip to edit</div>
           <div className="empty-state-description">
-            Choose any clip from your Library to open the non-destructive multi-track timeline
-            studio.
+            Pick a clip in Clips to trim it, crop it or export it.
           </div>
           <button
             type="button"
@@ -857,14 +863,13 @@ export const EditorView: React.FC = () => {
   };
 
   const cropPresets: Array<{ id: CropPreset; label: string }> = [
-    { id: 'none', label: 'Original 16:9' },
-    { id: 'zoom16x9', label: 'Zoom 16:9' },
-    { id: 'vertical9x16_center', label: '9:16 Center' },
-    { id: 'vertical9x16_left', label: '9:16 Left' },
-    { id: 'vertical9x16_right', label: '9:16 Right' },
+    { id: 'none', label: 'No Crop' },
+    { id: 'zoom16x9', label: 'Zoom' },
+    { id: 'vertical9x16_center', label: 'Vertical (Center)' },
+    { id: 'vertical9x16_left', label: 'Vertical (Left)' },
+    { id: 'vertical9x16_right', label: 'Vertical (Right)' },
   ];
 
-  const smartCutEnabled = config?.export.smart_cut_default ?? true;
   const canDuck = tracks.length >= 2;
 
   return (
@@ -890,10 +895,10 @@ export const EditorView: React.FC = () => {
             disabled={busyAction !== null}
             onClick={() => void handleGrabFrame()}
           >
-            <Camera size={14} /> Frame Grab
+            <Camera size={14} /> Save Frame
           </button>
           <button type="button" className="button" onClick={() => void handleSetCoverFrame()}>
-            <ImageIcon size={14} /> Set Cover
+            <ImageIcon size={14} /> Use as Thumbnail
           </button>
           <button
             type="button"
@@ -901,7 +906,7 @@ export const EditorView: React.FC = () => {
             disabled={busyAction !== null}
             onClick={() => setConfirmReplace(true)}
           >
-            <Scissors size={14} /> Replace Original ({smartCutEnabled ? 'Smart Cut' : 'Keyframe Copy'})
+            <Scissors size={14} /> Trim Original File
           </button>
           <button
             type="button"
@@ -914,16 +919,16 @@ export const EditorView: React.FC = () => {
         </div>
       </div>
 
-      {/* Video Stage — width constrained to 16:9 at 420px max height so 9:16 crop overlay aligns */}
+      {/* Video Stage — kept at 16:9 (width follows the height cap) so the 9:16 crop overlay aligns */}
       <div className="card" style={{ marginBottom: 14 }}>
         <div
           style={{
             position: 'relative',
             background: 'var(--surface-stage)',
             width: '100%',
-            maxWidth: 747,
+            maxWidth: 'min(100%, calc(58vh * 16 / 9))',
             aspectRatio: '16 / 9',
-            maxHeight: 420,
+            maxHeight: '58vh',
             margin: '0 auto',
             display: 'flex',
             alignItems: 'center',
@@ -945,12 +950,41 @@ export const EditorView: React.FC = () => {
               }}
               onTimeUpdate={handleTimeUpdate}
               onEnded={handleEnded}
+              onError={(e) => {
+                const code = e.currentTarget.error?.code;
+                setPlaybackError(
+                  code === 4
+                    ? clip.codec.toLowerCase() === 'hevc'
+                      ? 'This clip is HEVC (H.265), which this computer cannot play here. Exports still work, and new clips are saved as H.264.'
+                      : `This clip's format (${clip.codec.toUpperCase()}) cannot be played here. Exports still work.`
+                    : 'This clip could not be opened. It may have been moved, renamed or deleted.',
+                );
+              }}
               style={{
                 width: '100%',
                 height: '100%',
                 objectFit: 'contain',
               }}
             />
+          )}
+          {playbackError && (
+            <div
+              className="empty-state"
+              role="alert"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                border: 'none',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'center',
+                background: 'var(--surface-stage)',
+              }}
+            >
+              <Film size={26} />
+              <div className="empty-state-title">Can&apos;t play this clip</div>
+              <div className="empty-state-description">{playbackError}</div>
+            </div>
           )}
           {edit.crop.preset === 'zoom16x9' && edit.crop.zoom > 1 && (() => {
             const zoom = Math.min(4, Math.max(1, edit.crop.zoom));
@@ -1004,9 +1038,13 @@ export const EditorView: React.FC = () => {
               <span className="badge tabular">
                 Trim {formatMs(trimStart)} – {trimEndUnbounded ? 'End' : formatMs(trimEnd)}
               </span>
-              <span className="badge tabular">{edit.middle_cuts.length} middle-cuts</span>
+              {edit.middle_cuts.length > 0 && (
+                <span className="badge tabular">
+                  {edit.middle_cuts.length} {edit.middle_cuts.length === 1 ? 'cut' : 'cuts'}
+                </span>
+              )}
               <span className="muted" style={{ fontSize: 11 }}>
-                Shortcuts: Space/K play · J/L ±2.5s · I/O trim
+                Keys: Space play/pause · J/L back/forward 2.5s · I/O set start/end
               </span>
             </div>
             <div className="row" style={{ gap: 6 }}>
@@ -1019,7 +1057,7 @@ export const EditorView: React.FC = () => {
                 <Repeat size={13} /> A/B Loop
               </button>
               <button type="button" className="button" onClick={handleAddMiddleCut}>
-                <Scissors size={13} /> Snip 2.5s Dead Air
+                <Scissors size={13} /> Cut 2.5s Here
               </button>
             </div>
           </div>
@@ -1101,6 +1139,7 @@ export const EditorView: React.FC = () => {
                     Math.min(maxDurationMs, trimStart + 250),
                   );
                   setEdit((prev) => ({ ...prev, trim_end_ms: val }));
+                  seekTo(val);
                 }}
               />
             </label>
@@ -1113,7 +1152,7 @@ export const EditorView: React.FC = () => {
         <div className="card">
           <div className="card-body stack-md">
             <div className="row-between">
-              <strong>Multi-Track Audio Mixer</strong>
+              <strong>Audio</strong>
               <label
                 className="row muted"
                 style={{ gap: 6, cursor: tracks.length > 0 ? 'pointer' : 'not-allowed' }}
@@ -1129,14 +1168,13 @@ export const EditorView: React.FC = () => {
                     }))
                   }
                 />
-                Normalize -14 LUFS
+                Even out loudness
               </label>
             </div>
 
             {tracks.length === 0 && (
               <div className="panel muted" style={{ padding: 10, background: '#1c1c1c', fontSize: 12 }}>
-                No audio tracks detected in this clip (video-only capture). Video trimming, crops,
-                Discord exports, and GIF/WebP exports remain fully available.
+                This clip has no sound. Trimming, cropping and video exports still work.
               </div>
             )}
 
@@ -1178,7 +1216,7 @@ export const EditorView: React.FC = () => {
                   />
                   <div className="row-between muted" style={{ marginTop: 6, fontSize: 11 }}>
                     <label className="row" style={{ gap: 4 }}>
-                      Sync Nudge (ms):
+                      Delay (ms):
                       <input
                         type="number"
                         step={1}
@@ -1224,7 +1262,7 @@ export const EditorView: React.FC = () => {
                         })
                       }
                     >
-                      Spot-Mute 1.5s ({trk.spot_mutes.length})
+                      Mute 1.5s Here
                     </button>
                   </div>
                   {trk.spot_mutes.length > 0 && (
@@ -1255,11 +1293,11 @@ export const EditorView: React.FC = () => {
 
             <label className="toggle-row" style={{ marginBottom: 0 }}>
               <div>
-                <div>Audio Ducking (Voice → Game)</div>
+                <div>Lower game sound while I talk</div>
                 <div className="toggle-description">
                   {canDuck
-                    ? 'Attenuate target track by -8 dB while voice track speaks'
-                    : 'Requires at least 2 audio tracks in clip'}
+                    ? 'Turns the game down a little whenever your mic picks up your voice'
+                    : 'Needs a clip with separate game and mic tracks'}
                 </div>
               </div>
               <input
@@ -1282,7 +1320,7 @@ export const EditorView: React.FC = () => {
           <div className="card-body stack-md">
             <div className="row" style={{ gap: 6 }}>
               <Crop size={14} />
-              <strong>Crop Presets &amp; Fast Export</strong>
+              <strong>Crop &amp; Export</strong>
             </div>
 
             <div className="segmented-control">
@@ -1327,23 +1365,31 @@ export const EditorView: React.FC = () => {
               </label>
             )}
 
-            <label className="toggle-row" style={{ marginBottom: 0 }}>
-              <div>
-                <div>One-Click HDR-to-SDR Tonemapping</div>
-                <div className="toggle-description">Hable PQ/HLG → Rec.709 for Discord &amp; web</div>
-              </div>
-              <input
-                type="checkbox"
-                className="toggle-switch"
-                checked={edit.hdr_to_sdr}
-                onChange={(e) => setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))}
-              />
-            </label>
+            {(clip.is_hdr || edit.hdr_to_sdr) && (
+              <label className="toggle-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div>Convert HDR to normal colors</div>
+                  <div className="toggle-description">
+                    Keeps colors right on Discord, phones and the web
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  checked={edit.hdr_to_sdr}
+                  onChange={(e) => setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))}
+                />
+              </label>
+            )}
 
             <label className="toggle-row" style={{ marginBottom: 0 }}>
               <div>
-                <div>Burn Editable Captions into Export</div>
-                <div className="toggle-description">Renders Whisper SRT captions onto video</div>
+                <div>Show captions in the video</div>
+                <div className="toggle-description">
+                  {captions.length > 0
+                    ? 'Draws the captions below onto the exported video'
+                    : 'Make captions below first'}
+                </div>
               </div>
               <input
                 type="checkbox"
@@ -1356,10 +1402,11 @@ export const EditorView: React.FC = () => {
             </label>
 
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Export Preset (Discord + Soundboard + GIF)</span>
+              <span>Export as</span>
               <div className="segmented-control">
                 {(
                   [
+                    ['original_quality', 'Full Quality'],
                     ['discord10_mb', 'Discord 10 MB'],
                     ['discord25_mb', '25 MB'],
                     ['discord50_mb', '50 MB'],
@@ -1406,7 +1453,7 @@ export const EditorView: React.FC = () => {
           <div className="card-body stack-md">
             <div className="row" style={{ gap: 6 }}>
               <Bookmark size={14} />
-              <strong>Timestamp Bookmarks ({bookmarks.length})</strong>
+              <strong>Bookmarks ({bookmarks.length})</strong>
             </div>
             <div className="row" style={{ gap: 6 }}>
               <input
@@ -1452,7 +1499,7 @@ export const EditorView: React.FC = () => {
             <div className="row-between">
               <div className="row" style={{ gap: 6 }}>
                 <Subtitles size={14} />
-                <strong>Offline Whisper Captions</strong>
+                <strong>Captions</strong>
               </div>
               <div className="row-wrap" style={{ gap: 6 }}>
                 {tracks.length > 1 && (
@@ -1513,20 +1560,20 @@ export const EditorView: React.FC = () => {
 
             {tracks.length === 0 && (
               <div className="muted" style={{ fontSize: 11 }}>
-                Caption transcription requires at least one audio track.
+                Captions need a clip with sound.
               </div>
             )}
 
             {appInfo && appInfo.whisper_available === false && (
               <div className="muted" style={{ fontSize: 11 }}>
-                Note: <code className="mono">whisper-cli</code> (from whisper.cpp) was not detected
-                on PATH or in bundled sidecars yet. Install it to run local transcription.
+                The captions tool isn&apos;t installed with this copy of the app, so captions
+                can&apos;t be made yet.
               </div>
             )}
             {captions.length === 0 ? (
               <div className="muted">
-                On-demand local Whisper transcription runs only when clicked. Captions are editable,
-                burnable on export, and indexed in FTS5.
+                Press Generate to write captions from the clip&apos;s speech. It runs on this
+                computer, and you can edit the text and search for it in your clips.
               </div>
             ) : (
               <div className="stack">
@@ -1565,13 +1612,12 @@ export const EditorView: React.FC = () => {
           aria-labelledby="replace-modal-title"
         >
           <div className="panel confirm-dialog">
-            <h3 id="replace-modal-title">Replace Original Clip?</h3>
+            <h3 id="replace-modal-title">Trim the original file?</h3>
             <p>
-              This will trim <strong>{clip.game_name}</strong> ({formatMs(trimStart)} –{' '}
-              {trimEndUnbounded ? 'End' : formatMs(trimEnd)}) and overwrite the original file using
-              atomic write-verify-swap.
-              The replacement is verified via FFprobe before swapping, and cannot be undone once
-              complete.
+              This keeps only {formatMs(trimStart)} to{' '}
+              {trimEndUnbounded ? 'the end' : formatMs(trimEnd)} of{' '}
+              <strong>{clip.game_name}</strong> and deletes the rest from the file on disk. You
+              can&apos;t undo this. To keep the full clip, use Export instead.
             </p>
             <div className="confirm-actions">
               <button
@@ -1587,7 +1633,7 @@ export const EditorView: React.FC = () => {
                 className="button button-danger"
                 onClick={() => void handleReplaceOriginal()}
               >
-                Replace Original
+                Trim Original File
               </button>
             </div>
           </div>

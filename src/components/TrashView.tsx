@@ -10,7 +10,7 @@ export const TrashView: React.FC = () => {
     | { kind: 'all'; count: number }
     | null
   >(null);
-  const [deleteFilesOnDisk, setDeleteFilesOnDisk] = useState(false);
+  const [deleteFilesOnDisk, setDeleteFilesOnDisk] = useState(true);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -41,7 +41,7 @@ export const TrashView: React.FC = () => {
     const target = confirmAction;
     const removeDisk = deleteFilesOnDisk;
     setConfirmAction(null);
-    setDeleteFilesOnDisk(false);
+    setDeleteFilesOnDisk(true);
     setBusy(true);
 
     try {
@@ -51,8 +51,8 @@ export const TrashView: React.FC = () => {
           pushToast(
             'info',
             removeDisk
-              ? 'Permanently deleted clip from library and disk.'
-              : 'Removed clip from library index (file kept on disk).',
+              ? 'Clip deleted.'
+              : 'Clip removed from TruongClips. The video file is still on disk.',
           );
         } else {
           pushToast('info', 'Clip was already restored or removed.');
@@ -62,8 +62,8 @@ export const TrashView: React.FC = () => {
         pushToast(
           'info',
           removeDisk
-            ? `Permanently deleted ${count} clip(s) from library and disk.`
-            : `Removed ${count} clip(s) from library index (files kept on disk).`,
+            ? `Deleted ${count} ${count === 1 ? 'clip' : 'clips'}.`
+            : `Removed ${count} ${count === 1 ? 'clip' : 'clips'} from TruongClips. The video files are still on disk.`,
         );
       }
     } catch (err) {
@@ -80,8 +80,8 @@ export const TrashView: React.FC = () => {
         <div>
           <h2>Recently Deleted</h2>
           <div className="view-subtitle">
-            Clips stay recoverable for {config?.trash_retention_days ?? 30} days before automatic
-            purge
+            Deleted clips can be restored for {config?.trash_retention_days ?? 30} days, then
+            they are deleted for good
           </div>
         </div>
         {trashedClips.length > 0 && (
@@ -91,11 +91,11 @@ export const TrashView: React.FC = () => {
               className="button button-danger"
               disabled={busy}
               onClick={() => {
-                setDeleteFilesOnDisk(false);
+                setDeleteFilesOnDisk(true);
                 setConfirmAction({ kind: 'all', count: trashedClips.length });
               }}
             >
-              <Trash2 size={14} /> Empty Trash
+              <Trash2 size={14} /> Delete All Now
             </button>
           </div>
         )}
@@ -104,9 +104,9 @@ export const TrashView: React.FC = () => {
       {trashedClips.length === 0 ? (
         <div className="empty-state">
           <Trash2 size={28} />
-          <div className="empty-state-title">Trash is empty</div>
+          <div className="empty-state-title">Nothing here</div>
           <div className="empty-state-description">
-            Deleted clips can be restored in place or permanently purged here.
+            Clips you delete show up here, so you can restore them if you change your mind.
           </div>
         </div>
       ) : (
@@ -115,7 +115,9 @@ export const TrashView: React.FC = () => {
             <div key={clip.id} className="folder-row">
               <div className="stack">
                 <strong>{clip.game_name}</strong>
-                <span className="mono muted">{clip.file_path}</span>
+                <span className="muted" title={clip.file_path}>
+                  {clip.file_path.split(/[\\/]/).pop()}
+                </span>
               </div>
               <div className="row" style={{ gap: 8 }}>
                 <button
@@ -131,11 +133,11 @@ export const TrashView: React.FC = () => {
                   className="button button-danger-quiet"
                   disabled={busy}
                   onClick={() => {
-                    setDeleteFilesOnDisk(false);
+                    setDeleteFilesOnDisk(true);
                     setConfirmAction({ kind: 'single', clipId: clip.id, name: clip.game_name });
                   }}
                 >
-                  Permanent Delete
+                  Delete Now
                 </button>
               </div>
             </div>
@@ -153,12 +155,11 @@ export const TrashView: React.FC = () => {
           <div className="panel confirm-dialog">
             <h3 id="trash-confirm-title">
               {confirmAction.kind === 'all'
-                ? `Empty ${confirmAction.count} Clip(s) from Trash?`
-                : `Permanently Delete "${confirmAction.name}"?`}
+                ? `Delete ${confirmAction.count} ${confirmAction.count === 1 ? 'clip' : 'clips'} for good?`
+                : `Delete "${confirmAction.name}" for good?`}
             </h3>
             <p>
-              This action removes the clip entry from your TruongClips library permanently and
-              cannot be undone.
+              You can&apos;t undo this.
             </p>
             <label className="row" style={{ gap: 8, cursor: 'pointer', marginBottom: 8 }}>
               <input
@@ -166,7 +167,7 @@ export const TrashView: React.FC = () => {
                 checked={deleteFilesOnDisk}
                 onChange={(e) => setDeleteFilesOnDisk(e.target.checked)}
               />
-              <span>Also delete original video file(s) from disk to free space</span>
+              <span>Delete the video file too and free up space</span>
             </label>
             <div className="confirm-actions">
               <button
@@ -183,7 +184,7 @@ export const TrashView: React.FC = () => {
                 disabled={busy}
                 onClick={() => void handleConfirm()}
               >
-                Confirm Delete
+                Delete
               </button>
             </div>
           </div>

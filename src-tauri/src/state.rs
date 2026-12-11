@@ -254,6 +254,9 @@ impl AppState {
         let now = chrono::Utc::now().timestamp();
         let _ = db.reset_stuck_export_jobs(now);
         if let Ok(expired) = db.purge_expired_trash(now - retention_days * 86_400) {
+            for (clip, _) in &expired {
+                crate::commands::remove_clip_thumbnails(&data_dir, &clip.id);
+            }
             if let Ok(canonical_out) = fs::canonicalize(&cfg.output_dir) {
                 if !truongclips_core::config::is_unc_or_network_path(&canonical_out) {
                     for (clip, safe_to_unlink) in expired {

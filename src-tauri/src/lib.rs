@@ -181,6 +181,7 @@ pub fn run() {
             updater::install_native_update,
             commands::get_app_info,
             commands::start_daemon,
+            commands::clip_thumbnail,
             commands::get_daemon_status,
             commands::ping_daemon,
             commands::trigger_save_replay,

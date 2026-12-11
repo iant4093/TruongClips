@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -40,10 +40,14 @@ impl Default for RecordingConfig {
             width: 1920,
             height: 1080,
             fps: 60,
-            cqp: 22,
-            codec_preference: vec![VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
+            cqp: 20,
+            // H.264 first: the app's own player (WebView2 / WKWebView) cannot show HEVC on
+            // many machines, which left the in-app player blank.
+            codec_preference: vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
             hdr_enabled: false,
-            gpu_downscale: true,
+            // Record at the screen's own size by default (capped at 4K); `width`/`height`
+            // only apply when the user picks a smaller recording size.
+            gpu_downscale: false,
             capture_target: CaptureTarget::ActiveGameOrDisplay,
         }
     }
@@ -625,9 +629,28 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        let cfg: Self = serde_json::from_str(&raw)?;
+        let mut cfg: Self = serde_json::from_str(&raw)?;
+        cfg.migrate();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Moves settings saved by older versions onto the current defaults where the old value was
+    /// only ever the old default (the app had no way to change it).
+    fn migrate(&mut self) {
+        if self.schema_version == 1 {
+            let rec = &mut self.recording;
+            if rec.codec_preference == [VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1] {
+                rec.codec_preference = vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+            }
+            if rec.gpu_downscale && rec.width == 1920 && rec.height == 1080 {
+                rec.gpu_downscale = false;
+            }
+            if rec.cqp == 22 {
+                rec.cqp = 20;
+            }
+            self.schema_version = 2;
+        }
     }
 
     /// Writes configuration durably and atomically (unique temp file + `sync_all` + atomic replace).
@@ -681,6 +704,7 @@ impl AppConfig {
     /// `capture_target`, `mic_device_id`) BEFORE validation so Windows <-> macOS transfers succeed.
     pub fn import_portable_json(raw: &str) -> Result<Self, ConfigError> {
         let mut cfg: Self = serde_json::from_str(raw)?;
+        cfg.migrate();
         cfg.output_dir = default_videos_dir();
         cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         cfg.audio.mic_device_id = None;
@@ -756,6 +780,32 @@ pub fn default_videos_dir() -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn old_default_video_settings_move_to_new_defaults() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        let mut old = AppConfig {
+            schema_version: 1,
+            ..AppConfig::default()
+        };
+        old.recording.codec_preference = vec![VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1];
+        old.recording.gpu_downscale = true;
+        old.recording.cqp = 22;
+        fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        let loaded = AppConfig::load_or_default(&path).expect("load");
+        assert_eq!(loaded.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(loaded.recording, AppConfig::default().recording);
+
+        // A choice the user made stays as it was.
+        old.recording.cqp = 18;
+        old.recording.width = 2560;
+        old.recording.height = 1440;
+        fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        let loaded = AppConfig::load_or_default(&path).expect("load");
+        assert_eq!(loaded.recording.cqp, 18);
+        assert!(loaded.recording.gpu_downscale);
+    }
 
     #[test]
     fn config_round_trip_atomic_save() {
