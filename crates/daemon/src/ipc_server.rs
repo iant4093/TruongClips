@@ -883,7 +883,7 @@ async fn dispatch_request(
                             .retain(|r| r.pid != pid);
                         (
                             IpcResponse::Ack {
-                                message: format!("Stopped the other recorder."),
+                                message: "Stopped the other recorder.".into(),
                             },
                             false,
                         )

@@ -712,7 +712,7 @@ pub fn stage_remux_segments_off_lock(
     };
     let mut segments = list();
     if segments.is_empty() {
-        return Err("No captured ring-buffer segments available yet.".into());
+        return Err("Nothing recorded yet. Try again in a few seconds.".into());
     }
 
     if snap.is_capturing {
@@ -738,10 +738,7 @@ pub fn stage_remux_segments_off_lock(
         }
         if !finished {
             if segments.len() < 2 {
-                return Err(
-                    "Waiting for the first finalized ring-buffer segment. Try again in 2–5 seconds."
-                        .into(),
-                );
+                return Err("Still starting up. Try again in a few seconds.".into());
             }
             segments.pop();
         }
@@ -755,10 +752,7 @@ pub fn stage_remux_segments_off_lock(
         .collect();
 
     if non_empty.is_empty() {
-        return Err(
-            "Ring-buffer segments are still initializing (< 1 KB). Wait 2–3 seconds and try again."
-                .into(),
-        );
+        return Err("Still starting up. Try again in a few seconds.".into());
     }
 
     let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -791,7 +785,7 @@ pub fn stage_remux_segments_off_lock(
     }
     if staged.is_empty() {
         let _ = fs::remove_dir_all(&stage_dir);
-        return Err("All candidate ring-buffer segments were rotated; try again.".into());
+        return Err("Couldn't save. Try again.".into());
     }
 
     Ok((stage_dir, staged, buffered_secs))
@@ -870,7 +864,7 @@ pub fn remux_staged_segments_to_mp4(
 ) -> Result<usize, String> {
     let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
     if segments.is_empty() {
-        return Err("No captured ring-buffer segments available yet.".into());
+        return Err("Nothing recorded yet. Try again in a few seconds.".into());
     }
     if let Some(parent) = dest_mp4.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -881,7 +875,7 @@ pub fn remux_staged_segments_to_mp4(
     for seg in segments {
         let raw = seg.to_string_lossy();
         if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
-            return Err("Staged segment path contains unsupported control characters.".into());
+            return Err("The clips folder name has characters that can't be used.".into());
         }
         let escaped = raw.replace('\\', "/").replace('\'', "'\\''");
         content.push_str(&format!("file '{escaped}'\n"));
