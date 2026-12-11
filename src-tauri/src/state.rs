@@ -140,10 +140,28 @@ fn sweep_stale_temp_artifacts(data_dir: &Path) {
     if !has_no_symlink_ancestors(data_dir) || !is_real_dir(data_dir) {
         return;
     }
-    for sub in ["whisper_work", "montage_work", "previews"] {
+    for sub in ["whisper_work", "montage_work"] {
         let dir = data_dir.join(sub);
         if is_real_dir(&dir) {
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+    // Leftover export previews go, but the library's saved stills stay so they aren't all made
+    // again on every launch.
+    let previews = data_dir.join("previews");
+    if is_real_dir(&previews) {
+        if let Ok(entries) = fs::read_dir(&previews) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_name() == "thumbs" && is_real_dir(&path) {
+                    continue;
+                }
+                if is_real_dir(&path) {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
         }
     }
     // Sweep only stale (>60s) chime WAV files so we never race with an actively running daemon's afplay.

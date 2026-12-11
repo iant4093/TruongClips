@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  CircleDot,
   Film,
+  FolderMinus,
   FolderPlus,
   Layers,
+  Pencil,
   Search,
   Star,
   Trash2,
@@ -186,21 +187,31 @@ export const LibraryView: React.FC = () => {
     config,
     appInfo,
     daemonConnected,
-    daemonStatus,
     competingRecorders,
+    collections,
+    libraryScope,
+    showLibrary,
     openClipInEditor,
     refreshLibrary,
     startDaemon,
     pingDaemon,
-    toggleRecording,
     stopCompetingRecorder,
     pushToast,
   } = useStudioStore();
 
+  const activeCollection = libraryScope.startsWith('col:')
+    ? (collections.find((c) => `col:${c.id}` === libraryScope) ?? null)
+    : null;
+  const favoritesOnly = libraryScope === 'favorites';
+  // Clip ids in the open collection; null while loading or when no collection is open.
+  const [collectionIds, setCollectionIds] = useState<Set<string> | null>(null);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [confirmDeleteCollection, setConfirmDeleteCollection] = useState(false);
+  const [newCollectionForSelection, setNewCollectionForSelection] = useState<string | null>(null);
+
   const [query, setQuery] = useState('');
   const [ftsHits, setFtsHits] = useState<LibrarySearchHit[] | null>(null);
   const [selectedGame, setSelectedGame] = useState<string>('ALL');
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [groupBySession, setGroupBySession] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [stitching, setStitching] = useState(false);
@@ -228,6 +239,101 @@ export const LibraryView: React.FC = () => {
     }, 150);
     return () => window.clearTimeout(timer);
   }, [query]);
+
+  // Load which clips are in the open collection. `collections` changes after every add or
+  // remove (its counts move), which reloads the list too.
+  const activeCollectionId = activeCollection?.id ?? null;
+  useEffect(() => {
+    setRenaming(null);
+    setConfirmDeleteCollection(false);
+  }, [activeCollectionId]);
+  useEffect(() => {
+    if (!activeCollectionId || !api.isTauriRuntime()) {
+      setCollectionIds(activeCollectionId ? new Set() : null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listCollectionClipIds(activeCollectionId)
+      .then((ids) => {
+        if (!cancelled) setCollectionIds(new Set(ids));
+      })
+      .catch(() => {
+        if (!cancelled) setCollectionIds(new Set());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCollectionId, collections]);
+
+  const handleAddToCollection = async (target: string) => {
+    if (selectedIds.length === 0) return;
+    try {
+      let collectionId = target;
+      let collectionName = collections.find((c) => c.id === target)?.name ?? '';
+      if (target === '__new__') {
+        const name = (newCollectionForSelection ?? '').trim();
+        if (!name) return;
+        const created = await api.createCollection(name);
+        collectionId = created.id;
+        collectionName = created.name;
+        setNewCollectionForSelection(null);
+      }
+      for (const clipId of selectedIds) {
+        await api.addClipToCollection(collectionId, clipId);
+      }
+      pushToast(
+        'success',
+        `Added ${selectedIds.length} ${selectedIds.length === 1 ? 'clip' : 'clips'} to ${collectionName}.`,
+      );
+      setSelectedIds([]);
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
+  const handleRemoveFromCollection = async (clipIds: string[]) => {
+    if (!activeCollection || clipIds.length === 0) return;
+    try {
+      for (const clipId of clipIds) {
+        await api.removeClipFromCollection(activeCollection.id, clipId);
+      }
+      setSelectedIds((prev) => prev.filter((id) => !clipIds.includes(id)));
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
+  const handleRenameCollection = async () => {
+    if (!activeCollection || renaming === null) return;
+    const name = renaming.trim();
+    if (!name || name === activeCollection.name) {
+      setRenaming(null);
+      return;
+    }
+    try {
+      await api.renameCollection(activeCollection.id, name);
+      setRenaming(null);
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
+  const handleDeleteCollection = async () => {
+    if (!activeCollection) return;
+    try {
+      await api.deleteCollection(activeCollection.id);
+      setConfirmDeleteCollection(false);
+      pushToast('info', `Deleted the collection ${activeCollection.name}. Its clips are still in Clips.`);
+      showLibrary('all');
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
 
   const toggleSelectClip = (clipId: string) => {
     setSelectedIds((prev) =>
@@ -273,13 +379,22 @@ export const LibraryView: React.FC = () => {
     return clips.filter((clip) => {
       if (activeGame !== 'ALL' && clip.game_name !== activeGame) return false;
       if (favoritesOnly && !clip.is_favorite) return false;
+      if (activeCollection && !collectionIds?.has(clip.id)) return false;
       if (!q) return true;
       if (clip.game_name.toLowerCase().includes(q)) return true;
       if (clip.file_path.toLowerCase().includes(q)) return true;
       if (ftsIds?.has(clip.id)) return true;
       return false;
     });
-  }, [clips, activeGame, favoritesOnly, query, ftsHits]);
+  }, [clips, activeGame, favoritesOnly, activeCollection, collectionIds, query, ftsHits]);
+
+  const shownCount = filteredClips.length;
+  const filteredCountLabel = `${shownCount} ${shownCount === 1 ? 'clip' : 'clips'}`;
+
+  useEffect(() => {
+    setSelectedIds([]);
+    setNewCollectionForSelection(null);
+  }, [libraryScope]);
 
   const grouped = useMemo(() => {
     if (!groupBySession) {
@@ -342,32 +457,85 @@ export const LibraryView: React.FC = () => {
     <div className="view-content">
       <div className="view-header">
         <div>
-          <h2>Clips</h2>
+          {renaming !== null && activeCollection ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleRenameCollection();
+              }}
+            >
+              <input
+                autoFocus
+                className="text-input"
+                aria-label="Collection name"
+                maxLength={80}
+                value={renaming}
+                onChange={(e) => setRenaming(e.target.value)}
+                onBlur={() => void handleRenameCollection()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setRenaming(null);
+                }}
+              />
+            </form>
+          ) : (
+            <h2>{activeCollection ? activeCollection.name : favoritesOnly ? 'Favorites' : 'Clips'}</h2>
+          )}
           <div className="view-subtitle tabular">
-            {clips.length} {clips.length === 1 ? 'clip' : 'clips'}
-            {saveHint ? ` · ${saveHint}` : ''}
+            {filteredCountLabel}
+            {saveHint && !activeCollection && !favoritesOnly ? ` · ${saveHint}` : ''}
           </div>
         </div>
         <div className="view-actions">
-          <button
-            type="button"
-            className="button"
-            disabled={importing}
-            onClick={() => void handleImportFolder()}
-          >
-            <FolderPlus size={14} /> {importing ? 'Adding…' : 'Add Folder'}
-          </button>
-          <button
-            type="button"
-            className="button"
-            disabled={!daemonConnected}
-            onClick={() => void toggleRecording()}
-          >
-            <CircleDot size={14} />
-            {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Start Recording'}
-          </button>
+          {activeCollection ? (
+            <>
+              <button
+                type="button"
+                className="button"
+                onClick={() => setRenaming(activeCollection.name)}
+              >
+                <Pencil size={13} /> Rename
+              </button>
+              <button
+                type="button"
+                className="button"
+                onClick={() => setConfirmDeleteCollection(true)}
+              >
+                <Trash2 size={13} /> Delete Collection
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="button"
+              disabled={importing}
+              onClick={() => void handleImportFolder()}
+            >
+              <FolderPlus size={14} /> {importing ? 'Adding…' : 'Add Folder'}
+            </button>
+          )}
         </div>
       </div>
+
+      {confirmDeleteCollection && activeCollection && (
+        <div className="warn-banner">
+          <span>
+            Delete the collection {activeCollection.name}? Only the collection goes away. Its
+            clips stay in Clips.
+          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => void handleDeleteCollection()}
+            >
+              Delete Collection
+            </button>
+            <button type="button" className="button" onClick={() => setConfirmDeleteCollection(false)}>
+              Keep It
+            </button>
+          </div>
+        </div>
+      )}
 
       {!daemonConnected && (
         <div className="warn-banner">
@@ -383,19 +551,88 @@ export const LibraryView: React.FC = () => {
         </div>
       )}
 
-      {selectedIds.length >= 2 && (
+      {selectedIds.length >= 1 && (
         <div className="ok-banner row-between">
-          <span>{selectedIds.length} clips selected. They play in the order you picked them.</span>
-          <div className="row" style={{ gap: 6 }}>
+          <span>
+            {selectedIds.length === 1
+              ? '1 clip selected. Pick one more to join clips into one video.'
+              : `${selectedIds.length} clips selected. Joined videos play in the order you picked them.`}
+          </span>
+          <div className="row-wrap" style={{ gap: 6 }}>
+            {newCollectionForSelection !== null ? (
+              <form
+                className="row"
+                style={{ gap: 6 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleAddToCollection('__new__');
+                }}
+              >
+                <input
+                  autoFocus
+                  className="text-input"
+                  aria-label="New collection name"
+                  placeholder="Collection name"
+                  maxLength={80}
+                  value={newCollectionForSelection}
+                  onChange={(e) => setNewCollectionForSelection(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setNewCollectionForSelection(null);
+                  }}
+                />
+                <button type="submit" className="button">
+                  Create and Add
+                </button>
+              </form>
+            ) : (
+              <select
+                className="text-input"
+                aria-label="Add selected clips to a collection"
+                value=""
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === '__new__') setNewCollectionForSelection('');
+                  else if (v) void handleAddToCollection(v);
+                }}
+              >
+                <option value="">Add to Collection…</option>
+                {collections
+                  .filter((c) => c.id !== activeCollection?.id)
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                <option value="__new__">New Collection…</option>
+              </select>
+            )}
+            {activeCollection && (
+              <button
+                type="button"
+                className="button"
+                onClick={() => void handleRemoveFromCollection(selectedIds)}
+              >
+                <FolderMinus size={13} /> Remove from Collection
+              </button>
+            )}
+            {selectedIds.length >= 2 && (
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={stitching}
+                onClick={() => void handleStitchMontage()}
+              >
+                {stitching ? 'Joining…' : `Join into One Video`}
+              </button>
+            )}
             <button
               type="button"
-              className="button button-primary"
-              disabled={stitching}
-              onClick={() => void handleStitchMontage()}
+              className="button"
+              onClick={() => {
+                setSelectedIds([]);
+                setNewCollectionForSelection(null);
+              }}
             >
-              {stitching ? 'Joining…' : `Join into One Video`}
-            </button>
-            <button type="button" className="button" onClick={() => setSelectedIds([])}>
               Clear
             </button>
           </div>
@@ -455,14 +692,6 @@ export const LibraryView: React.FC = () => {
         <div className="row-wrap">
           <button
             type="button"
-            className={`button ${favoritesOnly ? 'button-primary' : ''}`}
-            aria-pressed={favoritesOnly}
-            onClick={() => setFavoritesOnly((v) => !v)}
-          >
-            <Star size={13} /> Favorites
-          </button>
-          <button
-            type="button"
             className={`button ${groupBySession ? 'button-primary' : ''}`}
             aria-pressed={groupBySession}
             onClick={() => setGroupBySession((v) => !v)}
@@ -492,12 +721,22 @@ export const LibraryView: React.FC = () => {
         <div className="empty-state">
           <Film size={28} />
           <div className="empty-state-title">
-            {clips.length === 0 ? 'No clips yet' : 'No clips match'}
+            {clips.length === 0
+              ? 'No clips yet'
+              : activeCollection && collectionIds?.size === 0
+                ? 'This collection is empty'
+                : favoritesOnly && !clips.some((c) => c.is_favorite)
+                  ? 'No favorites yet'
+                  : 'No clips match'}
           </div>
           <div className="empty-state-description">
             {clips.length === 0
               ? `${saveHint ? `${saveHint}, or press Save Replay at the top.` : 'Press Save Replay at the top to save what just happened.'} You can also add a folder of clips you already have; the files stay where they are.`
-              : 'Try a different search, or turn off the game or Favorites filter.'}
+              : activeCollection && collectionIds?.size === 0
+                ? 'In Clips, tick the clips you want, then choose Add to Collection.'
+                : favoritesOnly && !clips.some((c) => c.is_favorite)
+                  ? 'Press the star on a clip to add it here.'
+                  : 'Try a different search or game.'}
           </div>
         </div>
       ) : (
@@ -554,8 +793,8 @@ export const LibraryView: React.FC = () => {
                       <div className="row" style={{ gap: 6 }}>
                         <input
                           type="checkbox"
-                          aria-label={`Select ${clip.game_name} to join with other clips`}
-                          title="Select to join with other clips"
+                          aria-label={`Select ${clip.game_name}`}
+                          title="Select to add to a collection or join with other clips"
                           checked={selectedIds.includes(clip.id)}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleSelectClip(clip.id)}
@@ -576,10 +815,25 @@ export const LibraryView: React.FC = () => {
                             color={clip.is_favorite ? '#ededed' : 'currentColor'}
                           />
                         </button>
+                        {activeCollection && (
+                          <button
+                            type="button"
+                            className="icon-button"
+                            aria-label="Remove from this collection"
+                            title="Remove from this collection (the clip stays in Clips)"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleRemoveFromCollection([clip.id]);
+                            }}
+                          >
+                            <FolderMinus size={13} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="icon-button"
-                          aria-label="Move to Trash"
+                          aria-label="Move to Recently Deleted"
+                          title="Move to Recently Deleted"
                           onClick={(e) => void handleDelete(e, clip.id)}
                         >
                           <Trash2 size={13} />

@@ -91,6 +91,9 @@ pub struct CollectionRecord {
     pub id: String,
     pub name: String,
     pub created_at: i64,
+    /// Clips in the collection that are not in Recently Deleted.
+    #[serde(default)]
+    pub clip_count: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1354,12 +1357,34 @@ impl Database {
         Ok(hits)
     }
 
-    pub fn create_collection(&self, name: &str, now_ts: i64) -> Result<CollectionRecord, DbError> {
+    fn clean_collection_name(name: &str) -> Result<String, DbError> {
         let clean = name.trim();
         if clean.is_empty() {
+            return Err(DbError::InvalidInput("Give the collection a name.".into()));
+        }
+        if clean.chars().count() > 80 || clean.chars().any(char::is_control) {
             return Err(DbError::InvalidInput(
-                "Collection name cannot be empty.".into(),
+                "Collection names can be up to 80 characters.".into(),
             ));
+        }
+        Ok(clean.to_string())
+    }
+
+    fn collection_name_taken(&self, name: &str, except_id: Option<&str>) -> Result<bool, DbError> {
+        let taken: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM collections WHERE name = ?1 COLLATE NOCASE AND id != ?2",
+            params![name, except_id.unwrap_or("")],
+            |r| r.get(0),
+        )?;
+        Ok(taken > 0)
+    }
+
+    pub fn create_collection(&self, name: &str, now_ts: i64) -> Result<CollectionRecord, DbError> {
+        let clean = Self::clean_collection_name(name)?;
+        if self.collection_name_taken(&clean, None)? {
+            return Err(DbError::InvalidInput(format!(
+                "There's already a collection called \"{clean}\"."
+            )));
         }
         let id = Uuid::new_v4().to_string();
         self.conn.execute(
@@ -1368,20 +1393,50 @@ impl Database {
         )?;
         Ok(CollectionRecord {
             id,
-            name: clean.to_string(),
+            name: clean,
             created_at: now_ts,
+            clip_count: 0,
         })
     }
 
+    pub fn rename_collection(&self, collection_id: &str, name: &str) -> Result<(), DbError> {
+        let clean = Self::clean_collection_name(name)?;
+        if self.collection_name_taken(&clean, Some(collection_id))? {
+            return Err(DbError::InvalidInput(format!(
+                "There's already a collection called \"{clean}\"."
+            )));
+        }
+        self.conn.execute(
+            "UPDATE collections SET name = ?2 WHERE id = ?1",
+            params![collection_id, clean],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the collection only; its clips stay in the library.
+    pub fn delete_collection(&self, collection_id: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM collections WHERE id = ?1",
+            params![collection_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_collections(&self) -> Result<Vec<CollectionRecord>, DbError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, created_at FROM collections ORDER BY name ASC")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT col.id, col.name, col.created_at,
+                    (SELECT COUNT(*) FROM collection_clips cc
+                     INNER JOIN clips c ON c.id = cc.clip_id
+                     WHERE cc.collection_id = col.id AND c.deleted_at IS NULL)
+             FROM collections col
+             ORDER BY col.name COLLATE NOCASE ASC",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok(CollectionRecord {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 created_at: row.get(2)?,
+                clip_count: row.get(3)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1402,6 +1457,18 @@ impl Database {
              VALUES (?1, ?2, ?3)
              ON CONFLICT(collection_id, clip_id) DO NOTHING",
             params![collection_id, clip_id, now_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_clip_from_collection(
+        &self,
+        collection_id: &str,
+        clip_id: &str,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM collection_clips WHERE collection_id = ?1 AND clip_id = ?2",
+            params![collection_id, clip_id],
         )?;
         Ok(())
     }
@@ -1961,6 +2028,18 @@ mod tests {
         db.add_clip_to_collection(&col.id, &clip.id, 1_795_723_206)
             .expect("add to col");
         assert_eq!(db.list_collection_clip_ids(&col.id).expect("ids").len(), 1);
+        assert_eq!(db.list_collections().expect("cols")[0].clip_count, 1);
+        assert!(db.create_collection(" best aces ", 1).is_err());
+        db.rename_collection(&col.id, "Aces").expect("rename");
+        assert_eq!(db.list_collections().expect("cols")[0].name, "Aces");
+        db.remove_clip_from_collection(&col.id, &clip.id)
+            .expect("remove");
+        assert!(db
+            .list_collection_clip_ids(&col.id)
+            .expect("ids")
+            .is_empty());
+        db.add_clip_to_collection(&col.id, &clip.id, 1_795_723_207)
+            .expect("re-add");
 
         let tag = db.upsert_tag("Alex", "squad").expect("tag");
         db.tag_clip(&clip.id, &tag.id).expect("tag clip");

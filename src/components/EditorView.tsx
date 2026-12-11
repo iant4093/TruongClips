@@ -588,7 +588,7 @@ export const EditorView: React.FC = () => {
             style={{ marginTop: 14 }}
             onClick={() => setActiveView('library')}
           >
-            Back to Library
+            Back to Clips
           </button>
         </div>
       </div>
@@ -881,7 +881,7 @@ export const EditorView: React.FC = () => {
             className="button button-quiet"
             onClick={() => setActiveView('library')}
           >
-            <ArrowLeft size={14} /> Library
+            <ArrowLeft size={14} /> Clips
           </button>
           <div style={{ minWidth: 0, flex: 1 }}>
             <h2>{clip.game_name}</h2>

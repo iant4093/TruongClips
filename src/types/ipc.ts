@@ -103,6 +103,7 @@ export interface DaemonStatus {
   competing_recorders: CompetingRecorderSummary[];
   /** Clips the daemon has saved to the library since it started (absent on older daemons). */
   clips_saved?: number;
+  voice_trigger?: string | null;
 }
 
 export interface LiveBufferInfo {
@@ -262,6 +263,7 @@ export interface CollectionRecord {
   id: string;
   name: string;
   created_at: number;
+  clip_count?: number;
 }
 
 export interface TagRecord {

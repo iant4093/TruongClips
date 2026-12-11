@@ -69,7 +69,7 @@ export const ExportsAndStorageView: React.FC = () => {
     <div className="view-content">
       <div className="view-header">
         <div>
-          <h2>Exports &amp; Storage</h2>
+          <h2>Exports</h2>
           <div className="view-subtitle">Your exports and how much space your clips use</div>
         </div>
       </div>

@@ -109,6 +109,10 @@ pub struct DaemonStatus {
     /// hotkey saves one.
     #[serde(default)]
     pub clips_saved: u64,
+    /// Plain words on the spoken "save a replay" phrase: listening, or what it still needs.
+    /// `None` when it's off.
+    #[serde(default)]
+    pub voice_trigger: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
 import { AlertTriangle, Download, ExternalLink, FolderOpen, Save, Shield, Upload } from 'lucide-react';
 import { displayHotkey } from '../lib/format';
@@ -216,10 +217,10 @@ export const SettingsView: React.FC = () => {
         </>
       )}
 
-      <div className="section-title">Video</div>
+      <div className="section-title">Recording</div>
       <div className="card">
         <div className="card-body stack-md">
-          <div className="grid-3">
+          <div className="grid-2">
             <label className="settings-field" style={{ marginBottom: 0 }}>
               <span>Recording size</span>
               <select
@@ -300,73 +301,6 @@ export const SettingsView: React.FC = () => {
                 )}
               </select>
             </label>
-          </div>
-          <div className="muted" style={{ fontSize: 12 }}>
-            Higher quality and bigger sizes look sharper but make larger files. Changing these
-            starts the replay over.
-          </div>
-        </div>
-      </div>
-
-      <div className="section-title">Storage &amp; Naming</div>
-      <div className="card">
-        <div className="folder-row">
-          <div className="stack">
-            <strong>Clips folder</strong>
-            <span className="mono muted">
-              {draft?.output_dir ?? 'Videos/TruongClips'}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="button"
-            disabled={!draft}
-            onClick={() => void handlePickOutputDir()}
-          >
-            <FolderOpen size={13} /> Choose Folder
-          </button>
-        </div>
-        <div className="card-body stack-md">
-          <label className="toggle-row" style={{ marginBottom: 0 }}>
-            <div>
-              <div>A folder for each game</div>
-              <div className="toggle-description">
-                Saves clips into folders named after the game, like Valorant or Desktop
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              className="toggle-switch"
-              disabled={!draft}
-              checked={draft?.nvidia_folder_structure ?? true}
-              onChange={(e) =>
-                draft && setDraft({ ...draft, nvidia_folder_structure: e.target.checked })
-              }
-            />
-          </label>
-          <label className="settings-field" style={{ marginBottom: 0 }}>
-            <span>File name ({`{game}, {date}, {time}, {ms}, {tag}`} fill in automatically)</span>
-            <input
-              type="text"
-              className="text-input mono"
-              disabled={!draft}
-              value={draft?.naming_template ?? '{game} {date} - {time}.{ms}.DVR.mp4'}
-              onChange={(e) =>
-                draft && setDraft({ ...draft, naming_template: e.target.value })
-              }
-            />
-          </label>
-        </div>
-      </div>
-
-      <div className="section-title">Replay &amp; Recorder</div>
-      <div className="card">
-        <div className="card-body stack-md">
-          <div className="muted">
-            The replay is kept on disk as short rolling files, so it uses very little memory.
-          </div>
-
-          <div className="grid-3">
             <label className="settings-field" style={{ marginBottom: 0 }}>
               <span>Replay length (seconds)</span>
               <input
@@ -396,7 +330,11 @@ export const SettingsView: React.FC = () => {
               />
             </label>
           </div>
-
+          <div className="muted" style={{ fontSize: 12 }}>
+            The replay is kept on disk as short rolling files, so it uses very little memory.
+            Higher quality and bigger sizes look sharper but make larger files. Changing these
+            starts the replay over.
+          </div>
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
               <div>Start the recorder when I log in</div>
@@ -467,6 +405,59 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
+      <div className="section-title">Saving</div>
+      <div className="card">
+        <div className="folder-row">
+          <div className="stack">
+            <strong>Clips folder</strong>
+            <span className="mono muted">
+              {draft?.output_dir ?? 'Videos/TruongClips'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="button"
+            disabled={!draft}
+            onClick={() => void handlePickOutputDir()}
+          >
+            <FolderOpen size={13} /> Choose Folder
+          </button>
+        </div>
+        <div className="card-body stack-md">
+          <label className="toggle-row" style={{ marginBottom: 0 }}>
+            <div>
+              <div>A folder for each game</div>
+              <div className="toggle-description">
+                Saves clips into folders named after the game, like Valorant or Desktop
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle-switch"
+              disabled={!draft}
+              checked={draft?.nvidia_folder_structure ?? true}
+              onChange={(e) =>
+                draft && setDraft({ ...draft, nvidia_folder_structure: e.target.checked })
+              }
+            />
+          </label>
+          <label className="settings-field" style={{ marginBottom: 0 }}>
+            <span>File name ({`{game}, {date}, {time}, {ms}, {tag}`} fill in automatically)</span>
+            <input
+              type="text"
+              className="text-input mono"
+              disabled={!draft}
+              value={draft?.naming_template ?? '{game} {date} - {time}.{ms}.DVR.mp4'}
+              onChange={(e) =>
+                draft && setDraft({ ...draft, naming_template: e.target.value })
+              }
+            />
+          </label>
+        </div>
+      </div>
+
+      <VoiceSettings draft={draft} setDraft={setDraft} saved={config} />
+
       <div className="section-title">Hotkeys</div>
       <div className="card">
         <div className="folder-row">
@@ -503,8 +494,11 @@ export const SettingsView: React.FC = () => {
         </div>
       )}
 
-      <div className="section-title">Back Up Settings</div>
-      <div className="card">
+      <div className="section-title">Back Up and Restore</div>
+      <details className="card">
+        <summary className="card-body" style={{ cursor: 'pointer' }}>
+          Copy your settings to another computer, or restore them
+        </summary>
         <div className="card-body stack-md">
           <div className="row" style={{ gap: 8 }}>
             <button type="button" className="button" onClick={() => void handleExportPortable()}>
@@ -531,10 +525,10 @@ export const SettingsView: React.FC = () => {
             Restoring keeps this computer&apos;s clips folder and login setting.
           </div>
         </div>
-      </div>
+      </details>
 
-      <div className="section-title">Anti-Cheat</div>
-      <div className="card">
+      <div className="section-title">About</div>
+      <div className="card" style={{ marginBottom: 10 }}>
         <div className="card-body row" style={{ gap: 10 }}>
           <Shield size={16} />
           <span className="muted">
@@ -543,8 +537,6 @@ export const SettingsView: React.FC = () => {
           </span>
         </div>
       </div>
-
-      <div className="section-title">Updates</div>
       <UpdateCard
         appName={appInfo?.name ?? 'TruongClips'}
         currentVersion={appInfo?.version ?? '0.1.0'}
@@ -552,5 +544,141 @@ export const SettingsView: React.FC = () => {
         onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)}
       />
     </div>
+  );
+};
+
+const VOICE_MODEL_IDS = ['tiny.en', 'base.en', 'tiny', 'base'];
+
+const VoiceSettings: React.FC<{
+  draft: AppConfig | null;
+  setDraft: React.Dispatch<React.SetStateAction<AppConfig | null>>;
+  saved: AppConfig | null;
+}> = ({ draft, setDraft, saved }) => {
+  const { whisperModels, daemonStatus, daemonConnected, refreshWhisperModels, refreshDaemon, pushToast } =
+    useStudioStore();
+  const [downloading, setDownloading] = useState<string | null>(null);
+
+  const installed = VOICE_MODEL_IDS.some(
+    (id) => whisperModels.find((m) => m.id === id)?.installed,
+  );
+  const tiny = whisperModels.find((m) => m.id === 'tiny.en');
+
+  useEffect(() => {
+    if (!api.isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<{ model_id: string; downloaded: number; total: number | null }>(
+      'whisper-download-progress',
+      (ev) => {
+        if (!active || ev.payload.model_id !== 'tiny.en') return;
+        if (ev.payload.total && ev.payload.total > 0) {
+          setDownloading(
+            `${Math.min(100, Math.round((ev.payload.downloaded / ev.payload.total) * 100))}%`,
+          );
+        }
+      },
+    )
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleDownload = async () => {
+    if (downloading !== null) return;
+    setDownloading('0%');
+    try {
+      await api.downloadWhisperModel('tiny.en');
+      await refreshWhisperModels();
+      await refreshDaemon();
+      pushToast('success', 'Voice model downloaded.');
+    } catch (err) {
+      pushToast('error', `The voice model couldn't be downloaded: ${String(err)}`);
+    } finally {
+      setDownloading(null);
+    }
+  };
+
+  const enabled = draft?.ai.wake_word_enabled ?? false;
+  const changedNotSaved =
+    !!draft &&
+    !!saved &&
+    (draft.ai.wake_word_enabled !== saved.ai.wake_word_enabled ||
+      draft.ai.wake_word_phrase !== saved.ai.wake_word_phrase);
+
+  let status: string | null = null;
+  if (enabled) {
+    if (changedNotSaved) status = 'Press Save Changes to turn this on.';
+    else if (!daemonConnected) status = 'The recorder is off, so nothing is listening right now.';
+    else status = daemonStatus?.voice_trigger ?? null;
+  }
+
+  return (
+    <>
+      <div className="section-title">Voice</div>
+      <div className="card">
+        <div className="card-body stack-md">
+          <label className="toggle-row" style={{ marginBottom: 0 }}>
+            <div>
+              <div>Save a replay when I say a phrase</div>
+              <div className="toggle-description">
+                Listens to your mic only while the recorder runs and your mic isn&apos;t muted.
+                Everything stays on this computer.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle-switch"
+              disabled={!draft}
+              checked={enabled}
+              onChange={(e) =>
+                draft &&
+                setDraft({ ...draft, ai: { ...draft.ai, wake_word_enabled: e.target.checked } })
+              }
+            />
+          </label>
+          <label className="settings-field" style={{ marginBottom: 0 }}>
+            <span>Phrase</span>
+            <input
+              type="text"
+              className="text-input"
+              disabled={!draft || !enabled}
+              maxLength={64}
+              placeholder="Clip that"
+              value={draft?.ai.wake_word_phrase ?? 'Clip that'}
+              onChange={(e) =>
+                draft && setDraft({ ...draft, ai: { ...draft.ai, wake_word_phrase: e.target.value } })
+              }
+            />
+          </label>
+          {!installed && (
+            <div className="row-between" style={{ gap: 10 }}>
+              <span className="muted" style={{ fontSize: 12 }}>
+                This needs a small voice model
+                {tiny ? ` (${tiny.size_mb} MB)` : ''}, downloaded once.
+              </span>
+              <button
+                type="button"
+                className="button"
+                disabled={downloading !== null || !api.isTauriRuntime()}
+                onClick={() => void handleDownload()}
+              >
+                <Download size={13} /> {downloading ? `Downloading ${downloading}` : 'Download'}
+              </button>
+            </div>
+          )}
+          {status && (
+            <div className="muted" style={{ fontSize: 12 }}>
+              {status}
+            </div>
+          )}
+        </div>
+      </div>
+    </>
   );
 };
