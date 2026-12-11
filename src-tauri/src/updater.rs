@@ -178,7 +178,7 @@ pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, Strin
             return Ok(UpdateFeedStatus {
                 available: false,
                 version: None,
-                notes: Some(format!("Updater unavailable: {err}")),
+                notes: Some(format!("Updates aren't working right now: {err}")),
             });
         }
     };
@@ -197,7 +197,7 @@ pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, Strin
         Err(err) => Ok(UpdateFeedStatus {
             available: false,
             version: None,
-            notes: Some(format!("Update feed unavailable: {err}")),
+            notes: Some(format!("Couldn't reach GitHub: {err}")),
         }),
     }
 }
@@ -209,7 +209,7 @@ pub async fn install_native_update(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let Some(_update_guard) = state.try_lock_update() else {
-        return Err("An update installation is already in progress.".into());
+        return Err("The update is already installing.".into());
     };
 
     let exit_handle = app.clone();
@@ -224,14 +224,14 @@ pub async fn install_native_update(
             exit_handle.cleanup_before_exit();
         })
         .build()
-        .map_err(|e| format!("Updater unavailable: {e}"))?;
+        .map_err(|e| format!("Updates aren't working right now: {e}"))?;
 
     let Some(update) = updater
         .check()
         .await
         .map_err(|e| format!("Couldn't check for updates: {e}"))?
     else {
-        return Err("No update available.".to_string());
+        return Err("You're up to date.".to_string());
     };
 
     let downloaded = Arc::new(AtomicU64::new(0));
@@ -312,7 +312,7 @@ pub async fn install_native_update(
             .unwrap_or(false);
             if !exited {
                 return Err(format!(
-                    "Background daemon (PID {pid}) did not stop cleanly before update ({err}). Stop any active recording and try again."
+                    "The recorder didn't stop in time ({err}). Stop any recording and try again."
                 ));
             }
         } else {
@@ -323,7 +323,7 @@ pub async fn install_native_update(
             .unwrap_or(false);
             if !exited {
                 return Err(format!(
-                    "Background daemon (PID {pid}) is still running after quiesce. Stop any active recording and try again."
+                    "The recorder is still running. Stop any recording and try again."
                 ));
             }
         }
@@ -388,8 +388,7 @@ pub async fn install_native_update(
     if !drained {
         respawn_daemon_and_wait(&endpoint, &state).await;
         return Err(
-            "An active export, trim, montage, or model download is still finishing. Wait a moment and retry the update."
-                .into(),
+            "An export or download is still running. Try the update again when it finishes.".into(),
         );
     }
 
@@ -406,7 +405,7 @@ pub async fn install_native_update(
         match tokio::task::spawn_blocking(move || update.install(bytes)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e.to_string()),
-            Err(e) => Err(format!("Update install worker failed: {e}")),
+            Err(e) => Err(format!("{e}")),
         };
 
     if let Err(e) = install_res {

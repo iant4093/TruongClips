@@ -13,7 +13,7 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("Couldn't open the library: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Invalid input: {0}")]
+    #[error("{0}")]
     InvalidInput(String),
 }
 
@@ -301,7 +301,7 @@ impl Database {
         let existing_ver = self.schema_version().unwrap_or(0);
         if existing_ver > LATEST_SCHEMA_VERSION {
             return Err(DbError::InvalidInput(format!(
-                "Database schema version {existing_ver} is newer than supported version {LATEST_SCHEMA_VERSION}"
+                "This library was made by a newer TruongClips (version {existing_ver}, this one reads {LATEST_SCHEMA_VERSION}). Update TruongClips."
             )));
         }
         if existing_ver == LATEST_SCHEMA_VERSION {
@@ -318,7 +318,7 @@ impl Database {
             let mut current = self.schema_version()?;
             if current > LATEST_SCHEMA_VERSION {
                 return Err(DbError::InvalidInput(format!(
-                    "Database schema version {current} is newer than supported version {LATEST_SCHEMA_VERSION}"
+                    "This library was made by a newer TruongClips (version {current}, this one reads {LATEST_SCHEMA_VERSION}). Update TruongClips."
                 )));
             }
             if current < 1 {
@@ -362,7 +362,7 @@ impl Database {
         self.with_immediate_tx(|| {
             if self.path_exists_in_db(&clip.file_path)? {
                 return Err(DbError::InvalidInput(format!(
-                    "Clip path already exists in database: {}",
+                    "That clip is already in your library: {}",
                     clip.file_path
                 )));
             }
@@ -935,7 +935,7 @@ impl Database {
                 .optional()?;
             if collision.is_some() {
                 return Err(DbError::InvalidInput(format!(
-                    "Cannot update clip path: another clip already references '{new_path}'"
+                    "Another clip already uses that file: {new_path}"
                 )));
             }
             let updated = if let Some(uuid) = drive_uuid {
@@ -1181,7 +1181,7 @@ impl Database {
         if let Some(end) = edit.trim_end_ms {
             if end <= start {
                 return Err(DbError::InvalidInput(
-                    "trim_end_ms must be greater than trim_start_ms.".into(),
+                    "The end must come after the start.".into(),
                 ));
             }
         }
@@ -1492,7 +1492,7 @@ impl Database {
     pub fn upsert_tag(&self, name: &str, tag_type: &str) -> Result<TagRecord, DbError> {
         let clean = name.trim();
         if clean.is_empty() {
-            return Err(DbError::InvalidInput("Tag name cannot be empty.".into()));
+            return Err(DbError::InvalidInput("Give the tag a name.".into()));
         }
         let id = Uuid::new_v4().to_string();
         self.conn.execute(
