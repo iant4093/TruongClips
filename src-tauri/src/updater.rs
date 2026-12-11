@@ -229,7 +229,7 @@ pub async fn install_native_update(
     let Some(update) = updater
         .check()
         .await
-        .map_err(|e| format!("Failed to check for updates: {e}"))?
+        .map_err(|e| format!("Couldn't check for updates: {e}"))?
     else {
         return Err("No update available.".to_string());
     };
@@ -273,7 +273,7 @@ pub async fn install_native_update(
             },
         )
         .await
-        .map_err(|e| format!("Failed to download update: {e}"))?;
+        .map_err(|e| format!("Couldn't download the update: {e}"))?;
 
     // Quiesce & cleanly shut down the daemon while holding `daemon_start_lock` so no concurrent
     // startup can respawn the daemon while files are being swapped.
@@ -415,7 +415,7 @@ pub async fn install_native_update(
         // Restart the daemon cleanly and wait for IPC readiness under `_daemon_guard` so an
         // immediate retry cannot miss the respawned daemon PID.
         respawn_daemon_and_wait(&endpoint, &state).await;
-        return Err(format!("Failed to install update: {e}"));
+        return Err(format!("Couldn't install the update: {e}"));
     }
 
     // Only mark permanent shutdown once installation succeeded and we are restarting.

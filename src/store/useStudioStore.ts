@@ -206,7 +206,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       set(patch);
 
       if (failures.length > 0) {
-        get().pushToast('error', `Partial studio load issue (${failures.join(', ')}).`);
+        get().pushToast('error', `Couldn't load ${failures.join(', ')}.`);
       }
     } finally {
       set({ loading: false });
@@ -354,7 +354,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       get().pushToast('success', 'Settings saved.');
       await get().refreshDaemon();
     } catch (err) {
-      get().pushToast('error', `Could not save settings: ${String(err)}`);
+      get().pushToast('error', `Couldn't save settings: ${String(err)}`);
     }
   },
 
@@ -374,7 +374,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         await api.dismissPostUpdateMarker();
       }
     } catch (err) {
-      get().pushToast('error', `Could not clear post-update marker: ${String(err)}`);
+      get().pushToast('error', `Couldn't save that: ${String(err)}`);
     } finally {
       set((s) => ({
         macPermissions: s.macPermissions

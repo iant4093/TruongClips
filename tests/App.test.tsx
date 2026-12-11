@@ -83,7 +83,7 @@ describe('TruongClips Studio Shell', () => {
       expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument();
     });
     expect(screen.getByText('Alt+F10')).toBeInTheDocument();
-    expect(screen.getByText(/kept on disk as short rolling files/i)).toBeInTheDocument();
+    expect(screen.getByText(/Changing them restarts the replay/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Check for Updates/i })).toBeInTheDocument();
   });
 
@@ -133,7 +133,7 @@ describe('TruongClips Studio Shell', () => {
       expect(screen.getByText(/Recording Counter-Strike 2/)).toBeInTheDocument();
     });
     expect(screen.getByText('NVIDIA RTX 4080')).toBeInTheDocument();
-    expect(screen.getByText('Ready to save replays')).toBeInTheDocument();
+    expect(screen.getAllByText('Ready').length).toBeGreaterThan(0);
   });
 
   it('shows macOS Post-Update TCC re-grant modal when recommended', async () => {
@@ -150,7 +150,7 @@ describe('TruongClips Studio Shell', () => {
     });
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText('Re-enable macOS Capture Permissions')).toBeInTheDocument();
+      expect(screen.getByText('Turn recording back on')).toBeInTheDocument();
     });
   });
 
@@ -205,7 +205,7 @@ describe('TruongClips Studio Shell', () => {
       expect(screen.getByRole('heading', { name: 'Best Plays' })).toBeInTheDocument();
     });
     expect(screen.getByRole('button', { name: /Rename/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Delete Collection/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     expect(screen.getByText(/Only the collection goes away/)).toBeInTheDocument();
   });
 
@@ -213,7 +213,7 @@ describe('TruongClips Studio Shell', () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     await waitFor(() => {
-      expect(screen.getByText('Save a replay when I say a phrase')).toBeInTheDocument();
+      expect(screen.getByText('Save a replay when I say')).toBeInTheDocument();
     });
   });
 });

@@ -382,7 +382,7 @@ impl AppState {
             .lock()
             .map_err(|_| "Clip operation lock poisoned".to_string())?;
         if self.is_quiescing_or_shutting_down() {
-            return Err("App is updating or shutting down; operation canceled.".into());
+            return Err("TruongClips is closing or updating. Try again after it restarts.".into());
         }
         if !set.insert(clip_id.to_string()) {
             return Err("Another file operation is already running on this clip.".into());
@@ -399,7 +399,7 @@ impl AppState {
             .lock()
             .map_err(|_| "Model download lock poisoned".to_string())?;
         if self.is_quiescing_or_shutting_down() {
-            return Err("App is updating or shutting down; download canceled.".into());
+            return Err("TruongClips is closing or updating. Try again after it restarts.".into());
         }
         if !set.insert(model_id.to_string()) {
             return Err(format!("Model '{model_id}' is already downloading."));
@@ -415,7 +415,7 @@ impl AppState {
             .lock()
             .map_err(|_| "Background operation lock poisoned".to_string())?;
         if self.is_quiescing_or_shutting_down() {
-            return Err("App is updating or shutting down; operation canceled.".into());
+            return Err("TruongClips is closing or updating. Try again after it restarts.".into());
         }
         *count += 1;
         Ok(BgOpGuard {

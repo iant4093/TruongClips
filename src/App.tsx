@@ -56,13 +56,13 @@ function formatStateLabel(state: string | undefined): string {
     case 'recording_session':
       return 'Recording';
     case 'paused_afk':
-      return 'Paused (AFK)';
+      return 'Paused (away)';
     case 'paused_sensitive_window':
-      return 'Paused (Private Window)';
+      return 'Paused (private window)';
     case 'paused_low_disk':
-      return 'Paused (Low Disk)';
+      return 'Paused (disk full)';
     default:
-      return 'Not Recording';
+      return 'Off';
   }
 }
 
@@ -360,7 +360,7 @@ export const App: React.FC = () => {
               disabled={!daemonConnected}
               title={
                 config?.hotkeys.save_replay
-                  ? `Saves the last ${formatSeconds(config.buffer.duration_secs)} (${config.hotkeys.save_replay})`
+                  ? `Save the last ${formatSeconds(config.buffer.duration_secs)} (${config.hotkeys.save_replay})`
                   : undefined
               }
               onClick={() => void triggerSaveReplay()}
@@ -392,11 +392,11 @@ export const App: React.FC = () => {
           aria-labelledby="tcc-modal-title"
         >
           <div className="panel confirm-dialog">
-            <h3 id="tcc-modal-title">Re-enable macOS Capture Permissions</h3>
+            <h3 id="tcc-modal-title">Turn recording back on</h3>
             <p>
-              Because macOS release builds are ad-hoc signed, ensure{' '}
-              <strong>Screen Recording</strong> and <strong>System Audio Recording</strong> are
-              enabled (or toggled off and back on after updating) in System Settings.
+              After an update, macOS may stop TruongClips from recording. In System Settings, turn{' '}
+              <strong>Screen Recording</strong> and <strong>System Audio Recording</strong> off and
+              on again for TruongClips.
             </p>
             <div className="stack" style={{ gap: 8 }}>
               <button
@@ -410,7 +410,7 @@ export const App: React.FC = () => {
                   }
                 }}
               >
-                <ExternalLink size={13} /> Open Screen Recording Settings
+                <ExternalLink size={13} /> Screen Recording
               </button>
               <button
                 type="button"
@@ -423,7 +423,7 @@ export const App: React.FC = () => {
                   }
                 }}
               >
-                <ExternalLink size={13} /> Open System Audio Recording Settings
+                <ExternalLink size={13} /> System Audio Recording
               </button>
             </div>
             <div className="confirm-actions">

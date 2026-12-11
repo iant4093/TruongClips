@@ -8,18 +8,18 @@ import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig } from '../types/ipc';
 
 const RESOLUTIONS: Array<{ id: string; label: string; size?: [number, number] }> = [
-  { id: 'native', label: 'Same as my screen (up to 4K)' },
+  { id: 'native', label: 'Match my screen (up to 4K)' },
   { id: '2160', label: '4K (2160p)', size: [3840, 2160] },
   { id: '1440', label: '1440p', size: [2560, 1440] },
   { id: '1080', label: '1080p', size: [1920, 1080] },
-  { id: '720', label: '720p (smallest files)', size: [1280, 720] },
+  { id: '720', label: '720p', size: [1280, 720] },
 ];
 
 const QUALITIES: Array<{ cqp: number; label: string }> = [
-  { cqp: 16, label: 'Best (largest files)' },
+  { cqp: 16, label: 'Best' },
   { cqp: 20, label: 'High (recommended)' },
   { cqp: 24, label: 'Medium' },
-  { cqp: 28, label: 'Low (small files)' },
+  { cqp: 28, label: 'Low' },
 ];
 
 function resolutionId(cfg: AppConfig): string {
@@ -85,7 +85,7 @@ export const SettingsView: React.FC = () => {
   const handlePickOutputDir = async () => {
     if (!draft || !api.isTauriRuntime()) return;
     try {
-      const chosen = await api.pickFolder('Select Clips Output Directory');
+      const chosen = await api.pickFolder('Choose clips folder');
       if (chosen) {
         setDraft((prev) => (prev ? { ...prev, output_dir: chosen } : prev));
       }
@@ -99,7 +99,7 @@ export const SettingsView: React.FC = () => {
     try {
       const json = await api.exportPortableConfig();
       setPortableJson(json);
-      pushToast('success', 'Your settings backup is in the box below. Copy it somewhere safe.');
+      pushToast('success', 'Backup text is below. Copy it somewhere safe.');
     } catch (err) {
       pushToast('error', String(err));
     }
@@ -112,10 +112,10 @@ export const SettingsView: React.FC = () => {
       await importConfig(portableJson);
       pushToast(
         'success',
-        'Settings restored. This computer\'s clips folder and login setting were kept.',
+        'Settings restored.',
       );
     } catch (err) {
-      pushToast('error', `That backup couldn't be restored: ${String(err)}`);
+      pushToast('error', `Couldn't restore: ${String(err)}`);
     } finally {
       setSaving(false);
     }
@@ -143,7 +143,7 @@ export const SettingsView: React.FC = () => {
         <div>
           <h2>Settings</h2>
           <div className="view-subtitle">
-            {unsaved ? 'You have changes that are not saved yet' : 'Changes apply when you press Save'}
+            {unsaved ? 'Unsaved changes' : 'All changes saved'}
           </div>
         </div>
         {draft && (
@@ -167,15 +167,15 @@ export const SettingsView: React.FC = () => {
           <div className="stack" style={{ gap: 2 }}>
             <strong>Video tools are missing</strong>
             <span className="muted">
-              Exports and trimming won&apos;t work until the app is reinstalled.
+              Reinstall TruongClips to fix exports and trimming.
             </span>
           </div>
           <div className="row" style={{ gap: 6 }}>
             <span className={`badge ${appInfo?.ffmpeg_available ? 'badge-ok' : 'badge-warn'}`}>
-              ffmpeg: {appInfo?.ffmpeg_available ? 'Ready' : 'Not Staged'}
+              ffmpeg: {appInfo?.ffmpeg_available ? 'OK' : 'Missing'}
             </span>
             <span className={`badge ${appInfo?.ffprobe_available ? 'badge-ok' : 'badge-warn'}`}>
-              ffprobe: {appInfo?.ffprobe_available ? 'Ready' : 'Not Staged'}
+              ffprobe: {appInfo?.ffprobe_available ? 'OK' : 'Missing'}
             </span>
           </div>
         </div>
@@ -190,7 +190,7 @@ export const SettingsView: React.FC = () => {
             <div className="folder-row">
               <div className="stack">
                 <strong>Screen Recording</strong>
-                <span className="muted">Needed to record your screen</span>
+                <span className="muted">For video</span>
               </div>
               <button
                 type="button"
@@ -203,7 +203,7 @@ export const SettingsView: React.FC = () => {
             <div className="folder-row">
               <div className="stack">
                 <strong>System Audio Recording</strong>
-                <span className="muted">Needed to record game sound</span>
+                <span className="muted">For game sound</span>
               </div>
               <button
                 type="button"
@@ -222,7 +222,7 @@ export const SettingsView: React.FC = () => {
         <div className="card-body stack-md">
           <div className="grid-2">
             <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Recording size</span>
+              <span>Size</span>
               <select
                 className="text-input"
                 disabled={!draft}
@@ -302,7 +302,7 @@ export const SettingsView: React.FC = () => {
               </select>
             </label>
             <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Replay length (seconds)</span>
+              <span>Replay length (sec)</span>
               <input
                 type="number"
                 step={1}
@@ -331,16 +331,13 @@ export const SettingsView: React.FC = () => {
             </label>
           </div>
           <div className="muted" style={{ fontSize: 12 }}>
-            The replay is kept on disk as short rolling files, so it uses very little memory.
-            Higher quality and bigger sizes look sharper but make larger files. Changing these
-            starts the replay over.
+            Higher quality and size make bigger files. Changing them restarts the replay.
           </div>
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Start the recorder when I log in</div>
+              <div>Start when I log in</div>
               <div className="toggle-description">
-                Runs in the background without opening this window. Starts{' '}
-                {draft?.daemon.startup_delay_secs ?? 20}s after login so headsets are ready.
+                Runs in the background, {draft?.daemon.startup_delay_secs ?? 20}s after login
               </div>
             </div>
             <input
@@ -360,9 +357,9 @@ export const SettingsView: React.FC = () => {
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Keep my mic from getting too loud</div>
+              <div>Limit mic volume</div>
               <div className="toggle-description">
-                Softens shouts so they don&apos;t distort
+                Stops shouts from distorting
               </div>
             </div>
             <input
@@ -384,8 +381,7 @@ export const SettingsView: React.FC = () => {
             <div>
               <div>Pause on private windows</div>
               <div className="toggle-description">
-                Stops recording while the lock screen or a password manager (1Password, Bitwarden,
-                KeePassXC) is open
+                Pauses on the lock screen and password managers
               </div>
             </div>
             <input
@@ -426,9 +422,9 @@ export const SettingsView: React.FC = () => {
         <div className="card-body stack-md">
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>A folder for each game</div>
+              <div>Folder per game</div>
               <div className="toggle-description">
-                Saves clips into folders named after the game, like Valorant or Desktop
+                Like Valorant or Desktop
               </div>
             </div>
             <input
@@ -442,7 +438,7 @@ export const SettingsView: React.FC = () => {
             />
           </label>
           <label className="settings-field" style={{ marginBottom: 0 }}>
-            <span>File name ({`{game}, {date}, {time}, {ms}, {tag}`} fill in automatically)</span>
+            <span>File name ({`{game} {date} {time} {ms} {tag}`})</span>
             <input
               type="text"
               className="text-input mono"
@@ -478,8 +474,7 @@ export const SettingsView: React.FC = () => {
         </div>
         {appInfo?.platform === 'mac_os' && (
           <div className="card-body muted" style={{ fontSize: 12 }}>
-            macOS asks once to allow Input Monitoring for TruongClips so these keys work in any
-            app. On a laptop keyboard, hold Fn for the F-keys.
+            Allow Input Monitoring when macOS asks. On a laptop, hold Fn for F-keys.
           </div>
         )}
       </div>
@@ -487,9 +482,8 @@ export const SettingsView: React.FC = () => {
       {hasBluetoothHfp && (
         <div className="warn-banner" style={{ marginTop: 14 }}>
           <span className="row" style={{ gap: 6 }}>
-            <AlertTriangle size={14} /> A Bluetooth headset mic is connected. While TruongClips
-            records it, the headset switches to call mode and game sound gets worse. A wired or USB
-            mic avoids this.
+            <AlertTriangle size={14} /> Recording a Bluetooth headset mic makes game sound worse.
+            A wired or USB mic avoids this.
           </span>
         </div>
       )}
@@ -497,7 +491,7 @@ export const SettingsView: React.FC = () => {
       <div className="section-title">Back Up and Restore</div>
       <details className="card">
         <summary className="card-body" style={{ cursor: 'pointer' }}>
-          Copy your settings to another computer, or restore them
+          Copy settings to another computer
         </summary>
         <div className="card-body stack-md">
           <div className="row" style={{ gap: 8 }}>
@@ -517,12 +511,12 @@ export const SettingsView: React.FC = () => {
             aria-label="Portable configuration JSON"
             className="text-input mono"
             rows={4}
-            placeholder="Your settings backup appears here. To restore, paste a backup here and press Restore."
+            placeholder="Paste a backup here to restore it"
             value={portableJson}
             onChange={(e) => setPortableJson(e.target.value)}
           />
           <div className="muted" style={{ fontSize: 12 }}>
-            Restoring keeps this computer&apos;s clips folder and login setting.
+            Keeps this computer&apos;s clips folder and login setting.
           </div>
         </div>
       </details>
@@ -532,8 +526,7 @@ export const SettingsView: React.FC = () => {
         <div className="card-body row" style={{ gap: 10 }}>
           <Shield size={16} />
           <span className="muted">
-            TruongClips records the screen the same way the system&apos;s own screen recorder does.
-            It never touches the game, so it is safe with anti-cheat.
+            Safe with anti-cheat. TruongClips records the screen and never touches the game.
           </span>
         </div>
       </div>
@@ -598,7 +591,7 @@ const VoiceSettings: React.FC<{
       await refreshDaemon();
       pushToast('success', 'Voice model downloaded.');
     } catch (err) {
-      pushToast('error', `The voice model couldn't be downloaded: ${String(err)}`);
+      pushToast('error', `Download failed: ${String(err)}`);
     } finally {
       setDownloading(null);
     }
@@ -613,8 +606,8 @@ const VoiceSettings: React.FC<{
 
   let status: string | null = null;
   if (enabled) {
-    if (changedNotSaved) status = 'Press Save Changes to turn this on.';
-    else if (!daemonConnected) status = 'The recorder is off, so nothing is listening right now.';
+    if (changedNotSaved) status = 'Save to turn this on.';
+    else if (!daemonConnected) status = 'Not listening: the recorder is off.';
     else status = daemonStatus?.voice_trigger ?? null;
   }
 
@@ -625,10 +618,9 @@ const VoiceSettings: React.FC<{
         <div className="card-body stack-md">
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Save a replay when I say a phrase</div>
+              <div>Save a replay when I say</div>
               <div className="toggle-description">
-                Listens to your mic only while the recorder runs and your mic isn&apos;t muted.
-                Everything stays on this computer.
+                Only while recording and unmuted. Stays on this computer.
               </div>
             </div>
             <input
@@ -659,8 +651,7 @@ const VoiceSettings: React.FC<{
           {!installed && (
             <div className="row-between" style={{ gap: 10 }}>
               <span className="muted" style={{ fontSize: 12 }}>
-                This needs a small voice model
-                {tiny ? ` (${tiny.size_mb} MB)` : ''}, downloaded once.
+                Needs a voice model{tiny ? ` (${tiny.size_mb} MB)` : ''}
               </span>
               <button
                 type="button"

@@ -76,7 +76,7 @@ pub fn spawn_session_recording_off_lock(
 
     let temp_mkv = dest_mp4.with_extension("session.mkv");
     let feeds = AudioFeeds::start(profile.anchor)
-        .map_err(|e| format!("Failed to start audio capture: {e}"))?;
+        .map_err(|e| format!("Couldn't start recording sound: {e}"))?;
     let mut args = vec!["-y".to_string()];
     args.extend(assemble_capture_args(
         &profile,
@@ -95,7 +95,7 @@ pub fn spawn_session_recording_off_lock(
 
     let child = cmd.spawn().map_err(|e| {
         feeds.stop();
-        format!("Failed to start session recording: {e}")
+        format!("Couldn't start recording: {e}")
     })?;
     Ok((child, temp_mkv, dest_mp4, game_name))
 }

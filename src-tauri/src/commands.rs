@@ -168,13 +168,13 @@ fn validate_capture_target(target: &CaptureTarget) -> Result<(), String> {
                 || id.chars().count() > 256
                 || id.chars().any(|c| c.is_control())
             {
-                return Err("Invalid monitor ID in capture target.".into());
+                return Err("That screen isn't available.".into());
             }
             if name.trim().is_empty()
                 || name.chars().count() > 256
                 || name.chars().any(|c| c.is_control())
             {
-                return Err("Invalid monitor name in capture target.".into());
+                return Err("That screen isn't available.".into());
             }
             Ok(())
         }
@@ -183,7 +183,7 @@ fn validate_capture_target(target: &CaptureTarget) -> Result<(), String> {
                 || title.chars().count() > 256
                 || title.chars().any(|c| c.is_control())
             {
-                return Err("Invalid window title in capture target.".into());
+                return Err("That window isn't available.".into());
             }
             Ok(())
         }
@@ -258,8 +258,7 @@ fn validate_media_input_path(raw: &str) -> Result<PathBuf, String> {
         return Err("Network, device, or unsafe media paths are not allowed.".into());
     }
     verify_no_symlink_ancestors(&pb)?;
-    let canonical = fs::canonicalize(&pb)
-        .map_err(|e| format!("Media file does not exist or is inaccessible: {e}"))?;
+    let canonical = fs::canonicalize(&pb).map_err(|e| format!("Can't open this file: {e}"))?;
     if is_unc_or_network_path(&canonical) {
         return Err("Mapped network/UNC media paths are not allowed.".into());
     }
@@ -299,7 +298,7 @@ fn validate_output_path(
         .unwrap_or_default();
     if !allowed_exts.iter().any(|allowed| *allowed == ext) {
         return Err(format!(
-            "Unsupported output extension '.{ext}'. Allowed: {}",
+            "Can't save as .{ext}. Use {}",
             allowed_exts.join(", ")
         ));
     }
@@ -337,7 +336,7 @@ pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
 
     let Some(bin) = truongclips_media::locate_bundled_daemon() else {
         return Err(format!(
-            "Could not locate bundled {exe_name}. Build with `cargo build -p truongclips-daemon` or install the full package."
+            "Part of TruongClips is missing ({exe_name}). Reinstall TruongClips."
         ));
     };
 
@@ -354,7 +353,7 @@ pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
 
     let child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
+        .map_err(|e| format!("Couldn't start the recorder: {e}"))?;
     #[cfg(unix)]
     {
         // Reap the spawned daemon child on a lightweight detached thread so it never becomes a
@@ -372,15 +371,11 @@ pub fn spawn_daemon_if_offline(endpoint: &str) -> Result<String, String> {
 #[tauri::command]
 pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> {
     if state.is_quiescing_or_shutting_down() {
-        return Err(
-            "App is updating or shutting down; so the recorder can't start right now.".into(),
-        );
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let _start_guard = state.daemon_start_lock().lock().await;
     if state.is_quiescing_or_shutting_down() {
-        return Err(
-            "App is updating or shutting down; so the recorder can't start right now.".into(),
-        );
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let ping = IpcRequest::Ping {
         client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
@@ -393,9 +388,7 @@ pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> 
         return Ok("The recorder is already running.".to_string());
     }
     if state.is_quiescing_or_shutting_down() {
-        return Err(
-            "App is updating or shutting down; so the recorder can't start right now.".into(),
-        );
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
 
     let ep = state.ipc_endpoint().to_string();
@@ -689,7 +682,7 @@ pub async fn stop_competing_recorder(
         tokio::task::spawn_blocking(move || {
             truongclips_platform_win::WinAppDetector::stop_competing_recorder(pid)
                 .map_err(|e| e.to_string())?;
-            Ok::<String, String>(format!("Stopped competing recorder (PID {pid})."))
+            Ok::<String, String>(format!("Stopped the other recorder (PID {pid})."))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -697,7 +690,7 @@ pub async fn stop_competing_recorder(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = pid;
-        Ok("Competing recorder stop is Windows-only.".into())
+        Ok("This only works on Windows.".into())
     }
 }
 
@@ -775,14 +768,11 @@ pub async fn update_config(
     verify_no_symlink_ancestors(&config.output_dir)?;
     let resolved_out = resolve_path_with_existing_ancestor(&config.output_dir)?;
     if fs::symlink_metadata(&resolved_out).is_ok_and(|m| !m.is_dir()) {
-        return Err("Clip output folder path already exists as a non-directory file.".into());
+        return Err("That path is a file, not a folder.".into());
     }
     let canon_data = canonical_data_dir(&state);
     if is_bare_filesystem_root(&resolved_out) || paths_overlap(&resolved_out, &canon_data) {
-        return Err(
-            "Clip output folder cannot be a filesystem root or overlap TruongClips internal data directory."
-                .into(),
-        );
+        return Err("Pick a different folder for clips.".into());
     }
     let save_app = app.clone();
     let mut cfg_to_save = config;
@@ -953,14 +943,14 @@ pub async fn import_folder(
     }
     verify_no_symlink_ancestors(&raw_pb)?;
     let canonical =
-        fs::canonicalize(&raw_pb).map_err(|_| format!("Folder does not exist: {folder_path}"))?;
+        fs::canonicalize(&raw_pb).map_err(|_| format!("Folder not found: {folder_path}"))?;
     if is_unc_or_network_path(&canonical) {
         return Err("Refusing to import a mapped network/UNC folder.".into());
     }
     let root = strip_win_verbatim_prefix(&canonical);
     let canon_data = canonical_data_dir(&state);
     if !root.is_dir() || is_bare_filesystem_root(&root) || path_is_within_dir(&root, &canon_data) {
-        return Err(format!("Path is not an importable folder: {folder_path}"));
+        return Err(format!("Not a folder: {folder_path}"));
     }
 
     let skip_data_dir = canon_data.clone();
@@ -968,13 +958,17 @@ pub async fn import_folder(
     let probed_clips = tokio::task::spawn_blocking(move || {
         let video_files = collect_video_files(&root, &skip_data_dir, Some(&cancel_flag));
         if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("App is updating or shutting down; folder import canceled.".to_string());
+            return Err(
+                "TruongClips is closing or updating. Try again after it restarts.".to_string(),
+            );
         }
         let detector = platform_detector();
         let mut results = Vec::with_capacity(video_files.len());
         for path in video_files {
             if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
-                return Err("App is updating or shutting down; folder import canceled.".to_string());
+                return Err(
+                    "TruongClips is closing or updating. Try again after it restarts.".to_string(),
+                );
             }
             // Re-verify each discovered file immediately before probing/scoping to defeat
             // symlink/junction swaps between directory walk and asset-scope registration.
@@ -1025,7 +1019,9 @@ pub async fn import_folder(
             let probed =
                 truongclips_media::probe_clip_cancellable(&stripped, Some(&cancel_flag)).ok();
             if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
-                return Err("App is updating or shutting down; folder import canceled.".to_string());
+                return Err(
+                    "TruongClips is closing or updating. Try again after it restarts.".to_string(),
+                );
             }
             let meta = fs::symlink_metadata(&stripped).ok();
             let file_size_bytes = meta.as_ref().map_or(0, |m| m.len() as i64);
@@ -1062,7 +1058,7 @@ pub async fn import_folder(
     .map_err(|e| e.to_string())??;
 
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; folder import canceled.".into());
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
 
     // Grant asset protocol scope strictly to each discovered video file (never sibling files).
@@ -1077,7 +1073,9 @@ pub async fn import_folder(
     let imported = tokio::task::spawn_blocking(move || {
         let st = db_app.state::<AppState>();
         if st.is_quiescing_or_shutting_down() {
-            return Err("App is updating or shutting down; folder import canceled.".to_string());
+            return Err(
+                "TruongClips is closing or updating. Try again after it restarts.".to_string(),
+            );
         }
         let db = st
             .db()
@@ -1365,7 +1363,7 @@ pub async fn empty_trash(
         for clip in trashed {
             let Ok(_clip_guard) = st.try_lock_clip_op(&clip.id) else {
                 errors.push(format!(
-                    "Clip '{}' is busy with an active export or edit; skipped.",
+                    "{} is busy exporting or saving, so it was skipped.",
                     clip.game_name
                 ));
                 continue;
@@ -1393,7 +1391,7 @@ pub async fn empty_trash(
 
         if !errors.is_empty() {
             return Err(format!(
-                "Removed {removed} clips, but {} item(s) had errors: {}",
+                "Removed {removed} clip(s). {} couldn't be removed: {}",
                 errors.len(),
                 errors[0]
             ));
@@ -1764,7 +1762,7 @@ pub async fn replace_original_lossless_trim(
     smart_cut: bool,
 ) -> Result<String, String> {
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; trim replacement canceled.".into());
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let prep_app = app.clone();
@@ -1775,7 +1773,7 @@ pub async fn replace_original_lossless_trim(
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             db.get_clip(&prep_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Clip not found".to_string())?
+                .ok_or_else(|| "Clip not found.".to_string())?
         };
         let orig = validate_media_input_path(&clip.file_path)?;
         Ok::<(ClipRecord, PathBuf), String>((clip, orig))
@@ -1788,10 +1786,7 @@ pub async fn replace_original_lossless_trim(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if !matches!(ext.as_str(), "mp4" | "mov" | "mkv") {
-        return Err(
-            "In-place trim replacement is only supported for MP4, MOV, and MKV clips. Use Export Clip for this container format."
-                .into(),
-        );
+        return Err("Trim only works on MP4, MOV and MKV clips. Use Export instead.".into());
     }
 
     static TRIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1909,12 +1904,12 @@ pub async fn replace_original_lossless_trim(
             &tracks_json,
             Some((&bookmark_edit, orig_dur_ms)),
         )
-        .map_err(|e| format!("Clip replaced on disk, but failed to update database: {e}"))
+        .map_err(|e| format!("The clip was trimmed, but its details didn't update: {e}"))
     })
     .await
     .map_err(|e| e.to_string())??;
     Ok(format!(
-        "Safely replaced original clip via atomic write-verify-swap ({:.2} MB).",
+        "Trimmed. The clip is now {:.1} MB.",
         file_size_bytes as f64 / (1024.0 * 1024.0)
     ))
 }
@@ -1935,7 +1930,7 @@ pub async fn enqueue_and_run_export(
     edit: ClipEditPayload,
 ) -> Result<ExportJobRecord, String> {
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; export canceled.".into());
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
 
@@ -1960,7 +1955,7 @@ pub async fn enqueue_and_run_export(
             let clip = db
                 .get_clip(&prep_clip_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Clip not found".to_string())?;
+                .ok_or_else(|| "Clip not found.".to_string())?;
             let norm_out = normalize_clip_path(&out_path);
             let clip_pb = PathBuf::from(&clip.file_path);
             let clip_canon = fs::canonicalize(&clip_pb)
@@ -1973,8 +1968,7 @@ pub async fn enqueue_and_run_export(
                     .is_some()
             {
                 return Err(
-                    "Output path cannot overwrite an existing library clip. Choose a different filename or use 'Replace Original with Lossless Trim'."
-                        .into(),
+                    "That name is taken by a clip in your library. Pick another name.".into(),
                 );
             }
             let job = db
@@ -1997,7 +1991,9 @@ pub async fn enqueue_and_run_export(
         let mut marked_paused = false;
         loop {
             if state.is_quiescing_or_shutting_down() {
-                return Err("App is updating or shutting down; export canceled.".into());
+                return Err(
+                    "TruongClips is closing or updating. Try again after it restarts.".into(),
+                );
             }
             let game_running = matches!(
                 ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::GetStatus).await,
@@ -2121,7 +2117,7 @@ pub async fn enqueue_and_run_export(
     let audio_tracks_res = resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await;
     let input_audio_tracks = match audio_tracks_res {
         Ok(n) if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && n == 0 => {
-            let msg = "This clip has no audio tracks to export as MP3/WAV.".to_string();
+            let msg = "This clip has no sound to export.".to_string();
             let fail_app = app.clone();
             let fail_job_id = job.id.clone();
             let fail_msg = msg.clone();
@@ -2330,7 +2326,7 @@ pub async fn preview_export_sample(
     edit: ClipEditPayload,
 ) -> Result<String, String> {
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; preview canceled.".into());
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let prep_id = clip_id.clone();
@@ -2340,7 +2336,7 @@ pub async fn preview_export_sample(
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             db.get_clip(&prep_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Clip not found".to_string())?
+                .ok_or_else(|| "Clip not found.".to_string())?
         };
         let input_path = validate_media_input_path(&clip.file_path)?;
         let preview_dir = st.data_dir().join("previews");
@@ -2353,7 +2349,7 @@ pub async fn preview_export_sample(
         resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await?;
     if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && input_audio_tracks == 0
     {
-        return Err("This clip has no audio tracks to preview as MP3/WAV.".into());
+        return Err("This clip has no sound to play.".into());
     }
     let safe_id: String = clip_id
         .chars()
@@ -2440,13 +2436,13 @@ pub async fn stitch_montage(
     output_path: String,
 ) -> Result<String, String> {
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; montage stitch canceled.".into());
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     if clip_ids.is_empty() {
-        return Err("Select at least one clip to stitch a montage.".into());
+        return Err("Pick at least one clip.".into());
     }
     if clip_ids.len() > 64 {
-        return Err("A montage can contain at most 64 clips.".into());
+        return Err("You can join up to 64 clips.".into());
     }
     // Acquire per-clip operation locks in deterministic sorted order to prevent delete/replace races.
     let mut sorted_unique_ids = clip_ids.clone();
@@ -2474,10 +2470,7 @@ pub async fn stitch_montage(
             (out, existing)
         };
         if existing_out_clip.is_some() {
-            return Err(
-                "Montage output path cannot overwrite an existing library clip. Choose a different filename."
-                    .into(),
-            );
+            return Err("That name is taken by a clip in your library. Pick another name.".into());
         }
         let mut paths = Vec::with_capacity(raw_paths.len());
         for raw in raw_paths {
@@ -2487,7 +2480,9 @@ pub async fn stitch_montage(
             .iter()
             .any(|p| normalized_components(p) == normalized_components(&out_pb))
         {
-            return Err("Montage output path cannot overwrite one of its source clips.".into());
+            return Err(
+                "That name is taken by one of the clips you picked. Pick another name.".into(),
+            );
         }
         Ok::<(PathBuf, Vec<PathBuf>), String>((out_pb, paths))
     })
@@ -2513,8 +2508,7 @@ pub async fn stitch_montage(
         }
         let mut tmp_guard = MontageTempGuard(Some(tmp_out.clone()));
         if let Some(parent) = out_for_task.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create montage output directory: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| format!("Couldn't create the folder: {e}"))?;
         }
         truongclips_media::stitch_montage_clips_cancellable(
             &paths,
@@ -2532,7 +2526,7 @@ pub async fn stitch_montage(
             }
             let _ = fs::remove_file(&out_for_task);
             fs::rename(&tmp_out, &out_for_task)
-                .map_err(|e| format!("Failed to commit stitched montage atomically: {e}"))?;
+                .map_err(|e| format!("Couldn't save the joined video: {e}"))?;
         }
         tmp_guard.0 = None;
         let probed =
@@ -2597,7 +2591,7 @@ pub async fn download_whisper_model(
     model_id: String,
 ) -> Result<String, String> {
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; download canceled.".into());
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let _dl_guard = state.try_lock_model_download(&model_id)?;
     let models_dir = state.data_dir().join("models");
@@ -2664,7 +2658,7 @@ pub fn save_transcript(
         let text: String = seg.text.trim().chars().take(MAX_SEGMENT_CHARS).collect();
         total_bytes = total_bytes.saturating_add(text.len());
         if total_bytes > MAX_TOTAL_BYTES {
-            return Err("Transcript text exceeds maximum allowed size (2 MB).".into());
+            return Err("Captions are too long to save.".into());
         }
         sanitized.push(CaptionSegment {
             id: seg.id,
@@ -2699,7 +2693,7 @@ pub async fn generate_captions(
     model_id: String,
 ) -> Result<Vec<CaptionSegment>, String> {
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; transcription canceled.".into());
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let prep_app = app.clone();
@@ -2710,7 +2704,7 @@ pub async fn generate_captions(
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             db.get_clip(&prep_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Clip not found".to_string())?
+                .ok_or_else(|| "Clip not found.".to_string())?
         };
         let clip_path = validate_media_input_path(&clip.file_path)?;
         Ok::<(ClipRecord, PathBuf), String>((clip, clip_path))
@@ -2720,7 +2714,7 @@ pub async fn generate_captions(
 
     let audio_tracks = resolve_clip_audio_tracks(&clip, &clip_path, state.cancel_flag()).await?;
     if audio_tracks == 0 {
-        return Err("This clip has no audio tracks to transcribe.".into());
+        return Err("This clip has no sound to caption.".into());
     }
     if track_index as usize >= audio_tracks {
         return Err(format!(
@@ -2747,7 +2741,7 @@ pub async fn generate_captions(
     .map_err(|e| e.to_string())?;
 
     if state.is_quiescing_or_shutting_down() {
-        return Err("App is updating or shutting down; transcription discarded.".into());
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
 
     let full_text = segments
