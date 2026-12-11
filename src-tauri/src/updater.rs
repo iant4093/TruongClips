@@ -322,9 +322,9 @@ pub async fn install_native_update(
             .await
             .unwrap_or(false);
             if !exited {
-                return Err(format!(
-                    "The recorder is still running. Stop any recording and try again."
-                ));
+                return Err(
+                    "The recorder is still running. Stop any recording and try again.".into(),
+                );
             }
         }
     }
@@ -405,7 +405,7 @@ pub async fn install_native_update(
         match tokio::task::spawn_blocking(move || update.install(bytes)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e.to_string()),
-            Err(e) => Err(format!("{e}")),
+            Err(e) => Err(e.to_string()),
         };
 
     if let Err(e) = install_res {
