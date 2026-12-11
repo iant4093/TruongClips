@@ -11,13 +11,13 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("I/O error accessing config: {0}")]
+    #[error("Couldn't read or save settings: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("Unsupported config schema version: {0}")]
     UnsupportedVersion(u32),
-    #[error("Invalid configuration value: {0}")]
+    #[error("Invalid setting: {0}")]
     Validation(String),
 }
 

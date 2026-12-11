@@ -14,28 +14,29 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use truongclips_core::CaptionSegment;
-use truongclips_media::{locate_binary, run_binary_cancellable, run_ffmpeg_cancellable};
+use truongclips_media::{
+    locate_binary, run_binary_cancellable, run_binary_cancellable_background,
+    run_ffmpeg_cancellable,
+};
 
 pub const DEFAULT_WHISPER_MODEL: &str = "small.en";
 static WORK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum AiError {
-    #[error(
-        "Whisper runtime (`whisper-cli`) not found. Install `whisper-cli` from whisper.cpp releases onto PATH or into TruongClips's resources/bin folder."
-    )]
+    #[error("Captions aren't installed. Reinstall TruongClips.")]
     RuntimeNotFound,
-    #[error("Whisper model `{0}` is not downloaded yet. Click Download first.")]
+    #[error("Download the {0} model first.")]
     ModelNotDownloaded(String),
-    #[error("Unknown Whisper model identifier: {0}")]
+    #[error("Unknown model: {0}")]
     UnknownModel(String),
-    #[error("Model download failed: {0}")]
+    #[error("Download failed: {0}")]
     DownloadFailed(String),
-    #[error("Media extraction failed: {0}")]
+    #[error("Couldn't read the clip's sound: {0}")]
     Media(#[from] truongclips_media::MediaError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Transcription failed: {0}")]
+    #[error("Captions failed: {0}")]
     ExecutionFailed(String),
 }
 
@@ -880,7 +881,7 @@ pub fn transcribe_wake_snippet(
         "-nt".into(),
         "-np".into(),
     ];
-    let (status, stdout, stderr) = run_binary_cancellable(
+    let (status, stdout, stderr) = run_binary_cancellable_background(
         &whisper_bin,
         &args,
         Duration::from_secs(15),

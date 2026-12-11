@@ -38,21 +38,21 @@ fn hidden_command(bin: &Path) -> Command {
 
 #[derive(Debug, Error)]
 pub enum MediaError {
-    #[error("FFmpeg binary not found. Stage bundled sidecars or install ffmpeg on PATH.")]
+    #[error("A video tool (FFmpeg) is missing. Reinstall TruongClips.")]
     FfmpegNotFound,
-    #[error("FFprobe binary not found. Stage bundled sidecars or install ffprobe on PATH.")]
+    #[error("A video tool (FFprobe) is missing. Reinstall TruongClips.")]
     FfprobeNotFound,
-    #[error("FFmpeg command failed ({status}): {stderr}")]
+    #[error("The video tool failed ({status}): {stderr}")]
     CommandFailed { status: i32, stderr: String },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("Invalid clip or export parameters: {0}")]
+    #[error("Can't do that with this clip: {0}")]
     InvalidInput(String),
-    #[error("Media operation canceled")]
+    #[error("Canceled.")]
     Cancelled,
-    #[error("Media command timed out after {0}s")]
+    #[error("Took too long (over {0}s) and stopped.")]
     TimedOut(u64),
 }
 
@@ -86,8 +86,53 @@ pub fn run_binary_cancellable(
     max_stderr: usize,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError> {
     let mut cmd = hidden_command(bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    cmd.args(args);
+    run_command_cancellable(cmd, timeout, cancel, max_stdout, max_stderr)
+}
+
+/// Same as [`run_binary_cancellable`], but at a lower CPU priority so background work (like
+/// listening for the wake phrase) never takes time from the game.
+pub fn run_binary_cancellable_background(
+    bin: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError> {
+    #[cfg(target_os = "windows")]
+    let cmd = {
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        let mut cmd = Command::new(bin);
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        cmd.args(args);
+        cmd
+    };
+    #[cfg(not(target_os = "windows"))]
+    let cmd = {
+        // `nice` replaces itself with the program, so the child's id stays the same for kill.
+        let nice = Path::new("/usr/bin/nice");
+        if nice.is_file() {
+            let mut cmd = Command::new(nice);
+            cmd.args(["-n", "10"]).arg(bin).args(args);
+            cmd
+        } else {
+            let mut cmd = Command::new(bin);
+            cmd.args(args);
+            cmd
+        }
+    };
+    run_command_cancellable(cmd, timeout, cancel, max_stdout, max_stderr)
+}
+
+fn run_command_cancellable(
+    mut cmd: Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError> {
+    cmd.stdin(Stdio::null())
         .stdout(if max_stdout > 0 {
             Stdio::piped()
         } else {
