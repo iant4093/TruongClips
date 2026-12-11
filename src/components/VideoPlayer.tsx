@@ -44,6 +44,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
   const [fullscreen, setFullscreen] = useState(false);
+  const [filled, setFilled] = useState(false);
   const [idle, setIdle] = useState(false);
   const idleTimer = useRef(0);
 
@@ -125,12 +126,33 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!v.muted && v.volume === 0) v.volume = 0.5;
   };
 
+  // Real full screen where the web view allows it; otherwise fill the app window instead.
   const toggleFullscreen = () => {
     const stage = stageRef.current;
     if (!stage) return;
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-    else void stage.requestFullscreen?.().catch(() => {});
+    if (filled) {
+      setFilled(false);
+      return;
+    }
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (typeof stage.requestFullscreen !== 'function') {
+      setFilled(true);
+      return;
+    }
+    stage.requestFullscreen().catch(() => setFilled(true));
   };
+
+  useEffect(() => {
+    if (!filled) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFilled(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [filled]);
 
   const wake = () => {
     setIdle(false);
@@ -140,11 +162,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
   const hideControls = idle && !paused;
+  const isFull = fullscreen || filled;
 
   return (
     <div
       ref={stageRef}
-      className={`player-stage ${hideControls ? 'is-idle' : ''} ${className ?? ''}`}
+      className={`player-stage ${hideControls ? 'is-idle' : ''} ${filled ? 'is-filled' : ''} ${className ?? ''}`}
       style={stageStyle}
       onPointerMove={wake}
       onPointerLeave={() => !paused && setIdle(true)}
@@ -247,11 +270,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             type="button"
             className="player-button"
             onMouseDown={(e) => e.preventDefault()}
-            aria-label={fullscreen ? 'Exit full screen' : 'Full screen'}
-            title={fullscreen ? 'Exit full screen' : 'Full screen'}
+            aria-label={isFull ? 'Exit full screen' : 'Full screen'}
+            title={isFull ? 'Exit full screen' : 'Full screen'}
             onClick={toggleFullscreen}
           >
-            {fullscreen ? <Minimize size={15} /> : <Maximize size={15} />}
+            {isFull ? <Minimize size={15} /> : <Maximize size={15} />}
           </button>
         </div>
       </div>

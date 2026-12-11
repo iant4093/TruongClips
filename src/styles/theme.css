@@ -247,4 +247,5 @@ input[type='number'].text-input { width: 110px; }
 .player-volume { -webkit-appearance: none; appearance: none; width: 72px; height: 4px; margin: 0 4px; border-radius: 2px; background: rgba(237, 237, 237, 0.22); cursor: pointer; }
 .player-volume::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 11px; height: 11px; border-radius: 50%; background: var(--text-primary); border: 0; }
 .player-volume::-moz-range-thumb { width: 11px; height: 11px; border-radius: 50%; background: var(--text-primary); border: 0; }
-.player-stage:fullscreen { width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important; aspect-ratio: auto !important; border-radius: 0 !important; background: #000; }
+.player-stage.is-filled { position: fixed !important; inset: 0; z-index: 1000; margin: 0 !important; }
+.player-stage:fullscreen, .player-stage.is-filled { width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important; aspect-ratio: auto !important; border-radius: 0 !important; background: #000; }
