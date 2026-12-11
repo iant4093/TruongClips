@@ -385,7 +385,7 @@ impl AppState {
             return Err("TruongClips is closing or updating. Try again after it restarts.".into());
         }
         if !set.insert(clip_id.to_string()) {
-            return Err("Another file operation is already running on this clip.".into());
+            return Err("This clip is busy. Try again when it finishes.".into());
         }
         Ok(ResourceLockGuard {
             set: Arc::clone(&self.active_clip_ops),
@@ -402,7 +402,7 @@ impl AppState {
             return Err("TruongClips is closing or updating. Try again after it restarts.".into());
         }
         if !set.insert(model_id.to_string()) {
-            return Err(format!("Model '{model_id}' is already downloading."));
+            return Err(format!("{model_id} is already downloading."));
         }
         Ok(ResourceLockGuard {
             set: Arc::clone(&self.active_model_downloads),

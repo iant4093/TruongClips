@@ -14,7 +14,7 @@ pub async fn send_request_with_timeout(
 ) -> Result<IpcResponse, String> {
     tokio::time::timeout(timeout, send_inner(endpoint, request))
         .await
-        .map_err(|_| "Timed out waiting for truongclips-daemon over IPC.".to_string())?
+        .map_err(|_| "The recorder didn't answer. Try again.".to_string())?
 }
 
 #[cfg(target_os = "windows")]
@@ -291,7 +291,7 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
                 Err(err) if err.raw_os_error() == Some(231) => {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
-                Err(err) => return Err(format!("Daemon offline ({endpoint}): {err}")),
+                Err(err) => return Err(format!("The recorder isn't running ({err}).")),
             }
         };
         verify_pipe_server_same_user(&client)?;
@@ -313,7 +313,7 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
 
         let mut client = UnixStream::connect(endpoint)
             .await
-            .map_err(|err| format!("Daemon offline ({endpoint}): {err}"))?;
+            .map_err(|err| format!("The recorder isn't running ({err})."))?;
         let expected_uid = unsafe { geteuid() };
         let peer_ok = client
             .peer_cred()
