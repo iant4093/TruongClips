@@ -239,14 +239,12 @@ impl DaemonState {
         let Some(model) = truongclips_ai_local::wake_word_model(&self.data_dir.join("models"))
         else {
             self.wake_listener = None;
-            self.voice_trigger_note =
-                Some("Download the Tiny voice model in Settings to turn this on.".into());
+            self.voice_trigger_note = Some("Download the voice model in Settings first.".into());
             return;
         };
         if truongclips_media::locate_binary("whisper-cli").is_none() {
             self.wake_listener = None;
-            self.voice_trigger_note =
-                Some("The voice runtime is missing. Reinstall TruongClips to fix it.".into());
+            self.voice_trigger_note = Some("Voice isn't installed. Reinstall TruongClips.".into());
             return;
         }
         if self
@@ -263,18 +261,16 @@ impl DaemonState {
         self.wake_listener = None;
         let work_dir = self.data_dir.join("voice_work");
         if let Err(e) = std::fs::create_dir_all(&work_dir) {
-            self.voice_trigger_note = Some(format!("Voice listening couldn't start: {e}"));
+            self.voice_trigger_note = Some(format!("Couldn't start listening: {e}"));
             return;
         }
         match crate::wake_word::WakeListener::start(phrase.clone(), model, work_dir, tx) {
             Ok(listener) => {
                 self.wake_listener = Some(listener);
-                self.voice_trigger_note = Some(format!(
-                    "Listening for \"{phrase}\" while the recorder runs."
-                ));
+                self.voice_trigger_note = Some(format!("Listening for \"{phrase}\"."));
             }
             Err(e) => {
-                self.voice_trigger_note = Some(format!("Voice listening couldn't start: {e}"));
+                self.voice_trigger_note = Some(format!("Couldn't start listening: {e}"));
             }
         }
     }
@@ -887,7 +883,7 @@ async fn dispatch_request(
                             .retain(|r| r.pid != pid);
                         (
                             IpcResponse::Ack {
-                                message: format!("Stopped competing recorder (PID {pid})."),
+                                message: "Stopped the other recorder.".into(),
                             },
                             false,
                         )
@@ -913,7 +909,7 @@ async fn dispatch_request(
                 let _ = pid;
                 (
                     IpcResponse::Ack {
-                        message: "Competing recorder stop is Windows-only.".into(),
+                        message: "This only works on Windows.".into(),
                     },
                     false,
                 )
@@ -926,7 +922,7 @@ async fn dispatch_request(
                     return (
                         IpcResponse::Error {
                             code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
                         },
                         false,
                     );
@@ -969,7 +965,7 @@ async fn dispatch_request(
                     return (
                         IpcResponse::Error {
                             code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
                         },
                         false,
                     );
@@ -1011,7 +1007,7 @@ async fn dispatch_request(
                     return (
                         IpcResponse::Error {
                             code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
                         },
                         false,
                     );
@@ -1054,7 +1050,7 @@ async fn dispatch_request(
                     return (
                         IpcResponse::Error {
                             code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
                         },
                         false,
                     );
@@ -1078,7 +1074,7 @@ async fn dispatch_request(
                     return (
                         IpcResponse::Error {
                             code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
                         },
                         false,
                     );
@@ -1105,7 +1101,7 @@ async fn dispatch_request(
             .await;
             (
                 IpcResponse::Ack {
-                    message: "Now recording the screen you picked.".into(),
+                    message: "Recording the screen you picked.".into(),
                 },
                 false,
             )
@@ -1162,7 +1158,7 @@ async fn dispatch_request(
                     return (
                         IpcResponse::Error {
                             code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
                         },
                         false,
                     );
@@ -1211,7 +1207,7 @@ async fn dispatch_request(
                     return (
                         IpcResponse::Error {
                             code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
                         },
                         false,
                     );
@@ -1403,7 +1399,7 @@ async fn dispatch_request(
                     return (
                         IpcResponse::Error {
                             code: "shutting_down".into(),
-                            message: "Daemon is shutting down or updating.".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
                         },
                         false,
                     );
@@ -1461,7 +1457,8 @@ async fn dispatch_request(
                         return (
                             IpcResponse::Error {
                                 code: "shutting_down".into(),
-                                message: "Daemon is shutting down or updating.".into(),
+                                message: "The recorder is restarting. Try again in a moment."
+                                    .into(),
                             },
                             false,
                         );
@@ -1501,7 +1498,7 @@ async fn dispatch_request(
                             return (
                                 IpcResponse::Error {
                                     code: "session_busy".into(),
-                                    message: "Previous full-session recording is still starting or finalizing; try again shortly."
+                                    message: "The last recording is still finishing. Try again in a moment."
                                         .into(),
                                 },
                                 false,
@@ -1512,7 +1509,7 @@ async fn dispatch_request(
                             return (
                                 IpcResponse::Error {
                                     code: "low_disk".into(),
-                                    message: "Low-disk safety brake is active. Free up space on the recording drive before starting a full-session recording."
+                                    message: "The disk is almost full. Free up space to record."
                                         .into(),
                                 },
                                 false,
@@ -1622,11 +1619,14 @@ async fn dispatch_request(
                                 sleep_guard,
                                 dest_res,
                                 if guard.shutting_down {
-                                    ("shutting_down", "Daemon is shutting down or updating.")
+                                    (
+                                        "shutting_down",
+                                        "The recorder is restarting. Try again in a moment.",
+                                    )
                                 } else {
                                     (
                                         "low_disk",
-                                        "Low-disk safety brake is active. Free up space on the recording drive before starting a full-session recording.",
+                                        "The disk is almost full. Free up space to record.",
                                     )
                                 },
                             ))
@@ -1859,7 +1859,7 @@ async fn dispatch_request(
                     return (
                         IpcResponse::Error {
                             code: "quiesce_timeout".into(),
-                            message: "Background remux did not finish in time for update quiesce."
+                            message: "A clip is still saving. Try the update again in a moment."
                                 .into(),
                         },
                         true,
@@ -1891,13 +1891,13 @@ fn validate_capture_target(target: &CaptureTarget) -> Result<(), String> {
                 || id.chars().count() > 256
                 || id.chars().any(|c| c.is_control())
             {
-                return Err("Invalid monitor ID in capture target.".into());
+                return Err("That screen isn't available.".into());
             }
             if name.trim().is_empty()
                 || name.chars().count() > 256
                 || name.chars().any(|c| c.is_control())
             {
-                return Err("Invalid monitor name in capture target.".into());
+                return Err("That screen isn't available.".into());
             }
             Ok(())
         }
@@ -1906,7 +1906,7 @@ fn validate_capture_target(target: &CaptureTarget) -> Result<(), String> {
                 || title.chars().count() > 256
                 || title.chars().any(|c| c.is_control())
             {
-                return Err("Invalid window title in capture target.".into());
+                return Err("That window isn't available.".into());
             }
             Ok(())
         }

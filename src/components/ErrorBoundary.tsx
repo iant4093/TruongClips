@@ -30,9 +30,9 @@ export class ErrorBoundary extends React.Component<
         >
           <div className="card" style={{ maxWidth: 480, width: '100%' }}>
             <div className="card-body stack-md">
-              <strong>TruongClips encountered an unexpected UI error</strong>
+              <strong>Something went wrong</strong>
               <div className="muted mono" style={{ fontSize: 12, wordBreak: 'break-word' }}>
-                {this.state.error.message || 'Unknown render error'}
+                {this.state.error.message || 'Unknown error'}
               </div>
               <div className="row" style={{ gap: 8 }}>
                 <button
@@ -40,14 +40,14 @@ export class ErrorBoundary extends React.Component<
                   className="button button-primary"
                   onClick={() => this.setState({ error: null })}
                 >
-                  Recover View
+                  Try Again
                 </button>
                 <button
                   type="button"
                   className="button"
                   onClick={() => window.location.reload()}
                 >
-                  Reload Studio
+                  Reload
                 </button>
               </div>
             </div>

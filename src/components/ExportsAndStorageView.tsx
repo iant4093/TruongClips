@@ -70,7 +70,7 @@ export const ExportsAndStorageView: React.FC = () => {
       <div className="view-header">
         <div>
           <h2>Exports</h2>
-          <div className="view-subtitle">Your exports and how much space your clips use</div>
+          <div className="view-subtitle">Exports and disk space</div>
         </div>
       </div>
 
@@ -80,8 +80,7 @@ export const ExportsAndStorageView: React.FC = () => {
           <Download size={26} />
           <div className="empty-state-title">No exports yet</div>
           <div className="empty-state-description">
-            Open a clip and press Export to make a full-quality copy, a Discord-sized video, a GIF
-            or an audio file.
+            Open a clip and press Export.
           </div>
         </div>
       ) : (
@@ -131,7 +130,7 @@ export const ExportsAndStorageView: React.FC = () => {
       )}
 
       <div className="section-title">
-        Space Used ({formatBytes(totalBytes)} total)
+        Disk Space ({formatBytes(totalBytes)})
       </div>
       <div className="card">
         {storage.length === 0 ? (
@@ -162,7 +161,7 @@ export const ExportsAndStorageView: React.FC = () => {
 
       <div className="row-between" style={{ marginTop: 24, marginBottom: 10 }}>
         <div className="section-title" style={{ margin: 0 }}>
-          Old clips you never opened
+          Unwatched Old Clips
         </div>
         <div className="segmented-control">
           {[30, 60].map((d) => (
@@ -173,7 +172,7 @@ export const ExportsAndStorageView: React.FC = () => {
               aria-pressed={cleanupDays === d}
               onClick={() => setCleanupDays(d)}
             >
-              Older than {d} days
+              {d}+ days
             </button>
           ))}
         </div>
@@ -182,7 +181,7 @@ export const ExportsAndStorageView: React.FC = () => {
       <div className="card">
         {candidates.length === 0 ? (
           <div className="card-body muted">
-            No unopened clips older than {cleanupDays} days.
+            None older than {cleanupDays} days.
           </div>
         ) : (
           candidates.map((clip) => (
@@ -200,7 +199,7 @@ export const ExportsAndStorageView: React.FC = () => {
                   className="button"
                   onClick={() => void handleTrashCandidate(clip.id)}
                 >
-                  <Trash2 size={13} /> Move to Trash
+                  <Trash2 size={13} /> Delete
                 </button>
               </div>
             </div>

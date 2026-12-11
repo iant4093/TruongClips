@@ -9,9 +9,9 @@ pub const LATEST_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum DbError {
-    #[error("SQLite error: {0}")]
+    #[error("Library error: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("I/O error opening database: {0}")]
+    #[error("Couldn't open the library: {0}")]
     Io(#[from] std::io::Error),
     #[error("Invalid input: {0}")]
     InvalidInput(String),

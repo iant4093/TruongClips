@@ -27,7 +27,7 @@ export const TrashView: React.FC = () => {
     setBusy(true);
     try {
       await api.restoreClip(clipId);
-      pushToast('success', 'Clip restored to Library.');
+      pushToast('success', 'Clip restored.');
     } catch (err) {
       pushToast('error', String(err));
     } finally {
@@ -52,10 +52,10 @@ export const TrashView: React.FC = () => {
             'info',
             removeDisk
               ? 'Clip deleted.'
-              : 'Clip removed from TruongClips. The video file is still on disk.',
+              : 'Removed from TruongClips. The file is still on disk.',
           );
         } else {
-          pushToast('info', 'Clip was already restored or removed.');
+          pushToast('info', 'That clip is already gone.');
         }
       } else {
         const count = await api.emptyTrash(removeDisk);
@@ -63,7 +63,7 @@ export const TrashView: React.FC = () => {
           'info',
           removeDisk
             ? `Deleted ${count} ${count === 1 ? 'clip' : 'clips'}.`
-            : `Removed ${count} ${count === 1 ? 'clip' : 'clips'} from TruongClips. The video files are still on disk.`,
+            : `Removed ${count} ${count === 1 ? 'clip' : 'clips'}. The files are still on disk.`,
         );
       }
     } catch (err) {
@@ -80,8 +80,7 @@ export const TrashView: React.FC = () => {
         <div>
           <h2>Recently Deleted</h2>
           <div className="view-subtitle">
-            Deleted clips can be restored for {config?.trash_retention_days ?? 30} days, then
-            they are deleted for good
+            Kept for {config?.trash_retention_days ?? 30} days, then deleted for good
           </div>
         </div>
         {trashedClips.length > 0 && (
@@ -106,7 +105,7 @@ export const TrashView: React.FC = () => {
           <Trash2 size={28} />
           <div className="empty-state-title">Nothing here</div>
           <div className="empty-state-description">
-            Clips you delete show up here, so you can restore them if you change your mind.
+            Deleted clips wait here so you can restore them.
           </div>
         </div>
       ) : (
@@ -167,7 +166,7 @@ export const TrashView: React.FC = () => {
                 checked={deleteFilesOnDisk}
                 onChange={(e) => setDeleteFilesOnDisk(e.target.checked)}
               />
-              <span>Delete the video file too and free up space</span>
+              <span>Also delete the video file</span>
             </label>
             <div className="confirm-actions">
               <button

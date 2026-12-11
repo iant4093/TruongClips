@@ -65,7 +65,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
       setStatus({
         available: false,
         version: null,
-        notes: 'Update checks require the native desktop app.',
+        notes: 'Updates work in the desktop app.',
       });
       return;
     }
@@ -74,7 +74,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
       const res = await invoke<UpdateFeedStatus>('check_update_feed');
       setStatus(res);
     } catch (err) {
-      onError?.(err, 'Could not check for updates');
+      onError?.(err, "Couldn't check for updates");
     } finally {
       setChecking(false);
     }
@@ -90,7 +90,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
     try {
       await invoke<void>('install_native_update');
     } catch (err) {
-      onError?.(err, 'Update installation failed');
+      onError?.(err, 'Update failed');
       installingRef.current = false;
       setInstalling(false);
       setProgress(null);
@@ -106,7 +106,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
               {appName} v{currentVersion}
             </div>
             <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-              Checks signed releases from GitHub Releases and quiesces active buffers before installing.
+              Updates download from GitHub and install safely.
             </div>
           </div>
           <div className="row" style={{ gap: 8 }}>
@@ -119,11 +119,11 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
                   return;
                 }
                 void openShellUrl(releasesUrl).catch((err) =>
-                  onError?.(err, 'Could not open GitHub Releases'),
+                  onError?.(err, "Couldn't open GitHub"),
                 );
               }}
             >
-              <ExternalLink size={14} /> GitHub Releases
+              <ExternalLink size={14} /> Release Notes
             </button>
             <button
               type="button"
@@ -142,7 +142,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
               <div className="stack" style={{ gap: 10 }}>
                 <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
                   <div className="row" style={{ gap: 8 }}>
-                    <span className="badge badge-ok">Update Available</span>
+                    <span className="badge badge-ok">Update ready</span>
                     <strong style={{ fontSize: 13 }}>v{status.version}</strong>
                   </div>
                   <button
@@ -154,11 +154,11 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
                     <Download size={14} />{' '}
                     {installing
                       ? progress?.finished
-                        ? 'Installing & Restarting…'
+                        ? 'Restarting…'
                         : progress?.total
                           ? `Downloading ${Math.min(100, Math.round((progress.downloaded / progress.total) * 100))}%`
                           : `Downloading (${formatBytes(progress?.downloaded ?? 0)})…`
-                      : 'Download & Install Update'}
+                      : 'Install Update'}
                   </button>
                 </div>
                 {status.notes && (
@@ -179,7 +179,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
               </div>
             ) : (
               <div className="muted" style={{ fontSize: 12 }}>
-                {status.notes ?? `You are running the latest version (v${currentVersion}).`}
+                {status.notes ?? "You're up to date."}
               </div>
             )}
           </div>

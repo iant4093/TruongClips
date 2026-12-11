@@ -17,17 +17,17 @@ let nextSnapshotNonce = 0;
 function stateText(state: string): string {
   switch (state) {
     case 'buffering':
-      return 'Ready to save replays';
+      return 'Ready';
     case 'recording_session':
-      return 'Recording a full session';
+      return 'Recording full session';
     case 'paused_afk':
-      return 'Paused while you are away';
+      return 'Paused (away)';
     case 'paused_sensitive_window':
-      return 'Paused for a private window';
+      return 'Paused (private window)';
     case 'paused_low_disk':
-      return 'Paused: disk almost full';
+      return 'Paused (disk full)';
     default:
-      return 'Not recording';
+      return 'Off';
   }
 }
 
@@ -93,11 +93,11 @@ export const LiveBufferView: React.FC = () => {
         const nextNonce = `${Date.now()}-${nextSnapshotNonce}`;
         setSnapshotNonce(nextNonce);
         setSnapshotUrl(`${api.toAssetUrl(info.snapshot_path)}?v=${nextNonce}`);
-        pushToast('success', `Showing the last ${info.buffered_secs.toFixed(0)}s below.`);
+        pushToast('success', `Showing the last ${info.buffered_secs.toFixed(0)}s.`);
       } else {
         pushToast(
           'info',
-          `Nothing to show yet: only ${info.buffered_secs.toFixed(0)}s has been recorded so far.`,
+          `Only ${info.buffered_secs.toFixed(0)}s recorded so far. Try again in a moment.`,
         );
       }
     } catch (err) {
@@ -113,8 +113,7 @@ export const LiveBufferView: React.FC = () => {
         <div>
           <h2>Recorder</h2>
           <div className="view-subtitle">
-            Always keeps the last {formatSeconds(daemonStatus?.buffer.target_secs ?? 120)} so you
-            can save it after something happens
+            Keeps the last {formatSeconds(daemonStatus?.buffer.target_secs ?? 120)} ready to save
           </div>
         </div>
         <div className="view-actions">
@@ -135,7 +134,7 @@ export const LiveBufferView: React.FC = () => {
           {daemonConnected && (
             <button type="button" className="button" onClick={() => void toggleRecording()}>
               <CircleDot size={14} />
-              {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Record Full Session'}
+              {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Record Session'}
             </button>
           )}
           <button
@@ -153,7 +152,7 @@ export const LiveBufferView: React.FC = () => {
             disabled={!daemonConnected || creatingSnapshot}
             onClick={() => void handleLiveSnapshot()}
           >
-            <Play size={14} /> {creatingSnapshot ? 'Loading…' : 'Watch Without Saving'}
+            <Play size={14} /> {creatingSnapshot ? 'Loading…' : 'Preview'}
           </button>
         </div>
       </div>
@@ -164,17 +163,17 @@ export const LiveBufferView: React.FC = () => {
         <div className="card">
           <div className="card-body stack">
             <span className="muted">Recorder</span>
-            <strong>{daemonStatus ? stateText(daemonStatus.state) : 'Not running'}</strong>
+            <strong>{daemonStatus ? stateText(daemonStatus.state) : 'Off'}</strong>
             <span className="muted tabular">
               {daemonStatus
-                ? `Recording ${daemonStatus.active_game ?? 'the desktop'} · on for ${formatUptime(daemonStatus.uptime_secs)}`
-                : 'Start it from the Clips page'}
+                ? `Recording ${daemonStatus.active_game ?? 'desktop'} · ${formatUptime(daemonStatus.uptime_secs)}`
+                : 'Press Start Recorder'}
             </span>
           </div>
         </div>
         <div className="card">
           <div className="card-body stack">
-            <span className="muted">Replay ready to save</span>
+            <span className="muted">Replay</span>
             <strong className="tabular">
               {daemonStatus
                 ? `${Math.min(daemonStatus.buffer.buffered_secs, daemonStatus.buffer.target_secs).toFixed(0)}s of ${daemonStatus.buffer.target_secs}s`
@@ -182,7 +181,7 @@ export const LiveBufferView: React.FC = () => {
             </strong>
             <span className="muted">
               {daemonStatus && daemonStatus.buffer.buffered_secs < daemonStatus.buffer.target_secs
-                ? 'Fills up over the first few minutes'
+                ? 'Filling up'
                 : 'Full'}
             </span>
           </div>
@@ -193,8 +192,8 @@ export const LiveBufferView: React.FC = () => {
             <strong>{daemonStatus?.gpu.adapter_name ?? '—'}</strong>
             <span className="muted">
               {daemonStatus?.health.active_encoder
-                ? `Encoding with ${daemonStatus.health.active_encoder.toUpperCase()}`
-                : 'Not encoding yet'}
+                ? daemonStatus.health.active_encoder.toUpperCase()
+                : 'Idle'}
             </span>
           </div>
         </div>
@@ -203,7 +202,7 @@ export const LiveBufferView: React.FC = () => {
       {snapshotUrl && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-body stack">
-            <strong>Last {formatSeconds(daemonStatus?.buffer.target_secs ?? 120)} (not saved)</strong>
+            <strong>Preview (not saved)</strong>
             <video
               ref={videoRef}
               key={snapshotNonce}
@@ -229,7 +228,7 @@ export const LiveBufferView: React.FC = () => {
                 disabled={!daemonConnected}
                 onClick={() => void handlePinMonitor({ kind: 'active_game_or_display' })}
               >
-                The screen I&apos;m playing on
+                Screen I&apos;m playing on
               </button>
               {monitors.map((m) => {
                 const isPinned =
@@ -258,14 +257,14 @@ export const LiveBufferView: React.FC = () => {
           <div className="card-body stack-md">
             <div className="row" style={{ gap: 6 }}>
               <Bookmark size={14} />
-              <strong>Bookmark this moment</strong>
+              <strong>Bookmark</strong>
             </div>
             <div className="row" style={{ gap: 6 }}>
               <input
                 type="text"
                 aria-label="Live bookmark note"
                 className="text-input"
-                placeholder="Note (optional)…"
+                placeholder="Note (optional)"
                 value={liveBookmarkNote}
                 onChange={(e) => setLiveBookmarkNote(e.target.value)}
               />
@@ -279,18 +278,18 @@ export const LiveBufferView: React.FC = () => {
               </button>
             </div>
             <div className="muted" style={{ fontSize: 12 }}>
-              Bookmarks are saved with the next clip so you can jump straight to them.
+              Saved with the next clip.
             </div>
             <div className="section-title" style={{ margin: '6px 0 0' }}>
-              Sound sources
+              Audio Devices
             </div>
             <div className="stack">
               {audioDevices.map((d) => (
                 <div key={d.id} className="row-between muted">
                   <span>{d.name}</span>
                   <div className="row" style={{ gap: 4 }}>
-                    {d.is_bluetooth_hfp && <span className="badge badge-warn">BT HFP</span>}
-                    <span className="badge">{d.is_input ? 'Microphone' : 'Game / system'}</span>
+                    {d.is_bluetooth_hfp && <span className="badge badge-warn">Bluetooth call mode</span>}
+                    <span className="badge">{d.is_input ? 'Mic' : 'Speakers'}</span>
                   </div>
                 </div>
               ))}

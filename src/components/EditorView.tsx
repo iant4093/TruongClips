@@ -483,8 +483,8 @@ export const EditorView: React.FC = () => {
       if (jobs.length === 0) return false;
       const { pushToast: toast } = useStudioStore.getState();
       void Promise.all(jobs).then(
-        () => toast('info', 'Unsaved editor changes were saved automatically.'),
-        (err) => toast('error', `Could not auto-save editor changes: ${String(err)}`),
+        () => toast('info', 'Your edits were saved.'),
+        (err) => toast('error', `Couldn't save your edits: ${String(err)}`),
       );
       return true;
     };
@@ -659,7 +659,7 @@ export const EditorView: React.FC = () => {
     try {
       await api.saveClipEdit(savedClipId, normalizedEdit);
       if (activeClipIdRef.current === savedClipId) savedEditJsonRef.current = editJson;
-      pushToast('success', 'Non-destructive edits saved to SQLite (zero duplicate files).');
+      pushToast('success', 'Edits saved.');
     } catch (err) {
       pushToast('error', String(err));
     } finally {
@@ -676,7 +676,7 @@ export const EditorView: React.FC = () => {
         setBookmarks((prev) => [...prev, bm].sort((a, b) => a.timestamp_ms - b.timestamp_ms));
         setBookmarkNote('');
       }
-      pushToast('success', 'Bookmark saved and indexed in FTS5 search.');
+      pushToast('success', 'Bookmark added.');
     } catch (err) {
       pushToast('error', String(err));
     }
@@ -713,13 +713,13 @@ export const EditorView: React.FC = () => {
     setBusyAction('grab');
     try {
       const out = await api.pickSavePath(
-        'Save Lossless Frame Grab',
+        'Save frame',
         `${sanitizeFilenamePart(clip.game_name)}_frame.png`,
         [{ name: 'Image', extensions: ['png', 'webp', 'jpg', 'jpeg'] }],
       );
       if (!out) return;
       await api.grabFrame(clip.file_path, currentMs, out);
-      pushToast('success', `Saved lossless frame grab to ${out}`);
+      pushToast('success', 'Frame saved.');
     } catch (err) {
       pushToast('error', String(err));
     } finally {
@@ -730,7 +730,7 @@ export const EditorView: React.FC = () => {
   const handleSetCoverFrame = async () => {
     try {
       await api.setCoverFrame(clip.id, currentMs);
-      pushToast('success', `Custom cover frame set at ${formatMs(currentMs)}.`);
+      pushToast('success', 'Thumbnail updated.');
       await refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
@@ -784,7 +784,7 @@ export const EditorView: React.FC = () => {
     let startedExport = false;
     try {
       const out = await api.pickSavePath(
-        'Export Edited Clip',
+        'Export clip',
         `${sanitizeFilenamePart(clip.game_name)}_${exportPreset}.${ext}`,
         [{ name: `${ext.toUpperCase()} Export`, extensions: filterExts }],
       );
@@ -796,9 +796,9 @@ export const EditorView: React.FC = () => {
       }
       const job = await api.enqueueAndRunExport(clip.id, exportPreset, out, normalizedEdit);
       if (job.status === 'paused') {
-        pushToast('info', job.error_message ?? 'Export paused while a game is running.');
+        pushToast('info', job.error_message ?? 'Export paused while you play. It finishes after.');
       } else {
-        pushToast('success', `Export completed: ${out}`);
+        pushToast('success', 'Export done.');
       }
     } catch (err) {
       pushToast('error', `Export failed: ${String(err)}`);
@@ -815,10 +815,10 @@ export const EditorView: React.FC = () => {
     setWhisperDlText('0%');
     try {
       await api.downloadWhisperModel(selectedWhisperModel);
-      pushToast('success', `Downloaded Whisper model '${selectedWhisperModel}' locally.`);
+      pushToast('success', 'Captions model downloaded.');
       await refreshWhisperModels();
     } catch (err) {
-      pushToast('error', `Model download failed: ${String(err)}`);
+      pushToast('error', `Download failed: ${String(err)}`);
     } finally {
       setBusyAction(null);
       setWhisperDlText(null);
@@ -835,7 +835,7 @@ export const EditorView: React.FC = () => {
         savedCaptionsJsonRef.current = JSON.stringify(segs);
         setCaptions(segs);
       }
-      pushToast('success', `Generated ${segs.length} editable Whisper captions.`);
+      pushToast('success', `Made ${segs.length} captions.`);
     } catch (err) {
       pushToast('error', String(err));
     } finally {
@@ -849,7 +849,7 @@ export const EditorView: React.FC = () => {
     try {
       await api.saveTranscript(savedClipId, captions);
       if (activeClipIdRef.current === savedClipId) savedCaptionsJsonRef.current = captionsJson;
-      pushToast('success', 'Captions saved and indexed for FTS5 search.');
+      pushToast('success', 'Captions saved.');
     } catch (err) {
       pushToast('error', String(err));
     }
@@ -955,9 +955,9 @@ export const EditorView: React.FC = () => {
                 setPlaybackError(
                   code === 4
                     ? clip.codec.toLowerCase() === 'hevc'
-                      ? 'This clip is HEVC (H.265), which this computer cannot play here. Exports still work, and new clips are saved as H.264.'
-                      : `This clip's format (${clip.codec.toUpperCase()}) cannot be played here. Exports still work.`
-                    : 'This clip could not be opened. It may have been moved, renamed or deleted.',
+                      ? "This clip is H.265, which can't play here. Export still works, and new clips use H.264."
+                      : `${clip.codec.toUpperCase()} can't play here. Export still works.`
+                    : "Can't open this file. It may have been moved or deleted.",
                 );
               }}
               style={{
@@ -1034,7 +1034,7 @@ export const EditorView: React.FC = () => {
         <div className="card-body stack-md">
           <div className="row-between">
             <div className="row-wrap" style={{ gap: 8 }}>
-              <span className="badge tabular">Playhead {formatMs(currentMs)}</span>
+              <span className="badge tabular">{formatMs(currentMs)}</span>
               <span className="badge tabular">
                 Trim {formatMs(trimStart)} – {trimEndUnbounded ? 'End' : formatMs(trimEnd)}
               </span>
@@ -1044,7 +1044,7 @@ export const EditorView: React.FC = () => {
                 </span>
               )}
               <span className="muted" style={{ fontSize: 11 }}>
-                Keys: Space play/pause · J/L back/forward 2.5s · I/O set start/end
+                Space play · J/L skip · I/O set start/end
               </span>
             </div>
             <div className="row" style={{ gap: 6 }}>
@@ -1174,7 +1174,7 @@ export const EditorView: React.FC = () => {
 
             {tracks.length === 0 && (
               <div className="panel muted" style={{ padding: 10, background: '#1c1c1c', fontSize: 12 }}>
-                This clip has no sound. Trimming, cropping and video exports still work.
+                No sound in this clip.
               </div>
             )}
 
@@ -1296,8 +1296,8 @@ export const EditorView: React.FC = () => {
                 <div>Lower game sound while I talk</div>
                 <div className="toggle-description">
                   {canDuck
-                    ? 'Turns the game down a little whenever your mic picks up your voice'
-                    : 'Needs a clip with separate game and mic tracks'}
+                    ? 'Game gets quieter when you talk'
+                    : 'Needs separate game and mic tracks'}
                 </div>
               </div>
               <input
@@ -1368,9 +1368,9 @@ export const EditorView: React.FC = () => {
             {(clip.is_hdr || edit.hdr_to_sdr) && (
               <label className="toggle-row" style={{ marginBottom: 0 }}>
                 <div>
-                  <div>Convert HDR to normal colors</div>
+                  <div>Convert HDR to standard color</div>
                   <div className="toggle-description">
-                    Keeps colors right on Discord, phones and the web
+                    Looks right on Discord and phones
                   </div>
                 </div>
                 <input
@@ -1387,8 +1387,8 @@ export const EditorView: React.FC = () => {
                 <div>Show captions in the video</div>
                 <div className="toggle-description">
                   {captions.length > 0
-                    ? 'Draws the captions below onto the exported video'
-                    : 'Make captions below first'}
+                    ? 'Burns captions into the video'
+                    : 'Make captions first'}
                 </div>
               </div>
               <input
@@ -1424,7 +1424,7 @@ export const EditorView: React.FC = () => {
                       type="button"
                       className="button"
                       disabled={presetDisabled}
-                      title={presetDisabled ? 'Requires at least one audio track' : undefined}
+                      title={presetDisabled ? 'Needs sound' : undefined}
                       aria-pressed={exportPreset === id}
                       onClick={() => setExportPreset(id)}
                     >
@@ -1549,7 +1549,7 @@ export const EditorView: React.FC = () => {
                   type="button"
                   className="button button-primary"
                   disabled={busyAction !== null || tracks.length === 0}
-                  title={tracks.length === 0 ? 'Clip has no audio tracks to transcribe' : undefined}
+                  title={tracks.length === 0 ? 'No sound to caption' : undefined}
                   onClick={() => void handleGenerateCaptions()}
                 >
                   <Sparkles size={13} />{' '}
@@ -1566,14 +1566,12 @@ export const EditorView: React.FC = () => {
 
             {appInfo && appInfo.whisper_available === false && (
               <div className="muted" style={{ fontSize: 11 }}>
-                The captions tool isn&apos;t installed with this copy of the app, so captions
-                can&apos;t be made yet.
+                Captions aren&apos;t available. Reinstall TruongClips to fix this.
               </div>
             )}
             {captions.length === 0 ? (
               <div className="muted">
-                Press Generate to write captions from the clip&apos;s speech. It runs on this
-                computer, and you can edit the text and search for it in your clips.
+                Press Generate to caption the speech. It runs on this computer.
               </div>
             ) : (
               <div className="stack">
@@ -1595,7 +1593,7 @@ export const EditorView: React.FC = () => {
                   </div>
                 ))}
                 <button type="button" className="button" onClick={() => void handleSaveCaptions()}>
-                  Save Edited Captions
+                  Save Captions
                 </button>
               </div>
             )}
@@ -1614,10 +1612,8 @@ export const EditorView: React.FC = () => {
           <div className="panel confirm-dialog">
             <h3 id="replace-modal-title">Trim the original file?</h3>
             <p>
-              This keeps only {formatMs(trimStart)} to{' '}
-              {trimEndUnbounded ? 'the end' : formatMs(trimEnd)} of{' '}
-              <strong>{clip.game_name}</strong> and deletes the rest from the file on disk. You
-              can&apos;t undo this. To keep the full clip, use Export instead.
+              Keeps {formatMs(trimStart)} to {trimEndUnbounded ? 'the end' : formatMs(trimEnd)} and
+              deletes the rest. You can&apos;t undo this. Use Export to keep the full clip.
             </p>
             <div className="confirm-actions">
               <button

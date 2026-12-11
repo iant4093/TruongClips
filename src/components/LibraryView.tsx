@@ -327,7 +327,7 @@ export const LibraryView: React.FC = () => {
     try {
       await api.deleteCollection(activeCollection.id);
       setConfirmDeleteCollection(false);
-      pushToast('info', `Deleted the collection ${activeCollection.name}. Its clips are still in Clips.`);
+      pushToast('info', `Deleted ${activeCollection.name}. Its clips are still in Clips.`);
       showLibrary('all');
       await refreshLibrary();
     } catch (err) {
@@ -345,16 +345,16 @@ export const LibraryView: React.FC = () => {
     if (stitching || selectedIds.length < 2) return;
     setStitching(true);
     try {
-      const out = await api.pickSavePath('Save Stitched Montage', 'TruongClips_Montage.mp4', [
+      const out = await api.pickSavePath('Save joined video', 'TruongClips_Montage.mp4', [
         { name: 'Video Clip', extensions: ['mp4', 'mkv', 'mov'] },
       ]);
       if (!out) return;
       await api.stitchMontage(selectedIds, out);
       setSelectedIds([]);
-      pushToast('success', `Montage stitched and added to Library: ${out}`);
+      pushToast('success', 'Joined video saved and added to Clips.');
       await refreshLibrary();
     } catch (err) {
-      pushToast('error', `Montage stitch failed: ${String(err)}`);
+      pushToast('error', `Couldn't join the clips: ${String(err)}`);
     } finally {
       setStitching(false);
     }
@@ -414,18 +414,18 @@ export const LibraryView: React.FC = () => {
     if (importing) return;
     setImporting(true);
     try {
-      const dir = await api.pickFolder('Choose a folder of clips to add');
+      const dir = await api.pickFolder('Add a folder of clips');
       if (!dir) return;
       const res = await api.importFolder(dir);
       pushToast(
         'success',
         res.imported === 0
-          ? `No new clips found (${res.skipped_existing} already in your library).`
-          : `Added ${res.imported} clips. The files stay where they are.`,
+          ? 'No new clips in that folder.'
+          : `Added ${res.imported} ${res.imported === 1 ? 'clip' : 'clips'}.`,
       );
       await refreshLibrary();
     } catch (err) {
-      pushToast('error', `Folder import failed: ${String(err)}`);
+      pushToast('error', `Couldn't add the folder: ${String(err)}`);
     } finally {
       setImporting(false);
     }
@@ -446,7 +446,7 @@ export const LibraryView: React.FC = () => {
     try {
       await api.softDeleteClip(clipId);
       setSelectedIds((prev) => prev.filter((id) => id !== clipId));
-      pushToast('info', 'Moved clip to Recently Deleted.');
+      pushToast('info', 'Moved to Recently Deleted.');
       await refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
@@ -500,7 +500,7 @@ export const LibraryView: React.FC = () => {
                 className="button"
                 onClick={() => setConfirmDeleteCollection(true)}
               >
-                <Trash2 size={13} /> Delete Collection
+                <Trash2 size={13} /> Delete
               </button>
             </>
           ) : (
@@ -519,8 +519,7 @@ export const LibraryView: React.FC = () => {
       {confirmDeleteCollection && activeCollection && (
         <div className="warn-banner">
           <span>
-            Delete the collection {activeCollection.name}? Only the collection goes away. Its
-            clips stay in Clips.
+            Delete {activeCollection.name}? Only the collection goes away. Its clips stay in Clips.
           </span>
           <div className="row" style={{ gap: 6 }}>
             <button
@@ -539,7 +538,7 @@ export const LibraryView: React.FC = () => {
 
       {!daemonConnected && (
         <div className="warn-banner">
-          <span>The recorder isn&apos;t running, so replays and hotkeys won&apos;t work.</span>
+          <span>The recorder is off. Replays and hotkeys won&apos;t work until it starts.</span>
           <div className="row" style={{ gap: 6 }}>
             <button type="button" className="button button-primary" onClick={() => void startDaemon()}>
               Start Recorder
@@ -555,8 +554,8 @@ export const LibraryView: React.FC = () => {
         <div className="ok-banner row-between">
           <span>
             {selectedIds.length === 1
-              ? '1 clip selected. Pick one more to join clips into one video.'
-              : `${selectedIds.length} clips selected. Joined videos play in the order you picked them.`}
+              ? '1 selected'
+              : `${selectedIds.length} selected`}
           </span>
           <div className="row-wrap" style={{ gap: 6 }}>
             {newCollectionForSelection !== null ? (
@@ -581,7 +580,7 @@ export const LibraryView: React.FC = () => {
                   }}
                 />
                 <button type="submit" className="button">
-                  Create and Add
+                  Create
                 </button>
               </form>
             ) : (
@@ -595,7 +594,7 @@ export const LibraryView: React.FC = () => {
                   else if (v) void handleAddToCollection(v);
                 }}
               >
-                <option value="">Add to Collection…</option>
+                <option value="">Add to collection…</option>
                 {collections
                   .filter((c) => c.id !== activeCollection?.id)
                   .map((c) => (
@@ -603,7 +602,7 @@ export const LibraryView: React.FC = () => {
                       {c.name}
                     </option>
                   ))}
-                <option value="__new__">New Collection…</option>
+                <option value="__new__">New collection…</option>
               </select>
             )}
             {activeCollection && (
@@ -612,7 +611,7 @@ export const LibraryView: React.FC = () => {
                 className="button"
                 onClick={() => void handleRemoveFromCollection(selectedIds)}
               >
-                <FolderMinus size={13} /> Remove from Collection
+                <FolderMinus size={13} /> Remove
               </button>
             )}
             {selectedIds.length >= 2 && (
@@ -622,7 +621,7 @@ export const LibraryView: React.FC = () => {
                 disabled={stitching}
                 onClick={() => void handleStitchMontage()}
               >
-                {stitching ? 'Joining…' : `Join into One Video`}
+                {stitching ? 'Joining…' : 'Join into One Video'}
               </button>
             )}
             <button
@@ -644,9 +643,8 @@ export const LibraryView: React.FC = () => {
           <div className="row" style={{ gap: 8 }}>
             <AlertTriangle size={15} />
             <span>
-              Another recorder is running:{' '}
-              <strong>{competingRecorders.map((r) => r.name).join(', ')}</strong>. Running both can
-              slow your game down.
+              <strong>{competingRecorders.map((r) => r.name).join(', ')}</strong> is also recording.
+              Running both can slow your game.
             </span>
           </div>
           <div className="row" style={{ gap: 6 }}>
@@ -682,7 +680,7 @@ export const LibraryView: React.FC = () => {
               aria-label="Search clips, bookmarks, and captions"
               className="text-input"
               style={{ paddingLeft: 30 }}
-              placeholder="Search by game, file name, bookmark or caption…"
+              placeholder="Search clips"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -731,12 +729,12 @@ export const LibraryView: React.FC = () => {
           </div>
           <div className="empty-state-description">
             {clips.length === 0
-              ? `${saveHint ? `${saveHint}, or press Save Replay at the top.` : 'Press Save Replay at the top to save what just happened.'} You can also add a folder of clips you already have; the files stay where they are.`
+              ? (saveHint ? `${saveHint}.` : 'Press Save Replay to save what just happened.')
               : activeCollection && collectionIds?.size === 0
-                ? 'In Clips, tick the clips you want, then choose Add to Collection.'
+                ? 'Tick clips in Clips, then choose Add to collection.'
                 : favoritesOnly && !clips.some((c) => c.is_favorite)
-                  ? 'Press the star on a clip to add it here.'
-                  : 'Try a different search or game.'}
+                  ? 'Star a clip to add it here.'
+                  : 'Try another search.'}
           </div>
         </div>
       ) : (
@@ -794,7 +792,7 @@ export const LibraryView: React.FC = () => {
                         <input
                           type="checkbox"
                           aria-label={`Select ${clip.game_name}`}
-                          title="Select to add to a collection or join with other clips"
+                          title="Select"
                           checked={selectedIds.includes(clip.id)}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleSelectClip(clip.id)}
@@ -819,8 +817,8 @@ export const LibraryView: React.FC = () => {
                           <button
                             type="button"
                             className="icon-button"
-                            aria-label="Remove from this collection"
-                            title="Remove from this collection (the clip stays in Clips)"
+                            aria-label="Remove from collection"
+                            title="Remove from collection"
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleRemoveFromCollection([clip.id]);
@@ -851,7 +849,7 @@ export const LibraryView: React.FC = () => {
                     {droppedFrames(clip.health_json) > 0 && (
                       <div className="row-wrap" style={{ gap: 4 }}>
                         <span className="badge badge-warn">
-                          {droppedFrames(clip.health_json)} frames skipped while recording
+                          {droppedFrames(clip.health_json)} dropped frames
                         </span>
                       </div>
                     )}
