@@ -65,6 +65,8 @@ fn main() {
         "get_transcript",
         "save_transcript",
         "generate_captions",
+        "discord_copy_path",
+        "copy_file_to_clipboard",
     ]);
 
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app_manifest))

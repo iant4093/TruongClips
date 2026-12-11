@@ -230,3 +230,7 @@ export const saveTranscript = (clipId: string, segments: CaptionSegment[]) =>
   invoke<TranscriptRecord>('save_transcript', { clipId, segments });
 export const generateCaptions = (clipId: string, trackIndex: number, modelId: string) =>
   invoke<CaptionSegment[]>('generate_captions', { clipId, trackIndex, modelId });
+export const discordCopyPath = (gameName: string) =>
+  invoke<string>('discord_copy_path', { gameName });
+export const copyFileToClipboard = (path: string) =>
+  invoke<void>('copy_file_to_clipboard', { path });

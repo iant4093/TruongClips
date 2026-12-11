@@ -180,6 +180,8 @@ pub fn run() {
             updater::check_update_feed,
             updater::install_native_update,
             commands::get_app_info,
+            commands::discord_copy_path,
+            commands::copy_file_to_clipboard,
             commands::start_daemon,
             commands::clip_thumbnail,
             commands::get_daemon_status,
