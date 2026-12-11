@@ -11,6 +11,7 @@ import { formatSeconds, formatUptime } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { CaptureTarget } from '../types/ipc';
+import { VideoPlayer } from './VideoPlayer';
 
 let nextSnapshotNonce = 0;
 
@@ -203,12 +204,18 @@ export const LiveBufferView: React.FC = () => {
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-body stack">
             <strong>Preview (not saved)</strong>
-            <video
-              ref={videoRef}
+            <VideoPlayer
+              videoRef={videoRef}
               key={snapshotNonce}
               src={snapshotUrl}
-              controls
-              style={{ width: '100%', borderRadius: 6 }}
+              stageStyle={{
+                position: 'relative',
+                width: '100%',
+                aspectRatio: '16 / 9',
+                background: 'var(--surface-stage)',
+                borderRadius: 6,
+                overflow: 'hidden',
+              }}
             />
           </div>
         </div>

@@ -2286,26 +2286,9 @@ pub async fn enqueue_and_run_export(
 
     match res {
         Ok(updated_at) => {
-            // Release per-clip lock before best-effort OS clipboard copy so a slow clipboard helper
-            // never holds `_clip_guard` or blocks update quiesce.
             drop(_clip_guard);
-            // Automatically copy exported Discord clips to the OS clipboard off the async thread
-            // and without holding the SQLite mutex.
-            if matches!(
-                preset,
-                ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb
-            ) {
-                let clip_copy_path = out_path.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    #[cfg(target_os = "windows")]
-                    let _ = truongclips_platform_win::copy_file_to_clipboard(&clip_copy_path);
-                    #[cfg(target_os = "macos")]
-                    let _ = truongclips_platform_mac::copy_file_to_clipboard(&clip_copy_path);
-                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                    let _ = clip_copy_path;
-                })
-                .await;
-            }
+            // The app copies Discord exports to the clipboard itself (`copy_file_to_clipboard`),
+            // so it can say whether the copy worked.
             Ok(ExportJobRecord {
                 status: "completed".into(),
                 progress_pct: 100.0,
@@ -2778,6 +2761,60 @@ fn platform_detector() -> Box<dyn AppDetector> {
     {
         Box::new(truongclips_platform_win::WinAppDetector::new())
     }
+}
+
+/// Where "Copy for Discord" saves its file: a `Discord` folder inside the clips folder.
+#[tauri::command]
+pub async fn discord_copy_path(
+    state: State<'_, AppState>,
+    game_name: String,
+) -> Result<String, String> {
+    let config_path = state.config_path().to_path_buf();
+    let cfg = {
+        let _cfg_lock = state
+            .config_lock()
+            .lock()
+            .map_err(|_| "Config mutex poisoned".to_string())?;
+        AppConfig::load_or_default(&config_path).unwrap_or_default()
+    };
+    let name = format!(
+        "{}_{}_discord.mp4",
+        truongclips_core::sanitize_filename_segment(&game_name),
+        chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")
+    );
+    Ok(cfg
+        .output_dir
+        .join("Discord")
+        .join(name)
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// Puts a video file on the clipboard the way the file manager does, so it pastes into Discord
+/// (or a chat, email or folder) as an attachment.
+#[tauri::command]
+pub async fn copy_file_to_clipboard(path: String) -> Result<(), String> {
+    let file = validate_media_input_path(&path)?;
+    tokio::task::spawn_blocking(move || copy_file_to_clipboard_blocking(&file))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(target_os = "windows")]
+fn copy_file_to_clipboard_blocking(file: &Path) -> Result<(), String> {
+    truongclips_platform_win::copy_file_to_clipboard(file)
+        .map_err(|_| "Couldn't copy the file. Try again.".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn copy_file_to_clipboard_blocking(file: &Path) -> Result<(), String> {
+    truongclips_platform_mac::copy_file_to_clipboard(file)
+        .map_err(|_| "Couldn't copy the file. Try again.".to_string())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn copy_file_to_clipboard_blocking(_file: &Path) -> Result<(), String> {
+    Err("Copying files works on Windows and Mac.".into())
 }
 
 #[cfg(test)]

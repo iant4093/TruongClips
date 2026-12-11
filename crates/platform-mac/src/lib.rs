@@ -135,12 +135,28 @@ pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
     }
 }
 
-/// Copies a file onto the macOS pasteboard as a POSIX file so it pastes directly into Discord.
+/// Copies a file onto the macOS pasteboard the way Finder's Copy does, so it pastes into Discord
+/// as an attachment. Falls back to AppleScript's file copy if the first way fails.
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
     #[cfg(target_os = "macos")]
     {
         let canonical = std::fs::canonicalize(path)
             .map_err(|e| CaptureError::Backend(format!("Clipboard file does not exist: {e}")))?;
+        // The path goes in through the environment so no quoting or argument parsing can bend it.
+        const WRITE_FILE_URL: &str = "ObjC.import('AppKit'); \
+            var p = $.NSProcessInfo.processInfo.environment.objectForKey('TRUONGCLIPS_CLIP_PATH').js; \
+            var pb = $.NSPasteboard.generalPasteboard; \
+            pb.clearContents; \
+            if (!pb.writeObjects($.NSArray.arrayWithObject($.NSURL.fileURLWithPath(p)))) { \
+                throw new Error('pasteboard write failed'); \
+            }";
+        let jxa = std::process::Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", WRITE_FILE_URL])
+            .env("TRUONGCLIPS_CLIP_PATH", &canonical)
+            .output();
+        if matches!(&jxa, Ok(out) if out.status.success()) {
+            return Ok(());
+        }
         let out = std::process::Command::new("/usr/bin/osascript")
             .args([
                 "-e",

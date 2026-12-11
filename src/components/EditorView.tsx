@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Bookmark,
   Camera,
+  Copy,
   Crop,
   Download,
   Film,
@@ -19,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
+import { VideoPlayer } from './VideoPlayer';
 import { useStudioStore } from '../store/useStudioStore';
 import type {
   BookmarkRecord,
@@ -523,14 +525,6 @@ export const EditorView: React.FC = () => {
       if (e.key === ' ' && target?.closest('button, a, [role="button"], summary')) {
         return;
       }
-      // Let native `<video controls>` handle Space / ArrowLeft / ArrowRight when focused so they
-      // don't double-fire (toggling play/pause back immediately or double-seeking).
-      if (
-        target?.tagName === 'VIDEO' &&
-        (e.key === ' ' || e.key === 'ArrowLeft' || e.key === 'ArrowRight')
-      ) {
-        return;
-      }
       const v = videoRef.current;
       if (!v) return;
 
@@ -797,11 +791,47 @@ export const EditorView: React.FC = () => {
       const job = await api.enqueueAndRunExport(clip.id, exportPreset, out, normalizedEdit);
       if (job.status === 'paused') {
         pushToast('info', job.error_message ?? 'Export paused while you play. It finishes after.');
+      } else if (exportPreset.startsWith('discord')) {
+        try {
+          await api.copyFileToClipboard(job.output_path || out);
+          pushToast('success', 'Export done and copied. Paste it into Discord.');
+        } catch {
+          pushToast('success', 'Export done.');
+        }
       } else {
         pushToast('success', 'Export done.');
       }
     } catch (err) {
       pushToast('error', `Export failed: ${String(err)}`);
+    } finally {
+      if (startedExport) {
+        await refreshLibrary();
+      }
+      setBusyAction(null);
+    }
+  };
+
+  // Exports at Discord's size and puts the file on the clipboard, ready to paste into a chat.
+  const handleCopyForDiscord = async () => {
+    if (busyAction !== null) return;
+    const preset: ExportPreset = exportPreset.startsWith('discord') ? exportPreset : 'discord10_mb';
+    setBusyAction('discord');
+    let startedExport = false;
+    try {
+      const out = await api.discordCopyPath(clip.game_name);
+      startedExport = true;
+      if (normalizedEdit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
+        await api.saveTranscript(clip.id, captions);
+      }
+      const job = await api.enqueueAndRunExport(clip.id, preset, out, normalizedEdit);
+      if (job.status !== 'completed') {
+        pushToast('error', job.error_message ?? "Couldn't make the Discord copy.");
+        return;
+      }
+      await api.copyFileToClipboard(job.output_path || out);
+      pushToast('success', 'Copied. Paste it into Discord.');
+    } catch (err) {
+      pushToast('error', `Couldn't copy for Discord: ${String(err)}`);
     } finally {
       if (startedExport) {
         await refreshLibrary();
@@ -872,6 +902,86 @@ export const EditorView: React.FC = () => {
 
   const canDuck = tracks.length >= 2;
 
+  const stageStyle: React.CSSProperties = {
+    position: 'relative',
+    background: 'var(--surface-stage)',
+    width: '100%',
+    maxWidth: 'min(100%, calc(58vh * 16 / 9))',
+    aspectRatio: '16 / 9',
+    maxHeight: '58vh',
+    margin: '0 auto',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  };
+  const stageOverlays = (
+    <>
+      {playbackError && (
+        <div
+          className="empty-state"
+          role="alert"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            zIndex: 3,
+            border: 'none',
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'center',
+            background: 'var(--surface-stage)',
+          }}
+        >
+          <Film size={26} />
+          <div className="empty-state-title">Can&apos;t play this clip</div>
+          <div className="empty-state-description">{playbackError}</div>
+        </div>
+      )}
+      {edit.crop.preset === 'zoom16x9' && edit.crop.zoom > 1 && (() => {
+        const zoom = Math.min(4, Math.max(1, edit.crop.zoom));
+        const baseW = Math.min(1, Math.max(0.05, edit.crop.width || 1));
+        const baseH = Math.min(1, Math.max(0.05, edit.crop.height || 1));
+        const baseX = Math.min(1 - baseW, Math.max(0, edit.crop.x || 0));
+        const baseY = Math.min(1 - baseH, Math.max(0, edit.crop.y || 0));
+        const w = baseW / zoom;
+        const h = baseH / zoom;
+        const left = baseX + (baseW - w) * 0.5;
+        const top = baseY + (baseH - h) * 0.5;
+        return (
+          <div
+            style={{
+              position: 'absolute',
+              left: `${(left * 100).toFixed(2)}%`,
+              top: `${(top * 100).toFixed(2)}%`,
+              width: `${(w * 100).toFixed(2)}%`,
+              height: `${(h * 100).toFixed(2)}%`,
+              border: '2px dashed #ededed',
+              pointerEvents: 'none',
+            }}
+          />
+        );
+      })()}
+      {edit.crop.preset.startsWith('vertical9x16') && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            width: '31.6%',
+            left:
+              edit.crop.preset === 'vertical9x16_left'
+                ? '0%'
+                : edit.crop.preset === 'vertical9x16_right'
+                  ? '68.4%'
+                  : '34.2%',
+            border: '2px dashed #ededed',
+            pointerEvents: 'none',
+          }}
+        />
+      )}
+    </>
+  );
+
   return (
     <div className="view-content">
       <div className="view-header">
@@ -921,114 +1031,35 @@ export const EditorView: React.FC = () => {
 
       {/* Video Stage — kept at 16:9 (width follows the height cap) so the 9:16 crop overlay aligns */}
       <div className="card" style={{ marginBottom: 14 }}>
-        <div
-          style={{
-            position: 'relative',
-            background: 'var(--surface-stage)',
-            width: '100%',
-            maxWidth: 'min(100%, calc(58vh * 16 / 9))',
-            aspectRatio: '16 / 9',
-            maxHeight: '58vh',
-            margin: '0 auto',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            overflow: 'hidden',
-          }}
-        >
-          {!videoSuspended && (
-            <video
-              key={`${clip.id}-${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
-              ref={videoRef}
-              src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
-              controls
-              onLoadedMetadata={(e) => {
-                const dur = e.currentTarget.duration;
-                if (Number.isFinite(dur) && dur > 0) {
-                  setMediaDurationMs(Math.round(dur * 1000));
-                }
-              }}
-              onTimeUpdate={handleTimeUpdate}
-              onEnded={handleEnded}
-              onError={(e) => {
-                const code = e.currentTarget.error?.code;
-                setPlaybackError(
-                  code === 4
-                    ? clip.codec.toLowerCase() === 'hevc'
-                      ? "This clip is H.265, which can't play here. Export still works, and new clips use H.264."
-                      : `${clip.codec.toUpperCase()} can't play here. Export still works.`
-                    : "Can't open this file. It may have been moved or deleted.",
-                );
-              }}
-              style={{
-                width: '100%',
-                height: '100%',
-                objectFit: 'contain',
-              }}
-            />
-          )}
-          {playbackError && (
-            <div
-              className="empty-state"
-              role="alert"
-              style={{
-                position: 'absolute',
-                inset: 0,
-                border: 'none',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'center',
-                background: 'var(--surface-stage)',
-              }}
-            >
-              <Film size={26} />
-              <div className="empty-state-title">Can&apos;t play this clip</div>
-              <div className="empty-state-description">{playbackError}</div>
-            </div>
-          )}
-          {edit.crop.preset === 'zoom16x9' && edit.crop.zoom > 1 && (() => {
-            const zoom = Math.min(4, Math.max(1, edit.crop.zoom));
-            const baseW = Math.min(1, Math.max(0.05, edit.crop.width || 1));
-            const baseH = Math.min(1, Math.max(0.05, edit.crop.height || 1));
-            const baseX = Math.min(1 - baseW, Math.max(0, edit.crop.x || 0));
-            const baseY = Math.min(1 - baseH, Math.max(0, edit.crop.y || 0));
-            const w = baseW / zoom;
-            const h = baseH / zoom;
-            const left = baseX + (baseW - w) * 0.5;
-            const top = baseY + (baseH - h) * 0.5;
-            return (
-              <div
-                style={{
-                  position: 'absolute',
-                  left: `${(left * 100).toFixed(2)}%`,
-                  top: `${(top * 100).toFixed(2)}%`,
-                  width: `${(w * 100).toFixed(2)}%`,
-                  height: `${(h * 100).toFixed(2)}%`,
-                  border: '2px dashed #ededed',
-                  pointerEvents: 'none',
-                }}
-              />
-            );
-          })()}
-          {edit.crop.preset.startsWith('vertical9x16') && (
-            <div
-              style={{
-                position: 'absolute',
-                top: 0,
-                bottom: 0,
-                width: '31.6%',
-                left:
-                  edit.crop.preset === 'vertical9x16_left'
-                    ? '0%'
-                    : edit.crop.preset === 'vertical9x16_right'
-                      ? '68.4%'
-                      : '34.2%',
-                border: '2px dashed #ededed',
-                pointerEvents: 'none',
-              }}
-            />
-          )}
-        </div>
+        {!videoSuspended ? (
+          <VideoPlayer
+            key={`${clip.id}-${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
+            videoRef={videoRef}
+            src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
+            onLoadedMetadata={(e) => {
+              const dur = e.currentTarget.duration;
+              if (Number.isFinite(dur) && dur > 0) {
+                setMediaDurationMs(Math.round(dur * 1000));
+              }
+            }}
+            onTimeUpdate={handleTimeUpdate}
+            onEnded={handleEnded}
+            onError={(e) => {
+              const code = e.currentTarget.error?.code;
+              setPlaybackError(
+                code === 4
+                  ? clip.codec.toLowerCase() === 'hevc'
+                    ? "This clip is H.265, which can't play here. Export still works, and new clips use H.264."
+                    : `${clip.codec.toUpperCase()} can't play here. Export still works.`
+                  : "Can't open this file. It may have been moved or deleted.",
+              );
+            }}
+            stageStyle={stageStyle}
+            overlay={stageOverlays}
+          />
+        ) : (
+          <div style={stageStyle}>{stageOverlays}</div>
+        )}
 
         {/* Non-Destructive Timeline & Waveform */}
         <div className="card-body stack-md">
@@ -1442,6 +1473,15 @@ export const EditorView: React.FC = () => {
               onClick={() => void handleExport()}
             >
               <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
+            </button>
+            <button
+              type="button"
+              className="button"
+              disabled={busyAction !== null || !api.isTauriRuntime()}
+              title="Makes a Discord-size copy and puts it on your clipboard"
+              onClick={() => void handleCopyForDiscord()}
+            >
+              <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
             </button>
           </div>
         </div>

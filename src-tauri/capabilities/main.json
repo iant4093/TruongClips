@@ -77,6 +77,8 @@
     "allow-download-whisper-model",
     "allow-get-transcript",
     "allow-save-transcript",
-    "allow-generate-captions"
+    "allow-generate-captions",
+    "allow-discord-copy-path",
+    "allow-copy-file-to-clipboard"
   ]
 }
