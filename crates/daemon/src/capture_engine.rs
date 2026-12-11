@@ -1256,6 +1256,10 @@ fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> Option<(u32, u3
 const NATIVE_MAX_W: u32 = 3840;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 const NATIVE_MAX_H: u32 = 2160;
+#[cfg(target_os = "windows")]
+const CPU_CONVERT_MAX_W: u32 = 2560;
+#[cfg(target_os = "windows")]
+const CPU_CONVERT_MAX_H: u32 = 1440;
 /// The CPU (x264) fallback cannot keep up above 1080p60, so it is always kept at or below it.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 const CPU_MAX_W: u32 = 1920;
@@ -1363,7 +1367,15 @@ fn build_capture_profiles(
             .copied()
             .find(|b| is_hardware_encoder_backend(*b));
         let (target_w, target_h) = recording_box(config);
-        let cpu_scale_vf = |pix_fmt: &str| shrink_to_fit_vf(target_w, target_h, pix_fmt);
+        // Paths that convert colour on the CPU stop at 1440p, so a 4K screen on those fallbacks
+        // doesn't eat a whole CPU core just reshuffling pixels.
+        let cpu_scale_vf = |pix_fmt: &str| {
+            shrink_to_fit_vf(
+                target_w.min(CPU_CONVERT_MAX_W),
+                target_h.min(CPU_CONVERT_MAX_H),
+                pix_fmt,
+            )
+        };
         let x264_scale_vf =
             shrink_to_fit_vf(target_w.min(CPU_MAX_W), target_h.min(CPU_MAX_H), "yuv420p");
         let is_window_target = matches!(
@@ -1425,6 +1437,10 @@ fn build_capture_profiles(
                         .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h))
                     {
                         filter.push_str(&format!(",scale_d3d11=width={w}:height={h}:format=nv12"));
+                    } else {
+                        // Convert to NV12 on the GPU at full size too, so the encoder gets the
+                        // same video colour format as before instead of raw desktop RGB.
+                        filter.push_str(",scale_d3d11=format=nv12");
                     }
                     filter.push_str("[v]");
                     let mut input_args = dda_args.clone();
