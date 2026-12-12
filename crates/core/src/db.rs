@@ -5,7 +5,9 @@ use std::path::Path;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
+/// Finished export jobs kept in the Exports list.
+const MAX_EXPORT_JOB_HISTORY: i64 = 300;
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -335,6 +337,14 @@ impl Database {
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (2, strftime('%s','now'))",
                     [],
                 )?;
+                current = 2;
+            }
+            if current < 3 {
+                self.conn.execute_batch(MIGRATION_V3)?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (3, strftime('%s','now'))",
+                    [],
+                )?;
             }
             Ok(())
         })
@@ -350,7 +360,7 @@ impl Database {
         let updated = self.conn.execute(
             "UPDATE export_jobs
              SET status = 'failed',
-                 error_message = 'Interrupted by unexpected app shutdown',
+                 error_message = 'Stopped because TruongClips closed.',
                  updated_at = ?1
              WHERE status IN ('running', 'queued')",
             params![now_ts],
@@ -740,6 +750,17 @@ impl Database {
         let mut out = Vec::new();
         for item in rows {
             out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Every clip's path, trashed ones included, folded the way path lookups compare them.
+    pub fn all_clip_path_keys(&self) -> Result<std::collections::HashSet<String>, DbError> {
+        let mut stmt = self.conn.prepare("SELECT file_path FROM clips")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for item in rows {
+            out.insert(clip_path_key(&item?));
         }
         Ok(out)
     }
@@ -1685,6 +1706,16 @@ impl Database {
             ) VALUES (?1, ?2, ?3, ?4, 'queued', 0.0, NULL, ?5, ?5)",
             params![id, clip_id, preset, output_path, now_ts],
         )?;
+        // Keep the export list short: every finished job past the newest few hundred is dropped,
+        // so months of exports don't slow every library refresh.
+        self.conn.execute(
+            "DELETE FROM export_jobs
+             WHERE status NOT IN ('queued', 'running')
+               AND id NOT IN (
+                   SELECT id FROM export_jobs ORDER BY created_at DESC LIMIT ?1
+               )",
+            params![MAX_EXPORT_JOB_HISTORY],
+        )?;
         Ok(ExportJobRecord {
             id,
             clip_id: clip_id.to_string(),
@@ -1745,6 +1776,16 @@ impl Database {
             out.push(item?);
         }
         Ok(out)
+    }
+}
+
+/// How two clip paths are compared: ignoring case and slash direction on Windows, exactly
+/// elsewhere. Matches the SQL used by the path lookups.
+pub fn clip_path_key(path: &str) -> String {
+    if cfg!(target_os = "windows") {
+        path.replace('/', "\\").to_lowercase()
+    } else {
+        path.to_string()
     }
 }
 
@@ -1885,6 +1926,12 @@ CREATE INDEX IF NOT EXISTS idx_clip_tags_tag ON clip_tags (tag_id);
 CREATE INDEX IF NOT EXISTS idx_export_jobs_clip ON export_jobs (clip_id);
 "#;
 
+// Windows looks clips up by path ignoring case and slash direction. Without this index every
+// save and every imported file scanned the whole library, which got slow with thousands of clips.
+const MIGRATION_V3: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_clips_path_folded ON clips (LOWER(REPLACE(file_path, '/', '\')));
+"#;
+
 fn compute_kept_intervals_abs(
     trim_start_ms: i64,
     trim_end_ms: Option<i64>,
@@ -1959,6 +2006,39 @@ mod tests {
             tracks_json: r#"[{"index":0,"role":"game","label":"Game"}]"#.into(),
             health_json: r#"{"dropped_frames":0,"avg_fps":60.0}"#.into(),
         }
+    }
+
+    #[test]
+    fn case_folded_path_lookup_uses_an_index() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let plan: String = db
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM clips WHERE LOWER(REPLACE(file_path, '/', '\\')) = LOWER(REPLACE(?1, '/', '\\')) LIMIT 1",
+                params!["C:/a.mp4"],
+                |r| r.get(3),
+            )
+            .expect("plan");
+        assert!(plan.contains("idx_clips_path_folded"), "{plan}");
+    }
+
+    #[test]
+    fn export_history_is_capped() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let clip = db.insert_clip(&sample_clip()).expect("insert clip");
+        for i in 0..(MAX_EXPORT_JOB_HISTORY + 20) {
+            let job = db
+                .enqueue_export_job(&clip.id, "discord_10mb", "/tmp/out.mp4", 1_000 + i)
+                .expect("enqueue");
+            db.update_export_job_status(&job.id, "completed", 100.0, None, 1_000 + i)
+                .expect("done");
+        }
+        let running = db
+            .enqueue_export_job(&clip.id, "discord_10mb", "/tmp/out.mp4", 5_000)
+            .expect("enqueue");
+        let jobs = db.list_export_jobs().expect("list");
+        assert!(jobs.len() as i64 <= MAX_EXPORT_JOB_HISTORY + 1);
+        assert!(jobs.iter().any(|j| j.id == running.id));
     }
 
     #[test]
