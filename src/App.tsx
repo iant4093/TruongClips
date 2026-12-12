@@ -168,6 +168,17 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [macPermissions?.post_update_regrant_recommended, dismissMacPostUpdateModal]);
 
+  // Command+comma on a Mac, Ctrl+comma on Windows: opens Settings, like other desktop apps.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== ',' || e.repeat || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
+      e.preventDefault();
+      setActiveView('settings');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [setActiveView]);
+
   const [newCollectionName, setNewCollectionName] = React.useState<string | null>(null);
 
   const creatingRef = React.useRef(false);

@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import * as api from '../lib/tauri';
 import { VideoPlayer } from './VideoPlayer';
+import { Dropdown } from './Dropdown';
 import { useStudioStore } from '../store/useStudioStore';
 import type {
   BookmarkRecord,
@@ -517,6 +518,7 @@ export const EditorView: React.FC = () => {
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
+          target.getAttribute('role') === 'combobox' ||
           target.isContentEditable)
       ) {
         return;
@@ -1543,38 +1545,25 @@ export const EditorView: React.FC = () => {
               </div>
               <div className="row-wrap" style={{ gap: 6 }}>
                 {tracks.length > 1 && (
-                  <select
-                    aria-label="Audio track for captions"
-                    className="text-input"
-                    style={{ width: 120, minHeight: 28, padding: '2px 6px', fontSize: 12 }}
+                  <Dropdown
+                    label="Audio track for captions"
+                    className="dropdown-compact"
                     value={whisperTrackIdx}
-                    onChange={(e) => setWhisperTrackIdx(Number(e.target.value))}
-                  >
-                    {tracks.map((t) => (
-                      <option key={t.index} value={t.index}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </select>
+                    options={tracks.map((t) => [t.index, t.label] as const)}
+                    onChange={setWhisperTrackIdx}
+                  />
                 )}
-                <select
-                  aria-label="Whisper model"
+                <Dropdown
+                  label="Whisper model"
+                  className="dropdown-compact"
                   disabled={busyAction === 'whisper-dl'}
-                  className="text-input"
-                  style={{ width: 135, minHeight: 28, padding: '2px 6px', fontSize: 12 }}
                   value={selectedWhisperModel}
-                  onChange={(e) => setSelectedWhisperModel(e.target.value)}
-                >
-                  {(whisperModels.length > 0
+                  options={(whisperModels.length > 0
                     ? whisperModels
                     : [{ id: 'small.en', label: 'Small (EN)', installed: false }]
-                  ).map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.id}
-                      {'installed' in m && m.installed ? ' ✓' : ''}
-                    </option>
-                  ))}
-                </select>
+                  ).map((m) => [m.id, m.installed ? `${m.id} ✓` : m.id] as const)}
+                  onChange={setSelectedWhisperModel}
+                />
                 {!whisperModels.find((m) => m.id === selectedWhisperModel)?.installed && (
                   <button
                     type="button"
