@@ -1,5 +1,6 @@
 mod commands;
 mod ipc_client;
+mod post_update;
 mod state;
 mod updater;
 
@@ -39,6 +40,15 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            // After an in-app update, bring the window to the front: macOS may start the new
+            // copy behind other apps.
+            if post_update::take(app.handle()) {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
             // Created here, after the single-instance check, because start-up housekeeping marks
             // running exports as failed and sweeps temp files.
             let app_state = AppState::initialize()
