@@ -5,6 +5,17 @@ import { open as openShellUrl } from '@tauri-apps/plugin-shell';
 import { Download, ExternalLink, RefreshCw } from 'lucide-react';
 import { isTauriRuntime } from '../lib/tauri';
 
+/** The update the background check found, so Settings opens with its Install button ready. */
+let backgroundUpdate: UpdateFeedStatus | null = null;
+
+/** Background check for the update notice; returns the newer version or null. */
+export async function checkUpdateInBackground(): Promise<string | null> {
+  const res = await invoke<UpdateFeedStatus>('check_update_feed');
+  if (!res.available || !res.version) return null;
+  backgroundUpdate = res;
+  return res.version;
+}
+
 export interface UpdateFeedStatus {
   available: boolean;
   version: string | null;
@@ -39,7 +50,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
 }) => {
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
-  const [status, setStatus] = useState<UpdateFeedStatus | null>(null);
+  const [status, setStatus] = useState<UpdateFeedStatus | null>(backgroundUpdate);
   const [progress, setProgress] = useState<UpdateProgressPayload | null>(null);
 
   useEffect(() => {

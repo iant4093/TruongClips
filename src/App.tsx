@@ -20,6 +20,8 @@ import { LibraryView } from './components/LibraryView';
 import { LiveBufferView } from './components/LiveBufferView';
 import { SettingsView } from './components/SettingsView';
 import { TrashView } from './components/TrashView';
+import { checkUpdateInBackground } from './components/UpdateCard';
+import { UpdateNotice } from './components/UpdateNotice';
 import {
   ensureWindowStateWatcher,
   isWindowsPlatform,
@@ -465,6 +467,13 @@ export const App: React.FC = () => {
           ))}
         </div>
       )}
+      <UpdateNotice
+        appName="TruongClips"
+        enabled={isTauriRuntime()}
+        hidden={activeView === 'settings'}
+        check={checkUpdateInBackground}
+        onView={() => setActiveView('settings')}
+      />
     </div>
   );
 };
