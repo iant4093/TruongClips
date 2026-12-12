@@ -84,8 +84,10 @@ button svg { flex-shrink: 0; }
 .nav-divider { height: 1px; background: var(--border); margin: 8px 6px; }
 .sidebar-spacer { flex: 1; min-height: 20px; }
 
-.sidebar-resources { padding: 10px; margin-bottom: 6px; border: 0; border-bottom: 1px solid #2d2d2d; background: transparent; width: 100%; text-align: left; border-radius: 6px; }
-.sidebar-resources:hover, .sidebar-resources.is-active { background: #232323; }
+.sidebar-resources { -webkit-appearance: none; appearance: none; width: 100%; margin-bottom: 6px; padding: 9px 11px; text-align: left; font: inherit; color: var(--text-secondary); background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-subtle); border-radius: 9px; cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease, transform 120ms cubic-bezier(0.22, 1, 0.36, 1); }
+.sidebar-resources:hover { background: rgba(255, 255, 255, 0.055); border-color: var(--border-strong); }
+.sidebar-resources:active { transform: scale(0.985); }
+.sidebar-resources.is-active { background: rgba(255, 255, 255, 0.075); border-color: var(--border-strong); }
 .resource-row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .resource-row > span:first-child { color: var(--text-secondary); }
 .ws-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #666; }

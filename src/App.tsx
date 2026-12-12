@@ -38,8 +38,9 @@ const OTHER_NAV: Array<{
 }> = [
   { id: 'live', label: 'Recorder', icon: Radio },
   { id: 'exports', label: 'Exports', icon: Download },
-  { id: 'settings', label: 'Settings', icon: Settings },
 ];
+
+const SETTINGS_NAV = { id: 'settings' as const, label: 'Settings', icon: Settings };
 
 const VIEW_TITLES: Record<StudioView, string> = {
   library: 'Clips',
@@ -225,6 +226,19 @@ export const App: React.FC = () => {
     </button>
   );
 
+  const navButton = ({ id, label, icon: Icon }: (typeof OTHER_NAV)[number]) => (
+    <button
+      key={id}
+      type="button"
+      className={`nav-item ${activeView === id ? 'is-active' : ''}`}
+      aria-current={activeView === id ? 'page' : undefined}
+      onClick={() => setActiveView(id)}
+    >
+      <Icon size={15} />
+      <span className="nav-label">{label}</span>
+    </button>
+  );
+
   return (
     <div className={frameClass}>
       <aside className="app-sidebar">
@@ -315,18 +329,7 @@ export const App: React.FC = () => {
 
           <div className="nav-divider" />
 
-          {OTHER_NAV.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              className={`nav-item ${activeView === id ? 'is-active' : ''}`}
-              aria-current={activeView === id ? 'page' : undefined}
-              onClick={() => setActiveView(id)}
-            >
-              <Icon size={15} />
-              <span className="nav-label">{label}</span>
-            </button>
-          ))}
+          {OTHER_NAV.map(navButton)}
 
           <div className="sidebar-spacer" />
 
@@ -350,6 +353,7 @@ export const App: React.FC = () => {
               <span>{daemonStatus ? `Last ${formatSeconds(daemonStatus.buffer.target_secs)}` : '—'}</span>
             </div>
           </button>
+          {navButton(SETTINGS_NAV)}
         </nav>
       </aside>
 
