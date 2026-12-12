@@ -164,6 +164,14 @@ fn persist_config_change(path: &std::path::Path, change: impl FnOnce(&mut AppCon
     }
 }
 
+fn effective_ring_dir(data_dir: &std::path::Path, config: &AppConfig) -> PathBuf {
+    config
+        .buffer
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| data_dir.join("ring_segments"))
+}
+
 impl DaemonState {
     pub fn new(config_path: PathBuf) -> Self {
         let data_dir = default_data_dir();
@@ -173,12 +181,8 @@ impl DaemonState {
         let privacy_mode = config.audio.privacy_mode_active;
         crate::audio_feed::set_mic_muted(privacy_mode);
         let capture_target = config.recording.capture_target.clone();
-        let capture = LiveCaptureSupervisor::new(
-            data_dir.join("ring_segments"),
-            &config,
-            &gpu,
-            &monitors_cached,
-        );
+        let ring_dir = effective_ring_dir(&data_dir, &config);
+        let capture = LiveCaptureSupervisor::new(ring_dir, &config, &gpu, &monitors_cached);
         let cfr_pacer = CfrPacer::new(config.recording.fps);
 
         Self {
@@ -468,7 +472,11 @@ impl DaemonState {
             gpu: self.gpu.clone(),
             competing_recorders: self.competing_recorders.clone(),
             clips_saved: CLIPS_SAVED.load(Ordering::Relaxed),
-            voice_trigger: self.voice_trigger_note.clone(),
+            voice_trigger: self
+                .wake_listener
+                .as_ref()
+                .map(|w| w.status_note())
+                .or_else(|| self.voice_trigger_note.clone()),
         }
     }
 }
@@ -980,9 +988,11 @@ async fn dispatch_request(
                 }
                 let gpu = guard.gpu.clone();
                 let mons_cached = guard.monitors_cached.clone();
-                let prev = guard
-                    .capture
-                    .reconfigure(&cfg, &gpu, &mons_cached, &preprobed);
+                let ring_dir = effective_ring_dir(&guard.data_dir, &cfg);
+                let prev =
+                    guard
+                        .capture
+                        .reconfigure(ring_dir, &cfg, &gpu, &mons_cached, &preprobed);
                 guard.config = cfg;
                 guard.apply_wake_word();
                 let job = prev
@@ -1085,7 +1095,10 @@ async fn dispatch_request(
                 let cfg = guard.config.clone();
                 let gpu = guard.gpu.clone();
                 let cached = guard.monitors_cached.clone();
-                let prev = guard.capture.reconfigure(&cfg, &gpu, &cached, &preprobed);
+                let ring_dir = effective_ring_dir(&guard.data_dir, &cfg);
+                let prev = guard
+                    .capture
+                    .reconfigure(ring_dir, &cfg, &gpu, &cached, &preprobed);
                 let job = prev
                     .as_ref()
                     .map(|_| JobGuard::acquire(&guard.in_flight_jobs));

@@ -132,6 +132,7 @@ export interface AppInfo {
   ffmpeg_available: boolean;
   ffprobe_available: boolean;
   whisper_available?: boolean;
+  default_cache_dir?: string;
 }
 
 export interface DaemonConnectionResult {
@@ -319,6 +320,7 @@ export interface AppConfig {
     cqp: number;
     codec_preference: VideoCodec[];
     hdr_enabled: boolean;
+    hdr_auto_tonemap?: boolean;
     gpu_downscale: boolean;
     capture_target: CaptureTarget;
   };
@@ -329,6 +331,8 @@ export interface AppConfig {
     disk_segment_secs: number;
     low_disk_threshold_gb: number;
     post_exit_grace_secs: number;
+    cache_dir?: string | null;
+    max_disk_cache_mb?: number;
   };
   audio: {
     codec: AudioCodec;
@@ -355,6 +359,7 @@ export interface AppConfig {
     audio_chimes_enabled: boolean;
     borderless_toast_enabled: boolean;
     prevent_sleep_while_active: boolean;
+    close_to_tray?: boolean;
   };
   export: {
     discord_default_target_mb: number;

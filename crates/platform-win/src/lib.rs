@@ -13,6 +13,147 @@ use truongclips_capture_traits::{
 };
 use truongclips_core::{EncoderBackend, GpuCapabilities, VideoCodec};
 
+/// HDR status and Windows SDR content brightness (white level in nits) for a Windows display.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowsDisplayHdrInfo {
+    pub is_hdr: bool,
+    /// Windows "SDR content brightness" white level in nits (default 240.0 if unavailable).
+    /// In Windows scRGB (16-bit float linear), `1.0 = 80 nits`, so SDR white is `sdr_white_nits / 80.0`.
+    pub sdr_white_nits: f32,
+}
+
+impl Default for WindowsDisplayHdrInfo {
+    fn default() -> Self {
+        Self {
+            is_hdr: false,
+            sdr_white_nits: 240.0,
+        }
+    }
+}
+
+/// Detects whether Windows HDR is currently active on `device_name` (e.g. `\\.\DISPLAY1`) via
+/// `IDXGIOutput6::GetDesc1()` and reads the exact Windows SDR white level via `QueryDisplayConfig`.
+pub fn windows_display_hdr_info(device_name: &str) -> WindowsDisplayHdrInfo {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::Interface;
+        use windows::Win32::Devices::Display::{
+            DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+            DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
+
+        let mut info = WindowsDisplayHdrInfo::default();
+
+        if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+            let mut adapter_idx = 0u32;
+            'outer: while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                let mut out_idx = 0u32;
+                while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
+                    if let Ok(desc) = unsafe { output.GetDesc() } {
+                        let end = desc
+                            .DeviceName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.DeviceName.len());
+                        let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                        if name.eq_ignore_ascii_case(device_name) {
+                            if let Ok(out6) = output.cast::<IDXGIOutput6>() {
+                                if let Ok(desc1) = unsafe { out6.GetDesc1() } {
+                                    info.is_hdr = desc1.ColorSpace
+                                        == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                                }
+                            }
+                            break 'outer;
+                        }
+                    }
+                    out_idx += 1;
+                }
+                adapter_idx += 1;
+            }
+        }
+
+        if info.is_hdr {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            if unsafe {
+                GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            }
+            .is_ok()
+                && path_count > 0
+            {
+                let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+                let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+                if unsafe {
+                    QueryDisplayConfig(
+                        QDC_ONLY_ACTIVE_PATHS,
+                        &mut path_count,
+                        paths.as_mut_ptr(),
+                        &mut mode_count,
+                        modes.as_mut_ptr(),
+                        None,
+                    )
+                }
+                .is_ok()
+                {
+                    for path in &paths[..path_count as usize] {
+                        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>()
+                                    as u32,
+                                adapterId: path.sourceInfo.adapterId,
+                                id: path.sourceInfo.id,
+                            },
+                            ..Default::default()
+                        };
+                        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } == 0 {
+                            let end = src_name
+                                .viewGdiDeviceName
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(src_name.viewGdiDeviceName.len());
+                            let gdi_name =
+                                String::from_utf16_lossy(&src_name.viewGdiDeviceName[..end]);
+                            if gdi_name.eq_ignore_ascii_case(device_name) {
+                                let mut sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                                        size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>()
+                                            as u32,
+                                        adapterId: path.targetInfo.adapterId,
+                                        id: path.targetInfo.id,
+                                    },
+                                    SDRWhiteLevel: 0,
+                                };
+                                if unsafe { DisplayConfigGetDeviceInfo(&mut sdr.header) } == 0
+                                    && sdr.SDRWhiteLevel > 0
+                                {
+                                    // SDRWhiteLevel is encoded in units of 0.08 nits (1000 = 80 nits).
+                                    let nits = (sdr.SDRWhiteLevel as f32) * 80.0 / 1000.0;
+                                    info.sdr_white_nits = nits.clamp(80.0, 800.0);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        info
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = device_name;
+        WindowsDisplayHdrInfo::default()
+    }
+}
+
 /// Resolves the exact `(adapter_idx, output_idx)` pair in DXGI for a Windows display device name
 /// (e.g. `\\.\DISPLAY2`), so FFmpeg `ddagrab` targets the right adapter and per-adapter output index
 /// on multi-GPU / Optimus systems or when detached outputs precede attached ones.

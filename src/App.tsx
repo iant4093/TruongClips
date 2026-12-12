@@ -7,7 +7,6 @@ import {
   FolderOpen,
   Plus,
   Radio,
-  RefreshCw,
   RotateCcw,
   Settings,
   Star,
@@ -334,7 +333,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`sidebar-resources ${activeView === 'live' ? 'is-active' : ''}`}
-            onClick={() => setActiveView('live')}
+            onClick={() => {
+              setActiveView('live');
+              void refreshDaemon();
+            }}
           >
             <div className="resource-row">
               <span className="row" style={{ gap: 6 }}>
@@ -357,16 +359,20 @@ export const App: React.FC = () => {
             {currentTitle}
           </div>
           <div className="workspace-controls">
-            {!daemonConnected && <span className="badge badge-warn">Recorder off</span>}
-            <button
-              type="button"
-              className="button button-quiet"
-              onClick={() => void refreshDaemon()}
-              title="Check recorder status"
-              aria-label="Check recorder status"
-            >
-              <RefreshCw size={13} />
-            </button>
+            {!daemonConnected && (
+              <button
+                type="button"
+                className="badge badge-warn"
+                style={{ cursor: 'pointer', border: 'none' }}
+                title="Open Recorder and check status"
+                onClick={() => {
+                  setActiveView('live');
+                  void refreshDaemon();
+                }}
+              >
+                Recorder off
+              </button>
+            )}
             <button
               type="button"
               className="button button-primary"

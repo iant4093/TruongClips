@@ -4,6 +4,8 @@ mod state;
 mod updater;
 
 use state::AppState;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use truongclips_core::AppConfig;
 use updater::UpdaterAppState;
@@ -172,6 +174,7 @@ pub fn run() {
                 .title("TruongClips")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(960.0, 640.0)
+                .background_color(tauri::window::Color(0x19, 0x19, 0x19, 0xff))
                 .center();
 
             #[cfg(target_os = "windows")]
@@ -186,7 +189,121 @@ pub fn run() {
                     .hidden_title(true);
             }
 
-            builder.build()?;
+            let main_window = builder.build()?;
+
+            // Intercept window close when `close_to_tray` is enabled so TruongClips stays visible
+            // in the system tray and keeps recording replays in the background.
+            let win_handle = main_window.clone();
+            main_window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let app_handle = win_handle.app_handle();
+                    let Some(st) = app_handle.try_state::<AppState>() else {
+                        return;
+                    };
+                    if st.is_quiescing_or_shutting_down() {
+                        return;
+                    }
+                    let close_to_tray = AppConfig::load_or_default(st.config_path())
+                        .map_or(true, |c| c.daemon.close_to_tray);
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = win_handle.hide();
+                    }
+                }
+            });
+
+            // Build native system tray icon so users always see TruongClips is running and can
+            // reopen the app, save a replay, toggle recording, or quit cleanly.
+            let open_item =
+                MenuItem::with_id(app, "tray_open", "Open TruongClips", true, None::<&str>)?;
+            let save_item =
+                MenuItem::with_id(app, "tray_save_replay", "Save Replay", true, None::<&str>)?;
+            let toggle_rec_item = MenuItem::with_id(
+                app,
+                "tray_toggle_recording",
+                "Start / Stop Recording",
+                true,
+                None::<&str>,
+            )?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_item =
+                MenuItem::with_id(app, "tray_quit", "Quit TruongClips", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[&open_item, &save_item, &toggle_rec_item, &sep, &quit_item],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .tooltip("TruongClips — Running in background")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(window) = tray.app_handle().get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                })
+                .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                    "tray_open" => {
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "tray_save_replay" => {
+                        let ah = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = ah.try_state::<AppState>() {
+                                let _ = ipc_client::send_request(
+                                    st.ipc_endpoint(),
+                                    &truongclips_core::IpcRequest::TriggerSaveReplay { tag: None },
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                    "tray_toggle_recording" => {
+                        let ah = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = ah.try_state::<AppState>() {
+                                let _ = ipc_client::send_request(
+                                    st.ipc_endpoint(),
+                                    &truongclips_core::IpcRequest::ToggleRecording,
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                    "tray_quit" => {
+                        let ah = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = ah.try_state::<AppState>() {
+                                st.begin_shutdown();
+                                let _ = ipc_client::send_request_with_timeout(
+                                    st.ipc_endpoint(),
+                                    &truongclips_core::IpcRequest::Shutdown,
+                                    std::time::Duration::from_secs(2),
+                                )
+                                .await;
+                            }
+                            ah.exit(0);
+                        });
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -215,6 +332,9 @@ pub fn run() {
             commands::update_config,
             commands::export_portable_config,
             commands::import_portable_config,
+            commands::save_portable_config_file,
+            commands::load_portable_config_file,
+            commands::reveal_in_folder,
             commands::list_clips,
             commands::list_trashed_clips,
             commands::import_folder,
@@ -261,7 +381,19 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building TruongClips")
         .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = &event
+            {
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+            if let tauri::RunEvent::Exit = &event {
                 if let Some(st) = app_handle.try_state::<AppState>() {
                     st.begin_shutdown();
                     st.cancel_all_and_wait(std::time::Duration::from_secs(3));

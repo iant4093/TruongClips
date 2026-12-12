@@ -189,6 +189,7 @@ pub struct LiveCaptureSupervisor {
     ring_dir: PathBuf,
     segment_secs: u32,
     max_duration_secs: u32,
+    max_disk_cache_bytes: u64,
     audio_kbps: u32,
     generation: u64,
     /// Earlier capture runs whose segments match the current run's stream layout, so a restart
@@ -223,6 +224,7 @@ impl LiveCaptureSupervisor {
             ring_dir,
             segment_secs: config.buffer.disk_segment_secs.clamp(2, 5),
             max_duration_secs: config.buffer.duration_secs.max(15),
+            max_disk_cache_bytes: u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024,
             audio_kbps: config.audio.bitrate_kbps,
             generation: 0,
             kept_gens: Vec::new(),
@@ -300,6 +302,7 @@ impl LiveCaptureSupervisor {
     /// changes, and the existing buffer is kept whenever the new stream can be joined to it.
     pub fn reconfigure(
         &mut self,
+        ring_dir: PathBuf,
         config: &AppConfig,
         gpu: &GpuCapabilities,
         monitors: &[MonitorInfo],
@@ -309,7 +312,10 @@ impl LiveCaptureSupervisor {
         let audio_kbps = config.audio.bitrate_kbps;
         let profiles = build_capture_profiles(config, gpu, monitors, preprobed);
         self.max_duration_secs = config.buffer.duration_secs.max(15);
-        let same_stream = segment_secs == self.segment_secs
+        self.max_disk_cache_bytes = u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024;
+        let dir_changed = ring_dir != self.ring_dir;
+        let same_stream = !dir_changed
+            && segment_secs == self.segment_secs
             && profiles.len() == self.profiles.len()
             && profiles
                 .iter()
@@ -319,6 +325,13 @@ impl LiveCaptureSupervisor {
             return None;
         }
         let prev = self.take_ring_child();
+        if dir_changed {
+            let _ = fs::create_dir_all(&ring_dir);
+            sweep_ring_dir(&ring_dir);
+            self.ring_dir = ring_dir;
+            self.kept_gens.clear();
+            self.last_spawn_sig = None;
+        }
         self.segment_secs = segment_secs;
         self.audio_kbps = audio_kbps;
         self.profiles = profiles;
@@ -544,15 +557,14 @@ impl LiveCaptureSupervisor {
         if let Ok(entries) = fs::read_dir(&self.ring_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("mkv") {
-                    continue;
-                }
-                let live = path
+                let Some((seg_gen, _)) = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .and_then(parse_segment_name)
-                    .is_some_and(|(g, _)| gens.contains(&g));
-                if !live {
+                else {
+                    continue;
+                };
+                if !gens.contains(&seg_gen) {
                     let _ = fs::remove_file(path);
                 }
             }
@@ -571,6 +583,20 @@ impl LiveCaptureSupervisor {
                     .is_some_and(|m| m.elapsed().unwrap_or_default() > max_age);
             if i < excess || stale {
                 let _ = fs::remove_file(&seg.path);
+            }
+        }
+        // Enforce optional max disk cache byte limit while always preserving the 2 newest segments.
+        if self.max_disk_cache_bytes > 0 {
+            let current = list_ring_segments(&self.ring_dir, &gens);
+            let mut total_bytes: u64 = current.iter().map(|s| s.bytes).sum();
+            let keep_tail = 2usize;
+            for seg in current.iter().take(current.len().saturating_sub(keep_tail)) {
+                if total_bytes <= self.max_disk_cache_bytes {
+                    break;
+                }
+                if fs::remove_file(&seg.path).is_ok() {
+                    total_bytes = total_bytes.saturating_sub(seg.bytes);
+                }
             }
         }
         // Forget runs that have no segments left.
@@ -802,17 +828,14 @@ fn sweep_ring_dir(ring_dir: &Path) {
     if let Ok(entries) = fs::read_dir(ring_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if p.is_dir() {
-                if p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("remux_stage_"))
-                {
+                if name.starts_with("remux_stage_") {
                     let _ = fs::remove_dir_all(p);
                 }
-            } else if matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("mkv") | Some("txt")
-            ) {
+            } else if parse_segment_name(name).is_some() {
+                // Only ever remove TruongClips-owned rolling segment files (`seg_g<gen>_<seq>.mkv`),
+                // so a user-selected cache directory never loses unrelated files.
                 let _ = fs::remove_file(p);
             }
         }
@@ -1413,6 +1436,9 @@ fn build_capture_profiles(
                         truongclips_platform_win::dxgi_adapter_and_output_for_device(&m.id)
                     })
                     .unwrap_or_else(|| (0, selected_mon.map_or(0, |(idx, _)| idx as u32)));
+                let hdr_info = selected_mon
+                    .map(|(_, m)| truongclips_platform_win::windows_display_hdr_info(&m.id))
+                    .unwrap_or_default();
                 let mut dda_args = base_args();
                 if adapter_idx > 0 {
                     dda_args.extend([
@@ -1423,13 +1449,108 @@ fn build_capture_profiles(
                     ]);
                 }
                 let grab = format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1");
+                let scaled_dims = selected_mon
+                    .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h));
+                let placebo_size = scaled_dims
+                    .map(|(w, h)| format!("w={w}:h={h}:"))
+                    .unwrap_or_default();
 
-                // Fastest path: frames stay on the GPU from capture to encoder.
+                // When Windows HDR is active on the captured display, capturing 8-bit BGRA clips
+                // linear scRGB highlights > 1.0 and blows out SDR windows & games. Capture 16-bit
+                // float scRGB and either encode true 10-bit PQ HDR or GPU tone-map to BT.709 SDR
+                // using Windows' exact SDR white level.
+                if hdr_info.is_hdr {
+                    if config.recording.hdr_enabled {
+                        let hdr_codec = if gpu.supported_codecs.contains(&VideoCodec::Hevc) {
+                            VideoCodec::Hevc
+                        } else if gpu.supported_codecs.contains(&VideoCodec::Av1) {
+                            VideoCodec::Av1
+                        } else {
+                            codec
+                        };
+                        let hdr_enc = ffmpeg_video_encoder_name(backend, hdr_codec);
+                        let filter = format!(
+                            "{grab}:output_fmt=16bit,hwdownload,format=rgbaf16le,\
+                             libplacebo={placebo_size}format=p010le:colorspace=bt2020nc:\
+                             color_primaries=bt2020:color_trc=smpte2084:range=tv[v]"
+                        );
+                        let mut input_args = dda_args.clone();
+                        input_args.extend(["-filter_complex".into(), filter]);
+                        let mut video_args = video_encode_args(
+                            None,
+                            fps,
+                            hdr_enc,
+                            encoder_quality_args(backend, hdr_codec, cqp, true),
+                        );
+                        video_args.extend([
+                            "-color_primaries".into(),
+                            "bt2020".into(),
+                            "-color_trc".into(),
+                            "smpte2084".into(),
+                            "-colorspace".into(),
+                            "bt2020nc".into(),
+                            "-color_range".into(),
+                            "tv".into(),
+                        ]);
+                        profiles.push(CaptureProfile {
+                            label: format!("Windows DXGI HDR10 (monitor {output_idx}) + {hdr_enc}"),
+                            input_args,
+                            video_inputs: 0,
+                            video_map: "[v]".into(),
+                            video_args,
+                            anchor: AudioAnchor::FfmpegStart,
+                            backend,
+                            codec: hdr_codec,
+                        });
+                    }
+
+                    if config.recording.hdr_auto_tonemap || config.recording.hdr_enabled {
+                        let sdr_scale = (80.0 / hdr_info.sdr_white_nits).clamp(0.10, 1.0);
+                        let filter = format!(
+                            "{grab}:output_fmt=16bit,hwdownload,format=rgbaf16le,\
+                             libplacebo={placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
+                             color_primaries=bt709:color_trc=bt709:range=tv:\
+                             tonemapping=bt.2390:contrast={sdr_scale:.4}:peak_detect=false[v]"
+                        );
+                        let mut input_args = dda_args.clone();
+                        input_args.extend(["-filter_complex".into(), filter]);
+                        let mut video_args = video_encode_args(
+                            None,
+                            fps,
+                            enc,
+                            encoder_quality_args(backend, codec, cqp, true),
+                        );
+                        video_args.extend([
+                            "-color_primaries".into(),
+                            "bt709".into(),
+                            "-color_trc".into(),
+                            "bt709".into(),
+                            "-colorspace".into(),
+                            "bt709".into(),
+                            "-color_range".into(),
+                            "tv".into(),
+                        ]);
+                        profiles.push(CaptureProfile {
+                            label: format!(
+                                "Windows DXGI HDR->SDR GPU (monitor {output_idx}, {:.0} nits) + {enc}",
+                                hdr_info.sdr_white_nits
+                            ),
+                            input_args,
+                            video_inputs: 0,
+                            video_map: "[v]".into(),
+                            video_args,
+                            anchor: AudioAnchor::FfmpegStart,
+                            backend,
+                            codec,
+                        });
+                    }
+                }
+
+                // Fastest path for SDR displays (and fallback if Vulkan libplacebo is unavailable):
+                // frames stay on the GPU from capture to encoder.
                 if matches!(backend, EncoderBackend::Nvenc | EncoderBackend::Amf) {
                     let mut filter = grab.clone();
-                    if let Some((w, h)) = selected_mon
-                        .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h))
-                    {
+                    if let Some((w, h)) = scaled_dims {
                         filter.push_str(&format!(",scale_d3d11=width={w}:height={h}:format=nv12"));
                     } else {
                         // Convert to NV12 on the GPU at full size too, so the encoder gets the

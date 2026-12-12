@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -20,19 +20,20 @@ const RATE: usize = 16_000;
 /// 30 ms analysis frames.
 const FRAME: usize = RATE * 30 / 1000;
 /// Speech kept from just before the voice got loud, so the first word isn't cut.
-const PRE_ROLL_FRAMES: usize = 10;
+const PRE_ROLL_FRAMES: usize = 12;
 /// This much quiet ends an utterance.
-const END_SILENCE_FRAMES: usize = 17;
+const END_SILENCE_FRAMES: usize = 15;
 /// The phrase is short, so long talking is cut into pieces this long.
 const MAX_UTTERANCE_FRAMES: usize = 4_000 / 30;
-/// Shorter bursts (a click, a cough) are ignored.
-const MIN_SPEECH_FRAMES: usize = 8;
-/// Quietest level that can count as speech, whatever the room noise.
-const MIN_SPEECH_RMS: f32 = 0.012;
+/// Shorter bursts (a click, a cough) are ignored; 5 frames (150 ms) still catches crisp "Clip that".
+const MIN_SPEECH_FRAMES: usize = 5;
+/// Quietest level that can count as speech, tuned for real headset/USB mics.
+const MIN_SPEECH_RMS: f32 = 0.0035;
 
 /// A running listener. Dropping it stops the thread.
 pub struct WakeListener {
     stop: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
     pub phrase: String,
     pub model: PathBuf,
 }
@@ -52,22 +53,32 @@ impl WakeListener {
         tx: mpsc::Sender<HotkeyAction>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(128);
+        let status = Arc::new(Mutex::new(format!("Listening for \"{phrase}\".")));
+        let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(256);
         {
             let stop = Arc::clone(&stop);
+            let status = Arc::clone(&status);
             let phrase = phrase.clone();
             let model = model.clone();
             std::thread::Builder::new()
                 .name("wake-word".into())
-                .spawn(move || run(&phrase, &model, &work_dir, &sample_rx, &tx, &stop))?;
+                .spawn(move || run(&phrase, &model, &work_dir, &sample_rx, &tx, &stop, &status))?;
         }
         crate::audio_feed::set_voice_tap(Some(sample_tx));
         info!("Listening for the wake phrase \"{phrase}\"");
         Ok(Self {
             stop,
+            status,
             phrase,
             model,
         })
+    }
+
+    pub fn status_note(&self) -> String {
+        self.status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| format!("Listening for \"{}\".", self.phrase))
     }
 }
 
@@ -78,6 +89,7 @@ fn run(
     rx: &Receiver<Vec<f32>>,
     tx: &mpsc::Sender<HotkeyAction>,
     stop: &AtomicBool,
+    status: &Mutex<String>,
 ) {
     let mut guard = WakeWordGuard::new(phrase, true);
     let started = Instant::now();
@@ -99,21 +111,26 @@ fn run(
                     }
                     match transcribe_wake_snippet(&utterance, model, work_dir, Some(stop)) {
                         Ok(text) => {
-                            failures = 0;
+                            if failures > 0 {
+                                failures = 0;
+                                if let Ok(mut s) = status.lock() {
+                                    *s = format!("Listening for \"{phrase}\".");
+                                }
+                            }
                             let now_ms = started.elapsed().as_millis() as i64;
                             if guard.check_utterance(&text, now_ms) {
-                                info!("Heard the wake phrase; saving a replay");
+                                info!("Heard the wake phrase \"{text}\"; saving a replay");
                                 let _ = tx.blocking_send(HotkeyAction::SaveReplay);
                             }
                         }
                         Err(e) => {
-                            failures += 1;
-                            warn!("Wake phrase check failed: {e}");
-                            if failures >= 5 {
-                                warn!("Stopping the wake phrase listener after repeated failures");
-                                crate::audio_feed::set_voice_tap(None);
-                                return;
+                            failures = failures.saturating_add(1);
+                            warn!("Wake phrase check failed ({failures}): {e}");
+                            if let Ok(mut s) = status.lock() {
+                                *s = format!("Voice check error: {e}");
                             }
+                            let backoff_ms = (500u64 * u64::from(failures.min(10))).min(5_000);
+                            std::thread::sleep(Duration::from_millis(backoff_ms));
                         }
                     }
                 }
@@ -168,7 +185,7 @@ impl Default for Detector {
             speech_frames: 0,
             silent_run: 0,
             loud_run: 0,
-            noise_floor: 0.004,
+            noise_floor: 0.002,
         }
     }
 }
@@ -197,7 +214,7 @@ impl Detector {
 
     fn push_frame(&mut self, frame: Vec<f32>) -> Option<Vec<f32>> {
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
-        let loud = rms > (self.noise_floor * 3.0).max(MIN_SPEECH_RMS);
+        let loud = rms > (self.noise_floor * 2.5).max(MIN_SPEECH_RMS);
         if !self.in_speech {
             if loud {
                 self.loud_run += 1;

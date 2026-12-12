@@ -55,6 +55,15 @@ export async function pickSavePath(
   return saveDialog({ title, defaultPath, filters });
 }
 
+export async function pickOpenFile(
+  title: string,
+  filters?: SaveFileFilter[],
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({ directory: false, multiple: false, title, filters });
+  return typeof selected === 'string' ? selected : null;
+}
+
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
@@ -119,6 +128,11 @@ export const updateConfig = (config: AppConfig) =>
 export const exportPortableConfig = () => invoke<string>('export_portable_config');
 export const importPortableConfig = (rawJson: string) =>
   invoke<AppConfig>('import_portable_config', { rawJson });
+export const savePortableConfigFile = (outputPath: string) =>
+  invoke<string>('save_portable_config_file', { outputPath });
+export const loadPortableConfigFile = (inputPath: string) =>
+  invoke<AppConfig>('load_portable_config_file', { inputPath });
+export const revealInFolder = (path: string) => invoke<void>('reveal_in_folder', { path });
 
 export const listClips = (includeDeleted = false) =>
   isTauriRuntime()

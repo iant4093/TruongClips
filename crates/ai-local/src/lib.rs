@@ -833,11 +833,11 @@ fn tokenize_words(input: &str) -> Vec<String> {
     tokens
 }
 
-/// The fastest installed English model for listening for the wake phrase, or `None` when no
-/// small model is downloaded. Bigger models are too slow to run every time the player speaks.
+/// The fastest installed model for listening for the wake phrase, or `None` when none is
+/// downloaded yet. Prefers tiny/base for lowest latency, falling back to `small.en`.
 pub fn wake_word_model(models_dir: &Path) -> Option<PathBuf> {
     let models = available_whisper_models(Some(models_dir));
-    ["tiny.en", "base.en", "tiny", "base"]
+    ["tiny.en", "base.en", "tiny", "base", "small.en"]
         .iter()
         .find_map(|id| {
             models
@@ -847,9 +847,37 @@ pub fn wake_word_model(models_dir: &Path) -> Option<PathBuf> {
         })
 }
 
-/// Turns a few seconds of 16 kHz mono speech into text, tuned for speed over accuracy since it
-/// only has to spot a short phrase. Runs `whisper-cli` on two threads with greedy decoding and a
-/// short audio window.
+/// Normalizes a short 16 kHz wake-word speech snippet (boosting quiet mics up to 20x toward 0.85
+/// peak) and pads 250 ms of silence on both ends so `whisper-cli` never clips the first or last syllable.
+fn prepare_wake_audio(samples_16k: &[f32]) -> Vec<f32> {
+    const PAD_SAMPLES: usize = 16_000 / 4; // 250 ms at 16 kHz
+    let peak = samples_16k
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite())
+        .map(f32::abs)
+        .fold(0.0f32, f32::max);
+    let gain = if peak > 1e-4 {
+        (0.85 / peak).clamp(1.0, 20.0)
+    } else {
+        1.0
+    };
+    let mut out = Vec::with_capacity(samples_16k.len() + PAD_SAMPLES * 2);
+    out.resize(PAD_SAMPLES, 0.0);
+    for &s in samples_16k {
+        let v = if s.is_finite() {
+            (s * gain).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        out.push(v);
+    }
+    out.resize(out.len() + PAD_SAMPLES, 0.0);
+    out
+}
+
+/// Turns a few seconds of 16 kHz mono speech into text, tuned for speed and reliability on short
+/// wake phrases. Runs `whisper-cli` with greedy decoding and normalized, silence-padded audio.
 pub fn transcribe_wake_snippet(
     samples_16k: &[f32],
     model_path: &Path,
@@ -861,23 +889,26 @@ pub fn transcribe_wake_snippet(
     let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
     let wav_path = work_dir.join(format!("wake_{}_{seq}.wav", std::process::id()));
     let _guard = TempFileGuard::new(wav_path.clone());
-    fs::write(&wav_path, pcm16_wav_bytes(samples_16k, 16_000))?;
+    let prepared = prepare_wake_audio(samples_16k);
+    fs::write(&wav_path, pcm16_wav_bytes(&prepared, 16_000))?;
+    let is_en_only = model_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains(".en."));
+    let lang = if is_en_only { "en" } else { "auto" };
     let args: Vec<OsString> = vec![
         "-m".into(),
         model_path.as_os_str().to_os_string(),
         "-f".into(),
         wav_path.as_os_str().to_os_string(),
         "-l".into(),
-        "en".into(),
+        lang.into(),
         "-t".into(),
         "2".into(),
         "-bs".into(),
         "1".into(),
         "-bo".into(),
         "1".into(),
-        "-ac".into(),
-        "512".into(),
-        "-nf".into(),
         "-nt".into(),
         "-np".into(),
     ];
@@ -1025,6 +1056,12 @@ mod tests {
         );
         assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), 32767);
         assert_eq!(i16::from_le_bytes([wav[50], wav[51]]), 32767);
+
+        // Quiet speech is normalized up toward 0.85 peak (capped at 20x) and silence-padded.
+        let padded = prepare_wake_audio(&[0.02, -0.02]);
+        assert_eq!(padded.len(), 2 + 8_000);
+        assert_eq!(padded[0], 0.0);
+        assert!((padded[4_000] - 0.40).abs() < 0.01);
     }
 
     #[test]

@@ -62,28 +62,38 @@ describe('TruongClips Studio Shell', () => {
     expect(screen.getByText('No clips yet')).toBeInTheDocument();
   });
 
-  it('opens a clip in the Non-Destructive Editor with multi-track mixer, crop presets, and Whisper captions', async () => {
+  it('opens a clip in the Non-Destructive Editor with timeline, audio mixer, crop presets, and captions', async () => {
     useStudioStore.setState({
       clips: [sampleClip],
     });
     render(<App />);
     fireEvent.click(screen.getByText('Valorant', { selector: 'strong' }));
     await waitFor(() => {
-      expect(screen.getByText('Audio', { selector: 'strong' })).toBeInTheDocument();
+      expect(screen.getByText('Audio Tracks', { selector: 'strong' })).toBeInTheDocument();
     });
-    expect(screen.getByText('Vertical (Center)')).toBeInTheDocument();
-    expect(screen.getByText('Captions', { selector: 'strong' })).toBeInTheDocument();
+    expect(screen.getByRole('slider', { name: 'Trim start' })).toBeInTheDocument();
+    expect(screen.getByRole('slider', { name: 'Trim end' })).toBeInTheDocument();
     expect(screen.getByText('Discord 10 MB')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /Crop/i }));
+    expect(screen.getByText('Vertical (Center)')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /Captions/i }));
+    expect(screen.getByRole('button', { name: /Generate/i })).toBeInTheDocument();
   });
 
-  it('switches to Settings and displays hotkeys, buffer controls, and updates card', async () => {
+  it('switches to Settings and displays HDR, tray, cache, editable hotkeys, backup buttons, and updates card', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument();
     });
     expect(screen.getByText('Alt+F10')).toBeInTheDocument();
-    expect(screen.getByText(/Changing them restarts the replay/i)).toBeInTheDocument();
+    expect(screen.getByText('HDR display color')).toBeInTheDocument();
+    expect(screen.getByText('Keep running in system tray when closed')).toBeInTheDocument();
+    expect(screen.getByText('Replay Buffer & Cache')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Save backup/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Restore from backup/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Check for Updates/i })).toBeInTheDocument();
   });
 
@@ -154,26 +164,40 @@ describe('TruongClips Studio Shell', () => {
     });
   });
 
-  it('supports Zoom 16:9 slider, removable middle-cut chips, and Replace Original confirmation in Editor', async () => {
+  it('supports Zoom 16:9 slider, removable middle-cut blocks, and Replace Original confirmation in Editor', async () => {
     useStudioStore.setState({
       activeView: 'editor',
       selectedClipId: sampleClip.id,
       clips: [sampleClip],
     });
     render(<App />);
+    fireEvent.click(screen.getByRole('tab', { name: /Crop/i }));
     await waitFor(() => {
       expect(screen.getByText('Zoom')).toBeInTheDocument();
     });
     fireEvent.click(screen.getByText('Zoom'));
     expect(screen.getByText(/Zoom Level/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Cut 2\.5s Here/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Cut 2\.5s/i }));
     expect(screen.getByRole('button', { name: 'Remove cut 1' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Remove cut 1' }));
     expect(screen.queryByRole('button', { name: 'Remove cut 1' })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Trim Original File/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Trim File/i }));
     expect(screen.getByText('Trim the original file?')).toBeInTheDocument();
+  });
+
+  it('offers bulk Delete when selecting multiple clips in Library', async () => {
+    useStudioStore.setState({
+      clips: [sampleClip, { ...sampleClip, id: 'clip-2', game_name: 'CS2' }],
+    });
+    render(<App />);
+    fireEvent.click(screen.getByLabelText('Select Valorant'));
+    fireEvent.click(screen.getByLabelText('Select CS2'));
+    await waitFor(() => {
+      expect(screen.getByText('2 selected')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Delete \(2\)/i })).toBeInTheDocument();
   });
 
   it('requires confirmation before emptying Trash and distinguishes unmatched library search', async () => {

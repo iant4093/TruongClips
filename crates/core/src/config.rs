@@ -21,6 +21,14 @@ pub enum ConfigError {
     Validation(String),
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_disk_cache_mb() -> u32 {
+    4096
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingConfig {
@@ -30,6 +38,10 @@ pub struct RecordingConfig {
     pub cqp: u8,
     pub codec_preference: Vec<VideoCodec>,
     pub hdr_enabled: bool,
+    /// When recording an HDR display in standard SDR mode, automatically GPU tone-map to BT.709
+    /// so clips never look blown out on SDR screens or Discord.
+    #[serde(default = "default_true")]
+    pub hdr_auto_tonemap: bool,
     pub gpu_downscale: bool,
     pub capture_target: CaptureTarget,
 }
@@ -45,6 +57,7 @@ impl Default for RecordingConfig {
             // many machines, which left the in-app player blank.
             codec_preference: vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
             hdr_enabled: false,
+            hdr_auto_tonemap: true,
             // Record at the screen's own size by default (capped at 4K); `width`/`height`
             // only apply when the user picks a smaller recording size.
             gpu_downscale: false,
@@ -62,6 +75,12 @@ pub struct BufferConfig {
     pub disk_segment_secs: u32,
     pub low_disk_threshold_gb: u32,
     pub post_exit_grace_secs: u32,
+    /// Optional custom directory for temporary rolling replay-buffer segments (`None` = app data `ring_buffer`).
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+    /// Maximum disk space (MB) the rolling replay cache may use (`0` = bounded only by `duration_secs`).
+    #[serde(default = "default_max_disk_cache_mb")]
+    pub max_disk_cache_mb: u32,
 }
 
 impl Default for BufferConfig {
@@ -73,6 +92,8 @@ impl Default for BufferConfig {
             disk_segment_secs: 5,
             low_disk_threshold_gb: 5,
             post_exit_grace_secs: 150,
+            cache_dir: None,
+            max_disk_cache_mb: default_max_disk_cache_mb(),
         }
     }
 }
@@ -149,6 +170,9 @@ pub struct DaemonConfig {
     pub audio_chimes_enabled: bool,
     pub borderless_toast_enabled: bool,
     pub prevent_sleep_while_active: bool,
+    /// Hide the desktop window to the system tray when closed so the tray icon stays visible.
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
 }
 
 impl Default for DaemonConfig {
@@ -167,6 +191,7 @@ impl Default for DaemonConfig {
             audio_chimes_enabled: true,
             borderless_toast_enabled: true,
             prevent_sleep_while_active: true,
+            close_to_tray: true,
         }
     }
 }
@@ -543,6 +568,33 @@ impl AppConfig {
                 "Post-exit grace period must be at most 600 seconds.".into(),
             ));
         }
+        if self.buffer.max_disk_cache_mb != 0
+            && (self.buffer.max_disk_cache_mb < 256 || self.buffer.max_disk_cache_mb > 131_072)
+        {
+            return Err(ConfigError::Validation(
+                "Buffer cache size limit must be 0 (unlimited) or between 256 MB and 131072 MB."
+                    .into(),
+            ));
+        }
+        if let Some(ref cache_dir) = self.buffer.cache_dir {
+            let cache_str = cache_dir.to_string_lossy();
+            if cache_str.trim().is_empty()
+                || cache_str.chars().any(|c| c.is_control())
+                || !cache_dir.is_absolute()
+                || cache_dir
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || has_windows_verbatim_or_device_prefix(cache_dir)
+                || is_unc_or_network_path(cache_dir)
+                || has_unsafe_windows_component(cache_dir)
+                || is_bare_filesystem_root(cache_dir)
+            {
+                return Err(ConfigError::Validation(
+                    "Buffer cache directory must be an absolute local non-root path without '..' or network UNC prefixes."
+                        .into(),
+                ));
+            }
+        }
         if self.audio.bitrate_kbps < 64 || self.audio.bitrate_kbps > 512 {
             return Err(ConfigError::Validation(
                 "Audio bitrate must be between 64 and 512 kbps.".into(),
@@ -694,18 +746,20 @@ impl AppConfig {
         self.validate()?;
         let mut portable = self.clone();
         portable.output_dir = PathBuf::new();
+        portable.buffer.cache_dir = None;
         portable.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         portable.audio.mic_device_id = None;
         portable.daemon.autostart = false;
         Ok(serde_json::to_string_pretty(&portable)?)
     }
 
-    /// Imports a portable JSON backup, resetting machine-local fields (`output_dir`, `autostart`,
-    /// `capture_target`, `mic_device_id`) BEFORE validation so Windows <-> macOS transfers succeed.
+    /// Imports a portable JSON backup, resetting machine-local fields (`output_dir`, `cache_dir`,
+    /// `autostart`, `capture_target`, `mic_device_id`) BEFORE validation so Windows <-> macOS transfers succeed.
     pub fn import_portable_json(raw: &str) -> Result<Self, ConfigError> {
         let mut cfg: Self = serde_json::from_str(raw)?;
         cfg.migrate();
         cfg.output_dir = default_videos_dir();
+        cfg.buffer.cache_dir = None;
         cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         cfg.audio.mic_device_id = None;
         cfg.daemon.autostart = false;

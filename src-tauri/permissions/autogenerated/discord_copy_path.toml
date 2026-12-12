@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-discord-copy-path"
+description = "Enables the discord_copy_path command without any pre-configured scope."
+commands.allow = ["discord_copy_path"]
+
+[[permission]]
+identifier = "deny-discord-copy-path"
+description = "Denies the discord_copy_path command without any pre-configured scope."
+commands.deny = ["discord_copy_path"]

@@ -23,4 +23,21 @@ describe('VideoPlayer', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(stage.classList.contains('is-filled')).toBe(false);
   });
+
+  it('renders live captions overlay and lets users toggle captions visibility', () => {
+    const { container } = render(
+      <VideoPlayer
+        src="clip.mp4"
+        captions={[{ id: 1, start_ms: 0, end_ms: 5000, text: 'Clip that!' }]}
+      />,
+    );
+    const overlay = container.querySelector('.player-caption-overlay') as HTMLDivElement;
+    expect(overlay.textContent).toBe('Clip that!');
+    expect(overlay.style.display).toBe('block');
+
+    const ccBtn = screen.getByRole('button', { name: 'Hide captions' });
+    fireEvent.click(ccBtn);
+    expect(overlay.style.display).toBe('none');
+    expect(screen.getByRole('button', { name: 'Show captions' })).toBeTruthy();
+  });
 });

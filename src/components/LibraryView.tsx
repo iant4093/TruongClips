@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Film,
   FolderMinus,
+  FolderOpen,
   FolderPlus,
   Layers,
   Pencil,
@@ -481,6 +482,35 @@ export const LibraryView: React.FC = () => {
     }
   };
 
+  const handleBulkDelete = async () => {
+    if (selectedIds.length === 0) return;
+    const count = selectedIds.length;
+    try {
+      for (const clipId of selectedIds) {
+        await api.softDeleteClip(clipId);
+      }
+      setSelectedIds([]);
+      setNewCollectionForSelection(null);
+      pushToast(
+        'info',
+        `Moved ${count} ${count === 1 ? 'clip' : 'clips'} to Recently Deleted.`,
+      );
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
+  const handleRevealFile = async (e: React.MouseEvent, filePath: string) => {
+    e.stopPropagation();
+    if (!api.isTauriRuntime()) return;
+    try {
+      await api.revealInFolder(filePath);
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
   return (
     <div className="view-content">
       <div className="view-header">
@@ -647,6 +677,13 @@ export const LibraryView: React.FC = () => {
                 {stitching ? 'Joining…' : 'Join into One Video'}
               </button>
             )}
+            <button
+              type="button"
+              className="button button-danger"
+              onClick={() => void handleBulkDelete()}
+            >
+              <Trash2 size={13} /> Delete ({selectedIds.length})
+            </button>
             <button
               type="button"
               className="button"
@@ -823,6 +860,17 @@ export const LibraryView: React.FC = () => {
                         <strong style={{ fontSize: 13 }}>{clip.game_name}</strong>
                       </div>
                       <div className="row" style={{ gap: 2 }}>
+                        {api.isTauriRuntime() && (
+                          <button
+                            type="button"
+                            className="icon-button"
+                            aria-label="Open file location"
+                            title="Open file location"
+                            onClick={(e) => void handleRevealFile(e, clip.file_path)}
+                          >
+                            <FolderOpen size={13} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="icon-button"

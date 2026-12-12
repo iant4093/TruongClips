@@ -1,11 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
-import { AlertTriangle, Download, ExternalLink, FolderOpen, Save, Shield, Upload } from 'lucide-react';
-import { displayHotkey } from '../lib/format';
+import {
+  AlertTriangle,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  RotateCcw,
+  Save,
+  Shield,
+  Upload,
+} from 'lucide-react';
+import { displayHotkey, formatBytes } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig } from '../types/ipc';
+import { UpdateCard } from './UpdateCard';
+import { Dropdown } from './Dropdown';
 
 const INPUT_MONITORING_SETTINGS_URL =
   'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent';
@@ -25,6 +36,66 @@ const QUALITIES: Array<{ cqp: number; label: string }> = [
   { cqp: 28, label: 'Low' },
 ];
 
+type HdrMode = 'auto_sdr' | 'hdr' | 'off';
+
+const HDR_MODES: Array<[HdrMode, string]> = [
+  ['auto_sdr', 'Convert HDR to normal color (recommended)'],
+  ['hdr', 'Record in HDR (10-bit)'],
+  ['off', 'Off (standard SDR display)'],
+];
+
+const REPLAY_PRESETS: Array<[number, string]> = [
+  [30, '30 seconds'],
+  [60, '1 minute'],
+  [120, '2 minutes'],
+  [180, '3 minutes'],
+  [300, '5 minutes'],
+  [600, '10 minutes'],
+  [900, '15 minutes'],
+  [1800, '30 minutes'],
+];
+
+const CACHE_SIZE_PRESETS: Array<[number, string]> = [
+  [1024, '1 GB'],
+  [2048, '2 GB'],
+  [4096, '4 GB (default)'],
+  [8192, '8 GB'],
+  [16384, '16 GB'],
+  [32768, '32 GB'],
+  [0, 'Unlimited (by replay length)'],
+];
+
+type HotkeyField = keyof AppConfig['hotkeys'];
+
+const HOTKEY_ROWS: Array<{ field: HotkeyField; label: string }> = [
+  { field: 'save_replay', label: 'Save replay' },
+  { field: 'toggle_recording', label: 'Start or stop recording' },
+  { field: 'drop_bookmark', label: 'Bookmark this moment' },
+  { field: 'toggle_privacy_mode', label: 'Mute or unmute mic' },
+];
+
+function defaultHotkeys(isMac: boolean): AppConfig['hotkeys'] {
+  return isMac
+    ? {
+        save_replay: 'Cmd+Shift+F10',
+        toggle_recording: 'Cmd+Shift+F9',
+        drop_bookmark: 'Cmd+Shift+F8',
+        toggle_privacy_mode: 'Cmd+Shift+M',
+      }
+    : {
+        save_replay: 'Alt+F10',
+        toggle_recording: 'Alt+F9',
+        drop_bookmark: 'Alt+F8',
+        toggle_privacy_mode: 'Alt+Shift+M',
+      };
+}
+
+function hdrModeOf(cfg: AppConfig): HdrMode {
+  if (cfg.recording.hdr_enabled) return 'hdr';
+  if (cfg.recording.hdr_auto_tonemap !== false) return 'auto_sdr';
+  return 'off';
+}
+
 function resolutionId(cfg: AppConfig): string {
   if (!cfg.recording.gpu_downscale) return 'native';
   const match = RESOLUTIONS.find(
@@ -32,30 +103,156 @@ function resolutionId(cfg: AppConfig): string {
   );
   return match ? match.id : 'custom';
 }
-import { UpdateCard } from './UpdateCard';
-import { Dropdown } from './Dropdown';
+
+function keyboardEventToHotkey(
+  e: KeyboardEvent,
+  isMac: boolean,
+): { combo?: string; error?: string } | null {
+  const code = e.code;
+  if (
+    code === 'ControlLeft' ||
+    code === 'ControlRight' ||
+    code === 'AltLeft' ||
+    code === 'AltRight' ||
+    code === 'ShiftLeft' ||
+    code === 'ShiftRight' ||
+    code === 'MetaLeft' ||
+    code === 'MetaRight'
+  ) {
+    return null;
+  }
+
+  let primaryKey: string | null = null;
+  let standaloneAllowed = false;
+
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) {
+    primaryKey = code;
+    standaloneAllowed = true;
+  } else if (code === 'PrintScreen') {
+    primaryKey = 'PrintScreen';
+    standaloneAllowed = true;
+  } else if (code === 'AudioVolumeMute' || code === 'VolumeMute') {
+    primaryKey = 'VolumeMute';
+    standaloneAllowed = true;
+  } else if (code === 'AudioVolumeDown' || code === 'VolumeDown') {
+    primaryKey = 'VolumeDown';
+    standaloneAllowed = true;
+  } else if (code === 'AudioVolumeUp' || code === 'VolumeUp') {
+    primaryKey = 'VolumeUp';
+    standaloneAllowed = true;
+  } else if (code === 'MediaTrackNext') {
+    primaryKey = 'MediaNextTrack';
+    standaloneAllowed = true;
+  } else if (code === 'MediaTrackPrevious') {
+    primaryKey = 'MediaPrevTrack';
+    standaloneAllowed = true;
+  } else if (code === 'MediaStop' || code === 'MediaPlayPause') {
+    primaryKey = code;
+    standaloneAllowed = true;
+  } else if (/^Key([A-Z])$/.test(code)) {
+    primaryKey = code.slice(3);
+  } else if (/^Digit([0-9])$/.test(code)) {
+    primaryKey = code.slice(5);
+  } else if (
+    /^Numpad[0-9]$/.test(code) ||
+    [
+      'NumpadMultiply',
+      'NumpadAdd',
+      'NumpadSubtract',
+      'NumpadDecimal',
+      'NumpadDivide',
+      'Insert',
+      'Delete',
+      'Home',
+      'End',
+      'PageUp',
+      'PageDown',
+      'Space',
+    ].includes(code)
+  ) {
+    primaryKey = code;
+  }
+
+  if (!primaryKey) {
+    return { error: `Key "${e.key}" isn't supported as a global hotkey.` };
+  }
+
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push('Ctrl');
+  if (e.altKey) mods.push('Alt');
+  if (e.shiftKey) mods.push('Shift');
+  if (e.metaKey) mods.push(isMac ? 'Cmd' : 'Win');
+
+  if (mods.length === 0 && !standaloneAllowed) {
+    return { error: 'Hold Ctrl, Alt, or Shift when binding letters, numbers, or navigation keys.' };
+  }
+
+  return { combo: [...mods, primaryKey].join('+') };
+}
 
 export const SettingsView: React.FC = () => {
-  const { appInfo, config, audioDevices, macPermissions, saveConfig, importConfig, pushToast } =
-    useStudioStore();
+  const {
+    appInfo,
+    config,
+    daemonStatus,
+    audioDevices,
+    macPermissions,
+    saveConfig,
+    importConfigFromFile,
+    pushToast,
+  } = useStudioStore();
   const hasBluetoothHfp = audioDevices.some((d) => d.is_bluetooth_hfp);
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [numDrafts, setNumDrafts] = useState({
     duration_secs: String(config?.buffer.duration_secs ?? 120),
-    ram_cap_mb: String(config?.buffer.ram_cap_mb ?? 2048),
+    low_disk_threshold_gb: String(config?.buffer.low_disk_threshold_gb ?? 5),
   });
-  const [portableJson, setPortableJson] = useState('');
+  const [recordingHotkey, setRecordingHotkey] = useState<HotkeyField | null>(null);
+  const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const isMac = appInfo?.platform === 'mac_os';
 
   useEffect(() => {
     setDraft(config);
     if (config) {
       setNumDrafts({
         duration_secs: String(config.buffer.duration_secs),
-        ram_cap_mb: String(config.buffer.ram_cap_mb),
+        low_disk_threshold_gb: String(config.buffer.low_disk_threshold_gb),
       });
     }
   }, [config]);
+
+  // Capture a custom hotkey cleanly while a hotkey button is armed.
+  useEffect(() => {
+    if (!recordingHotkey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        setRecordingHotkey(null);
+        setHotkeyError(null);
+        return;
+      }
+      const res = keyboardEventToHotkey(e, isMac);
+      if (!res) return;
+      if (res.error) {
+        setHotkeyError(res.error);
+        return;
+      }
+      if (res.combo) {
+        setDraft((prev) =>
+          prev
+            ? { ...prev, hotkeys: { ...prev.hotkeys, [recordingHotkey]: res.combo! } }
+            : prev,
+        );
+        setRecordingHotkey(null);
+        setHotkeyError(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [recordingHotkey, isMac]);
 
   const clampInt = (raw: string, min: number, max: number, fallback: number): number => {
     const trimmed = raw.trim();
@@ -68,15 +265,24 @@ export const SettingsView: React.FC = () => {
   const handleSave = async () => {
     if (!draft || saving) return;
     const duration_secs = clampInt(numDrafts.duration_secs, 5, 3600, draft.buffer.duration_secs);
-    const ram_cap_mb = clampInt(numDrafts.ram_cap_mb, 64, 32768, draft.buffer.ram_cap_mb);
+    const low_disk_threshold_gb = clampInt(
+      numDrafts.low_disk_threshold_gb,
+      1,
+      1024,
+      draft.buffer.low_disk_threshold_gb,
+    );
     const normalized: AppConfig = {
       ...draft,
-      buffer: { ...draft.buffer, duration_secs, ram_cap_mb },
+      buffer: {
+        ...draft.buffer,
+        duration_secs,
+        low_disk_threshold_gb,
+      },
     };
     setDraft(normalized);
     setNumDrafts({
       duration_secs: String(duration_secs),
-      ram_cap_mb: String(ram_cap_mb),
+      low_disk_threshold_gb: String(low_disk_threshold_gb),
     });
     setSaving(true);
     try {
@@ -98,48 +304,89 @@ export const SettingsView: React.FC = () => {
     }
   };
 
-  const handleExportPortable = async () => {
-    if (!api.isTauriRuntime()) return;
+  const handlePickCacheDir = async () => {
+    if (!draft || !api.isTauriRuntime()) return;
     try {
-      const json = await api.exportPortableConfig();
-      setPortableJson(json);
-      pushToast('success', 'Backup text is below. Copy it somewhere safe.');
+      const chosen = await api.pickFolder('Choose replay buffer cache folder');
+      if (chosen) {
+        setDraft((prev) =>
+          prev ? { ...prev, buffer: { ...prev.buffer, cache_dir: chosen } } : prev,
+        );
+      }
     } catch (err) {
       pushToast('error', String(err));
     }
   };
 
-  const handleImportPortable = async () => {
-    if (!portableJson.trim() || !api.isTauriRuntime() || saving) return;
+  const handleRevealFolder = async (folderPath: string | undefined | null) => {
+    if (!folderPath || !api.isTauriRuntime()) return;
+    try {
+      await api.revealInFolder(folderPath);
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
+  const handleSaveBackupFile = async () => {
+    if (!api.isTauriRuntime() || saving) return;
+    try {
+      const out = await api.pickSavePath('Save settings backup', 'TruongClips-backup.json', [
+        { name: 'JSON Backup', extensions: ['json'] },
+      ]);
+      if (!out) return;
+      await api.savePortableConfigFile(out);
+      pushToast('success', 'Backup saved.');
+    } catch (err) {
+      pushToast('error', `Couldn't save backup: ${String(err)}`);
+    }
+  };
+
+  const handleRestoreBackupFile = async () => {
+    if (!api.isTauriRuntime() || saving) return;
     setSaving(true);
     try {
-      await importConfig(portableJson);
-      pushToast(
-        'success',
-        'Settings restored.',
-      );
+      const chosen = await api.pickOpenFile('Restore settings backup', [
+        { name: 'JSON Backup', extensions: ['json'] },
+      ]);
+      if (!chosen) return;
+      await importConfigFromFile(chosen);
+      pushToast('success', 'Settings restored from backup.');
     } catch (err) {
-      pushToast('error', `Couldn't restore: ${String(err)}`);
+      pushToast('error', `Couldn't restore backup: ${String(err)}`);
     } finally {
       setSaving(false);
     }
   };
 
-  const isMac = appInfo?.platform === 'mac_os';
   const unsaved =
     !!draft &&
     !!config &&
     (JSON.stringify(draft) !== JSON.stringify(config) ||
-      numDrafts.duration_secs !== String(config.buffer.duration_secs));
+      numDrafts.duration_secs !== String(config.buffer.duration_secs) ||
+      numDrafts.low_disk_threshold_gb !== String(config.buffer.low_disk_threshold_gb));
   const resId = draft ? resolutionId(draft) : 'native';
+  const hdrMode = draft ? hdrModeOf(draft) : 'auto_sdr';
   const fpsOptions = Array.from(new Set([30, 60, 120, 144, draft?.recording.fps ?? 60])).sort(
     (a, b) => a - b,
   );
+  const currentDuration = draft?.buffer.duration_secs ?? 120;
+  const replayPresetValue = REPLAY_PRESETS.some(([s]) => s === currentDuration)
+    ? String(currentDuration)
+    : 'custom';
+  const currentCacheMb = draft?.buffer.max_disk_cache_mb ?? 4096;
+  const effectiveCacheDir = draft?.buffer.cache_dir || appInfo?.default_cache_dir || 'Default cache folder';
 
   const openMacSetting = (url: string) => {
     if (!api.isTauriRuntime()) return;
     void openShellUrl(url).catch((err) => pushToast('error', String(err)));
   };
+
+  // Detect duplicate hotkey assignments before save
+  const duplicateHotkeys = (() => {
+    if (!draft) return false;
+    const vals = Object.values(draft.hotkeys).map((v) => v.trim().toLowerCase());
+    return new Set(vals).size !== vals.length;
+  })();
 
   return (
     <div className="settings-view">
@@ -155,7 +402,7 @@ export const SettingsView: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
-              disabled={saving || !unsaved}
+              disabled={saving || !unsaved || duplicateHotkeys}
               onClick={() => void handleSave()}
             >
               <Save size={14} /> {saving ? 'Saving…' : unsaved ? 'Save Changes' : 'Saved'}
@@ -166,24 +413,24 @@ export const SettingsView: React.FC = () => {
 
       {/* Only shown when a bundled tool is missing */}
       {appInfo && (!appInfo.ffmpeg_available || !appInfo.ffprobe_available) && (
-      <div className="card" style={{ marginBottom: 14 }}>
-        <div className="card-body row-between">
-          <div className="stack" style={{ gap: 2 }}>
-            <strong>Video tools are missing</strong>
-            <span className="muted">
-              Reinstall TruongClips to fix exports and trimming.
-            </span>
-          </div>
-          <div className="row" style={{ gap: 6 }}>
-            <span className={`badge ${appInfo?.ffmpeg_available ? 'badge-ok' : 'badge-warn'}`}>
-              ffmpeg: {appInfo?.ffmpeg_available ? 'OK' : 'Missing'}
-            </span>
-            <span className={`badge ${appInfo?.ffprobe_available ? 'badge-ok' : 'badge-warn'}`}>
-              ffprobe: {appInfo?.ffprobe_available ? 'OK' : 'Missing'}
-            </span>
+        <div className="card" style={{ marginBottom: 14 }}>
+          <div className="card-body row-between">
+            <div className="stack" style={{ gap: 2 }}>
+              <strong>Video tools are missing</strong>
+              <span className="muted">
+                Reinstall TruongClips to fix exports and trimming.
+              </span>
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <span className={`badge ${appInfo?.ffmpeg_available ? 'badge-ok' : 'badge-warn'}`}>
+                ffmpeg: {appInfo?.ffmpeg_available ? 'OK' : 'Missing'}
+              </span>
+              <span className={`badge ${appInfo?.ffprobe_available ? 'badge-ok' : 'badge-warn'}`}>
+                ffprobe: {appInfo?.ffprobe_available ? 'OK' : 'Missing'}
+              </span>
+            </div>
           </div>
         </div>
-      </div>
       )}
 
       {/* macOS Ad-Hoc TCC Permissions Health */}
@@ -310,38 +557,53 @@ export const SettingsView: React.FC = () => {
                 }
               />
             </div>
-            <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Replay length (sec)</span>
-              <input
-                type="number"
-                step={1}
-                min={5}
-                max={3600}
+            <div className="settings-field" style={{ marginBottom: 0 }}>
+              <span>HDR display color</span>
+              <Dropdown
+                label="HDR display color"
                 disabled={!draft}
-                className="text-input"
-                value={numDrafts.duration_secs}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setNumDrafts((prev) => ({ ...prev, duration_secs: raw }));
-                  if (/^\d+$/.test(raw.trim())) {
-                    const n = Math.trunc(Number(raw));
-                    if (draft && n >= 5 && n <= 3600) {
-                      setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: n } });
-                    }
-                  }
-                }}
-                onBlur={(e) => {
-                  if (!draft) return;
-                  const val = clampInt(e.target.value, 5, 3600, draft.buffer.duration_secs);
-                  setNumDrafts((prev) => ({ ...prev, duration_secs: String(val) }));
-                  setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: val } });
-                }}
+                value={hdrMode}
+                options={HDR_MODES}
+                onChange={(mode) =>
+                  draft &&
+                  setDraft({
+                    ...draft,
+                    recording: {
+                      ...draft.recording,
+                      hdr_enabled: mode === 'hdr',
+                      hdr_auto_tonemap: mode === 'auto_sdr',
+                    },
+                  })
+                }
               />
-            </label>
+            </div>
           </div>
           <div className="muted" style={{ fontSize: 12 }}>
-            Higher quality and size make bigger files. Changing them restarts the replay.
+            When Windows HDR is enabled, &ldquo;Convert HDR to normal color&rdquo; automatically tone-maps clips on your GPU so they look right on Discord and SDR screens instead of blown out.
           </div>
+
+          <label className="toggle-row" style={{ marginBottom: 0 }}>
+            <div>
+              <div>Keep running in system tray when closed</div>
+              <div className="toggle-description">
+                Closing the window hides it to the tray and keeps recording replays. Right-click the tray icon to quit.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle-switch"
+              disabled={!draft}
+              checked={draft?.daemon.close_to_tray ?? true}
+              onChange={(e) =>
+                draft &&
+                setDraft({
+                  ...draft,
+                  daemon: { ...draft.daemon, close_to_tray: e.target.checked },
+                })
+              }
+            />
+          </label>
+
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
               <div>Start when I log in</div>
@@ -410,23 +672,195 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
+      <div className="section-title">Replay Buffer &amp; Cache</div>
+      <div className="card">
+        <div className="card-body stack-md">
+          <div className="grid-2">
+            <div className="settings-field" style={{ marginBottom: 0 }}>
+              <span>Replay length (how far back to save)</span>
+              <Dropdown
+                label="Replay length"
+                disabled={!draft}
+                value={replayPresetValue}
+                options={[
+                  ...REPLAY_PRESETS.map(([s, label]) => [String(s), label] as const),
+                  ['custom', 'Custom seconds…'] as const,
+                ]}
+                onChange={(val) => {
+                  if (!draft || val === 'custom') return;
+                  const secs = Number(val);
+                  setNumDrafts((prev) => ({ ...prev, duration_secs: String(secs) }));
+                  setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: secs } });
+                }}
+              />
+            </div>
+            <label className="settings-field" style={{ marginBottom: 0 }}>
+              <span>Exact length (5–3600 sec)</span>
+              <input
+                type="number"
+                step={1}
+                min={5}
+                max={3600}
+                disabled={!draft}
+                className="text-input"
+                value={numDrafts.duration_secs}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setNumDrafts((prev) => ({ ...prev, duration_secs: raw }));
+                  if (/^\d+$/.test(raw.trim())) {
+                    const n = Math.trunc(Number(raw));
+                    if (draft && n >= 5 && n <= 3600) {
+                      setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: n } });
+                    }
+                  }
+                }}
+                onBlur={(e) => {
+                  if (!draft) return;
+                  const val = clampInt(e.target.value, 5, 3600, draft.buffer.duration_secs);
+                  setNumDrafts((prev) => ({ ...prev, duration_secs: String(val) }));
+                  setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: val } });
+                }}
+              />
+            </label>
+            <div className="settings-field" style={{ marginBottom: 0 }}>
+              <span>Maximum cache size</span>
+              <Dropdown
+                label="Maximum cache size"
+                disabled={!draft}
+                value={currentCacheMb}
+                options={[
+                  ...CACHE_SIZE_PRESETS,
+                  ...(CACHE_SIZE_PRESETS.some(([mb]) => mb === currentCacheMb)
+                    ? []
+                    : [[currentCacheMb, `${(currentCacheMb / 1024).toFixed(1)} GB (custom)`] as const]),
+                ]}
+                onChange={(mb) =>
+                  draft &&
+                  setDraft({ ...draft, buffer: { ...draft.buffer, max_disk_cache_mb: mb } })
+                }
+              />
+            </div>
+            <label className="settings-field" style={{ marginBottom: 0 }}>
+              <span>Pause when drive has less than (GB)</span>
+              <input
+                type="number"
+                step={1}
+                min={1}
+                max={1024}
+                disabled={!draft}
+                className="text-input"
+                value={numDrafts.low_disk_threshold_gb}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setNumDrafts((prev) => ({ ...prev, low_disk_threshold_gb: raw }));
+                  if (/^\d+$/.test(raw.trim())) {
+                    const n = Math.trunc(Number(raw));
+                    if (draft && n >= 1 && n <= 1024) {
+                      setDraft({
+                        ...draft,
+                        buffer: { ...draft.buffer, low_disk_threshold_gb: n },
+                      });
+                    }
+                  }
+                }}
+                onBlur={(e) => {
+                  if (!draft) return;
+                  const val = clampInt(
+                    e.target.value,
+                    1,
+                    1024,
+                    draft.buffer.low_disk_threshold_gb,
+                  );
+                  setNumDrafts((prev) => ({ ...prev, low_disk_threshold_gb: String(val) }));
+                  setDraft({
+                    ...draft,
+                    buffer: { ...draft.buffer, low_disk_threshold_gb: val },
+                  });
+                }}
+              />
+            </label>
+          </div>
+        </div>
+        <div className="folder-row">
+          <div className="stack" style={{ minWidth: 0, flex: 1 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <strong>Cache folder</strong>
+              {daemonStatus && (
+                <span className="badge tabular">
+                  Using {formatBytes(daemonStatus.buffer.disk_bytes)}
+                </span>
+              )}
+            </div>
+            <span className="mono muted" style={{ overflowWrap: 'anywhere' }}>
+              {effectiveCacheDir}
+            </span>
+          </div>
+          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+            {api.isTauriRuntime() && (
+              <button
+                type="button"
+                className="button button-quiet"
+                title="Open cache folder"
+                onClick={() => void handleRevealFolder(effectiveCacheDir)}
+              >
+                <FolderOpen size={13} /> Open
+              </button>
+            )}
+            <button
+              type="button"
+              className="button"
+              disabled={!draft}
+              onClick={() => void handlePickCacheDir()}
+            >
+              Change…
+            </button>
+            {draft?.buffer.cache_dir && (
+              <button
+                type="button"
+                className="button button-quiet"
+                title="Use default cache location"
+                onClick={() =>
+                  setDraft((prev) =>
+                    prev ? { ...prev, buffer: { ...prev.buffer, cache_dir: null } } : prev,
+                  )
+                }
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
       <div className="section-title">Saving</div>
       <div className="card">
         <div className="folder-row">
-          <div className="stack">
+          <div className="stack" style={{ minWidth: 0, flex: 1 }}>
             <strong>Clips folder</strong>
-            <span className="mono muted">
+            <span className="mono muted" style={{ overflowWrap: 'anywhere' }}>
               {draft?.output_dir ?? 'Videos/TruongClips'}
             </span>
           </div>
-          <button
-            type="button"
-            className="button"
-            disabled={!draft}
-            onClick={() => void handlePickOutputDir()}
-          >
-            <FolderOpen size={13} /> Choose Folder
-          </button>
+          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+            {api.isTauriRuntime() && draft?.output_dir && (
+              <button
+                type="button"
+                className="button button-quiet"
+                title="Open clips folder"
+                onClick={() => void handleRevealFolder(draft.output_dir)}
+              >
+                <FolderOpen size={13} /> Open
+              </button>
+            )}
+            <button
+              type="button"
+              className="button"
+              disabled={!draft}
+              onClick={() => void handlePickOutputDir()}
+            >
+              Choose Folder
+            </button>
+          </div>
         </div>
         <div className="card-body stack-md">
           <label className="toggle-row" style={{ marginBottom: 0 }}>
@@ -463,29 +897,60 @@ export const SettingsView: React.FC = () => {
 
       <VoiceSettings draft={draft} setDraft={setDraft} saved={config} />
 
-      <div className="section-title">Hotkeys</div>
+      <div className="row-between" style={{ marginTop: 20, marginBottom: 8 }}>
+        <div className="section-title" style={{ margin: 0 }}>
+          Hotkeys
+        </div>
+        {draft && (
+          <button
+            type="button"
+            className="button button-quiet timeline-mini-btn"
+            onClick={() => {
+              setRecordingHotkey(null);
+              setHotkeyError(null);
+              setDraft({ ...draft, hotkeys: defaultHotkeys(isMac) });
+            }}
+          >
+            <RotateCcw size={11} /> Reset defaults
+          </button>
+        )}
+      </div>
       <div className="card">
-        <div className="folder-row">
-          <span>Save replay</span>
-          <span className="badge mono">{displayHotkey(draft?.hotkeys.save_replay ?? 'Alt+F10', isMac)}</span>
-        </div>
-        <div className="folder-row">
-          <span>Start or stop recording</span>
-          <span className="badge mono">{displayHotkey(draft?.hotkeys.toggle_recording ?? 'Alt+F9', isMac)}</span>
-        </div>
-        <div className="folder-row">
-          <span>Bookmark this moment</span>
-          <span className="badge mono">{displayHotkey(draft?.hotkeys.drop_bookmark ?? 'Alt+F8', isMac)}</span>
-        </div>
-        <div className="folder-row">
-          <span>Mute or unmute mic</span>
-          <span className="badge mono">{displayHotkey(draft?.hotkeys.toggle_privacy_mode ?? 'Alt+Shift+M', isMac)}</span>
-        </div>
-        {appInfo?.platform === 'mac_os' && (
-          <div className="card-body muted" style={{ fontSize: 12 }}>
-            Allow Input Monitoring when macOS asks. On a laptop, hold Fn for F-keys.
+        {HOTKEY_ROWS.map(({ field, label }) => {
+          const armed = recordingHotkey === field;
+          const combo = draft?.hotkeys[field] ?? defaultHotkeys(isMac)[field];
+          return (
+            <div key={field} className="folder-row">
+              <span>{label}</span>
+              <button
+                type="button"
+                disabled={!draft}
+                className={`hotkey-capture-btn mono ${armed ? 'is-recording' : ''}`}
+                title="Click and press your desired shortcut (Esc to cancel)"
+                onClick={() => {
+                  setHotkeyError(null);
+                  setRecordingHotkey(armed ? null : field);
+                }}
+              >
+                {armed ? 'Press keys… (Esc to cancel)' : displayHotkey(combo, isMac)}
+              </button>
+            </div>
+          );
+        })}
+        {hotkeyError && (
+          <div className="card-body" style={{ color: '#f3b778', fontSize: 12 }}>
+            {hotkeyError}
           </div>
         )}
+        {duplicateHotkeys && (
+          <div className="card-body" style={{ color: '#f3b778', fontSize: 12 }}>
+            Each hotkey action needs a different shortcut before you can save.
+          </div>
+        )}
+        <div className="card-body muted" style={{ fontSize: 12 }}>
+          Click any shortcut to set your own. Works inside games after you click Save Changes.
+          {isMac ? ' Allow Input Monitoring when macOS asks; hold Fn for F-keys on laptops.' : ''}
+        </div>
       </div>
 
       {hasBluetoothHfp && (
@@ -497,38 +962,32 @@ export const SettingsView: React.FC = () => {
         </div>
       )}
 
-      <div className="section-title">Back Up and Restore</div>
-      <details className="card">
-        <summary className="card-body" style={{ cursor: 'pointer' }}>
-          Copy settings to another computer
-        </summary>
+      <div className="section-title">Backup &amp; restore</div>
+      <div className="card">
         <div className="card-body stack-md">
-          <div className="row" style={{ gap: 8 }}>
-            <button type="button" className="button" onClick={() => void handleExportPortable()}>
-              <Download size={13} /> Show Backup Text
+          <span className="muted" style={{ fontSize: 13 }}>
+            Settings, hotkeys, and preferences in one JSON file. Video clips and local folder paths are not included.
+          </span>
+          <div className="row-wrap" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="button"
+              disabled={!api.isTauriRuntime() || saving}
+              onClick={() => void handleSaveBackupFile()}
+            >
+              <Download size={13} /> Save backup…
             </button>
             <button
               type="button"
               className="button"
-              disabled={!portableJson.trim() || saving}
-              onClick={() => void handleImportPortable()}
+              disabled={!api.isTauriRuntime() || saving}
+              onClick={() => void handleRestoreBackupFile()}
             >
-              <Upload size={13} /> Restore from Text
+              <Upload size={13} /> Restore from backup…
             </button>
           </div>
-          <textarea
-            aria-label="Portable configuration JSON"
-            className="text-input mono"
-            rows={4}
-            placeholder="Paste a backup here to restore it"
-            value={portableJson}
-            onChange={(e) => setPortableJson(e.target.value)}
-          />
-          <div className="muted" style={{ fontSize: 12 }}>
-            Keeps this computer&apos;s clips folder and login setting.
-          </div>
         </div>
-      </details>
+      </div>
 
       <div className="section-title">About</div>
       <div className="card" style={{ marginBottom: 10 }}>
@@ -549,7 +1008,7 @@ export const SettingsView: React.FC = () => {
   );
 };
 
-const VOICE_MODEL_IDS = ['tiny.en', 'base.en', 'tiny', 'base'];
+const VOICE_MODEL_IDS = ['tiny.en', 'base.en', 'tiny', 'base', 'small.en'];
 
 const VoiceSettings: React.FC<{
   draft: AppConfig | null;

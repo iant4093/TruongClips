@@ -65,8 +65,9 @@ interface StudioState {
   toggleRecording: () => Promise<void>;
   togglePrivacyMode: () => Promise<void>;
   stopCompetingRecorder: (pid: number) => Promise<void>;
-  saveConfig: (next: AppConfig) => Promise<void>;
+  saveConfig: (next: AppConfig, options?: { silent?: boolean }) => Promise<void>;
   importConfig: (rawJson: string) => Promise<AppConfig>;
+  importConfigFromFile: (inputPath: string) => Promise<AppConfig>;
   dismissMacPostUpdateModal: () => Promise<void>;
 }
 
@@ -344,14 +345,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
-  saveConfig: async (next) => {
+  saveConfig: async (next, options) => {
     const cSeq = ++configReqSeq;
     try {
       const saved = await api.updateConfig(next);
       if (cSeq === configReqSeq) {
         set({ config: saved });
       }
-      get().pushToast('success', 'Settings saved.');
+      if (!options?.silent) {
+        get().pushToast('success', 'Settings saved.');
+      }
       await get().refreshDaemon();
     } catch (err) {
       get().pushToast('error', `Couldn't save settings: ${String(err)}`);
@@ -361,6 +364,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   importConfig: async (rawJson) => {
     const cSeq = ++configReqSeq;
     const imported = await api.importPortableConfig(rawJson);
+    if (cSeq === configReqSeq) {
+      set({ config: imported });
+    }
+    await get().refreshDaemon();
+    return imported;
+  },
+
+  importConfigFromFile: async (inputPath) => {
+    const cSeq = ++configReqSeq;
+    const imported = await api.loadPortableConfigFile(inputPath);
     if (cSeq === configReqSeq) {
       set({ config: imported });
     }

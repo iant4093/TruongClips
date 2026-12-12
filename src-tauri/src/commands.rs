@@ -33,6 +33,7 @@ pub struct AppInfo {
     pub ffmpeg_available: bool,
     pub ffprobe_available: bool,
     pub whisper_available: bool,
+    pub default_cache_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +69,11 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
         ffmpeg_available: truongclips_media::locate_binary("ffmpeg").is_some(),
         ffprobe_available: truongclips_media::locate_binary("ffprobe").is_some(),
         whisper_available: truongclips_media::locate_binary("whisper-cli").is_some(),
+        default_cache_dir: state
+            .data_dir()
+            .join("ring_segments")
+            .to_string_lossy()
+            .into_owned(),
     }
 }
 
@@ -774,6 +780,16 @@ pub async fn update_config(
     if is_bare_filesystem_root(&resolved_out) || paths_overlap(&resolved_out, &canon_data) {
         return Err("Pick a different folder for clips.".into());
     }
+    if let Some(ref cache_dir) = config.buffer.cache_dir {
+        verify_no_symlink_ancestors(cache_dir)?;
+        let resolved_cache = resolve_path_with_existing_ancestor(cache_dir)?;
+        if fs::symlink_metadata(&resolved_cache).is_ok_and(|m| !m.is_dir()) {
+            return Err("That cache path is a file, not a folder.".into());
+        }
+        if is_bare_filesystem_root(&resolved_cache) || paths_overlap(&resolved_cache, &canon_data) {
+            return Err("Pick a different folder for the replay buffer cache.".into());
+        }
+    }
     let save_app = app.clone();
     let mut cfg_to_save = config;
     let saved = tokio::task::spawn_blocking(move || {
@@ -852,6 +868,7 @@ pub async fn import_portable_config(
             // JSON redirect output_dir (e.g. SMB/root), silently enable OS autostart, or pin foreign windows.
             let existing = AppConfig::load_or_default(st.config_path()).unwrap_or_default();
             cfg.output_dir = existing.output_dir;
+            cfg.buffer.cache_dir = existing.buffer.cache_dir;
             cfg.daemon.autostart = existing.daemon.autostart;
             cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
             cfg.validate().map_err(|e| e.to_string())?;
@@ -895,6 +912,144 @@ pub async fn import_portable_config(
     )
     .await;
     Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn save_portable_config_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    output_path: String,
+) -> Result<String, String> {
+    let data_dir = state.data_dir().to_path_buf();
+    let out_pb = tokio::task::spawn_blocking(move || {
+        let out_pb = validate_output_path(&output_path, &["json"], &data_dir)?;
+        let st = app.state::<AppState>();
+        let payload = {
+            let _lock = st
+                .config_lock()
+                .lock()
+                .map_err(|_| "Config mutex poisoned".to_string())?;
+            let cfg = AppConfig::load_or_default(st.config_path()).map_err(|e| e.to_string())?;
+            cfg.export_portable_json().map_err(|e| e.to_string())?
+        };
+        if let Some(parent) = out_pb.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut tmp_os = out_pb.as_os_str().to_os_string();
+        tmp_os.push(format!(".{}.tmp", std::process::id()));
+        let tmp_pb = PathBuf::from(tmp_os);
+        fs::write(&tmp_pb, payload.as_bytes()).map_err(|e| e.to_string())?;
+        if fs::rename(&tmp_pb, &out_pb).is_err() {
+            let _ = fs::remove_file(&out_pb);
+            if let Err(err) = fs::rename(&tmp_pb, &out_pb) {
+                let _ = fs::remove_file(&tmp_pb);
+                return Err(err.to_string());
+            }
+        }
+        Ok::<PathBuf, String>(out_pb)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(out_pb.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn load_portable_config_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input_path: String,
+) -> Result<AppConfig, String> {
+    const MAX_BACKUP_BYTES: usize = 1024 * 1024;
+    let raw_json = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let canonical = validate_media_input_path(&input_path)?;
+        let ext = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "json" {
+            return Err("Backup file must have a .json extension.".into());
+        }
+        let mut buf = Vec::new();
+        let file = fs::File::open(&canonical).map_err(|e| e.to_string())?;
+        file.take((MAX_BACKUP_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > MAX_BACKUP_BYTES {
+            return Err("Backup file is too large (max 1 MB).".into());
+        }
+        String::from_utf8(buf).map_err(|_| "Backup file is not valid UTF-8 JSON.".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    import_portable_config(app, state, raw_json).await
+}
+
+#[tauri::command]
+pub async fn reveal_in_folder(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') || path.chars().any(|c| c.is_control()) {
+            return Err("Invalid path.".into());
+        }
+        let pb = PathBuf::from(trimmed);
+        if !pb.is_absolute()
+            || pb.components().any(|c| matches!(c, Component::ParentDir))
+            || is_unc_or_network_path(&pb)
+            || has_windows_verbatim_or_device_prefix(&pb)
+            || has_unsafe_windows_component(&pb)
+        {
+            return Err("Only local absolute paths can be revealed.".into());
+        }
+        verify_no_symlink_ancestors(&pb)?;
+        let canonical =
+            fs::canonicalize(&pb).map_err(|e| format!("File or folder could not be found: {e}"))?;
+        if is_unc_or_network_path(&canonical) {
+            return Err("Network paths are not allowed.".into());
+        }
+        let clean = strip_win_verbatim_prefix(&canonical);
+        let is_file = clean.is_file();
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = Command::new("explorer.exe");
+            if is_file {
+                let mut arg = std::ffi::OsString::from("/select,");
+                arg.push(&clean);
+                cmd.arg(arg);
+            } else {
+                cmd.arg(&clean);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Couldn't open File Explorer: {e}"))?;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = Command::new("open");
+            if is_file {
+                cmd.arg("-R");
+            }
+            cmd.arg(&clean)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Couldn't open Finder: {e}"))?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (clean, is_file);
+            Err("Reveal in folder is only supported on Windows and macOS.".into())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Maximize, Minimize, Pause, Play, Volume1, Volume2, VolumeX } from 'lucide-react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { Maximize, Minimize, Pause, Play, Subtitles, Volume1, Volume2, VolumeX } from 'lucide-react';
+import { isTauriRuntime } from '../lib/tauri';
+import type { CaptionSegment } from '../types/ipc';
 
 function formatClock(totalSecs: number): string {
   if (!Number.isFinite(totalSecs) || totalSecs < 0) return '0:00';
@@ -16,18 +19,21 @@ interface VideoPlayerProps extends VideoProps {
   videoRef?: React.RefObject<HTMLVideoElement | null>;
   /** Drawn over the picture, under the controls (crop guides, error messages). */
   overlay?: React.ReactNode;
+  /** Optional caption segments rendered live inside the player stage (normal + fullscreen). */
+  captions?: CaptionSegment[];
   className?: string;
   stageStyle?: React.CSSProperties;
 }
 
 /**
  * The app's own video player: the browser's built-in controls replaced with ones in the app's
- * style. Progress is drawn straight to the DOM on each frame while playing, so playback never
- * re-renders the screen around it.
+ * style. Progress and active captions are drawn straight to the DOM on each frame while playing,
+ * so playback never re-renders the screen around it.
  */
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   videoRef: externalRef,
   overlay,
+  captions,
   className,
   stageStyle,
   style,
@@ -38,13 +44,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const fillRef = useRef<HTMLDivElement | null>(null);
   const timeRef = useRef<HTMLSpanElement | null>(null);
+  const captionRef = useRef<HTMLDivElement | null>(null);
+  const captionsDataRef = useRef<CaptionSegment[]>(captions ?? []);
+  captionsDataRef.current = captions ?? [];
   const scrubbingRef = useRef(false);
+  const enteredNativeFsRef = useRef(false);
   const [paused, setPaused] = useState(true);
   const [duration, setDuration] = useState(0);
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
   const [fullscreen, setFullscreen] = useState(false);
   const [filled, setFilled] = useState(false);
+  const [showCaptions, setShowCaptions] = useState(true);
+  const showCaptionsRef = useRef(showCaptions);
+  showCaptionsRef.current = showCaptions;
   const [idle, setIdle] = useState(false);
   const idleTimer = useRef(0);
 
@@ -65,7 +78,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (timeRef.current) {
       timeRef.current.textContent = `${formatClock(v.currentTime)} / ${formatClock(dur)}`;
     }
+    if (captionRef.current) {
+      const segs = captionsDataRef.current;
+      if (!showCaptionsRef.current || segs.length === 0) {
+        captionRef.current.textContent = '';
+        captionRef.current.style.display = 'none';
+      } else {
+        const ms = Math.round(v.currentTime * 1000);
+        const activeText = segs
+          .filter((s) => ms >= s.start_ms && ms <= s.end_ms)
+          .map((s) => s.text.trim())
+          .filter(Boolean)
+          .join('\n');
+        captionRef.current.textContent = activeText;
+        captionRef.current.style.display = activeText ? 'block' : 'none';
+      }
+    }
   }, []);
+
+  useEffect(() => {
+    drawProgress();
+  }, [captions, showCaptions, drawProgress]);
 
   // Smooth progress only while playing; paused players cost nothing.
   useEffect(() => {
@@ -126,16 +159,50 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!v.muted && v.volume === 0) v.volume = 0.5;
   };
 
-  // Real full screen where the web view allows it; otherwise fill the app window instead.
+  const exitNativeFilled = useCallback(() => {
+    setFilled(false);
+    if (enteredNativeFsRef.current && isTauriRuntime()) {
+      enteredNativeFsRef.current = false;
+      try {
+        void getCurrentWindow().setFullscreen(false).catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  // Clean, flash-free full screen: inside Tauri, fill the black player stage immediately and
+  // toggle native window fullscreen (avoiding WebView2's white-flash HTML5 fullscreen swapchain
+  // reset); outside Tauri, use the standard Fullscreen API with filled-viewport fallback.
   const toggleFullscreen = () => {
     const stage = stageRef.current;
     if (!stage) return;
     if (filled) {
-      setFilled(false);
+      exitNativeFilled();
       return;
     }
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (isTauriRuntime()) {
+      setFilled(true);
+      try {
+        const win = getCurrentWindow();
+        void win
+          .isFullscreen()
+          .then((already) => {
+            if (!already) {
+              enteredNativeFsRef.current = true;
+              return win.setFullscreen(true);
+            }
+          })
+          .catch(() => {
+            enteredNativeFsRef.current = false;
+          });
+      } catch {
+        // filled viewport still works cleanly
+      }
       return;
     }
     if (typeof stage.requestFullscreen !== 'function') {
@@ -148,11 +215,29 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   useEffect(() => {
     if (!filled) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setFilled(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        exitNativeFilled();
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [filled]);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [filled, exitNativeFilled]);
+
+  useEffect(
+    () => () => {
+      if (enteredNativeFsRef.current && isTauriRuntime()) {
+        enteredNativeFsRef.current = false;
+        try {
+          void getCurrentWindow().setFullscreen(false).catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [],
+  );
 
   const wake = () => {
     setIdle(false);
@@ -208,6 +293,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }}
       />
       {overlay}
+      <div
+        ref={captionRef}
+        className="player-caption-overlay"
+        aria-live="off"
+        style={{ display: 'none' }}
+      />
       <div className="player-controls" onClick={(e) => e.stopPropagation()}>
         <div
           className="player-scrub"
@@ -266,6 +357,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             0:00 / 0:00
           </span>
           <span style={{ flex: 1 }} />
+          {captions && captions.length > 0 && (
+            <button
+              type="button"
+              className={`player-button ${showCaptions ? 'is-active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              aria-label={showCaptions ? 'Hide captions' : 'Show captions'}
+              aria-pressed={showCaptions}
+              title={showCaptions ? 'Hide captions' : 'Show captions'}
+              onClick={() => setShowCaptions((v) => !v)}
+            >
+              <Subtitles size={15} />
+            </button>
+          )}
           <button
             type="button"
             className="player-button"
