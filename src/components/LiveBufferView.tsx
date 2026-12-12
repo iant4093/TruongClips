@@ -235,7 +235,7 @@ export const LiveBufferView: React.FC = () => {
                 disabled={!daemonConnected}
                 onClick={() => void handlePinMonitor({ kind: 'active_game_or_display' })}
               >
-                Screen I&apos;m playing on
+                Main screen
               </button>
               {monitors.map((m) => {
                 const isPinned =
