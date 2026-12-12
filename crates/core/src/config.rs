@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -38,9 +38,8 @@ pub struct RecordingConfig {
     pub cqp: u8,
     pub codec_preference: Vec<VideoCodec>,
     pub hdr_enabled: bool,
-    /// When recording an HDR display in standard SDR mode, automatically GPU tone-map to BT.709
-    /// so clips never look blown out on SDR screens or Discord.
-    #[serde(default = "default_true")]
+    /// When recording an HDR display, convert it to normal color (BT.709). Off by default: it
+    /// copies every full-size frame through system memory, which is heavy at 1440p and 4K.
     pub hdr_auto_tonemap: bool,
     pub gpu_downscale: bool,
     pub capture_target: CaptureTarget,
@@ -57,7 +56,7 @@ impl Default for RecordingConfig {
             // many machines, which left the in-app player blank.
             codec_preference: vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
             hdr_enabled: false,
-            hdr_auto_tonemap: true,
+            hdr_auto_tonemap: false,
             // Record at the screen's own size by default (capped at 4K); `width`/`height`
             // only apply when the user picks a smaller recording size.
             gpu_downscale: false,
@@ -703,6 +702,12 @@ impl AppConfig {
             }
             self.schema_version = 2;
         }
+        if self.schema_version == 2 {
+            // Converting HDR to normal color shipped on by default and could bog down or freeze
+            // a PC with an HDR screen. It is now a choice in Settings, off unless picked again.
+            self.recording.hdr_auto_tonemap = false;
+            self.schema_version = 3;
+        }
     }
 
     /// Writes configuration durably and atomically (unique temp file + `sync_all` + atomic replace).
@@ -859,6 +864,26 @@ mod tests {
         let loaded = AppConfig::load_or_default(&path).expect("load");
         assert_eq!(loaded.recording.cqp, 18);
         assert!(loaded.recording.gpu_downscale);
+    }
+
+    #[test]
+    fn hdr_conversion_turns_off_once_then_stays_as_picked() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        let mut old = AppConfig {
+            schema_version: 2,
+            ..AppConfig::default()
+        };
+        old.recording.hdr_auto_tonemap = true;
+        fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        let loaded = AppConfig::load_or_default(&path).expect("load");
+        assert!(!loaded.recording.hdr_auto_tonemap);
+        assert_eq!(loaded.schema_version, CONFIG_SCHEMA_VERSION);
+
+        old.schema_version = CONFIG_SCHEMA_VERSION;
+        fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        let loaded = AppConfig::load_or_default(&path).expect("load");
+        assert!(loaded.recording.hdr_auto_tonemap);
     }
 
     #[test]

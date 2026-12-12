@@ -29,6 +29,9 @@ const MAX_UTTERANCE_FRAMES: usize = 4_000 / 30;
 const MIN_SPEECH_FRAMES: usize = 5;
 /// Quietest level that can count as speech, tuned for real headset/USB mics.
 const MIN_SPEECH_RMS: f32 = 0.0035;
+/// At most this many voice checks a minute, so a noisy room or a loud game coming through the
+/// mic can't keep the checker running nonstop in the background.
+const MAX_CHECKS_PER_MINUTE: usize = 20;
 
 /// A running listener. Dropping it stops the thread.
 pub struct WakeListener {
@@ -97,6 +100,8 @@ fn run(
     let mut vad = Detector::default();
     let mut mono = Vec::with_capacity(RATE);
     let mut failures = 0u32;
+    let mut recent_checks: std::collections::VecDeque<Instant> =
+        std::collections::VecDeque::with_capacity(MAX_CHECKS_PER_MINUTE);
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -109,6 +114,17 @@ fn run(
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
+                    let now = Instant::now();
+                    while recent_checks
+                        .front()
+                        .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+                    {
+                        recent_checks.pop_front();
+                    }
+                    if recent_checks.len() >= MAX_CHECKS_PER_MINUTE {
+                        continue;
+                    }
+                    recent_checks.push_back(now);
                     match transcribe_wake_snippet(&utterance, model, work_dir, Some(stop)) {
                         Ok(text) => {
                             if failures > 0 {
