@@ -39,3 +39,15 @@ truongclips-ai-local = { path = "crates/ai-local" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+# Unwind (not abort): the daemon and the Windows capture thread catch panics and keep recording.
+panic = "unwind"
+strip = true
+
+# Proc-macros are dlopen'ed at compile time; stripping them breaks loading on macOS.
+[profile.release.build-override]
+strip = false
