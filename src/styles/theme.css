@@ -184,6 +184,8 @@ input[type='number'].text-input { width: 110px; }
 .dropdown-menu { position: fixed; z-index: 1600; margin: 0; padding: 4px; overflow: auto; list-style: none; color: var(--text-primary); background: rgba(34, 34, 36, 0.96); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); border: 1px solid var(--border-strong); border-radius: 9px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55); font-size: 12px; }
 .dropdown-menu li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 30px; padding: 5px 8px; border-radius: 4px; cursor: pointer; }
 .dropdown-menu li:hover, .dropdown-menu .is-highlighted { background: #444; }
+.dropdown.dropdown-compact { width: 140px; }
+.dropdown-compact .dropdown-trigger.button { min-height: 28px; padding: 2px 8px; font-size: 12px; }
 
 /* Progress Bars, Selectable Cards & Tables */
 .progress-bar { width: 100%; height: 6px; border-radius: 999px; background: #2f2f2f; overflow: hidden; }

@@ -33,6 +33,7 @@ function resolutionId(cfg: AppConfig): string {
   return match ? match.id : 'custom';
 }
 import { UpdateCard } from './UpdateCard';
+import { Dropdown } from './Dropdown';
 
 export const SettingsView: React.FC = () => {
   const { appInfo, config, audioDevices, macPermissions, saveConfig, importConfig, pushToast } =
@@ -250,15 +251,21 @@ export const SettingsView: React.FC = () => {
       <div className="card">
         <div className="card-body stack-md">
           <div className="grid-2">
-            <label className="settings-field" style={{ marginBottom: 0 }}>
+            <div className="settings-field" style={{ marginBottom: 0 }}>
               <span>Size</span>
-              <select
-                className="text-input"
+              <Dropdown
+                label="Size"
                 disabled={!draft}
                 value={resId}
-                onChange={(e) => {
+                options={[
+                  ...RESOLUTIONS.map((r) => [r.id, r.label] as const),
+                  ...(resId === 'custom' && draft
+                    ? [['custom', `${draft.recording.width}×${draft.recording.height}`] as const]
+                    : []),
+                ]}
+                onChange={(id) => {
                   if (!draft) return;
-                  const pick = RESOLUTIONS.find((r) => r.id === e.target.value);
+                  const pick = RESOLUTIONS.find((r) => r.id === id);
                   if (!pick) return;
                   setDraft({
                     ...draft,
@@ -272,64 +279,37 @@ export const SettingsView: React.FC = () => {
                       : { ...draft.recording, gpu_downscale: false },
                   });
                 }}
-              >
-                {RESOLUTIONS.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.label}
-                  </option>
-                ))}
-                {resId === 'custom' && draft && (
-                  <option value="custom">
-                    {draft.recording.width}×{draft.recording.height}
-                  </option>
-                )}
-              </select>
-            </label>
-            <label className="settings-field" style={{ marginBottom: 0 }}>
+              />
+            </div>
+            <div className="settings-field" style={{ marginBottom: 0 }}>
               <span>Frame rate</span>
-              <select
-                className="text-input"
+              <Dropdown
+                label="Frame rate"
                 disabled={!draft}
                 value={draft?.recording.fps ?? 60}
-                onChange={(e) =>
-                  draft &&
-                  setDraft({
-                    ...draft,
-                    recording: { ...draft.recording, fps: Number(e.target.value) },
-                  })
+                options={fpsOptions.map((f) => [f, `${f} fps`] as const)}
+                onChange={(fps) =>
+                  draft && setDraft({ ...draft, recording: { ...draft.recording, fps } })
                 }
-              >
-                {fpsOptions.map((f) => (
-                  <option key={f} value={f}>
-                    {f} fps
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="settings-field" style={{ marginBottom: 0 }}>
+              />
+            </div>
+            <div className="settings-field" style={{ marginBottom: 0 }}>
               <span>Quality</span>
-              <select
-                className="text-input"
+              <Dropdown
+                label="Quality"
                 disabled={!draft}
                 value={draft?.recording.cqp ?? 20}
-                onChange={(e) =>
-                  draft &&
-                  setDraft({
-                    ...draft,
-                    recording: { ...draft.recording, cqp: Number(e.target.value) },
-                  })
+                options={[
+                  ...QUALITIES.map((q) => [q.cqp, q.label] as const),
+                  ...(draft && !QUALITIES.some((q) => q.cqp === draft.recording.cqp)
+                    ? [[draft.recording.cqp, `Custom (${draft.recording.cqp})`] as const]
+                    : []),
+                ]}
+                onChange={(cqp) =>
+                  draft && setDraft({ ...draft, recording: { ...draft.recording, cqp } })
                 }
-              >
-                {QUALITIES.map((q) => (
-                  <option key={q.cqp} value={q.cqp}>
-                    {q.label}
-                  </option>
-                ))}
-                {draft && !QUALITIES.some((q) => q.cqp === draft.recording.cqp) && (
-                  <option value={draft.recording.cqp}>Custom ({draft.recording.cqp})</option>
-                )}
-              </select>
-            </label>
+              />
+            </div>
             <label className="settings-field" style={{ marginBottom: 0 }}>
               <span>Replay length (sec)</span>
               <input

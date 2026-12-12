@@ -14,6 +14,7 @@ import { displayHotkey, formatBytes, formatSeconds } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { ClipRecord, LibrarySearchHit } from '../types/ipc';
+import { Dropdown } from './Dropdown';
 
 function formatDuration(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -611,26 +612,21 @@ export const LibraryView: React.FC = () => {
                 </button>
               </form>
             ) : (
-              <select
-                className="text-input"
-                aria-label="Add selected clips to a collection"
+              <Dropdown
+                label="Add selected clips to a collection"
                 value=""
-                onChange={(e) => {
-                  const v = e.target.value;
+                placeholder="Add to collection…"
+                options={[
+                  ...collections
+                    .filter((c) => c.id !== activeCollection?.id)
+                    .map((c) => [c.id, c.name] as const),
+                  ['__new__', 'New collection…'] as const,
+                ]}
+                onChange={(v) => {
                   if (v === '__new__') setNewCollectionForSelection('');
                   else if (v) void handleAddToCollection(v);
                 }}
-              >
-                <option value="">Add to collection…</option>
-                {collections
-                  .filter((c) => c.id !== activeCollection?.id)
-                  .map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                <option value="__new__">New collection…</option>
-              </select>
+              />
             )}
             {activeCollection && (
               <button
