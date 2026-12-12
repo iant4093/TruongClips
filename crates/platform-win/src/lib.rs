@@ -506,6 +506,19 @@ impl WinAppDetector {
     }
 }
 
+/// Plain names in list order ("Screen 1 (Main)", "Screen 2"), matching the Mac app, in place of
+/// Windows device paths like `\\.\DISPLAY1`. The device path stays as the id.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn name_screens(monitors: &mut [MonitorInfo]) {
+    for (idx, m) in monitors.iter_mut().enumerate() {
+        m.name = if m.is_primary {
+            format!("Screen {} (Main)", idx + 1)
+        } else {
+            format!("Screen {}", idx + 1)
+        };
+    }
+}
+
 pub fn match_competing_recorder_name(exe_name: &str) -> Option<&'static str> {
     match exe_name.to_ascii_lowercase().as_str() {
         "nvidia share.exe" | "nvsphelper64.exe" => Some("NVIDIA ShadowPlay / Overlay"),
@@ -739,11 +752,7 @@ impl AppDetector for WinAppDetector {
 
                 Some(MonitorInfo {
                     id: dev_name.clone(),
-                    name: if is_primary {
-                        format!("{dev_name} (Primary)")
-                    } else {
-                        dev_name
-                    },
+                    name: dev_name,
                     width: (r.right - r.left).max(0) as u32,
                     height: (r.bottom - r.top).max(0) as u32,
                     offset_x: r.left,
@@ -775,6 +784,7 @@ impl AppDetector for WinAppDetector {
                 }
             }
             if !monitors.is_empty() {
+                name_screens(&mut monitors);
                 return Ok(monitors);
             }
 
@@ -798,6 +808,7 @@ impl AppDetector for WinAppDetector {
 
             let ptr = &mut monitors as *mut Vec<MonitorInfo> as isize;
             let _ = unsafe { EnumDisplayMonitors(None, None, Some(enum_proc), LPARAM(ptr)) };
+            name_screens(&mut monitors);
             Ok(monitors)
         }
         #[cfg(not(target_os = "windows"))]
@@ -1073,6 +1084,28 @@ mod tests {
 
         let arc = classify_windows_gpu(0x8086, "Intel(R) Arc(TM) A770 Graphics");
         assert!(arc.supported_codecs.contains(&VideoCodec::Av1));
+    }
+
+    #[test]
+    fn screens_get_plain_names_in_list_order() {
+        let screen = |id: &str, is_primary: bool| MonitorInfo {
+            id: id.into(),
+            name: id.into(),
+            width: 1920,
+            height: 1080,
+            offset_x: 0,
+            offset_y: 0,
+            refresh_hz: 60,
+            is_primary,
+        };
+        let mut list = vec![
+            screen(r"\\.\DISPLAY5", false),
+            screen(r"\\.\DISPLAY1", true),
+        ];
+        name_screens(&mut list);
+        assert_eq!(list[0].name, "Screen 1");
+        assert_eq!(list[1].name, "Screen 2 (Main)");
+        assert_eq!(list[1].id, r"\\.\DISPLAY1");
     }
 
     #[test]

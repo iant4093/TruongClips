@@ -609,57 +609,35 @@ impl AppDetector for MacAppDetector {
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>, CaptureError> {
         #[cfg(target_os = "macos")]
         {
-            let mut monitors = Vec::new();
-            if let Ok(out) = std::process::Command::new("/usr/sbin/system_profiler")
-                .args(["SPDisplaysDataType", "-json"])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                        if let Some(gpus) = val["SPDisplaysDataType"].as_array() {
-                            let mut idx = 0usize;
-                            for gpu in gpus {
-                                if let Some(displays) = gpu["spdisplays_ndrvs"].as_array() {
-                                    for d in displays {
-                                        let name =
-                                            d["_name"].as_str().unwrap_or("Display").to_string();
-                                        let is_primary =
-                                            d["spdisplays_main"].as_str() == Some("spdisplays_yes");
-                                        let res_str = d["_spdisplays_pixels"]
-                                            .as_str()
-                                            .or_else(|| d["_spdisplays_resolution"].as_str())
-                                            .unwrap_or("");
-                                        let (width, height) = parse_mac_resolution(res_str);
-                                        monitors.push(MonitorInfo {
-                                            id: format!("screen-{idx}"),
-                                            name: if is_primary {
-                                                format!("{name} (Primary)")
-                                            } else {
-                                                name
-                                            },
-                                            width,
-                                            height,
-                                            offset_x: 0,
-                                            offset_y: 0,
-                                            refresh_hz: 60,
-                                            is_primary,
-                                        });
-                                        idx += 1;
-                                    }
-                                }
-                            }
-                            if !monitors.is_empty() && !monitors.iter().any(|m| m.is_primary) {
-                                monitors[0].is_primary = true;
-                                monitors[0].name = format!("{} (Primary)", monitors[0].name);
-                            }
-                        }
+            let mut monitors: Vec<MonitorInfo> = window_probe::active_displays()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, d)| {
+                    let base = if d.is_builtin {
+                        "Built-in screen".to_string()
+                    } else {
+                        format!("Screen {}", idx + 1)
+                    };
+                    MonitorInfo {
+                        id: format!("screen-{idx}"),
+                        name: if d.is_main {
+                            format!("{base} (Main)")
+                        } else {
+                            base
+                        },
+                        width: d.width,
+                        height: d.height,
+                        offset_x: d.offset_x,
+                        offset_y: d.offset_y,
+                        refresh_hz: d.refresh_hz,
+                        is_primary: d.is_main,
                     }
-                }
-            }
+                })
+                .collect();
             if monitors.is_empty() {
                 monitors.push(MonitorInfo {
                     id: "screen-0".into(),
-                    name: "Built-in / Main Display (Primary)".into(),
+                    name: "Screen 1 (Main)".into(),
                     width: 2560,
                     height: 1440,
                     offset_x: 0,
@@ -834,20 +812,6 @@ impl AppDetector for MacAppDetector {
             let _ = path;
             Ok(None)
         }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn parse_mac_resolution(s: &str) -> (u32, u32) {
-    let nums: Vec<u32> = s
-        .split(|c: char| !c.is_ascii_digit())
-        .filter_map(|tok| tok.parse::<u32>().ok())
-        .filter(|&n| n >= 320)
-        .collect();
-    if nums.len() >= 2 {
-        (nums[0], nums[1])
-    } else {
-        (2560, 1440)
     }
 }
 

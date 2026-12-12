@@ -7,6 +7,9 @@ import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig } from '../types/ipc';
 
+const INPUT_MONITORING_SETTINGS_URL =
+  'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent';
+
 const RESOLUTIONS: Array<{ id: string; label: string; size?: [number, number] }> = [
   { id: 'native', label: 'Match my screen (up to 4K)' },
   { id: '2160', label: '4K (2160p)', size: [3840, 2160] },
@@ -209,6 +212,32 @@ export const SettingsView: React.FC = () => {
                 type="button"
                 className="button"
                 onClick={() => openMacSetting(macPermissions.audio_settings_url)}
+              >
+                <ExternalLink size={13} /> Open Settings
+              </button>
+            </div>
+            <div className="folder-row">
+              <div className="stack">
+                <strong>Microphone</strong>
+                <span className="muted">For your voice</span>
+              </div>
+              <button
+                type="button"
+                className="button"
+                onClick={() => openMacSetting(macPermissions.mic_settings_url)}
+              >
+                <ExternalLink size={13} /> Open Settings
+              </button>
+            </div>
+            <div className="folder-row">
+              <div className="stack">
+                <strong>Input Monitoring</strong>
+                <span className="muted">For hotkeys</span>
+              </div>
+              <button
+                type="button"
+                className="button"
+                onClick={() => openMacSetting(INPUT_MONITORING_SETTINGS_URL)}
               >
                 <ExternalLink size={13} /> Open Settings
               </button>
