@@ -401,6 +401,8 @@ pub async fn install_native_update(
         p
     };
 
+    // The copy that starts after the install comes to the front.
+    crate::post_update::mark(&app);
     let install_res: Result<(), String> =
         match tokio::task::spawn_blocking(move || update.install(bytes)).await {
             Ok(Ok(())) => Ok(()),
@@ -409,6 +411,7 @@ pub async fn install_native_update(
         };
 
     if let Err(e) = install_res {
+        crate::post_update::clear(&app);
         #[cfg(target_os = "macos")]
         let _ = std::fs::remove_file(&marker_path);
         // Restart the daemon cleanly and wait for IPC readiness under `_daemon_guard` so an
