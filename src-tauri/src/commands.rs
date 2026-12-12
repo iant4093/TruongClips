@@ -955,7 +955,16 @@ pub async fn import_folder(
 
     let skip_data_dir = canon_data.clone();
     let cancel_flag = state.cancel_flag();
-    let probed_clips = tokio::task::spawn_blocking(move || {
+    // Clips already in the library are skipped before probing, so adding the same big folder
+    // again is quick instead of re-reading every file.
+    let known_paths = {
+        let db = state
+            .db()
+            .lock()
+            .map_err(|_| "Database mutex poisoned".to_string())?;
+        db.all_clip_path_keys().map_err(|e| e.to_string())?
+    };
+    let (probed_clips, already_known) = tokio::task::spawn_blocking(move || {
         let video_files = collect_video_files(&root, &skip_data_dir, Some(&cancel_flag));
         if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
             return Err(
@@ -964,6 +973,7 @@ pub async fn import_folder(
         }
         let detector = platform_detector();
         let mut results = Vec::with_capacity(video_files.len());
+        let mut already_known = 0usize;
         for path in video_files {
             if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(
@@ -1003,6 +1013,11 @@ pub async fn import_folder(
             {
                 continue;
             }
+            let file_path = normalize_clip_path(&stripped);
+            if known_paths.contains(&truongclips_core::db::clip_path_key(&file_path)) {
+                already_known += 1;
+                continue;
+            }
             let game_name = stripped
                 .parent()
                 .and_then(|p| p.file_name())
@@ -1031,7 +1046,7 @@ pub async fn import_folder(
                 .map_or_else(|| Utc::now().timestamp(), |d| d.as_secs() as i64);
 
             results.push(NewClip {
-                file_path: normalize_clip_path(&stripped),
+                file_path,
                 drive_uuid,
                 game_name,
                 session_id: Some(format!("import-{}", created_at / 14_400)),
@@ -1052,7 +1067,7 @@ pub async fn import_folder(
                 health_json: r#"{"dropped_frames":0,"avg_fps":60.0,"warnings":[]}"#.into(),
             });
         }
-        Ok::<Vec<NewClip>, String>(results)
+        Ok::<(Vec<NewClip>, usize), String>((results, already_known))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1068,7 +1083,7 @@ pub async fn import_folder(
             .allow_file(Path::new(&clip.file_path));
     }
 
-    let scanned = probed_clips.len();
+    let new_found = probed_clips.len();
     let db_app = app.clone();
     let imported = tokio::task::spawn_blocking(move || {
         let st = db_app.state::<AppState>();
@@ -1086,7 +1101,8 @@ pub async fn import_folder(
     })
     .await
     .map_err(|e| e.to_string())??;
-    let skipped_existing = scanned.saturating_sub(imported);
+    let skipped_existing = already_known + new_found.saturating_sub(imported);
+    let scanned = new_found + already_known;
 
     Ok(ImportFolderResult {
         scanned,
@@ -1101,7 +1117,7 @@ fn collect_video_files(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Vec<PathBuf> {
     const MAX_DEPTH: usize = 8;
-    const MAX_FILES: usize = 5_000;
+    const MAX_FILES: usize = 50_000;
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -1247,6 +1263,16 @@ pub fn remove_clip_thumbnails(data_dir: &Path, clip_id: &str) {
 /// Returns the path of a small JPEG still for the clip's card in the library, making it once
 /// and reusing it after that. A grid of stills costs far less memory and CPU than a grid of
 /// video players, and still shows a picture for clips the app's player cannot decode.
+/// A clip's still is named after its size and cover frame, so a trim or a new cover makes a new one.
+fn clip_thumb_name(clip: &ClipRecord) -> String {
+    let cover = clip.cover_frame_ms.filter(|ms| *ms > 0);
+    format!(
+        "{}_{}.jpg",
+        clip.file_size_bytes,
+        cover.map_or_else(|| "auto".to_string(), |ms| ms.to_string())
+    )
+}
+
 #[tauri::command]
 pub async fn clip_thumbnail(
     app: AppHandle,
@@ -1255,6 +1281,23 @@ pub async fn clip_thumbnail(
 ) -> Result<Option<String>, String> {
     if state.is_quiescing_or_shutting_down() {
         return Ok(None);
+    }
+    // A still that already exists comes back straight away instead of queueing behind new ones.
+    let lookup_app = app.clone();
+    let lookup_id = clip_id.clone();
+    let cached = tokio::task::spawn_blocking(move || -> Option<String> {
+        let st = lookup_app.state::<AppState>();
+        let clip = st.db().lock().ok()?.get_clip(&lookup_id).ok()??;
+        let out = clip_thumb_dir(&canonical_data_dir(&st), &clip.id)?.join(clip_thumb_name(&clip));
+        fs::metadata(&out)
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+            .then(|| out.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten();
+    if cached.is_some() {
+        return Ok(cached);
     }
     // At most two FFmpeg stills at once, so opening a big library never floods the CPU.
     static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
@@ -1278,11 +1321,7 @@ pub async fn clip_thumbnail(
             return Ok(None);
         };
         let cover = clip.cover_frame_ms.filter(|ms| *ms > 0);
-        let name = format!(
-            "{}_{}.jpg",
-            clip.file_size_bytes,
-            cover.map_or_else(|| "auto".to_string(), |ms| ms.to_string())
-        );
+        let name = clip_thumb_name(&clip);
         let out = dir.join(&name);
         if fs::metadata(&out).is_ok_and(|m| m.is_file() && m.len() > 0) {
             return Ok(Some(out.to_string_lossy().into_owned()));

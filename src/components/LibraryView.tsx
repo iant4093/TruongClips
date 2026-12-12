@@ -181,6 +181,8 @@ function formatClipDate(unixSecs: number): string {
   });
 }
 
+const CLIPS_PER_PAGE = 90;
+
 export const LibraryView: React.FC = () => {
   const {
     clips,
@@ -214,6 +216,10 @@ export const LibraryView: React.FC = () => {
   const [selectedGame, setSelectedGame] = useState<string>('ALL');
   const [groupBySession, setGroupBySession] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  // Cards are drawn a page at a time as you scroll, so a library of thousands stays quick.
+  const [renderLimit, setRenderLimit] = useState(CLIPS_PER_PAGE);
+  const moreRef = useRef<HTMLDivElement | null>(null);
   const [stitching, setStitching] = useState(false);
   const [importing, setImporting] = useState(false);
   const searchSeqRef = useRef(0);
@@ -229,7 +235,7 @@ export const LibraryView: React.FC = () => {
     const seq = ++searchSeqRef.current;
     const timer = window.setTimeout(() => {
       void api
-        .searchLibrary(trimmed, 50)
+        .searchLibrary(trimmed, 500)
         .then((hits) => {
           if (searchSeqRef.current === seq) setFtsHits(hits);
         })
@@ -396,19 +402,40 @@ export const LibraryView: React.FC = () => {
     setNewCollectionForSelection(null);
   }, [libraryScope]);
 
+  useEffect(() => {
+    setRenderLimit(CLIPS_PER_PAGE);
+  }, [activeGame, favoritesOnly, libraryScope, query, groupBySession]);
+
+  const hasMore = filteredClips.length > renderLimit;
+  useEffect(() => {
+    const el = moreRef.current;
+    if (!el || !hasMore || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setRenderLimit((n) => n + CLIPS_PER_PAGE);
+        }
+      },
+      { root: el.closest('.content-viewport'), rootMargin: '800px 0px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasMore, renderLimit]);
+
   const grouped = useMemo(() => {
+    const shown = filteredClips.slice(0, renderLimit);
     if (!groupBySession) {
-      return [['All Clips', filteredClips] as const];
+      return [['All Clips', shown] as const];
     }
     const map = new Map<string, ClipRecord[]>();
-    for (const clip of filteredClips) {
+    for (const clip of shown) {
       const key = clip.session_id ?? 'Other clips';
       const arr = map.get(key) ?? [];
       arr.push(clip);
       map.set(key, arr);
     }
     return Array.from(map.entries());
-  }, [filteredClips, groupBySession]);
+  }, [filteredClips, groupBySession, renderLimit]);
 
   const handleImportFolder = async () => {
     if (importing) return;
@@ -746,7 +773,7 @@ export const LibraryView: React.FC = () => {
                 {list.map((clip) => (
                   <div
                     key={clip.id}
-                    className={`selectable-card ${selectedIds.includes(clip.id) ? 'is-selected' : ''}`}
+                    className={`selectable-card ${selectedSet.has(clip.id) ? 'is-selected' : ''}`}
                     role="button"
                     tabIndex={0}
                     onClick={() => openClipInEditor(clip.id)}
@@ -793,7 +820,7 @@ export const LibraryView: React.FC = () => {
                           type="checkbox"
                           aria-label={`Select ${clip.game_name}`}
                           title="Select"
-                          checked={selectedIds.includes(clip.id)}
+                          checked={selectedSet.has(clip.id)}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleSelectClip(clip.id)}
                         />
@@ -858,6 +885,17 @@ export const LibraryView: React.FC = () => {
               </div>
             </div>
           ))}
+          {hasMore && (
+            <div ref={moreRef} className="row" style={{ justifyContent: 'center' }}>
+              <button
+                type="button"
+                className="button button-quiet"
+                onClick={() => setRenderLimit((n) => n + CLIPS_PER_PAGE)}
+              >
+                Show more ({filteredClips.length - renderLimit} left)
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
