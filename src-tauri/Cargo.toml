@@ -25,6 +25,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
+tauri-plugin-window-state = "2.5.0"
 tokio.workspace = true
 truongclips-ai-local.workspace = true
 truongclips-capture-traits.workspace = true
