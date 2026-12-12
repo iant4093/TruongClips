@@ -8,6 +8,13 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use truongclips_core::AppConfig;
 use updater::UpdaterAppState;
 
+/// What the main window keeps between launches: size, position, maximized and full screen.
+pub(crate) const WINDOW_STATE: tauri_plugin_window_state::StateFlags =
+    tauri_plugin_window_state::StateFlags::SIZE
+        .union(tauri_plugin_window_state::StateFlags::POSITION)
+        .union(tauri_plugin_window_state::StateFlags::MAXIMIZED)
+        .union(tauri_plugin_window_state::StateFlags::FULLSCREEN);
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -23,6 +30,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(WINDOW_STATE)
+                .with_filter(|label| label == "main")
+                .build(),
+        )
         .setup(|app| {
             // Created here, after the single-instance check, because start-up housekeeping marks
             // running exports as failed and sweeps temp files.
