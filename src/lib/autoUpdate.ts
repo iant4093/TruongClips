@@ -1,9 +1,13 @@
 import { useEffect, useState } from 'react';
-import { isTauriRuntime as isTauri } from './tauri';
 
-/** Loads the Tauri APIs only inside the desktop app (this UI also runs in browsers). */
+/** True inside the desktop app; false in a browser or a test, where these calls do nothing. */
+function isTauri(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+/** Loads the Tauri APIs only inside the desktop app. */
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isTauri()) throw new Error('Only available in the TruongClips desktop app.');
+  if (!isTauri()) throw new Error('Only available in the desktop app.');
   const core = await import('@tauri-apps/api/core');
   return core.invoke<T>(cmd, args);
 }
