@@ -8,7 +8,9 @@
 //! single-instance hand-off happens.
 //!
 //! - Always: undo everything the app registered with the system (login items, helpers it
-//!   started, handlers, drivers), so nothing keeps running or points at a removed app.
+//!   started, handlers, drivers), so nothing keeps running or points at a removed app, and clear
+//!   logs and temporary caches, which rebuild by themselves ([`clear_rebuildable`]). Data that
+//!   takes long to rebuild (thumbnails, face and search data, downloaded models) stays.
 //! - With `--delete-data`: also remove what the app keeps outside its identifier-named folders
 //!   (the uninstaller and the launcher remove those), and sign-ins it saved elsewhere.
 //! - Never: the user's own files (photos, clips, exports, synced folders), even with
@@ -197,11 +199,44 @@ pub fn remove_saved_secret(service: &str, account: &str) {
     let _ = (service, account);
 }
 
+/// Clears what an app rebuilds by itself, for every uninstall: the WebView's HTTP, code and GPU
+/// caches (not its storage, which can hold settings) and, on Mac, `~/Library/Caches/<id>` and
+/// `~/Library/Logs/<id>`. Pass the app's `identifier`.
+pub fn clear_rebuildable(identifier: &str) {
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let webview = std::path::PathBuf::from(local)
+            .join(identifier)
+            .join("EBWebView");
+        for dir in ["GrShaderCache", "ShaderCache", "GraphiteDawnCache"] {
+            remove_dir_keeping(&webview.join(dir), &[]);
+        }
+        for dir in [
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+        ] {
+            remove_dir_keeping(&webview.join("Default").join(dir), &[]);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let library = std::path::PathBuf::from(home).join("Library");
+        remove_dir_keeping(&library.join("Caches").join(identifier), &[]);
+        remove_dir_keeping(&library.join("Logs").join(identifier), &[]);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = identifier;
+}
+
 // ---------------------------------------------------------------------------------------------
 // TruongClips
 
 /// The uninstall clean-up for TruongClips.
 pub fn run(cleanup: Cleanup) {
+    clear_rebuildable("com.truong.clips");
     // The recording helper keeps running on its own and starts at login.
     #[cfg(target_os = "windows")]
     {
@@ -214,25 +249,36 @@ pub fn run(cleanup: Cleanup) {
         end_helpers("truongclips-daemon");
     }
 
+    clear_replay_buffer();
+
     if cleanup.delete_data {
         delete_data();
     }
 }
 
-/// Settings, the clip library database, the replay buffer, previews and models. Saved clips
+/// The replay buffer and live snapshots: temporary recordings, often several GB, that start
+/// over on the next launch. Previews and models stay.
+fn clear_replay_buffer() {
+    use truongclips_core::config::{default_config_path, default_data_dir};
+    let data_dir = default_data_dir();
+    remove_dir_keeping(&data_dir.join("ring_segments"), &[]);
+    remove_dir_keeping(&data_dir.join("live_snapshots"), &[]);
+    // A buffer moved to another drive: only its segment files.
+    let config = truongclips_core::AppConfig::load_or_default(&default_config_path()).ok();
+    if let Some(cache_dir) = config.as_ref().and_then(|c| c.buffer.cache_dir.as_deref()) {
+        if !cache_dir.starts_with(&data_dir) {
+            remove_ring_segments(cache_dir);
+        }
+    }
+}
+
+/// Settings, the clip library database, previews and models. Saved clips
 /// (`~/Videos/TruongClips` or the folder picked in Settings) are the user's own and stay.
 fn delete_data() {
     use std::path::Path;
     use truongclips_core::config::{default_config_path, default_data_dir};
     let data_dir = default_data_dir();
     let config = truongclips_core::AppConfig::load_or_default(&default_config_path()).ok();
-
-    // A replay buffer moved to another drive: only its segment files.
-    if let Some(cache_dir) = config.as_ref().and_then(|c| c.buffer.cache_dir.as_deref()) {
-        if !cache_dir.starts_with(&data_dir) {
-            remove_ring_segments(cache_dir);
-        }
-    }
 
     // Never the clips folder, should it have been set inside the data folder.
     let mut keep = Vec::new();
