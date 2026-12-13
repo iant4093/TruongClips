@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,13 +204,21 @@ pub async fn check_update_feed(app: AppHandle) -> Result<UpdateFeedStatus, Strin
 
 /// Downloads, verifies signature, shuts down active daemon cleanly, installs, and restarts the app.
 #[tauri::command]
-pub async fn install_native_update(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+pub async fn install_native_update(app: AppHandle) -> Result<(), String> {
+    install_update(app, false).await
+}
+
+/// The install behind the Settings button (`auto` false) and automatic updates (`auto` true).
+/// An automatic update checks that it can finish on its own before downloading, checks again
+/// that nothing started meanwhile before stopping the recorder, and reopens the app as it was.
+pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let Some(_update_guard) = state.try_lock_update() else {
         return Err("The update is already installing.".into());
     };
+    if auto {
+        crate::auto_update::can_install_unattended(&app)?;
+    }
 
     let exit_handle = app.clone();
     let updater = app
@@ -274,6 +282,20 @@ pub async fn install_native_update(
         )
         .await
         .map_err(|e| format!("Couldn't download the update: {e}"))?;
+
+    let hidden = if auto {
+        // A recording or export may have started during the download.
+        let blocker = match app.try_state::<Arc<crate::auto_update::AutoUpdater>>() {
+            Some(au) => au.blocker(&app).await,
+            None => None,
+        };
+        if let Some(reason) = blocker {
+            return Err(format!("{}{reason}", crate::auto_update::BUSY_ERROR_PREFIX));
+        }
+        Some(crate::auto_update::AutoUpdater::relaunch_hidden(&app))
+    } else {
+        None
+    };
 
     // Quiesce & cleanly shut down the daemon while holding `daemon_start_lock` so no concurrent
     // startup can respawn the daemon while files are being swapped.
@@ -401,8 +423,8 @@ pub async fn install_native_update(
         p
     };
 
-    // The copy that starts after the install comes to the front.
-    crate::post_update::mark(&app);
+    // The copy that starts after the install opens the way this update asks.
+    crate::post_update::mark(&app, hidden);
     let install_res: Result<(), String> =
         match tokio::task::spawn_blocking(move || update.install(bytes)).await {
             Ok(Ok(())) => Ok(()),
@@ -422,7 +444,7 @@ pub async fn install_native_update(
 
     // Only mark permanent shutdown once installation succeeded and we are restarting.
     state.begin_shutdown();
-    relaunch_after_update(&app);
+    relaunch_after_update(&app, auto);
 }
 
 /// Restarts the app after installing an update without spawning a duplicate macOS Dock icon.
@@ -433,7 +455,10 @@ pub async fn install_native_update(
 /// (`process_group(0)`) that polls until our PID exits, refreshes LaunchServices registration,
 /// and opens the `.app` bundle with plain `/usr/bin/open` (no `-n`) so macOS reuses the pinned
 /// Dock tile cleanly. Non-macOS targets (and dev builds outside a `.app`) fall back to `app.restart()`.
-pub fn relaunch_after_update(app: &AppHandle) -> ! {
+/// `background` keeps the new copy from coming to the front (an automatic update).
+pub fn relaunch_after_update(app: &AppHandle, background: bool) -> ! {
+    #[cfg(not(target_os = "macos"))]
+    let _ = background;
     #[cfg(target_os = "macos")]
     {
         if let Ok(exe) = tauri::process::current_binary(&app.env()) {
@@ -447,13 +472,14 @@ pub fn relaunch_after_update(app: &AppHandle) -> ! {
                                 sleep 0.05; i=$((i + 1)); \
                               done; \
                               /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              /usr/bin/open \"$app\"";
+                              if [ \"$3\" = 1 ]; then /usr/bin/open -g \"$app\"; else /usr/bin/open \"$app\"; fi";
                 let spawned = Command::new("/bin/sh")
                     .arg("-c")
                     .arg(script)
                     .arg("--")
                     .arg(&pid)
                     .arg(&bundle_root)
+                    .arg(if background { "1" } else { "0" })
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

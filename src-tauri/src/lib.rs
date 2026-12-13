@@ -1,3 +1,4 @@
+mod auto_update;
 mod commands;
 mod ipc_client;
 mod post_update;
@@ -40,15 +41,8 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            // After an in-app update, bring the window to the front: macOS may start the new
-            // copy behind other apps.
-            if post_update::take(app.handle()) {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-            }
+            // How this copy opens if an in-app update started it.
+            let relaunch = post_update::take(app.handle());
             // Created here, after the single-instance check, because start-up housekeeping marks
             // running exports as failed and sweeps temp files.
             let app_state = AppState::initialize()
@@ -179,8 +173,23 @@ pub fn run() {
                 }
             });
 
+            let auto_updater = auto_update::AutoUpdater::load(
+                &app.path()
+                    .app_local_data_dir()
+                    .unwrap_or_else(|_| state.data_dir().to_path_buf()),
+            );
+            app.manage(std::sync::Arc::clone(&auto_updater));
+            auto_update::start(
+                app.handle(),
+                auto_updater,
+                auto_update::busy_check(clips_busy_reason),
+                auto_update::installer(|app| updater::install_update(app, true)),
+            );
+
             #[allow(unused_mut)]
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+                // An automatic update that ran while the window sat in the tray keeps it there.
+                .visible(relaunch != Some(post_update::Relaunch::Hidden))
                 .title("TruongClips")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(960.0, 640.0)
@@ -200,6 +209,12 @@ pub fn run() {
             }
 
             let main_window = builder.build()?;
+            // After an update the user started, bring the window to the front: macOS may start
+            // the new copy behind other apps.
+            if relaunch == Some(post_update::Relaunch::Open) {
+                let _ = main_window.unminimize();
+                let _ = main_window.set_focus();
+            }
 
             // Intercept window close when `close_to_tray` is enabled so TruongClips stays visible
             // in the system tray and keeps recording replays in the background.
@@ -319,6 +334,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             updater::check_update_feed,
             updater::install_native_update,
+            auto_update::get_auto_update,
+            auto_update::set_auto_update,
+            auto_update::set_auto_update_busy,
             commands::get_app_info,
             commands::discord_copy_path,
             commands::copy_file_to_clipboard,
@@ -410,4 +428,32 @@ pub fn run() {
                 }
             }
         });
+}
+
+/// What an automatic update must not cut short: an export, edit, import or download in this
+/// window, a recording, or a replay buffer that is recording a game.
+async fn clips_busy_reason(app: tauri::AppHandle) -> Option<String> {
+    let st = app.try_state::<AppState>()?;
+    if let Some(reason) = st.busy_reason() {
+        return Some(reason);
+    }
+    let status = ipc_client::send_request_with_timeout(
+        st.ipc_endpoint(),
+        &truongclips_core::IpcRequest::GetStatus,
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    match status {
+        Ok(truongclips_core::IpcResponse::Status(status)) => match status.state {
+            truongclips_core::RecorderState::RecordingSession => {
+                Some("A recording is in progress".into())
+            }
+            truongclips_core::RecorderState::Buffering if status.active_game.is_some() => {
+                Some("A game is being recorded".into())
+            }
+            _ => None,
+        },
+        // The recorder isn't running, so there is nothing to interrupt.
+        _ => None,
+    }
 }
