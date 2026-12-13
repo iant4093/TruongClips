@@ -86,10 +86,21 @@ jobs:
 
       - name: Install Vulkan SDK (Windows GPU captions)
         if: runner.os == 'Windows'
-        uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
-        with:
-          vulkan-sdk-version: '1.4.304.0'
-          architecture: 'x64'
+        shell: pwsh
+        env:
+          VULKAN_VERSION: "1.4.357.0"
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-Installer.exe"
+          curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$($env:VULKAN_VERSION)/windows/vulkansdk-windows-X64-$($env:VULKAN_VERSION).exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $installer --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdkDir = "C:\VulkanSDK\$($env:VULKAN_VERSION)"
+          if (-not (Test-Path (Join-Path $sdkDir "Bin\glslc.exe"))) {
+            throw "Vulkan SDK installation missing Bin\glslc.exe at $sdkDir"
+          }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdkDir"
+          Add-Content $env:GITHUB_PATH (Join-Path $sdkDir "Bin")
 
       - name: Build bundled whisper-cli (offline captions)
         shell: bash
