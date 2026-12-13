@@ -166,11 +166,18 @@ export function useMultiTrackAudioPreview({
         masterGain.gain.setTargetAtTime(effMaster, ctx.currentTime, 0.015);
       }
 
+      const vDur = video.duration;
+      const videoAtEnd = video.ended || (Number.isFinite(vDur) && vDur > 0 && vTime >= vDur - 0.02);
+
       for (const node of nodes) {
         const trk = getTrackSetting(node.trackIndex);
         const targetTime = computeTargetTime(vTime, trk);
         const dur = node.audio.duration;
-        const outOfRange = targetTime < -0.02 || (Number.isFinite(dur) && dur > 0 && targetTime >= dur);
+        const outOfRange =
+          videoAtEnd ||
+          node.audio.ended ||
+          targetTime < -0.02 ||
+          (Number.isFinite(dur) && dur > 0 && targetTime >= dur - 0.04);
         const inSpotMute =
           trk?.spot_mutes.some((m) => videoMs >= m.start_ms && videoMs <= m.end_ms) ?? false;
         const muted = !trk || trk.muted || inSpotMute || outOfRange;
@@ -199,13 +206,15 @@ export function useMultiTrackAudioPreview({
       if (disposed) return;
       video.muted = true;
       const vTime = video.currentTime;
+      const vDur = video.duration;
+      const videoAtEnd = video.ended || (Number.isFinite(vDur) && vDur > 0 && vTime >= vDur - 0.02);
       const rate = video.playbackRate || 1;
       const nowMs = performance.now();
       const checkDrift = forceSeek || nowMs - lastDriftCheckMs >= 350;
       if (checkDrift) {
         lastDriftCheckMs = nowMs;
       }
-      if (shouldPlay && ctx && ctx.state === 'suspended') {
+      if (shouldPlay && !videoAtEnd && ctx && ctx.state === 'suspended') {
         void ctx.resume().catch(() => {});
       }
       for (const node of nodes) {
@@ -215,7 +224,9 @@ export function useMultiTrackAudioPreview({
         if (node.audio.playbackRate !== rate) {
           node.audio.playbackRate = rate;
         }
-        if (target < 0 || (Number.isFinite(dur) && dur > 0 && target >= dur)) {
+        const pastStemEnd =
+          videoAtEnd || (Number.isFinite(dur) && dur > 0 && target >= dur - 0.04);
+        if (target < 0 || pastStemEnd) {
           if (!node.audio.paused) node.audio.pause();
           if (
             target < 0 &&
@@ -231,10 +242,20 @@ export function useMultiTrackAudioPreview({
           }
           continue;
         }
-        if (checkDrift && node.audio.readyState >= 1 && !node.audio.seeking) {
+        // Never call `.play()` on an ended audio element without seeking first — in HTML5 media,
+        // calling `.play()` when `ended === true` automatically rewinds to 0:00 and replays the
+        // beginning of the clip for a split second at the tail of playback.
+        if (node.audio.ended && !forceSeek) {
+          continue;
+        }
+        if (
+          (checkDrift || node.audio.ended || (shouldPlay && node.audio.paused)) &&
+          node.audio.readyState >= 1 &&
+          !node.audio.seeking
+        ) {
           const drift = Math.abs(node.audio.currentTime - target);
-          const threshold = forceSeek ? 0.01 : 0.15;
-          if (drift > threshold) {
+          const threshold = forceSeek ? 0.01 : node.audio.paused ? 0.06 : 0.15;
+          if (node.audio.ended || drift > threshold) {
             try {
               node.audio.currentTime = target;
             } catch {
@@ -242,7 +263,7 @@ export function useMultiTrackAudioPreview({
             }
           }
         }
-        if (shouldPlay) {
+        if (shouldPlay && !node.audio.ended) {
           if (node.audio.paused) {
             void node.audio.play().catch(() => {});
           }

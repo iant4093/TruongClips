@@ -16,8 +16,9 @@ pub use ffmpeg::{
     ffmpeg_video_encoder_name, generate_hover_sprite_sheet, hevc_mp4_tag_args, locate_binary,
     locate_bundled_daemon, probe_clip, probe_clip_cancellable, render_srt,
     render_srt_for_intervals, render_srt_shifted, run_binary_cancellable,
-    run_binary_cancellable_background, run_ffmpeg, run_ffmpeg_cancellable, stitch_montage_clips,
-    stitch_montage_clips_cancellable, AudioPreviewStem, ExportPlan, MediaError, ProbedClipInfo,
+    run_binary_cancellable_background, run_binary_cancellable_background_with_stderr_lines,
+    run_ffmpeg, run_ffmpeg_cancellable, stitch_montage_clips, stitch_montage_clips_cancellable,
+    AudioPreviewStem, ExportPlan, MediaError, ProbedClipInfo,
 };
 pub use ring_buffer::RamRingBuffer;
 

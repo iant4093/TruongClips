@@ -1,4 +1,4 @@
-use crate::types::{ClipEditPayload, StorageBreakdownEntry, TimeRangeMs};
+use crate::types::{CaptionSegment, ClipEditPayload, StorageBreakdownEntry, TimeRangeMs};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -857,6 +857,14 @@ impl Database {
                 "DELETE FROM clip_edits WHERE clip_id = ?1",
                 params![clip_id],
             )?;
+            let existing_transcript_json: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT segments_json FROM transcripts WHERE clip_id = ?1",
+                    params![clip_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
             self.conn.execute(
                 "DELETE FROM transcripts WHERE clip_id = ?1",
                 params![clip_id],
@@ -872,6 +880,65 @@ impl Database {
                     orig_dur_ms,
                     &edit.middle_cuts,
                 );
+                // Remap surviving captions onto the trimmed timeline so `Trim File` never discards
+                // captions the user generated or edited.
+                if let Some(raw_json) = existing_transcript_json {
+                    if let Ok(segs) = serde_json::from_str::<Vec<CaptionSegment>>(&raw_json) {
+                        let mut remapped_caps: Vec<CaptionSegment> = Vec::new();
+                        for seg in segs {
+                            if seg.end_ms <= seg.start_ms || seg.text.trim().is_empty() {
+                                continue;
+                            }
+                            let mut prior_kept = 0i64;
+                            for &(s, e) in &kept_abs {
+                                let ov_s = seg.start_ms.max(s);
+                                let ov_e = seg.end_ms.min(e);
+                                if ov_e > ov_s {
+                                    let new_s = prior_kept
+                                        .saturating_add(ov_s.saturating_sub(s))
+                                        .clamp(0, safe_dur);
+                                    let new_e = prior_kept
+                                        .saturating_add(ov_e.saturating_sub(s))
+                                        .clamp(0, safe_dur);
+                                    if new_e > new_s {
+                                        remapped_caps.push(CaptionSegment {
+                                            id: (remapped_caps.len() + 1) as u32,
+                                            start_ms: new_s,
+                                            end_ms: new_e,
+                                            text: seg.text.clone(),
+                                        });
+                                    }
+                                }
+                                prior_kept = prior_kept.saturating_add(e.saturating_sub(s).max(0));
+                            }
+                        }
+                        if !remapped_caps.is_empty() {
+                            if let Ok(new_json) = serde_json::to_string(&remapped_caps) {
+                                let full_text = remapped_caps
+                                    .iter()
+                                    .map(|c| c.text.trim())
+                                    .filter(|t| !t.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_secs() as i64);
+                                self.conn.execute(
+                                    "INSERT INTO transcripts (clip_id, segments_json, full_text, updated_at)
+                                     VALUES (?1, ?2, ?3, ?4)",
+                                    params![clip_id, new_json, full_text, now],
+                                )?;
+                                if !full_text.is_empty() {
+                                    self.conn.execute(
+                                        "INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
+                                         VALUES (?1, 'transcript', ?1, ?2)",
+                                        params![clip_id, full_text],
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
                 let existing_bms: Vec<(String, i64)> = {
                     let mut stmt = self
                         .conn

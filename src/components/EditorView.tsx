@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Bookmark,
   Camera,
+  Check,
   Copy,
   Crop,
   Download,
@@ -12,7 +13,6 @@ import {
   Image as ImageIcon,
   Mic,
   RotateCcw,
-  Save,
   Scissors,
   Sparkles,
   Subtitles,
@@ -23,6 +23,12 @@ import {
 } from 'lucide-react';
 import * as api from '../lib/tauri';
 import { useMultiTrackAudioPreview } from '../lib/audioPreview';
+import {
+  loadPreviewMuted,
+  loadPreviewVolume,
+  savePreviewMuted,
+  savePreviewVolume,
+} from '../lib/playerPrefs';
 import { VideoPlayer } from './VideoPlayer';
 import { TimelineEditor } from './TimelineEditor';
 import { Dropdown } from './Dropdown';
@@ -195,8 +201,8 @@ export const EditorView: React.FC = () => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fullscreenControlRef = useRef<(() => void) | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [playerMuted, setPlayerMuted] = useState(false);
-  const [playerVolume, setPlayerVolume] = useState(1);
+  const [playerMuted, setPlayerMuted] = useState(() => loadPreviewMuted());
+  const [playerVolume, setPlayerVolume] = useState(() => loadPreviewVolume());
   const [showCaptions, setShowCaptions] = useState(true);
   const activeClipIdRef = useRef<string | null>(clipId);
   activeClipIdRef.current = clipId;
@@ -205,6 +211,8 @@ export const EditorView: React.FC = () => {
   const [mediaVersion, setMediaVersion] = useState(0);
   const [videoSuspended, setVideoSuspended] = useState(false);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const autoRetryCountRef = useRef(0);
+  const pendingResumeSecRef = useRef<number | null>(null);
   const [abLoop, setAbLoop] = useState(false);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [edit, setEdit] = useState<ClipEditPayload>(() =>
@@ -218,12 +226,26 @@ export const EditorView: React.FC = () => {
   );
   const [whisperTrackIdx, setWhisperTrackIdx] = useState<number>(0);
   const [whisperDlText, setWhisperDlText] = useState<string | null>(null);
+  const [whisperDlPct, setWhisperDlPct] = useState<number | null>(null);
+  const [transcribeProgress, setTranscribeProgress] = useState<{
+    stage: string;
+    pct: number;
+    detail: string;
+    startedAt: number;
+    elapsedSec: number;
+  } | null>(null);
   const [waveform, setWaveform] = useState<number[]>([]);
   const [audioStems, setAudioStems] = useState<AudioPreviewStem[]>([]);
   const [exportPreset, setExportPreset] = useState<ExportPreset>('original_quality');
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('audio');
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
   const [syncDrafts, setSyncDrafts] = useState<Record<number, string>>({});
+  // Tracks which clipId has finished loading from SQLite and committed to React state,
+  // so auto-save / unmount flush can never overwrite DB rows with pre-hydration empty defaults.
+  const [hydratedClipId, setHydratedClipId] = useState<string | null>(null);
+  const hydratedClipIdRef = useRef<string | null>(null);
+  hydratedClipIdRef.current = hydratedClipId;
   // JSON of the edit/captions as last loaded or saved, used to detect unsaved changes
   const savedEditJsonRef = useRef('');
   const savedCaptionsJsonRef = useRef('[]');
@@ -234,7 +256,13 @@ export const EditorView: React.FC = () => {
     captions: CaptionSegment[];
   } | null>(null);
 
-  // A new clip (or a rewritten file) gets a fresh chance to play
+  // Reset auto-retry budget when switching to a different clip
+  useEffect(() => {
+    autoRetryCountRef.current = 0;
+    pendingResumeSecRef.current = null;
+  }, [clipId]);
+
+  // A new clip (or a rewritten/retried file) gets a fresh chance to play
   useEffect(() => {
     setPlaybackError(null);
   }, [clipId, mediaVersion]);
@@ -258,8 +286,10 @@ export const EditorView: React.FC = () => {
         if (ev.payload.total && ev.payload.total > 0) {
           const pct = Math.min(100, Math.round((ev.payload.downloaded / ev.payload.total) * 100));
           setWhisperDlText(`${pct}%`);
+          setWhisperDlPct(pct);
         } else {
           setWhisperDlText(`${(ev.payload.downloaded / (1024 * 1024)).toFixed(1)} MB`);
+          setWhisperDlPct(null);
         }
       },
     )
@@ -273,6 +303,50 @@ export const EditorView: React.FC = () => {
       unlisten?.();
     };
   }, [selectedWhisperModel]);
+
+  // StrictMode-safe Whisper transcription progress listener + elapsed timer
+  useEffect(() => {
+    if (!api.isTauriRuntime() || !clipId) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<{ clip_id: string; stage: string; progress_pct: number; detail: string }>(
+      'whisper-transcribe-progress',
+      (ev) => {
+        if (!active || ev.payload.clip_id !== clipId) return;
+        setTranscribeProgress((prev) => {
+          const startedAt = prev?.startedAt ?? Date.now();
+          return {
+            stage: ev.payload.stage,
+            pct: Math.max(prev?.pct ?? 0, Math.min(100, ev.payload.progress_pct)),
+            detail: ev.payload.detail,
+            startedAt,
+            elapsedSec: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+          };
+        });
+      },
+    )
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [clipId]);
+
+  useEffect(() => {
+    if (busyAction !== 'whisper') return;
+    const id = window.setInterval(() => {
+      setTranscribeProgress((prev) =>
+        prev
+          ? { ...prev, elapsedSec: Math.max(0, Math.floor((Date.now() - prev.startedAt) / 1000)) }
+          : prev,
+      );
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [busyAction]);
 
   // Prepare lightweight per-track audio stems for multi-track clips so the preview plays the live mix.
   const clipSizeBytes = clip?.file_size_bytes ?? 0;
@@ -350,6 +424,8 @@ export const EditorView: React.FC = () => {
     let cancelled = false;
     const parsedTracks = parseClipTracks(clipTracksJson);
     const base = defaultEdit(clipDurationMs, parsedTracks);
+    setHydratedClipId(null);
+    setSaveStatus('saved');
     setEdit(base);
     savedEditJsonRef.current = JSON.stringify(base);
     savedCaptionsJsonRef.current = '[]';
@@ -364,7 +440,10 @@ export const EditorView: React.FC = () => {
         0,
     );
 
-    if (!api.isTauriRuntime()) return;
+    if (!api.isTauriRuntime()) {
+      setHydratedClipId(clipId);
+      return;
+    }
 
     void Promise.all([
       api.getClipEdit(clipId).catch(() => null),
@@ -525,8 +604,10 @@ export const EditorView: React.FC = () => {
           setCaptions([]);
         }
       } else {
+        savedCaptionsJsonRef.current = '[]';
         setCaptions([]);
       }
+      setHydratedClipId(clipId);
     });
 
     return () => {
@@ -595,40 +676,74 @@ export const EditorView: React.FC = () => {
       : null;
   });
 
-  // Auto-save unsaved edits/captions when leaving the editor, switching clips or reloading.
-  // The cleanup runs before latestEditRef is updated for the next clip, so it saves the old one.
+  // Continuously auto-save edits and captions after a short debounce (600 ms) once the clip has
+  // finished loading from SQLite, and flush immediately on unmount, clip switch, or window close.
+  const persistDirtyForClip = (targetClipId: string, showToastOnSuccess: boolean): boolean => {
+    if (!api.isTauriRuntime() || hydratedClipIdRef.current !== targetClipId) return false;
+    const latest = latestEditRef.current;
+    if (!latest || latest.clipId !== targetClipId) return false;
+    const editJson = JSON.stringify(latest.edit);
+    const captionsJson = JSON.stringify(latest.captions);
+    const jobs: Promise<unknown>[] = [];
+    if (editJson !== savedEditJsonRef.current) {
+      savedEditJsonRef.current = editJson;
+      jobs.push(api.saveClipEdit(targetClipId, latest.normalized));
+    }
+    if (captionsJson !== savedCaptionsJsonRef.current) {
+      savedCaptionsJsonRef.current = captionsJson;
+      jobs.push(api.saveTranscript(targetClipId, latest.captions));
+    }
+    if (jobs.length === 0) return false;
+    if (activeClipIdRef.current === targetClipId) {
+      setSaveStatus('saving');
+    }
+    const { pushToast: toast } = useStudioStore.getState();
+    void Promise.all(jobs).then(
+      () => {
+        if (activeClipIdRef.current === targetClipId) {
+          setSaveStatus('saved');
+        }
+        if (showToastOnSuccess) {
+          toast('info', 'All edits saved.');
+        }
+      },
+      (err) => {
+        // Restore dirty markers so the user can retry saving cleanly
+        if (activeClipIdRef.current === targetClipId) {
+          savedEditJsonRef.current = '';
+          savedCaptionsJsonRef.current = '';
+          setSaveStatus('error');
+        }
+        toast('error', `Couldn't save your edits: ${String(err)}`);
+      },
+    );
+    return true;
+  };
+
+  useEffect(() => {
+    if (!clipId || !api.isTauriRuntime() || hydratedClipId !== clipId) return;
+    const editDirty = JSON.stringify(edit) !== savedEditJsonRef.current;
+    const captionsDirty = JSON.stringify(captions) !== savedCaptionsJsonRef.current;
+    if (!editDirty && !captionsDirty) return;
+    setSaveStatus('saving');
+    const timer = window.setTimeout(() => {
+      persistDirtyForClip(clipId, false);
+    }, 600);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clipId, hydratedClipId, edit, captions]);
+
   useEffect(() => {
     if (!clipId || !api.isTauriRuntime()) return;
-    const flush = (): boolean => {
-      const latest = latestEditRef.current;
-      if (!latest || latest.clipId !== clipId) return false;
-      const editJson = JSON.stringify(latest.edit);
-      const captionsJson = JSON.stringify(latest.captions);
-      const jobs: Promise<unknown>[] = [];
-      if (editJson !== savedEditJsonRef.current) {
-        savedEditJsonRef.current = editJson;
-        jobs.push(api.saveClipEdit(clipId, latest.normalized));
-      }
-      if (captionsJson !== savedCaptionsJsonRef.current) {
-        savedCaptionsJsonRef.current = captionsJson;
-        jobs.push(api.saveTranscript(clipId, latest.captions));
-      }
-      if (jobs.length === 0) return false;
-      const { pushToast: toast } = useStudioStore.getState();
-      void Promise.all(jobs).then(
-        () => toast('info', 'Your edits were saved.'),
-        (err) => toast('error', `Couldn't save your edits: ${String(err)}`),
-      );
-      return true;
-    };
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (flush()) e.preventDefault();
+      if (persistDirtyForClip(clipId, false)) e.preventDefault();
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload);
-      flush();
+      persistDirtyForClip(clipId, false);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clipId]);
 
   // Editor keyboard transport shortcuts (Space, J/K/L, I/O, Left/Right).
@@ -806,18 +921,28 @@ export const EditorView: React.FC = () => {
     trim_end_ms: trimEndUnbounded ? null : trimEnd,
   };
 
-  const handleSaveNonDestructive = async () => {
-    setBusyAction('saving');
+  const handleRetrySave = async () => {
+    if (!clip || !api.isTauriRuntime()) return;
+    setSaveStatus('saving');
     const savedClipId = clip.id;
     const editJson = JSON.stringify(edit);
+    const captionsJson = JSON.stringify(captions);
     try {
-      await api.saveClipEdit(savedClipId, normalizedEdit);
-      if (activeClipIdRef.current === savedClipId) savedEditJsonRef.current = editJson;
-      pushToast('success', 'Edits saved.');
+      await Promise.all([
+        api.saveClipEdit(savedClipId, normalizedEdit),
+        api.saveTranscript(savedClipId, captions),
+      ]);
+      if (activeClipIdRef.current === savedClipId) {
+        savedEditJsonRef.current = editJson;
+        savedCaptionsJsonRef.current = captionsJson;
+        setSaveStatus('saved');
+      }
+      pushToast('success', 'All edits saved.');
     } catch (err) {
+      if (activeClipIdRef.current === savedClipId) {
+        setSaveStatus('error');
+      }
       pushToast('error', String(err));
-    } finally {
-      setBusyAction(null);
     }
   };
 
@@ -1030,6 +1155,7 @@ export const EditorView: React.FC = () => {
   const handleDownloadWhisperModel = async () => {
     setBusyAction('whisper-dl');
     setWhisperDlText('0%');
+    setWhisperDlPct(0);
     try {
       await api.downloadWhisperModel(selectedWhisperModel);
       pushToast('success', 'Captions model downloaded.');
@@ -1039,36 +1165,40 @@ export const EditorView: React.FC = () => {
     } finally {
       setBusyAction(null);
       setWhisperDlText(null);
+      setWhisperDlPct(null);
     }
   };
 
   const handleGenerateCaptions = async () => {
     const targetClipId = clip.id;
     setBusyAction('whisper');
+    setTranscribeProgress({
+      stage: 'extracting',
+      pct: 4,
+      detail: 'Preparing audio…',
+      startedAt: Date.now(),
+      elapsedSec: 0,
+    });
     try {
       const segs = await api.generateCaptions(targetClipId, whisperTrackIdx, selectedWhisperModel);
       if (activeClipIdRef.current === targetClipId) {
-        // generate_captions already stores the transcript
+        // generate_captions already stores the transcript in SQLite
         savedCaptionsJsonRef.current = JSON.stringify(segs);
         setCaptions(segs);
+        setShowCaptions(true);
+        setSaveStatus('saved');
       }
-      pushToast('success', `Made ${segs.length} captions.`);
+      pushToast(
+        'success',
+        segs.length > 0
+          ? `Made ${segs.length} caption${segs.length === 1 ? '' : 's'}.`
+          : 'No speech detected on that track.',
+      );
     } catch (err) {
       pushToast('error', String(err));
     } finally {
       setBusyAction(null);
-    }
-  };
-
-  const handleSaveCaptions = async () => {
-    const savedClipId = clip.id;
-    const captionsJson = JSON.stringify(captions);
-    try {
-      await api.saveTranscript(savedClipId, captions);
-      if (activeClipIdRef.current === savedClipId) savedCaptionsJsonRef.current = captionsJson;
-      pushToast('success', 'Captions saved.');
-    } catch (err) {
-      pushToast('error', String(err));
+      setTranscribeProgress(null);
     }
   };
 
@@ -1122,6 +1252,19 @@ export const EditorView: React.FC = () => {
           <Film size={26} />
           <div className="empty-state-title">Can&apos;t play this clip</div>
           <div className="empty-state-description">{playbackError}</div>
+          <button
+            type="button"
+            className="button"
+            style={{ marginTop: 12 }}
+            onClick={() => {
+              autoRetryCountRef.current = 0;
+              pendingResumeSecRef.current = currentMs / 1000;
+              setPlaybackError(null);
+              setMediaVersion((v) => v + 1);
+            }}
+          >
+            <RotateCcw size={13} /> Retry Playback
+          </button>
         </div>
       )}
       {edit.crop.preset === 'zoom16x9' && edit.crop.zoom > 1 && (() => {
@@ -1199,30 +1342,28 @@ export const EditorView: React.FC = () => {
   }, [trimStart, trimEnd, edit.middle_cuts]);
 
   const handleMasterToggleMute = () => {
-    if (multiTrackPreviewActive) {
-      setPlayerMuted((prev) => {
-        const next = !prev;
-        if (!next && playerVolume === 0) setPlayerVolume(0.5);
-        return next;
-      });
-      return;
-    }
-    const v = videoRef.current;
-    if (!v) return;
     const nextMuted = !playerMuted;
     const nextVol = !nextMuted && playerVolume === 0 ? 0.5 : playerVolume;
     setPlayerMuted(nextMuted);
     setPlayerVolume(nextVol);
-    v.muted = nextMuted;
-    v.volume = nextVol;
+    savePreviewMuted(nextMuted);
+    savePreviewVolume(nextVol);
+    if (!multiTrackPreviewActive && videoRef.current) {
+      videoRef.current.muted = nextMuted;
+      videoRef.current.volume = nextVol;
+    }
   };
 
   const handleMasterChangeVolume = (next: number) => {
-    setPlayerVolume(next);
-    setPlayerMuted(next === 0);
+    const clamped = Math.max(0, Math.min(1, next));
+    const nextMuted = clamped === 0;
+    setPlayerVolume(clamped);
+    setPlayerMuted(nextMuted);
+    savePreviewVolume(clamped);
+    savePreviewMuted(nextMuted);
     if (!multiTrackPreviewActive && videoRef.current) {
-      videoRef.current.volume = next;
-      videoRef.current.muted = next === 0;
+      videoRef.current.volume = clamped;
+      videoRef.current.muted = nextMuted;
     }
   };
 
@@ -1270,14 +1411,30 @@ export const EditorView: React.FC = () => {
             >
               <Scissors size={14} /> Trim File
             </button>
-            <button
-              type="button"
-              className="button button-primary"
-              disabled={busyAction !== null}
-              onClick={() => void handleSaveNonDestructive()}
-            >
-              <Save size={14} /> Save Edits
-            </button>
+            {saveStatus === 'error' ? (
+              <button
+                type="button"
+                className="button button-danger"
+                onClick={() => void handleRetrySave()}
+              >
+                <RotateCcw size={13} /> Retry Save
+              </button>
+            ) : (
+              <span
+                className={`editor-autosave-pill ${saveStatus === 'saving' ? 'is-saving' : ''}`}
+                role="status"
+                aria-live="polite"
+                title="Trim, audio mix, crop, and caption edits save automatically"
+              >
+                {saveStatus === 'saving' ? (
+                  'Saving…'
+                ) : (
+                  <>
+                    <Check size={12} /> Saved
+                  </>
+                )}
+              </span>
+            )}
           </div>
         </div>
         <div className="editor-title-block">
@@ -1327,15 +1484,19 @@ export const EditorView: React.FC = () => {
               captions={captions}
               onPlay={() => setIsPlaying(true)}
               onPause={() => setIsPlaying(false)}
-              onVolumeChange={(e) => {
-                if (multiTrackPreviewActive) return;
-                setPlayerMuted(e.currentTarget.muted);
-                setPlayerVolume(e.currentTarget.volume);
-              }}
+              onLoadedData={() => setPlaybackError(null)}
+              onCanPlay={() => setPlaybackError(null)}
               onLoadedMetadata={(e) => {
                 const dur = e.currentTarget.duration;
                 if (Number.isFinite(dur) && dur > 0) {
                   setMediaDurationMs(Math.round(dur * 1000));
+                }
+                if (pendingResumeSecRef.current !== null) {
+                  const resume = pendingResumeSecRef.current;
+                  pendingResumeSecRef.current = null;
+                  if (Number.isFinite(dur) && dur > 0 && resume > 0 && resume < dur) {
+                    e.currentTarget.currentTime = resume;
+                  }
                 }
               }}
               onTimeUpdate={handleTimeUpdate}
@@ -1345,12 +1506,23 @@ export const EditorView: React.FC = () => {
               }}
               onError={(e) => {
                 const code = e.currentTarget.error?.code;
+                // Ignore harmless browser aborts during rapid seeks or remounts
+                if (code === 1) return;
+                // Auto-recover once from transient WebView2 range/decode hiccups (e.g. under CPU load)
+                if ((code === 2 || code === 3) && autoRetryCountRef.current < 1) {
+                  autoRetryCountRef.current += 1;
+                  pendingResumeSecRef.current = e.currentTarget.currentTime || currentMs / 1000;
+                  setMediaVersion((v) => v + 1);
+                  return;
+                }
                 setPlaybackError(
                   code === 4
                     ? clip.codec.toLowerCase() === 'hevc'
                       ? "This clip is H.265, which can't play here. Export still works, and new clips use H.264."
                       : `${clip.codec.toUpperCase()} can't play here. Export still works.`
-                    : "Can't open this file. It may have been moved or deleted.",
+                    : code === 3
+                      ? "The video player hit a decoding snag. Click Retry Playback to reload it."
+                      : "Can't open this file. It may have been moved or deleted.",
                 );
               }}
               stageStyle={{ ...stageStyle, borderRadius: 7 }}
@@ -1787,6 +1959,42 @@ export const EditorView: React.FC = () => {
                       </div>
                     );
                   })()}
+                  {busyAction === 'whisper-dl' && (
+                    <div className="caption-progress-box" role="status" aria-live="polite">
+                      <div className="row-between" style={{ fontSize: 12 }}>
+                        <span>Downloading captions model…</span>
+                        <span className="muted tabular">{whisperDlText ?? 'Starting…'}</span>
+                      </div>
+                      <div className="caption-progress-track">
+                        <div
+                          className={`caption-progress-fill ${whisperDlPct === null ? 'is-indeterminate' : ''}`}
+                          style={whisperDlPct !== null ? { width: `${whisperDlPct}%` } : undefined}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  {busyAction === 'whisper' && transcribeProgress && (
+                    <div className="caption-progress-box" role="status" aria-live="polite">
+                      <div className="row-between" style={{ fontSize: 12 }}>
+                        <span>{transcribeProgress.detail}</span>
+                        <span className="muted tabular">
+                          {transcribeProgress.pct}% · {transcribeProgress.elapsedSec}s
+                        </span>
+                      </div>
+                      <div
+                        className="caption-progress-track"
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={transcribeProgress.pct}
+                      >
+                        <div
+                          className="caption-progress-fill is-active"
+                          style={{ width: `${Math.max(4, transcribeProgress.pct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {tracks.length === 0 && (
@@ -1807,12 +2015,16 @@ export const EditorView: React.FC = () => {
                   </div>
                 ) : (
                   <div className="stack">
+                    <div className="row-between muted" style={{ fontSize: 11.5 }}>
+                      <span>Click any timestamp to jump there. Edits save automatically.</span>
+                      <span className="tabular">{captions.length} lines</span>
+                    </div>
                     {captions.map((seg, i) => (
                       <div key={`${seg.id}-${i}`} className="row" style={{ gap: 6 }}>
                         <button
                           type="button"
                           className="badge tabular"
-                          style={{ cursor: 'pointer' }}
+                          style={{ cursor: 'pointer', flexShrink: 0 }}
                           title="Jump video to this caption"
                           onClick={() => seekTo(seg.start_ms)}
                         >
@@ -1830,11 +2042,20 @@ export const EditorView: React.FC = () => {
                             );
                           }}
                         />
+                        <button
+                          type="button"
+                          className="icon-button"
+                          style={{ width: 26, height: 26, flexShrink: 0 }}
+                          title="Remove caption line"
+                          aria-label={`Remove caption ${i + 1}`}
+                          onClick={() =>
+                            setCaptions((prev) => prev.filter((_, idx) => idx !== i))
+                          }
+                        >
+                          <Trash2 size={12} />
+                        </button>
                       </div>
                     ))}
-                    <button type="button" className="button" onClick={() => void handleSaveCaptions()}>
-                      Save Captions
-                    </button>
                   </div>
                 )}
               </>

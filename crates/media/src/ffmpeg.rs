@@ -91,7 +91,7 @@ pub fn run_binary_cancellable(
 }
 
 /// Same as [`run_binary_cancellable`], but at a lower CPU priority so background work (like
-/// listening for the wake phrase) never takes time from the game.
+/// listening for the wake phrase or generating captions) never takes time from the game or UI.
 pub fn run_binary_cancellable_background(
     bin: &Path,
     args: &[OsString],
@@ -100,16 +100,46 @@ pub fn run_binary_cancellable_background(
     max_stdout: usize,
     max_stderr: usize,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError> {
+    let cmd = build_background_command(bin, args);
+    run_command_cancellable(cmd, timeout, cancel, max_stdout, max_stderr)
+}
+
+/// Same as [`run_binary_cancellable_background`], additionally invoking `on_stderr_line` for each
+/// line emitted on stderr in real time (e.g. `whisper-cli -pp` progress callbacks).
+pub fn run_binary_cancellable_background_with_stderr_lines<F>(
+    bin: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    max_stdout: usize,
+    max_stderr: usize,
+    on_stderr_line: F,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError>
+where
+    F: FnMut(&str) + Send + 'static,
+{
+    let cmd = build_background_command(bin, args);
+    run_command_cancellable_with_stderr(
+        cmd,
+        timeout,
+        cancel,
+        max_stdout,
+        max_stderr,
+        Some(on_stderr_line),
+    )
+}
+
+fn build_background_command(bin: &Path, args: &[OsString]) -> Command {
     #[cfg(target_os = "windows")]
-    let cmd = {
+    {
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
         let mut cmd = Command::new(bin);
         cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         cmd.args(args);
         cmd
-    };
+    }
     #[cfg(not(target_os = "windows"))]
-    let cmd = {
+    {
         // `nice` replaces itself with the program, so the child's id stays the same for kill.
         let nice = Path::new("/usr/bin/nice");
         if nice.is_file() {
@@ -121,24 +151,79 @@ pub fn run_binary_cancellable_background(
             cmd.args(args);
             cmd
         }
-    };
-    run_command_cancellable(cmd, timeout, cancel, max_stdout, max_stderr)
+    }
+}
+
+fn read_bounded_lines<R: Read, F: FnMut(&str)>(
+    mut reader: R,
+    max_bytes: usize,
+    mut on_line: F,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut line_buf = Vec::with_capacity(256);
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+                for &b in &buf[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !line_buf.is_empty() {
+                            let line = String::from_utf8_lossy(&line_buf);
+                            on_line(line.as_ref());
+                            line_buf.clear();
+                        }
+                    } else if line_buf.len() < 4096 {
+                        line_buf.push(b);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !line_buf.is_empty() {
+        let line = String::from_utf8_lossy(&line_buf);
+        on_line(line.as_ref());
+    }
+    out
 }
 
 fn run_command_cancellable(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     max_stdout: usize,
     max_stderr: usize,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError> {
+    run_command_cancellable_with_stderr::<fn(&str)>(
+        cmd, timeout, cancel, max_stdout, max_stderr, None,
+    )
+}
+
+fn run_command_cancellable_with_stderr<F>(
+    mut cmd: Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    max_stdout: usize,
+    max_stderr: usize,
+    on_stderr_line: Option<F>,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError>
+where
+    F: FnMut(&str) + Send + 'static,
+{
+    let pipe_stderr = max_stderr > 0 || on_stderr_line.is_some();
     cmd.stdin(Stdio::null())
         .stdout(if max_stdout > 0 {
             Stdio::piped()
         } else {
             Stdio::null()
         })
-        .stderr(if max_stderr > 0 {
+        .stderr(if pipe_stderr {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -149,10 +234,12 @@ fn run_command_cancellable(
         .stdout
         .take()
         .map(|s| std::thread::spawn(move || read_bounded(s, max_stdout)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|s| std::thread::spawn(move || read_bounded(s, max_stderr)));
+    let stderr_handle = child.stderr.take().map(|s| {
+        std::thread::spawn(move || match on_stderr_line {
+            Some(cb) => read_bounded_lines(s, max_stderr, cb),
+            None => read_bounded(s, max_stderr),
+        })
+    });
 
     let start = Instant::now();
     let status = loop {

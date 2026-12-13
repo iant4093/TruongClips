@@ -2,6 +2,12 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Maximize, Minimize, Pause, Play, Subtitles, Volume1, Volume2, VolumeX } from 'lucide-react';
 import { isTauriRuntime } from '../lib/tauri';
+import {
+  loadPreviewMuted,
+  loadPreviewVolume,
+  savePreviewMuted,
+  savePreviewVolume,
+} from '../lib/playerPrefs';
 import type { CaptionSegment } from '../types/ipc';
 
 function formatClock(totalSecs: number): string {
@@ -71,8 +77,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const enteredNativeFsRef = useRef(false);
   const [paused, setPaused] = useState(true);
   const [duration, setDuration] = useState(0);
-  const [muted, setMuted] = useState(false);
-  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(() => loadPreviewMuted());
+  const [volume, setVolume] = useState(() => loadPreviewVolume());
   const [fullscreen, setFullscreen] = useState(false);
   const [filled, setFilled] = useState(false);
   const [internalShowCaptions, setInternalShowCaptions] = useState(true);
@@ -186,6 +192,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!v) return;
     v.muted = !v.muted;
     if (!v.muted && v.volume === 0) v.volume = 0.5;
+    savePreviewMuted(v.muted);
+    savePreviewVolume(v.volume);
   };
 
   const exitNativeFilled = useCallback(() => {
@@ -283,6 +291,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     window.clearTimeout(idleTimer.current);
     idleTimer.current = window.setTimeout(() => setIdle(true), 2500);
   };
+
+  // Apply saved volume/mute to standalone (non-externally-controlled) players on mount.
+  useEffect(() => {
+    if (externalMuted !== undefined || externalVolume !== undefined) return;
+    const v = innerRef.current;
+    if (!v) return;
+    v.volume = volume;
+    v.muted = muted;
+  }, [externalMuted, externalVolume, muted, volume]);
 
   const effectiveMuted = externalMuted ?? muted;
   const effectiveVolume = externalVolume ?? volume;
@@ -403,6 +420,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               if (!v) return;
               v.volume = next;
               v.muted = next === 0;
+              savePreviewVolume(next);
+              savePreviewMuted(next === 0);
             }}
           />
           <span ref={timeRef} className="player-time">

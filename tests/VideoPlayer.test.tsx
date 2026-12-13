@@ -51,4 +51,18 @@ describe('VideoPlayer', () => {
     expect(container.querySelector('.player-controls')).toBeNull();
     expect(fsRef.current).toBeTypeOf('function');
   });
+
+  it('remembers user preview volume and mute state across mounts', () => {
+    window.localStorage.clear();
+    const { unmount } = render(<VideoPlayer src="clip.mp4" />);
+    const slider = screen.getByRole('slider', { name: 'Volume' }) as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: '0.65' } });
+    unmount();
+
+    render(<VideoPlayer src="clip2.mp4" />);
+    const nextSlider = screen.getByRole('slider', { name: 'Volume' }) as HTMLInputElement;
+    expect(nextSlider.value).toBe('0.65');
+    expect(screen.getByRole('button', { name: 'Mute' })).toBeTruthy();
+    window.localStorage.clear();
+  });
 });

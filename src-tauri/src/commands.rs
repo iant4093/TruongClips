@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use tauri::{AppHandle, Emitter, Manager, State};
 use truongclips_ai_local::{
-    available_whisper_models, download_whisper_model as dl_whisper_model, transcribe_clip_track,
-    WhisperModelSpec,
+    available_whisper_models, download_whisper_model as dl_whisper_model,
+    transcribe_clip_track_with_progress, WhisperModelSpec,
 };
 use truongclips_capture_traits::AppDetector;
 use truongclips_core::config::{
@@ -1768,11 +1768,27 @@ pub fn list_cleanup_candidates(
 
 #[tauri::command]
 pub fn get_clip_edit(
+    app: AppHandle,
     state: State<'_, AppState>,
     clip_id: String,
 ) -> Result<Option<ClipEditRecord>, String> {
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    db.get_clip_edit(&clip_id).map_err(|e| e.to_string())
+    let (edit, clip_path) = {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        let edit = db.get_clip_edit(&clip_id).map_err(|e| e.to_string())?;
+        let clip_path = db.get_clip(&clip_id).ok().flatten().map(|c| c.file_path);
+        (edit, clip_path)
+    };
+    // Ensure newly recorded or freshly imported clips are explicitly allowed by the Tauri asset
+    // protocol scope before the editor mounts `<video src={convertFileSrc(...)}>`.
+    if let Some(raw_path) = clip_path {
+        if let Ok(validated) = validate_media_input_path(&raw_path) {
+            let canon_data = canonical_data_dir(&state);
+            if !path_is_within_dir(&validated, &canon_data) {
+                let _ = app.asset_protocol_scope().allow_file(&validated);
+            }
+        }
+    }
+    Ok(edit)
 }
 
 #[tauri::command]
@@ -3020,15 +3036,28 @@ pub async fn generate_captions(
     let models_dir = state.data_dir().join("models");
     let work_dir = state.data_dir().join("whisper_work");
     let cancel_flag = state.cancel_flag();
+    let emit_app = app.clone();
+    let emit_clip_id = clip_id.clone();
 
     let segments = tokio::task::spawn_blocking(move || {
-        transcribe_clip_track(
+        transcribe_clip_track_with_progress(
             &clip_path,
             track_index,
             &models_dir,
             &model_id,
             &work_dir,
             Some(&cancel_flag),
+            move |prog| {
+                let _ = emit_app.emit(
+                    "whisper-transcribe-progress",
+                    serde_json::json!({
+                        "clip_id": emit_clip_id,
+                        "stage": prog.stage,
+                        "progress_pct": prog.progress_pct,
+                        "detail": prog.detail,
+                    }),
+                );
+            },
         )
     })
     .await
@@ -3044,6 +3073,8 @@ pub async fn generate_captions(
         .map(|s| s.text.trim())
         .collect::<Vec<_>>()
         .join(" ");
+    let done_clip_id = clip_id.clone();
+    let done_app = app.clone();
     let record = TranscriptRecord {
         clip_id,
         segments_json: serde_json::to_string(&segments).map_err(|e| e.to_string())?,
@@ -3057,6 +3088,15 @@ pub async fn generate_captions(
     })
     .await
     .map_err(|e| e.to_string())??;
+    let _ = done_app.emit(
+        "whisper-transcribe-progress",
+        serde_json::json!({
+            "clip_id": done_clip_id,
+            "stage": "done",
+            "progress_pct": 100,
+            "detail": "Captions ready.",
+        }),
+    );
     Ok(segments)
 }
 

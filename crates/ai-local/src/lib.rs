@@ -10,13 +10,14 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use truongclips_core::CaptionSegment;
 use truongclips_media::{
-    locate_binary, run_binary_cancellable, run_binary_cancellable_background,
-    run_ffmpeg_cancellable,
+    locate_binary, run_binary_cancellable_background,
+    run_binary_cancellable_background_with_stderr_lines, run_ffmpeg_cancellable,
 };
 
 pub const DEFAULT_WHISPER_MODEL: &str = "small.en";
@@ -450,6 +451,13 @@ where
     })))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptionProgress {
+    pub stage: String,
+    pub progress_pct: u8,
+    pub detail: String,
+}
+
 /// Runs on-demand offline Whisper transcription on a clip's audio track (e.g. Mic or Discord)
 /// inside an isolated per-invocation temporary directory cleaned automatically on drop.
 pub fn transcribe_clip_track(
@@ -460,6 +468,32 @@ pub fn transcribe_clip_track(
     work_dir: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<CaptionSegment>, AiError> {
+    transcribe_clip_track_with_progress(
+        clip_path,
+        track_index,
+        models_dir,
+        model_id,
+        work_dir,
+        cancel,
+        |_| {},
+    )
+}
+
+/// Same as [`transcribe_clip_track`], emitting real-time stage & percentage progress updates,
+/// skipping long silent sections via adaptive RMS speech detection so large models never anchor
+/// captions to `0:00` across leading silence, and suppressing non-speech hallucination artifacts.
+pub fn transcribe_clip_track_with_progress<F>(
+    clip_path: &Path,
+    track_index: u32,
+    models_dir: &Path,
+    model_id: &str,
+    work_dir: &Path,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<Vec<CaptionSegment>, AiError>
+where
+    F: FnMut(TranscriptionProgress) + Send + 'static,
+{
     let spec = available_whisper_models(None)
         .into_iter()
         .find(|m| m.id == model_id)
@@ -484,6 +518,19 @@ pub fn transcribe_clip_track(
     // Strictly locate `whisper-cli` (whisper.cpp); do not fall back to OpenAI's Python `whisper` CLI.
     let whisper_bin = locate_binary("whisper-cli").ok_or(AiError::RuntimeNotFound)?;
 
+    let progress_cb = Arc::new(Mutex::new(on_progress));
+    let emit = |stage: &str, pct: u8, detail: String| {
+        if let Ok(mut cb) = progress_cb.lock() {
+            cb(TranscriptionProgress {
+                stage: stage.to_string(),
+                progress_pct: pct.min(100),
+                detail,
+            });
+        }
+    };
+
+    emit("extracting", 5, "Extracting audio track…".into());
+
     fs::create_dir_all(work_dir)?;
     verify_safe_dir(work_dir)?;
     let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -492,8 +539,6 @@ pub fn transcribe_clip_track(
     let _dir_guard = TempDirGuard(run_dir.clone());
 
     let wav_path = run_dir.join("input_16k.wav");
-    let out_prefix = run_dir.join("captions_out");
-
     let extract_args = vec![
         "-y".into(),
         "-nostats".into(),
@@ -512,80 +557,438 @@ pub fn transcribe_clip_track(
         wav_path.to_string_lossy().into_owned(),
     ];
     run_ffmpeg_cancellable(&extract_args, Duration::from_secs(10 * 60), cancel)?;
-    // 16 kHz mono 16-bit PCM is 32,000 bytes per second of audio. Allow slow CPUs about three
-    // times real time (at least 15 minutes) so long recordings are not cut off mid-transcription.
-    let audio_secs = fs::metadata(&wav_path)
-        .map(|m| m.len() / 32_000)
-        .unwrap_or(0);
-    let whisper_timeout = Duration::from_secs((audio_secs.saturating_mul(3) + 5 * 60).max(15 * 60));
+
+    emit("analyzing", 14, "Detecting speech…".into());
+
+    // Analyze 16 kHz mono PCM samples to locate active speech clusters and build an RMS envelope.
+    // Skipping long silent stretches both speeds up large models and prevents `large-v3-turbo` from
+    // stretching a single timestamp from 00:00 across leading silence.
+    let wav_bytes = fs::read(&wav_path)?;
+    let samples = read_pcm16_wav_samples(&wav_bytes);
+    let total_ms = ((samples.len() as i64) * 1_000) / 16_000;
+    let rms_frames = compute_frame_rms(&samples);
+    let speech_analysis = detect_speech_clusters(&rms_frames, total_ms);
+
+    let clusters: Vec<(i64, i64)> = match speech_analysis.clusters {
+        SpeechClusters::Silent => {
+            emit("done", 100, "No speech detected.".into());
+            return Ok(Vec::new());
+        }
+        SpeechClusters::Regions(regions) => regions,
+        SpeechClusters::FullTrack => vec![(0, total_ms.max(1))],
+    };
 
     let threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(1, 4))
-        .unwrap_or(2)
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(4)
         .to_string();
     let lang = if spec.multilingual { "auto" } else { "en" };
 
-    let whisper_args: Vec<OsString> = vec![
-        OsString::from("-m"),
-        model_path.as_os_str().to_os_string(),
-        OsString::from("-f"),
-        wav_path.as_os_str().to_os_string(),
-        OsString::from("-l"),
-        OsString::from(lang),
-        OsString::from("-t"),
-        OsString::from(&threads),
-        OsString::from("-osrt"),
-        OsString::from("-of"),
-        out_prefix.as_os_str().to_os_string(),
-    ];
-    let (status, stdout, stderr) = run_binary_cancellable(
-        &whisper_bin,
-        &whisper_args,
-        whisper_timeout,
-        cancel,
-        64 * 1024,
-        64 * 1024,
-    )?;
+    let total_clusters = clusters.len().max(1);
+    let mut all_segments: Vec<CaptionSegment> = Vec::new();
 
-    if !status.success() {
-        let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
-        let stdout_str = String::from_utf8_lossy(&stdout).trim().to_string();
-        let detail = if !stderr_str.is_empty() {
-            stderr_str
-        } else if !stdout_str.is_empty() {
-            stdout_str
-        } else {
+    for (cluster_idx, &(cluster_start_ms, cluster_end_ms)) in clusters.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(AiError::Media(truongclips_media::MediaError::Cancelled));
+        }
+
+        let base_pct = 18u8 + ((cluster_idx * 76) / total_clusters) as u8;
+        let next_pct = 18u8 + (((cluster_idx + 1) * 76) / total_clusters) as u8;
+        let chunk_label = if total_clusters > 1 {
             format!(
-                "whisper-cli exited with status {}",
-                status
-                    .code()
-                    .map_or_else(|| "terminated by signal".to_string(), |c| c.to_string())
+                "Transcribing speech ({}/{})…",
+                cluster_idx + 1,
+                total_clusters
             )
+        } else {
+            "Transcribing speech…".into()
         };
-        return Err(AiError::ExecutionFailed(detail));
+        emit("transcribing", base_pct, chunk_label.clone());
+
+        let (input_wav, cluster_audio_secs) = if cluster_start_ms == 0
+            && cluster_end_ms >= total_ms.saturating_sub(100)
+        {
+            (wav_path.clone(), (total_ms.max(0) / 1_000) as u64)
+        } else {
+            let s_idx = ((cluster_start_ms.max(0) as usize) * 16).min(samples.len());
+            let e_idx = ((cluster_end_ms.max(cluster_start_ms) as usize) * 16).min(samples.len());
+            if e_idx <= s_idx {
+                continue;
+            }
+            let sub_wav = run_dir.join(format!("speech_{cluster_idx}.wav"));
+            fs::write(
+                &sub_wav,
+                pcm16_i16_wav_bytes(&samples[s_idx..e_idx], 16_000),
+            )?;
+            let secs = ((e_idx - s_idx) / 16_000) as u64;
+            (sub_wav, secs)
+        };
+
+        let out_prefix = run_dir.join(format!("captions_out_{cluster_idx}"));
+        let whisper_timeout =
+            Duration::from_secs((cluster_audio_secs.saturating_mul(4) + 5 * 60).max(15 * 60));
+
+        let whisper_args: Vec<OsString> = vec![
+            OsString::from("-m"),
+            model_path.as_os_str().to_os_string(),
+            OsString::from("-f"),
+            input_wav.as_os_str().to_os_string(),
+            OsString::from("-l"),
+            OsString::from(lang),
+            OsString::from("-t"),
+            OsString::from(&threads),
+            OsString::from("-sns"),
+            OsString::from("-ml"),
+            OsString::from("60"),
+            OsString::from("-sow"),
+            OsString::from("-pp"),
+            OsString::from("-osrt"),
+            OsString::from("-of"),
+            out_prefix.as_os_str().to_os_string(),
+        ];
+
+        let cb_for_stderr = Arc::clone(&progress_cb);
+        let span = next_pct.saturating_sub(base_pct);
+        let label_for_stderr = chunk_label.clone();
+        let (status, stdout, stderr) = run_binary_cancellable_background_with_stderr_lines(
+            &whisper_bin,
+            &whisper_args,
+            whisper_timeout,
+            cancel,
+            64 * 1024,
+            64 * 1024,
+            move |line| {
+                if let Some(local_pct) = parse_whisper_progress_line(line) {
+                    let mapped = base_pct + ((u16::from(local_pct) * u16::from(span)) / 100) as u8;
+                    if let Ok(mut cb) = cb_for_stderr.lock() {
+                        cb(TranscriptionProgress {
+                            stage: "transcribing".into(),
+                            progress_pct: mapped.min(95),
+                            detail: label_for_stderr.clone(),
+                        });
+                    }
+                }
+            },
+        )?;
+
+        if !status.success() {
+            let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
+            let stdout_str = String::from_utf8_lossy(&stdout).trim().to_string();
+            let detail = if !stderr_str.is_empty() {
+                stderr_str
+            } else if !stdout_str.is_empty() {
+                stdout_str
+            } else {
+                format!(
+                    "whisper-cli exited with status {}",
+                    status
+                        .code()
+                        .map_or_else(|| "terminated by signal".to_string(), |c| c.to_string())
+                )
+            };
+            return Err(AiError::ExecutionFailed(detail));
+        }
+
+        const MAX_SRT_BYTES: usize = 8 * 1024 * 1024;
+        let mut srt_os: OsString = out_prefix.as_os_str().to_os_string();
+        srt_os.push(".srt");
+        let srt_path = PathBuf::from(srt_os);
+        let srt_meta = fs::symlink_metadata(&srt_path)?;
+        if srt_meta.file_type().is_symlink() || !srt_meta.is_file() {
+            return Err(AiError::ExecutionFailed(
+                "Whisper SRT output path is not a regular file.".into(),
+            ));
+        }
+        let mut raw_bytes = Vec::new();
+        let file = fs::File::open(&srt_path)?;
+        file.take((MAX_SRT_BYTES + 1) as u64)
+            .read_to_end(&mut raw_bytes)?;
+        if raw_bytes.len() > MAX_SRT_BYTES {
+            return Err(AiError::ExecutionFailed(
+                "Whisper produced an oversized SRT output (>8 MB).".into(),
+            ));
+        }
+        let raw_srt = String::from_utf8_lossy(&raw_bytes);
+        for mut seg in parse_srt_segments(&raw_srt) {
+            if is_non_speech_artifact(&seg.text) {
+                continue;
+            }
+            seg.start_ms = seg.start_ms.saturating_add(cluster_start_ms).max(0);
+            seg.end_ms = seg.end_ms.saturating_add(cluster_start_ms);
+            if total_ms > 0 {
+                seg.end_ms = seg.end_ms.min(total_ms);
+            }
+            if seg.end_ms <= seg.start_ms {
+                continue;
+            }
+            if let Some((tight_start, tight_end)) = tighten_segment_to_speech(
+                seg.start_ms,
+                seg.end_ms,
+                &rms_frames,
+                speech_analysis.low_thr,
+            ) {
+                seg.start_ms = tight_start;
+                seg.end_ms = tight_end;
+            }
+            all_segments.push(seg);
+        }
     }
 
-    const MAX_SRT_BYTES: usize = 8 * 1024 * 1024;
-    let mut srt_os: OsString = out_prefix.as_os_str().to_os_string();
-    srt_os.push(".srt");
-    let srt_path = PathBuf::from(srt_os);
-    let srt_meta = fs::symlink_metadata(&srt_path)?;
-    if srt_meta.file_type().is_symlink() || !srt_meta.is_file() {
-        return Err(AiError::ExecutionFailed(
-            "Whisper SRT output path is not a regular file.".into(),
-        ));
+    all_segments.sort_by_key(|s| (s.start_ms, s.end_ms));
+    for (idx, seg) in all_segments.iter_mut().enumerate() {
+        seg.id = (idx + 1) as u32;
     }
-    let mut raw_bytes = Vec::new();
-    let file = fs::File::open(&srt_path)?;
-    file.take((MAX_SRT_BYTES + 1) as u64)
-        .read_to_end(&mut raw_bytes)?;
-    if raw_bytes.len() > MAX_SRT_BYTES {
-        return Err(AiError::ExecutionFailed(
-            "Whisper produced an oversized SRT output (>8 MB).".into(),
-        ));
+
+    emit("saving", 97, "Saving captions…".into());
+    Ok(all_segments)
+}
+
+const RMS_FRAME_MS: i64 = 50;
+const RMS_FRAME_SAMPLES: usize = 800; // 50 ms at 16 kHz
+
+enum SpeechClusters {
+    Silent,
+    Regions(Vec<(i64, i64)>),
+    FullTrack,
+}
+
+struct SpeechAnalysis {
+    clusters: SpeechClusters,
+    low_thr: f32,
+}
+
+fn read_pcm16_wav_samples(wav_bytes: &[u8]) -> Vec<i16> {
+    if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return Vec::new();
     }
-    let raw_srt = String::from_utf8_lossy(&raw_bytes);
-    Ok(parse_srt_segments(&raw_srt))
+    let mut offset = 12usize;
+    while offset + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            wav_bytes[offset + 4],
+            wav_bytes[offset + 5],
+            wav_bytes[offset + 6],
+            wav_bytes[offset + 7],
+        ]) as usize;
+        let data_start = offset + 8;
+        if chunk_id == b"data" {
+            let data_end = data_start.saturating_add(chunk_len).min(wav_bytes.len());
+            let data = &wav_bytes[data_start..data_end];
+            let mut samples = Vec::with_capacity(data.len() / 2);
+            for pair in data.chunks_exact(2) {
+                samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            return samples;
+        }
+        // RIFF chunks are word-aligned (padded to even byte boundary).
+        let advance = chunk_len.saturating_add(chunk_len & 1);
+        offset = match data_start.checked_add(advance) {
+            Some(next) if next > offset => next,
+            _ => break,
+        };
+    }
+    Vec::new()
+}
+
+fn pcm16_i16_wav_bytes(samples: &[i16], rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+fn compute_frame_rms(samples: &[i16]) -> Vec<f32> {
+    if samples.len() < RMS_FRAME_SAMPLES {
+        return Vec::new();
+    }
+    samples
+        .chunks_exact(RMS_FRAME_SAMPLES)
+        .map(|chunk| {
+            let sum_sq: f64 = chunk
+                .iter()
+                .map(|&s| {
+                    let f = f64::from(s) / 32768.0;
+                    f * f
+                })
+                .sum();
+            (sum_sq / RMS_FRAME_SAMPLES as f64).sqrt() as f32
+        })
+        .collect()
+}
+
+fn detect_speech_clusters(rms_frames: &[f32], total_ms: i64) -> SpeechAnalysis {
+    if rms_frames.is_empty() || total_ms <= 0 {
+        return SpeechAnalysis {
+            clusters: SpeechClusters::FullTrack,
+            low_thr: 0.0025,
+        };
+    }
+    let mut sorted = rms_frames.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p25 = sorted[sorted.len() / 4];
+    let p95 = sorted[((sorted.len() * 95) / 100).min(sorted.len() - 1)];
+
+    // Virtually silent track (e.g. muted mic or empty clip) — skip Whisper entirely to prevent hallucinations.
+    if p95 < 0.0018 {
+        return SpeechAnalysis {
+            clusters: SpeechClusters::Silent,
+            low_thr: 0.0018,
+        };
+    }
+
+    let high_thr = (p25 * 4.5).max(p95 * 0.14).clamp(0.0038, 0.025);
+    let low_thr = (high_thr * 0.55).max(0.0022);
+
+    let mut active = vec![false; rms_frames.len()];
+    let mut in_speech = false;
+    for (i, &r) in rms_frames.iter().enumerate() {
+        if !in_speech && r >= high_thr {
+            in_speech = true;
+        } else if in_speech && r < low_thr {
+            in_speech = false;
+        }
+        active[i] = in_speech;
+    }
+
+    let mut raw: Vec<(i64, i64)> = Vec::new();
+    let mut i = 0usize;
+    while i < active.len() {
+        if active[i] {
+            let mut j = i;
+            while j < active.len() && active[j] {
+                j += 1;
+            }
+            let s_ms = ((i as i64) * RMS_FRAME_MS - 300).max(0);
+            let e_ms = ((j as i64) * RMS_FRAME_MS + 350).min(total_ms);
+            if e_ms - s_ms >= 250 {
+                raw.push((s_ms, e_ms));
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    if raw.is_empty() {
+        return SpeechAnalysis {
+            clusters: SpeechClusters::Silent,
+            low_thr,
+        };
+    }
+
+    let merge_with_gap = |gap_ms: i64| -> Vec<(i64, i64)> {
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for (s, e) in &raw {
+            if let Some(last) = merged.last_mut() {
+                if s - last.1 <= gap_ms && e - last.0 <= 28_000 {
+                    last.1 = *e;
+                    continue;
+                }
+            }
+            merged.push((*s, *e));
+        }
+        merged
+    };
+
+    // Merge short pauses so natural sentences stay in one Whisper call, while splitting across
+    // multi-second dead silence. If a clip has lots of continuous/noisy audio (>5 clusters),
+    // widen the merge window or pass the whole track to avoid redundant model reloads.
+    let mut clusters = merge_with_gap(2_200);
+    if clusters.len() > 5 {
+        clusters = merge_with_gap(5_000);
+    }
+    if clusters.len() > 6 {
+        return SpeechAnalysis {
+            clusters: SpeechClusters::FullTrack,
+            low_thr,
+        };
+    }
+
+    SpeechAnalysis {
+        clusters: SpeechClusters::Regions(clusters),
+        low_thr,
+    }
+}
+
+/// Trims leading and trailing dead silence off a Whisper caption segment using the actual 50 ms
+/// RMS envelope, keeping a comfortable speech pad (~150 ms) on both sides.
+fn tighten_segment_to_speech(
+    start_ms: i64,
+    end_ms: i64,
+    rms_frames: &[f32],
+    low_thr: f32,
+) -> Option<(i64, i64)> {
+    if rms_frames.is_empty() || end_ms <= start_ms {
+        return None;
+    }
+    let first_idx = ((start_ms.max(0) / RMS_FRAME_MS) as usize).min(rms_frames.len() - 1);
+    let last_idx = (((end_ms.max(start_ms) + RMS_FRAME_MS - 1) / RMS_FRAME_MS) as usize)
+        .saturating_sub(1)
+        .min(rms_frames.len() - 1);
+    if last_idx < first_idx {
+        return None;
+    }
+    let active_first = (first_idx..=last_idx).find(|&idx| rms_frames[idx] >= low_thr)?;
+    let active_last = (first_idx..=last_idx)
+        .rev()
+        .find(|&idx| rms_frames[idx] >= low_thr)?;
+    let tightened_start = ((active_first as i64) * RMS_FRAME_MS - 150).max(start_ms);
+    let tightened_end = (((active_last + 1) as i64) * RMS_FRAME_MS + 200).min(end_ms);
+    if tightened_end > tightened_start {
+        Some((tightened_start, tightened_end))
+    } else {
+        None
+    }
+}
+
+/// Filters out pure non-speech Whisper artifacts such as `[BLANK_AUDIO]`, `>> [BLANK_AUDIO]`,
+/// `(keyboard clicking)`, `[Music]`, or `(silence)` while preserving real spoken captions.
+fn is_non_speech_artifact(text: &str) -> bool {
+    let trimmed = text.trim().trim_start_matches('>').trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let is_bracketed = (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('(') && trimmed.ends_with(')'));
+    if !is_bracketed {
+        return false;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+    inner.is_empty()
+        || inner.contains("blank_audio")
+        || inner.contains("blank audio")
+        || inner.contains("silence")
+        || inner.contains("inaudible")
+        || inner.contains("clicking")
+        || inner.contains("keyboard")
+        || inner.contains("music")
+        || inner.contains("applause")
+        || inner.contains("static")
+        || inner.contains("noise")
+        || inner.contains("no_speech")
+        || inner.contains("no speech")
+}
+
+fn parse_whisper_progress_line(line: &str) -> Option<u8> {
+    let idx = line.find("progress =")?;
+    let after = line[idx + "progress =".len()..].trim();
+    let num_str = after.strip_suffix('%').unwrap_or(after).trim();
+    let pct: u16 = num_str.parse().ok()?;
+    Some(pct.min(100) as u8)
 }
 
 struct SrtLines<'a> {
@@ -1107,5 +1510,55 @@ mod tests {
 
         let mut punct_only = WakeWordGuard::new("!!!", true);
         assert!(!punct_only.check_utterance("anything !!!", 0));
+    }
+
+    #[test]
+    fn speech_clustering_skips_leading_silence_and_tightens_stretched_timestamps() {
+        // 18 seconds at 50 ms per frame = 360 frames: silence 0..10s, speech 10..12s & 15..17.5s.
+        let mut rms = vec![0.0002f32; 360];
+        for frame in &mut rms[200..240] {
+            *frame = 0.015;
+        }
+        for frame in &mut rms[300..350] {
+            *frame = 0.020;
+        }
+        let analysis = detect_speech_clusters(&rms, 18_000);
+        match analysis.clusters {
+            SpeechClusters::Regions(regions) => {
+                assert_eq!(regions.len(), 2);
+                assert!(regions[0].0 >= 9_500 && regions[0].0 <= 10_000);
+                assert!(regions[1].0 >= 14_500 && regions[1].0 <= 15_000);
+            }
+            _ => panic!("expected 2 distinct speech regions"),
+        }
+
+        // If Whisper returned a stretched 0..18s segment, tightening clamps it to actual speech.
+        let (ts, te) = tighten_segment_to_speech(0, 18_000, &rms, analysis.low_thr).unwrap();
+        assert!((9_800..=10_000).contains(&ts), "tightened start was {ts}");
+        assert!((17_500..=17_800).contains(&te), "tightened end was {te}");
+
+        // Purely silent track skips Whisper cleanly.
+        let silent = detect_speech_clusters(&vec![0.0001f32; 200], 10_000);
+        assert!(matches!(silent.clusters, SpeechClusters::Silent));
+    }
+
+    #[test]
+    fn filters_non_speech_artifacts_and_parses_whisper_progress_lines() {
+        assert!(is_non_speech_artifact("[BLANK_AUDIO]"));
+        assert!(is_non_speech_artifact(">> [BLANK_AUDIO]"));
+        assert!(is_non_speech_artifact("(keyboard clicking)"));
+        assert!(is_non_speech_artifact("[Music]"));
+        assert!(!is_non_speech_artifact("Clip that!"));
+        assert!(!is_non_speech_artifact("Test test test"));
+
+        assert_eq!(
+            parse_whisper_progress_line("whisper_print_progress_callback: progress =  45%"),
+            Some(45)
+        );
+        assert_eq!(
+            parse_whisper_progress_line("whisper_print_progress_callback: progress = 100%"),
+            Some(100)
+        );
+        assert_eq!(parse_whisper_progress_line("unrelated log line"), None);
     }
 }
