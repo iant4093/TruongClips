@@ -225,6 +225,11 @@ pub struct AiConfig {
     pub whisper_model: String,
     pub wake_word_enabled: bool,
     pub wake_word_phrase: String,
+    /// Extra seconds to keep recording *after* the wake phrase finishes before cutting off the
+    /// saved replay (0 = cut off right after the phrase is fully articulated; 1..=30 = keep
+    /// reactions after saying the phrase).
+    #[serde(default)]
+    pub wake_word_post_secs: u32,
 }
 
 impl Default for AiConfig {
@@ -233,6 +238,7 @@ impl Default for AiConfig {
             whisper_model: "small.en".into(),
             wake_word_enabled: false,
             wake_word_phrase: "Clip that".into(),
+            wake_word_post_secs: 0,
         }
     }
 }
@@ -655,6 +661,11 @@ impl AppConfig {
                 "Wake-word phrase must be <= 128 printable characters.".into(),
             ));
         }
+        if self.ai.wake_word_post_secs > 30 {
+            return Err(ConfigError::Validation(
+                "Voice post-phrase buffer must be between 0 and 30 seconds.".into(),
+            ));
+        }
         if self.naming_template.chars().any(|c| c.is_control()) {
             return Err(ConfigError::Validation(
                 "Naming template must not contain control characters.".into(),
@@ -987,5 +998,19 @@ mod tests {
         fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
         let loaded = AppConfig::load_or_default(&path).expect("load");
         assert_eq!(loaded.buffer.disk_segment_secs, 4);
+    }
+
+    #[test]
+    fn wake_word_post_secs_validates_range() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.ai.wake_word_post_secs, 0);
+        cfg.ai.wake_word_post_secs = 10;
+        cfg.validate()
+            .expect("10s post-phrase delay should validate");
+        cfg.ai.wake_word_post_secs = 30;
+        cfg.validate()
+            .expect("30s post-phrase delay should validate");
+        cfg.ai.wake_word_post_secs = 31;
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
     }
 }

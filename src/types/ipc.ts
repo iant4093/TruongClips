@@ -383,5 +383,6 @@ export interface AppConfig {
     whisper_model: string;
     wake_word_enabled: boolean;
     wake_word_phrase: string;
+    wake_word_post_secs?: number;
   };
 }

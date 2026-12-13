@@ -897,21 +897,12 @@ where
         }
 
         if !status.success() {
-            let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
-            let stdout_str = String::from_utf8_lossy(&stdout).trim().to_string();
-            let detail = if !stderr_str.is_empty() {
-                stderr_str
-            } else if !stdout_str.is_empty() {
-                stdout_str
-            } else {
-                format!(
-                    "whisper-cli exited with status {}",
-                    status
-                        .code()
-                        .map_or_else(|| "terminated by signal".to_string(), |c| c.to_string())
-                )
-            };
-            return Err(AiError::ExecutionFailed(detail));
+            return Err(AiError::ExecutionFailed(summarize_cli_error(
+                &stderr,
+                &stdout,
+                "whisper-cli",
+                status,
+            )));
         }
 
         const MAX_SRT_BYTES: usize = 8 * 1024 * 1024;
@@ -1312,21 +1303,12 @@ where
     )?;
 
     if !status.success() {
-        let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
-        let stdout_str = String::from_utf8_lossy(&stdout).trim().to_string();
-        let detail = if !stderr_str.is_empty() {
-            stderr_str
-        } else if !stdout_str.is_empty() {
-            stdout_str
-        } else {
-            format!(
-                "sherpa-onnx-offline exited with status {}",
-                status
-                    .code()
-                    .map_or_else(|| "terminated by signal".to_string(), |c| c.to_string())
-            )
-        };
-        return Err(AiError::ExecutionFailed(detail));
+        return Err(AiError::ExecutionFailed(summarize_cli_error(
+            &stderr,
+            &stdout,
+            "sherpa-onnx-offline",
+            status,
+        )));
     }
 
     emit("transcribing", 92, "Formatting captions…".into());
@@ -1347,6 +1329,82 @@ where
         seg.id = (idx + 1) as u32;
     }
     Ok(all_segments)
+}
+
+fn summarize_cli_error_text(stderr_str: &str, stdout_str: &str, fallback: &str) -> String {
+    const MAX_LEN: usize = 260;
+
+    let raw = if !stderr_str.trim().is_empty() {
+        stderr_str
+    } else if !stdout_str.trim().is_empty() {
+        stdout_str
+    } else {
+        return fallback.to_string();
+    };
+
+    let is_noise_line = |line: &str| -> bool {
+        line.starts_with("OfflineRecognizerConfig(")
+            || line.starts_with("model_config=")
+            || line.starts_with("feat_config=")
+            || line.starts_with("lm_config=")
+            || line.starts_with("ctc_fst_decoder_config=")
+            || line.starts_with("hr=")
+            || line.contains("parse-options.cc:")
+            || line.contains("ModelConfig(")
+    };
+
+    let cleaned: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_noise_line(l))
+        .map(|l| {
+            if let Some(idx) = l.find("Creating recognizer ...") {
+                let tail = l[idx + "Creating recognizer ...".len()..].trim();
+                if !tail.is_empty() {
+                    return tail.to_string();
+                }
+            }
+            l.to_string()
+        })
+        .collect();
+
+    let summary = if cleaned.is_empty() {
+        raw.lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or(fallback)
+            .to_string()
+    } else {
+        let take_n = cleaned.len().min(2);
+        cleaned[cleaned.len() - take_n..].join(" ")
+    };
+
+    if summary.chars().count() <= MAX_LEN {
+        summary
+    } else {
+        let truncated: String = summary.chars().take(MAX_LEN - 1).collect();
+        format!("{truncated}…")
+    }
+}
+
+fn summarize_cli_error(
+    stderr: &[u8],
+    stdout: &[u8],
+    binary: &str,
+    status: std::process::ExitStatus,
+) -> String {
+    let fallback = format!(
+        "{binary} exited with status {}",
+        status
+            .code()
+            .map_or_else(|| "terminated by signal".to_string(), |c| c.to_string())
+    );
+    summarize_cli_error_text(
+        &String::from_utf8_lossy(stderr),
+        &String::from_utf8_lossy(stdout),
+        &fallback,
+    )
 }
 
 fn parse_parakeet_stdout_results(stdout: &str) -> Vec<ParakeetJsonOutput> {
@@ -2127,5 +2185,17 @@ mod tests {
         assert_eq!(cues[1].text, "Clip that.");
         assert_eq!(cues[1].start_ms, 17_360);
         assert!(cues[1].end_ms >= 18_000);
+    }
+
+    #[test]
+    fn summarizes_verbose_sherpa_stderr_concisely() {
+        let verbose = "\
+D:\\a\\sherpa-onnx\\csrc\\parse-options.cc:Read:374 'sherpa-onnx-offline.exe' '--encoder=foo'\n\
+OfflineRecognizerConfig(feat_config=FeatureExtractorConfig(sampling_rate=16000))\n\
+model_config=OfflineModelConfig(transducer=OfflineTransducerModelConfig(encoder=\"foo\"))\n\
+Creating recognizer ... The requested API version [28] is not available.\n";
+        let summary = summarize_cli_error_text(verbose, "", "fallback");
+        assert_eq!(summary, "The requested API version [28] is not available.");
+        assert!(summary.len() <= 260);
     }
 }

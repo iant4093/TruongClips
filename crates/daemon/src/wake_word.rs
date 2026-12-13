@@ -226,8 +226,8 @@ fn run_whisper(
                 }
                 let now_ms = started.elapsed().as_millis() as i64;
                 if guard.check_utterance(&text, now_ms) {
-                    info!("Heard the wake phrase \"{text}\"; saving a replay");
-                    let _ = tx.blocking_send(HotkeyAction::SaveReplay);
+                    info!("Heard the wake phrase \"{text}\"; saving a voice replay");
+                    let _ = tx.blocking_send(HotkeyAction::VoiceSaveReplay);
                 }
             }
             Err(e) => {

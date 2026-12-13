@@ -36,11 +36,7 @@ const allowUnverified = process.argv.includes('--allow-unverified');
 const ffmpegDest = join(targetDir, `ffmpeg${ext}`);
 const ffprobeDest = join(targetDir, `ffprobe${ext}`);
 const sherpaDest = join(targetDir, `sherpa-onnx-offline${ext}`);
-const sherpaLibs = isWin
-  ? ['onnxruntime.dll', 'onnxruntime_providers_shared.dll']
-  : isMac
-    ? ['libonnxruntime.dylib']
-    : [];
+const sherpaLibs = isMac ? ['libonnxruntime.dylib'] : [];
 
 mkdirSync(targetDir, { recursive: true });
 
@@ -61,7 +57,10 @@ function ffmpegAlreadyStaged() {
 
 function sherpaAlreadyStaged() {
   if (process.argv.includes('--force')) return false;
-  if (!existsSync(sherpaDest) || statSync(sherpaDest).size <= 512 * 1024) return false;
+  // On Windows, require the self-contained static executable (>= 10 MB) so Windows' inbox
+  // System32\onnxruntime.dll (1.17.1) can never hijack the ONNX Runtime API version.
+  const minBinBytes = isWin ? 10 * 1024 * 1024 : 512 * 1024;
+  if (!existsSync(sherpaDest) || statSync(sherpaDest).size < minBinBytes) return false;
   for (const lib of sherpaLibs) {
     const p = join(targetDir, lib);
     if (!existsSync(p) || statSync(p).size <= 16 * 1024) return false;
@@ -434,38 +433,36 @@ async function stageSherpaWindows() {
   if (process.arch !== 'x64') {
     throw new Error(`Unsupported Windows architecture '${process.arch}' for sherpa-onnx.`);
   }
+  // Use the statically linked MT Release build so `sherpa-onnx-offline.exe` has zero dependency
+  // on `onnxruntime.dll` and can never be hijacked by Windows 11's inbox System32\onnxruntime.dll (1.17.1).
   const PINNED_URL =
-    'https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release-no-tts.tar.bz2';
-  const PINNED_SHA = '4b0a94f7b5c606b1b64a19a831c2127559e4b3d34e195465ebc7be73d9ed4783';
+    'https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-static-MT-Release-no-tts.tar.bz2';
+  const PINNED_SHA = 'd2ce464a9e28d9128ab1fd15720df6f0e5e19053f725035d630af20a09c17e36';
 
-  const archivePath = join(cacheDir, 'sherpa-win64.tar.bz2');
+  const archivePath = join(cacheDir, 'sherpa-win64-static.tar.bz2');
   const stageDir = join(cacheDir, 'sherpa-win-stage');
   mkdirSync(stageDir, { recursive: true });
 
   await downloadFile(PINNED_URL, archivePath, PINNED_SHA);
 
-  console.log('[sidecars] Extracting Windows sherpa-onnx-offline (NVIDIA Parakeet runtime)...');
+  console.log('[sidecars] Extracting Windows static sherpa-onnx-offline (NVIDIA Parakeet runtime)...');
   const staged = extractSafeTarBz2Members(
     archivePath,
     {
       'sherpa-onnx-offline.exe': (p) => p.endsWith('/bin/sherpa-onnx-offline.exe'),
-      'onnxruntime.dll': (p) => p.endsWith('/bin/onnxruntime.dll'),
-      'onnxruntime_providers_shared.dll': (p) =>
-        p.endsWith('/bin/onnxruntime_providers_shared.dll'),
     },
     stageDir,
   );
 
-  // Verify the executable loads its adjacent ONNX Runtime DLLs before committing.
+  // Verify the self-contained static executable runs cleanly before committing.
   execFileSync(staged['sherpa-onnx-offline.exe'], ['--help'], { stdio: 'ignore' });
 
-  commitVerifiedBinary(staged['onnxruntime.dll'], join(targetDir, 'onnxruntime.dll'));
-  commitVerifiedBinary(
-    staged['onnxruntime_providers_shared.dll'],
-    join(targetDir, 'onnxruntime_providers_shared.dll'),
-  );
+  // Remove any leftover shared ONNX Runtime DLLs from earlier builds so resources/bin stays clean.
+  for (const staleDll of ['onnxruntime.dll', 'onnxruntime_providers_shared.dll']) {
+    rmSync(join(targetDir, staleDll), { force: true });
+  }
   commitVerifiedBinary(staged['sherpa-onnx-offline.exe'], sherpaDest);
-  console.log(`[sidecars] Staged & verified Windows sherpa-onnx-offline into ${targetDir}`);
+  console.log(`[sidecars] Staged & verified Windows static sherpa-onnx-offline into ${targetDir}`);
 }
 
 async function stageSherpaMacOs() {

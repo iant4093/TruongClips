@@ -1083,11 +1083,13 @@ const VoiceSettings: React.FC<{
   };
 
   const enabled = draft?.ai.wake_word_enabled ?? false;
+  const postSecs = draft?.ai.wake_word_post_secs ?? 0;
   const changedNotSaved =
     !!draft &&
     !!saved &&
     (draft.ai.wake_word_enabled !== saved.ai.wake_word_enabled ||
-      draft.ai.wake_word_phrase !== saved.ai.wake_word_phrase);
+      draft.ai.wake_word_phrase !== saved.ai.wake_word_phrase ||
+      (draft.ai.wake_word_post_secs ?? 0) !== (saved.ai.wake_word_post_secs ?? 0));
 
   let status: string | null = null;
   if (enabled) {
@@ -1133,6 +1135,33 @@ const VoiceSettings: React.FC<{
               }
             />
           </label>
+          <div className="settings-field" style={{ marginBottom: 0 }}>
+            <div className="row-between" style={{ gap: 8 }}>
+              <span>Keep after phrase</span>
+              <span className="badge tabular">
+                {postSecs === 0 ? 'Right after phrase' : `+${postSecs}s`}
+              </span>
+            </div>
+            <input
+              type="range"
+              aria-label="Keep after phrase"
+              min={0}
+              max={30}
+              step={1}
+              disabled={!draft || !enabled}
+              value={postSecs}
+              onChange={(e) =>
+                draft &&
+                setDraft({
+                  ...draft,
+                  ai: { ...draft.ai, wake_word_post_secs: Number(e.target.value) },
+                })
+              }
+            />
+            <span className="muted" style={{ fontSize: 11.5 }}>
+              The confirmation sound plays as soon as the phrase is recognized. Extra seconds keep reactions after you say it.
+            </span>
+          </div>
           {!installed && (
             <div className="row-between" style={{ gap: 10 }}>
               <span className="muted" style={{ fontSize: 12 }}>

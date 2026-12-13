@@ -854,6 +854,208 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
     }
 }
 
+async fn save_replay_inner(
+    state: &Arc<RwLock<DaemonState>>,
+    tag: Option<String>,
+    play_initial_chime: bool,
+) -> (IpcResponse, bool) {
+    let saved_at = Instant::now();
+    let (snap, _job, cancel_remux) = {
+        let guard = state.read().await;
+        if guard.shutting_down {
+            return (
+                IpcResponse::Error {
+                    code: "shutting_down".into(),
+                    message: "The recorder is restarting. Try again in a moment.".into(),
+                },
+                false,
+            );
+        }
+        let stats = guard.capture.ring_stats();
+        if !guard.replay_enabled && stats.segment_count == 0 {
+            guard.play_chime(ChimeKind::Warning);
+            return (
+                IpcResponse::Error {
+                    code: "replay_disabled".into(),
+                    message: "Instant Replay is turned off. Turn it on in the Recorder tab to capture clips.".into(),
+                },
+                false,
+            );
+        }
+        if stats.segment_count == 0 {
+            guard.play_chime(ChimeKind::Warning);
+            return (
+                IpcResponse::Error {
+                    code: "save_replay_failed".into(),
+                    message: "Nothing recorded yet. Try again in a few seconds.".into(),
+                },
+                false,
+            );
+        }
+        if play_initial_chime {
+            // Confirm capture immediately with audio feedback so the user knows the moment was
+            // caught right away while the MP4 remux & indexing finish in the background.
+            guard.play_chime(ChimeKind::ReplaySaved);
+        }
+        // Acquire `JobGuard` while still holding the read lock so `QuiesceForUpdate`
+        // cannot observe `in_flight_jobs == 0` between the shutdown check and job start.
+        (
+            guard.capture.remux_snapshot(),
+            JobGuard::acquire(&guard.in_flight_jobs),
+            Arc::clone(&guard.cancel_remux),
+        )
+    };
+    let _saving_guard = SavingInFlightGuard::acquire();
+
+    let active_codec = snap.active_codec;
+    // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
+    let staged_res =
+        tokio::task::spawn_blocking(move || stage_remux_segments_off_lock(&snap, true)).await;
+    let (stage_dir, segments) = match staged_res {
+        Ok(Ok((dir, segs, _))) => (dir, segs),
+        Ok(Err(err)) => {
+            state.read().await.play_chime(ChimeKind::Warning);
+            return (
+                IpcResponse::Error {
+                    code: "save_replay_failed".into(),
+                    message: err,
+                },
+                false,
+            );
+        }
+        Err(err) => {
+            state.read().await.play_chime(ChimeKind::Warning);
+            return (
+                IpcResponse::Error {
+                    code: "save_replay_failed".into(),
+                    message: err.to_string(),
+                },
+                false,
+            );
+        }
+    };
+
+    let (raw_dest, reserved, game, w, h, fps, dropped, target_fps, bookmarks) = {
+        let mut guard = state.write().await;
+        if guard.shutting_down {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return (
+                IpcResponse::Error {
+                    code: "shutting_down".into(),
+                    message: "The recorder is restarting. Try again in a moment.".into(),
+                },
+                false,
+            );
+        }
+        guard.saved_replay_count += 1;
+        let game = guard
+            .active_game
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let mut ctx = NamingContext::new(&game, Local::now());
+        ctx.tag = tag;
+        let raw_dest = render_clip_path(
+            &guard.config.output_dir,
+            guard.config.nvidia_folder_structure,
+            &guard.config.naming_template,
+            &ctx,
+        );
+        let bookmarks: Vec<PendingBookmark> = guard.pending_bookmarks.drain(..).collect();
+        let reserved = Arc::clone(&guard.reserved_dest_paths);
+        (
+            raw_dest,
+            reserved,
+            game,
+            guard.config.recording.width,
+            guard.config.recording.height,
+            guard.config.recording.fps,
+            guard.cfr_pacer.dropped_frames(),
+            guard.cfr_pacer.target_fps(),
+            bookmarks,
+        )
+    };
+
+    let game_for_task = game.clone();
+    let bookmarks_backup = bookmarks.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let dest_reservation = reserve_unique_dest_path(raw_dest, &reserved);
+        let dest = dest_reservation.path.clone();
+        let count = remux_staged_segments_to_mp4_with_codec(
+            &stage_dir,
+            &segments,
+            &dest,
+            active_codec,
+            Some(&cancel_remux),
+        )?;
+        index_saved_clip_detached(
+            &dest,
+            &game_for_task,
+            w,
+            h,
+            fps,
+            dropped,
+            target_fps,
+            bookmarks,
+            saved_at,
+            Some(&cancel_remux),
+        );
+        Ok::<(PathBuf, usize), String>((dest, count))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((dest, _))) => (
+            IpcResponse::Ack {
+                message: format!(
+                    "Replay saved: {}",
+                    dest.file_name().map_or_else(
+                        || dest.display().to_string(),
+                        |n| n.to_string_lossy().into_owned()
+                    )
+                ),
+            },
+            false,
+        ),
+        Ok(Err(err)) => {
+            // Restore drained bookmarks if remux failed so user doesn't lose them.
+            {
+                let mut guard = state.write().await;
+                for bm in bookmarks_backup {
+                    if guard.pending_bookmarks.len() < MAX_PENDING_BOOKMARKS {
+                        guard.pending_bookmarks.push(bm);
+                    }
+                }
+                guard.play_chime(ChimeKind::Warning);
+            }
+            (
+                IpcResponse::Error {
+                    code: "save_replay_failed".into(),
+                    message: err,
+                },
+                false,
+            )
+        }
+        Err(err) => {
+            {
+                let mut guard = state.write().await;
+                for bm in bookmarks_backup {
+                    if guard.pending_bookmarks.len() < MAX_PENDING_BOOKMARKS {
+                        guard.pending_bookmarks.push(bm);
+                    }
+                }
+                guard.play_chime(ChimeKind::Warning);
+            }
+            (
+                IpcResponse::Error {
+                    code: "save_replay_failed".into(),
+                    message: err.to_string(),
+                },
+                false,
+            )
+        }
+    }
+}
+
 async fn dispatch_request(
     state: &Arc<RwLock<DaemonState>>,
     request: IpcRequest,
@@ -1305,202 +1507,7 @@ async fn dispatch_request(
                 false,
             )
         }
-        IpcRequest::TriggerSaveReplay { tag } => {
-            let saved_at = Instant::now();
-            let (snap, _job, cancel_remux) = {
-                let guard = state.read().await;
-                if guard.shutting_down {
-                    return (
-                        IpcResponse::Error {
-                            code: "shutting_down".into(),
-                            message: "The recorder is restarting. Try again in a moment.".into(),
-                        },
-                        false,
-                    );
-                }
-                let stats = guard.capture.ring_stats();
-                if !guard.replay_enabled && stats.segment_count == 0 {
-                    guard.play_chime(ChimeKind::Warning);
-                    return (
-                        IpcResponse::Error {
-                            code: "replay_disabled".into(),
-                            message: "Instant Replay is turned off. Turn it on in the Recorder tab to capture clips.".into(),
-                        },
-                        false,
-                    );
-                }
-                if stats.segment_count == 0 {
-                    guard.play_chime(ChimeKind::Warning);
-                    return (
-                        IpcResponse::Error {
-                            code: "save_replay_failed".into(),
-                            message: "Nothing recorded yet. Try again in a few seconds.".into(),
-                        },
-                        false,
-                    );
-                }
-                // Confirm capture immediately with audio feedback so the user knows the moment was
-                // caught right away while the MP4 remux & indexing finish in the background.
-                guard.play_chime(ChimeKind::ReplaySaved);
-                // Acquire `JobGuard` while still holding the read lock so `QuiesceForUpdate`
-                // cannot observe `in_flight_jobs == 0` between the shutdown check and job start.
-                (
-                    guard.capture.remux_snapshot(),
-                    JobGuard::acquire(&guard.in_flight_jobs),
-                    Arc::clone(&guard.cancel_remux),
-                )
-            };
-            let _saving_guard = SavingInFlightGuard::acquire();
-
-            let active_codec = snap.active_codec;
-            // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
-            let staged_res =
-                tokio::task::spawn_blocking(move || stage_remux_segments_off_lock(&snap, true))
-                    .await;
-            let (stage_dir, segments) = match staged_res {
-                Ok(Ok((dir, segs, _))) => (dir, segs),
-                Ok(Err(err)) => {
-                    state.read().await.play_chime(ChimeKind::Warning);
-                    return (
-                        IpcResponse::Error {
-                            code: "save_replay_failed".into(),
-                            message: err,
-                        },
-                        false,
-                    );
-                }
-                Err(err) => {
-                    state.read().await.play_chime(ChimeKind::Warning);
-                    return (
-                        IpcResponse::Error {
-                            code: "save_replay_failed".into(),
-                            message: err.to_string(),
-                        },
-                        false,
-                    );
-                }
-            };
-
-            let (raw_dest, reserved, game, w, h, fps, dropped, target_fps, bookmarks) = {
-                let mut guard = state.write().await;
-                if guard.shutting_down {
-                    let _ = std::fs::remove_dir_all(&stage_dir);
-                    return (
-                        IpcResponse::Error {
-                            code: "shutting_down".into(),
-                            message: "The recorder is restarting. Try again in a moment.".into(),
-                        },
-                        false,
-                    );
-                }
-                guard.saved_replay_count += 1;
-                let game = guard
-                    .active_game
-                    .clone()
-                    .unwrap_or_else(|| "Desktop".to_string());
-                let mut ctx = NamingContext::new(&game, Local::now());
-                ctx.tag = tag;
-                let raw_dest = render_clip_path(
-                    &guard.config.output_dir,
-                    guard.config.nvidia_folder_structure,
-                    &guard.config.naming_template,
-                    &ctx,
-                );
-                let bookmarks: Vec<PendingBookmark> = guard.pending_bookmarks.drain(..).collect();
-                let reserved = Arc::clone(&guard.reserved_dest_paths);
-                (
-                    raw_dest,
-                    reserved,
-                    game,
-                    guard.config.recording.width,
-                    guard.config.recording.height,
-                    guard.config.recording.fps,
-                    guard.cfr_pacer.dropped_frames(),
-                    guard.cfr_pacer.target_fps(),
-                    bookmarks,
-                )
-            };
-
-            let game_for_task = game.clone();
-            let bookmarks_backup = bookmarks.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let dest_reservation = reserve_unique_dest_path(raw_dest, &reserved);
-                let dest = dest_reservation.path.clone();
-                let count = remux_staged_segments_to_mp4_with_codec(
-                    &stage_dir,
-                    &segments,
-                    &dest,
-                    active_codec,
-                    Some(&cancel_remux),
-                )?;
-                index_saved_clip_detached(
-                    &dest,
-                    &game_for_task,
-                    w,
-                    h,
-                    fps,
-                    dropped,
-                    target_fps,
-                    bookmarks,
-                    saved_at,
-                    Some(&cancel_remux),
-                );
-                Ok::<(PathBuf, usize), String>((dest, count))
-            })
-            .await;
-
-            match res {
-                Ok(Ok((dest, _))) => (
-                    IpcResponse::Ack {
-                        message: format!(
-                            "Replay saved: {}",
-                            dest.file_name().map_or_else(
-                                || dest.display().to_string(),
-                                |n| n.to_string_lossy().into_owned()
-                            )
-                        ),
-                    },
-                    false,
-                ),
-                Ok(Err(err)) => {
-                    // Restore drained bookmarks if remux failed so user doesn't lose them.
-                    {
-                        let mut guard = state.write().await;
-                        for bm in bookmarks_backup {
-                            if guard.pending_bookmarks.len() < MAX_PENDING_BOOKMARKS {
-                                guard.pending_bookmarks.push(bm);
-                            }
-                        }
-                        guard.play_chime(ChimeKind::Warning);
-                    }
-                    (
-                        IpcResponse::Error {
-                            code: "save_replay_failed".into(),
-                            message: err,
-                        },
-                        false,
-                    )
-                }
-                Err(err) => {
-                    {
-                        let mut guard = state.write().await;
-                        for bm in bookmarks_backup {
-                            if guard.pending_bookmarks.len() < MAX_PENDING_BOOKMARKS {
-                                guard.pending_bookmarks.push(bm);
-                            }
-                        }
-                        guard.play_chime(ChimeKind::Warning);
-                    }
-                    (
-                        IpcResponse::Error {
-                            code: "save_replay_failed".into(),
-                            message: err.to_string(),
-                        },
-                        false,
-                    )
-                }
-            }
-        }
+        IpcRequest::TriggerSaveReplay { tag } => save_replay_inner(state, tag, true).await,
         IpcRequest::CreateLiveSnapshot => {
             let (snap_dir, snap, stats, _job, cancel_snapshots) = {
                 let guard = state.read().await;
@@ -2214,8 +2221,53 @@ async fn init_daemon_runtime(
                     }
                 }
                 Some(action) = hk_rx.recv() => {
+                    if action == HotkeyAction::VoiceSaveReplay {
+                        // Play confirmation chime immediately on phrase recognition, then wait for
+                        // the active ring segment (plus any user-configured post-phrase reaction
+                        // seconds) to rotate to disk before cutting off and saving the clip.
+                        let plan = {
+                            let guard = hk_state.read().await;
+                            if guard.shutting_down {
+                                None
+                            } else {
+                                let stats = guard.capture.ring_stats();
+                                if stats.segment_count == 0 {
+                                    guard.play_chime(ChimeKind::Warning);
+                                    None
+                                } else {
+                                    guard.play_chime(ChimeKind::ReplaySaved);
+                                    let post_secs = u64::from(guard.config.ai.wake_word_post_secs);
+                                    let seg_secs =
+                                        u64::from(guard.config.buffer.disk_segment_secs.max(2));
+                                    Some((
+                                        Duration::from_secs(post_secs + seg_secs),
+                                        JobGuard::acquire(&guard.in_flight_jobs),
+                                    ))
+                                }
+                            }
+                        };
+                        if let Some((wait_dur, job_guard)) = plan {
+                            let task_state = Arc::clone(&hk_state);
+                            tokio::spawn(async move {
+                                let _job = job_guard;
+                                let _saving = SavingInFlightGuard::acquire();
+                                let deadline = Instant::now() + wait_dur;
+                                while Instant::now() < deadline {
+                                    if task_state.read().await.shutting_down {
+                                        return;
+                                    }
+                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                    tokio::time::sleep(rem.min(Duration::from_millis(150))).await;
+                                }
+                                let (resp, _) = save_replay_inner(&task_state, None, false).await;
+                                info!("VoiceSaveReplay handled after {wait_dur:?} -> {resp:?}");
+                            });
+                        }
+                        continue;
+                    }
                     let req = match action {
                         HotkeyAction::SaveReplay => IpcRequest::TriggerSaveReplay { tag: None },
+                        HotkeyAction::VoiceSaveReplay => unreachable!(),
                         HotkeyAction::ToggleRecording => IpcRequest::ToggleRecording,
                         HotkeyAction::DropBookmark => IpcRequest::DropBookmark {
                             note: "Hotkey bookmark".into(),

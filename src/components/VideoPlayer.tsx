@@ -63,7 +63,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   className,
   stageStyle,
   style,
+  poster,
   onLoadedMetadata,
+  onLoadedData,
+  onCanPlay,
   ...videoProps
 }) => {
   const innerRef = useRef<HTMLVideoElement | null>(null);
@@ -91,6 +94,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
   const [idle, setIdle] = useState(false);
   const idleTimer = useRef(0);
+  const [frameReady, setFrameReady] = useState(false);
+
+  // Reset reveal gate whenever the video source changes so WebView2 never flashes an uninitialized
+  // DirectComposition swapchain frame before the first decoded video frame is ready to paint.
+  useEffect(() => {
+    const v = innerRef.current;
+    setFrameReady(Boolean(v && v.readyState >= 2));
+  }, [videoProps.src]);
 
   const setRefs = useCallback(
     (el: HTMLVideoElement | null) => {
@@ -321,11 +332,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       onPointerMove={showOverlayControls ? wake : undefined}
       onPointerLeave={showOverlayControls ? () => !paused && setIdle(true) : undefined}
     >
+      {poster && !frameReady && (
+        <img
+          src={poster}
+          alt=""
+          aria-hidden="true"
+          className="player-poster"
+        />
+      )}
       <video
         {...videoProps}
         ref={setRefs}
         playsInline
-        style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block', ...style }}
+        style={{
+          width: '100%',
+          height: '100%',
+          objectFit: 'contain',
+          display: 'block',
+          opacity: frameReady ? 1 : 0,
+          transition: 'opacity 120ms ease-out',
+          ...style,
+        }}
         onClick={togglePlay}
         onDoubleClick={toggleFullscreen}
         onPlay={(e) => {
@@ -350,6 +377,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onLoadedMetadata={(e) => {
           drawProgress();
           onLoadedMetadata?.(e);
+        }}
+        onLoadedData={(e) => {
+          setFrameReady(true);
+          drawProgress();
+          onLoadedData?.(e);
+        }}
+        onCanPlay={(e) => {
+          setFrameReady(true);
+          onCanPlay?.(e);
         }}
         onSeeked={(e) => {
           drawProgress();

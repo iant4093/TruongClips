@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { displayHotkey, formatBytes, formatSeconds } from '../lib/format';
 import * as api from '../lib/tauri';
+import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/thumbCache';
 import { useStudioStore } from '../store/useStudioStore';
 import type { ClipRecord, LibrarySearchHit } from '../types/ipc';
 import { Dropdown } from './Dropdown';
@@ -35,11 +36,13 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
   const [nearViewport, setNearViewport] = useState(
     () => typeof IntersectionObserver === 'undefined',
   );
-  const [thumb, setThumb] = useState<string | null>(null);
-  const [thumbDone, setThumbDone] = useState(false);
+  const cacheKey = thumbCacheKey(clip.id, clip.file_size_bytes, clip.cover_frame_ms);
+  const [thumb, setThumb] = useState<string | null>(() => getCachedThumbnail(cacheKey));
+  const [thumbDone, setThumbDone] = useState<boolean>(() => getCachedThumbnail(cacheKey) !== null);
   const [hovered, setHovered] = useState(false);
   const [scrubRatio, setScrubRatio] = useState<number | null>(null);
   const [videoDurationSec, setVideoDurationSec] = useState<number | null>(null);
+  const [videoReady, setVideoReady] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
 
   useEffect(() => {
@@ -54,11 +57,13 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
   }, []);
 
   useEffect(() => {
-    setThumb(null);
-    setThumbDone(false);
+    const cached = getCachedThumbnail(cacheKey);
+    setThumb(cached);
+    setThumbDone(cached !== null);
+    setVideoReady(false);
     setVideoFailed(false);
     setVideoDurationSec(null);
-  }, [clip.id, clip.file_size_bytes, clip.cover_frame_ms]);
+  }, [cacheKey]);
 
   useEffect(() => {
     if (!nearViewport || thumbDone) return;
@@ -66,6 +71,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
     api
       .clipThumbnail(clip.id)
       .then((path) => {
+        if (path) setCachedThumbnail(cacheKey, path);
         if (!cancelled) setThumb(path);
       })
       .catch(() => undefined)
@@ -75,7 +81,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
     return () => {
       cancelled = true;
     };
-  }, [nearViewport, thumbDone, clip.id, clip.file_size_bytes, clip.cover_frame_ms]);
+  }, [nearViewport, thumbDone, clip.id, cacheKey]);
 
   const showVideo = nearViewport && hovered && !videoFailed;
   const noPicture = thumbDone && !thumb && (videoFailed || !hovered);
@@ -104,6 +110,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
       }}
       onMouseLeave={() => {
         setHovered(false);
+        setVideoReady(false);
         scrubRatioRef.current = null;
         setScrubRatio(null);
       }}
@@ -159,6 +166,8 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
           muted
           preload="metadata"
           onError={() => setVideoFailed(true)}
+          onLoadedData={() => setVideoReady(true)}
+          onSeeked={() => setVideoReady(true)}
           onLoadedMetadata={(e) => {
             const dur = e.currentTarget.duration;
             if (Number.isFinite(dur) && dur > 0) {
@@ -176,6 +185,8 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
             width: '100%',
             height: '100%',
             objectFit: 'cover',
+            opacity: videoReady ? 1 : 0,
+            transition: 'opacity 100ms ease-out',
           }}
         />
       )}

@@ -65,4 +65,15 @@ describe('VideoPlayer', () => {
     expect(screen.getByRole('button', { name: 'Mute' })).toBeTruthy();
     window.localStorage.clear();
   });
+
+  it('shows poster underneath and fades in video on loadeddata to prevent open flash', () => {
+    const { container } = render(<VideoPlayer src="clip.mp4" poster="thumb.jpg" />);
+    const video = container.querySelector('video') as HTMLVideoElement;
+    expect(container.querySelector('img.player-poster')).not.toBeNull();
+    expect(video.style.opacity).toBe('0');
+
+    fireEvent.loadedData(video);
+    expect(container.querySelector('img.player-poster')).toBeNull();
+    expect(video.style.opacity).toBe('1');
+  });
 });

@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
+import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/thumbCache';
 import { useMultiTrackAudioPreview } from '../lib/audioPreview';
 import {
   loadPreviewMuted,
@@ -227,6 +228,12 @@ export const EditorView: React.FC = () => {
   const clipFilePath = clip?.file_path ?? null;
   const clipDurationMs = clip?.duration_ms ?? 0;
   const clipTracksJson = clip?.tracks_json;
+  const clipCoverMs = clip?.cover_frame_ms ?? 0;
+  const clipSizeBytes = clip?.file_size_bytes ?? 0;
+  const thumbKey = clipId ? thumbCacheKey(clipId, clipSizeBytes, clipCoverMs) : null;
+  const [clipThumb, setClipThumb] = useState<string | null>(() =>
+    thumbKey ? getCachedThumbnail(thumbKey) : null,
+  );
 
   const tracks = useMemo<ClipTrackMeta[]>(
     () => parseClipTracks(clipTracksJson),
@@ -383,8 +390,30 @@ export const EditorView: React.FC = () => {
     return () => window.clearInterval(id);
   }, [busyAction]);
 
+  // Resolve cached poster thumbnail synchronously if already loaded in LibraryView, or fetch once
+  // so opening a clip paints an instant frame instead of flashing while <video> decodes.
+  useEffect(() => {
+    if (!clipId || !thumbKey) {
+      setClipThumb(null);
+      return;
+    }
+    const cached = getCachedThumbnail(thumbKey);
+    setClipThumb(cached);
+    if (cached || !api.isTauriRuntime()) return;
+    let cancelled = false;
+    void api
+      .clipThumbnail(clipId)
+      .then((path) => {
+        if (path) setCachedThumbnail(thumbKey, path);
+        if (!cancelled) setClipThumb(path);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [clipId, thumbKey]);
+
   // Prepare lightweight per-track audio stems for multi-track clips so the preview plays the live mix.
-  const clipSizeBytes = clip?.file_size_bytes ?? 0;
   useEffect(() => {
     if (!clipId || tracks.length <= 1 || !api.isTauriRuntime()) {
       setAudioStems([]);
@@ -1541,6 +1570,8 @@ export const EditorView: React.FC = () => {
               onExternalToggleMute={handleMasterToggleMute}
               onExternalChangeVolume={handleMasterChangeVolume}
               src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
+              poster={clipThumb ? api.toAssetUrl(clipThumb) : undefined}
+              preload="auto"
               captions={captions}
               onPlay={() => setIsPlaying(true)}
               onPause={() => setIsPlaying(false)}
