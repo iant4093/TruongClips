@@ -18,21 +18,27 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 chrono.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+tauri = { version = "2", features = ["protocol-asset", "tray-icon", "macos-private-api"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-window-state = "2.5.0"
 tokio.workspace = true
+tracing.workspace = true
 truongclips-ai-local.workspace = true
 truongclips-capture-traits.workspace = true
 truongclips-core.workspace = true
 truongclips-media.workspace = true
 truongclips-platform-mac.workspace = true
 truongclips-platform-win.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit.workspace = true
 
 [lints]
 workspace = true

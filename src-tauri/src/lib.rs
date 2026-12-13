@@ -3,6 +3,7 @@ mod commands;
 mod ipc_client;
 mod post_update;
 mod state;
+mod tray_popover;
 mod updater;
 
 use state::AppState;
@@ -11,6 +12,42 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use truongclips_core::AppConfig;
 use updater::UpdaterAppState;
+
+/// Shows and focuses the main window (tray menu, mini view's Open button).
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Stops the recorder cleanly, then exits (tray menu, mini view's Quit button).
+fn quit_app(app: &tauri::AppHandle) {
+    let ah = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(st) = ah.try_state::<AppState>() {
+            st.begin_shutdown();
+            let _ = ipc_client::send_request_with_timeout(
+                st.ipc_endpoint(),
+                &truongclips_core::IpcRequest::Shutdown,
+                std::time::Duration::from_secs(2),
+            )
+            .await;
+        }
+        ah.exit(0);
+    });
+}
+
+#[tauri::command]
+fn show_main_window_cmd(app: tauri::AppHandle) {
+    show_main_window(&app);
+}
+
+#[tauri::command]
+fn quit_app_cmd(app: tauri::AppHandle) {
+    quit_app(&app);
+}
 
 /// What the main window keeps between launches: size, position, maximized and full screen.
 pub(crate) const WINDOW_STATE: tauri_plugin_window_state::StateFlags =
@@ -277,27 +314,19 @@ pub fn run() {
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
+                    // Left click: the mini view. Right click: the menu.
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
+                        rect,
                         ..
                     } = event
                     {
-                        if let Some(window) = tray.app_handle().get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
+                        tray_popover::toggle_tray_popover(tray.app_handle(), rect);
                     }
                 })
                 .on_menu_event(|app_handle, event| match event.id().as_ref() {
-                    "tray_open" => {
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
-                    }
+                    "tray_open" => show_main_window(app_handle),
                     "tray_save_replay" => {
                         let ah = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
@@ -347,21 +376,7 @@ pub fn run() {
                             }
                         });
                     }
-                    "tray_quit" => {
-                        let ah = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Some(st) = ah.try_state::<AppState>() {
-                                st.begin_shutdown();
-                                let _ = ipc_client::send_request_with_timeout(
-                                    st.ipc_endpoint(),
-                                    &truongclips_core::IpcRequest::Shutdown,
-                                    std::time::Duration::from_secs(2),
-                                )
-                                .await;
-                            }
-                            ah.exit(0);
-                        });
-                    }
+                    "tray_quit" => quit_app(app_handle),
                     _ => {}
                 });
             if let Some(icon) = app.default_window_icon() {
@@ -371,6 +386,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            show_main_window_cmd,
+            quit_app_cmd,
             updater::check_update_feed,
             updater::install_native_update,
             auto_update::get_auto_update,
