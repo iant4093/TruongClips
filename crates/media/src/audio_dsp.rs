@@ -176,8 +176,10 @@ pub fn synthesize_chime_wav(kind: ChimeKind) -> Vec<u8> {
         ],
     };
 
-    let lead_secs = 0.008f32;
-    let tail_secs = 0.020f32;
+    // 160 ms wake-up lead prevents idle Windows WinMM / USB / Bluetooth / HDMI audio endpoints
+    // from swallowing the first note when the app triggers a chime in the background after silence.
+    let lead_secs = 0.160f32;
+    let tail_secs = 0.040f32;
     let total_secs = notes
         .iter()
         .map(|&(start, _, dur, _, _, _)| start + dur)
@@ -186,6 +188,26 @@ pub fn synthesize_chime_wav(kind: ChimeKind) -> Vec<u8> {
         + tail_secs;
     let total_samples = (sample_rate as f32 * total_secs).ceil() as usize;
     let mut mix = vec![0.0f32; total_samples];
+
+    // Ultra-quiet (-74 dBFS, ~6 LSB) smoothly tapered 220 Hz wake-up carrier during the lead-in so
+    // hardware DACs that stay muted on pure digital zeros unmute before Note 1's first transient.
+    let lead_samples = ((lead_secs * sample_rate as f32) as usize).min(mix.len());
+    let fade_samples = ((0.015f32 * sample_rate as f32) as usize).max(1);
+    for (i, slot) in mix.iter_mut().take(lead_samples).enumerate() {
+        let fade_in = if i < fade_samples {
+            0.5 - 0.5 * (PI * i as f32 / fade_samples as f32).cos()
+        } else {
+            1.0
+        };
+        let rem = lead_samples.saturating_sub(i);
+        let fade_out = if rem < fade_samples {
+            0.5 - 0.5 * (PI * rem as f32 / fade_samples as f32).cos()
+        } else {
+            1.0
+        };
+        let t = i as f32 / sample_rate as f32;
+        *slot = (2.0 * PI * 220.0 * t).sin() * 0.0002 * fade_in * fade_out;
+    }
 
     for &(start, freq, dur, decay, warmth, gain) in notes {
         let start_idx = ((lead_secs + start) * sample_rate as f32) as usize;
@@ -298,6 +320,17 @@ mod tests {
             assert_eq!(&wav[0..4], b"RIFF");
             assert_eq!(&wav[8..12], b"WAVE");
             assert!(wav.len() > 44);
+            // Verify 160 ms DAC wake-up lead is present and inaudible (< 32 LSB) while carrying a
+            // non-zero wake carrier before Note 1 starts.
+            let lead_pcm: Vec<u16> = wav[44..44 + (44_100 * 15 / 100) * 2]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .collect();
+            let lead_max = lead_pcm.iter().copied().max().unwrap_or(0);
+            assert!(
+                (1..32).contains(&lead_max),
+                "{kind:?} wake-up lead amplitude unexpected: {lead_max}"
+            );
             // Verify gentle, non-jarring peak amplitude (<= 0.25 full scale).
             let max_sample = wav[44..]
                 .chunks_exact(2)

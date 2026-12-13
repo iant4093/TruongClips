@@ -123,10 +123,15 @@ const REOPEN_DELAY: Duration = Duration::from_secs(3);
 const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(3);
 const ROUTING_REFRESH_EVERY: Duration = Duration::from_millis(1500);
 const OTHER_SESSION_RETENTION: Duration = Duration::from_secs(30);
-/// Fill with silence once the device has delivered this much less than real time.
-const MAX_BEHIND_FRAMES: u64 = RATE as u64 / 10;
-/// Drop audio once the device has delivered this much more than real time.
-const MAX_AHEAD_FRAMES: u64 = RATE as u64 / 5;
+/// Consecutive empty 10 ms ticks before treating an idle loopback stream as silent and padding
+/// directly to wall-clock `expected` (4 ticks = 40 ms: safely above 10–30 ms USB/Bluetooth
+/// capture packet cadences so active mics never stutter, while keeping silent loopback feeds at
+/// 0 ms lag relative to the microphone so audio resumption never creates a slapback echo).
+const SILENCE_TICKS_BEFORE_PAD: u32 = 4;
+/// Fill with silence once an active device has delivered this much less than real time (50 ms).
+const MAX_BEHIND_FRAMES: u64 = RATE as u64 / 20;
+/// Drop audio once the device has delivered this much more than real time (100 ms).
+const MAX_AHEAD_FRAMES: u64 = RATE as u64 / 10;
 /// Never queue more than this much unsent audio if FFmpeg stops reading (30 s ≈ 11.5 MB,
 /// generous enough that brief static-screen or loading-screen stalls never drop raw PCM frames
 /// and permanently shift audio behind video).
@@ -335,6 +340,14 @@ impl Source {
     }
 }
 
+/// Shared timeline anchor across all 4 feeds of one capture session so `Game`, `Voice`, `System`,
+/// and `Microphone` start from the exact same `t = 0` and re-anchor together on `FfmpegStart`.
+#[derive(Default)]
+struct SharedClock {
+    base_anchor: Option<Instant>,
+    reanchored_at: Option<Instant>,
+}
+
 /// Four listening audio feeds (`Game`, `Voice Chat`, `System`, `Microphone`). Dropping this does
 /// not stop them; each feed ends by itself when FFmpeg disconnects, never connects, or `stop()` is
 /// called.
@@ -346,6 +359,7 @@ pub struct AudioFeeds {
 impl AudioFeeds {
     pub fn start(anchor: AudioAnchor) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
+        let shared_clock = Arc::new(Mutex::new(SharedClock::default()));
         let mut ports = [0u16; 4];
         for (i, source) in [Source::Game, Source::Voice, Source::System, Source::Mic]
             .into_iter()
@@ -354,9 +368,10 @@ impl AudioFeeds {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
             ports[i] = listener.local_addr()?.port();
             let thread_stop = Arc::clone(&stop);
+            let thread_clock = Arc::clone(&shared_clock);
             let spawned = std::thread::Builder::new()
                 .name(format!("audio-feed-{i}"))
-                .spawn(move || run_feed(listener, source, anchor, &thread_stop));
+                .spawn(move || run_feed(listener, source, anchor, &thread_clock, &thread_stop));
             if let Err(e) = spawned {
                 stop.store(true, Ordering::Relaxed);
                 return Err(e);
@@ -417,7 +432,13 @@ fn accept_ffmpeg(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream>
     }
 }
 
-fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &AtomicBool) {
+fn run_feed(
+    listener: TcpListener,
+    source: Source,
+    anchor: AudioAnchor,
+    shared_clock: &Mutex<SharedClock>,
+    stop: &AtomicBool,
+) {
     let Some(mut stream) = accept_ffmpeg(&listener, stop) else {
         return;
     };
@@ -451,8 +472,12 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
     let _done_guard = SetOnDrop(Arc::clone(&feed_done));
 
     let accepted_at = Instant::now();
-    let mut anchor_at = accepted_at;
+    let mut anchor_at = shared_clock
+        .lock()
+        .map(|mut c| *c.base_anchor.get_or_insert(accepted_at))
+        .unwrap_or(accepted_at);
     let mut produced: u64 = 0;
+    let mut empty_ticks: u32 = 0;
     let mut stereo: Vec<f32> = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
     let mut sent = 0usize;
@@ -464,6 +489,21 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        // If a sibling feed already observed FFmpeg start reading after filtergraph startup,
+        // snap this feed to the exact same shared `reanchored_at` instant so all 4 tracks stay
+        // phase-locked.
+        if !did_startup_reanchor && anchor == AudioAnchor::FfmpegStart {
+            if let Ok(clock) = shared_clock.lock() {
+                if let Some(reanchored) = clock.reanchored_at {
+                    did_startup_reanchor = true;
+                    anchor_at = reanchored;
+                    produced = 0;
+                    empty_ticks = 0;
+                    drop_unsent(&mut pending, &mut sent, stream_bytes, usize::MAX);
+                }
+            }
+        }
+
         let now = Instant::now();
         stereo.clear();
         if let Ok(mut buf) = captured.lock() {
@@ -472,22 +512,12 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
         if matches!(source, Source::Mic) {
             send_to_voice_tap(&stereo);
         }
-        let mut new_frames = (stereo.len() / 2) as u64;
 
-        // Keep the stream on the wall clock: fill gaps (loopback delivers nothing while silent)
+        // Keep the stream on the wall clock: pad silent loopback streams cleanly to 0 ms lag
         // and trim a device that runs fast.
-        let expected = (now.duration_since(anchor_at).as_secs_f64() * f64::from(RATE)) as u64;
-        let total = produced + new_frames;
-        if total + MAX_BEHIND_FRAMES < expected {
-            let pad = (expected - total) as usize;
-            stereo.resize(stereo.len() + pad * 2, 0.0);
-            new_frames += pad as u64;
-        } else if total > expected + MAX_AHEAD_FRAMES {
-            let drop_frames = ((total - expected) as usize).min(stereo.len() / 2);
-            stereo.drain(..drop_frames * 2);
-            new_frames -= drop_frames as u64;
-        }
-        produced += new_frames;
+        let expected =
+            (now.saturating_duration_since(anchor_at).as_secs_f64() * f64::from(RATE)) as u64;
+        pace_frames(&mut stereo, &mut produced, expected, &mut empty_ticks);
         pending.reserve(stereo.len() * 4);
         for s in &stereo {
             pending.extend_from_slice(&s.to_le_bytes());
@@ -507,11 +537,16 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
                             && since.elapsed() >= Duration::from_millis(50);
                         if restarted {
                             // FFmpeg just started reading after opening its inputs: that moment
-                            // is time zero for the ddagrab/gfxcapture video, so start the audio
-                            // clock there and drop what queued up while it was opening (once).
+                            // is time zero for the ddagrab/gfxcapture video, so publish a shared
+                            // re-anchor instant so ALL 4 audio feeds snap together cleanly (once).
+                            let reanchored = shared_clock
+                                .lock()
+                                .map(|mut c| *c.reanchored_at.get_or_insert_with(Instant::now))
+                                .unwrap_or_else(|_| Instant::now());
                             did_startup_reanchor = true;
-                            anchor_at = Instant::now();
+                            anchor_at = reanchored;
                             produced = 0;
+                            empty_ticks = 0;
                             drop_unsent(&mut pending, &mut sent, stream_bytes, usize::MAX);
                         }
                     }
@@ -915,6 +950,44 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
     }
 }
 
+/// Paces one 10 ms tick of captured stereo frames against the wall-clock `expected` frame count.
+///
+/// - When a loopback capture is idle (no packets for `SILENCE_TICKS_BEFORE_PAD` ticks), pads
+///   directly up to `expected` (`0 ms` lag) so the instant sound starts it stays locked to the
+///   continuous microphone track instead of landing 70–100 ms early (audible slapback echo).
+/// - When active audio arrives after a stall (`total + MAX_BEHIND_FRAMES < expected`), prepends
+///   silence *before* the new audio so the arriving frames sit at wall-clock `now`.
+fn pace_frames(stereo: &mut Vec<f32>, produced: &mut u64, expected: u64, empty_ticks: &mut u32) {
+    let mut new_frames = (stereo.len() / 2) as u64;
+    if new_frames == 0 {
+        *empty_ticks = empty_ticks.saturating_add(1);
+        let should_pad = *produced < expected
+            && (*empty_ticks >= SILENCE_TICKS_BEFORE_PAD
+                || *produced + MAX_BEHIND_FRAMES < expected);
+        if should_pad {
+            let pad = (expected - *produced) as usize;
+            stereo.resize(pad * 2, 0.0);
+            new_frames = pad as u64;
+        }
+    } else {
+        *empty_ticks = 0;
+        let total = *produced + new_frames;
+        if total + MAX_BEHIND_FRAMES < expected {
+            let pad_samples = (expected - total) as usize * 2;
+            let orig_len = stereo.len();
+            stereo.resize(orig_len + pad_samples, 0.0);
+            stereo.copy_within(0..orig_len, pad_samples);
+            stereo[..pad_samples].fill(0.0);
+            new_frames += (pad_samples / 2) as u64;
+        } else if total > expected + MAX_AHEAD_FRAMES {
+            let drop_frames = ((total - expected) as usize).min(stereo.len() / 2);
+            stereo.drain(..drop_frames * 2);
+            new_frames -= drop_frames as u64;
+        }
+    }
+    *produced += new_frames;
+}
+
 /// Drops up to `max_bytes` (rounded up to whole frames) of queued, unsent audio while keeping the
 /// byte stream aligned to frames: the rest of a partly sent frame is always kept.
 fn drop_unsent(pending: &mut Vec<u8>, sent: &mut usize, stream_bytes: u64, max_bytes: usize) {
@@ -1140,5 +1213,76 @@ mod tests {
             "expected continuous audio after stall, got only {after_resume} bytes"
         );
         feeds.stop();
+    }
+
+    #[test]
+    fn silent_loopback_stays_at_zero_lag_while_active_30ms_devices_never_stutter() {
+        let frames_10ms = (RATE / 100) as u64; // 480 frames
+
+        // 1. Active USB/Bluetooth mic delivering 30 ms bursts every 3rd tick: zero silence gaps!
+        let mut produced = 0u64;
+        let mut empty_ticks = 0u32;
+        for tick in 1..=9u64 {
+            let expected = tick * frames_10ms;
+            let mut stereo = if tick % 3 == 0 {
+                vec![0.25f32; (frames_10ms * 3 * 2) as usize]
+            } else {
+                Vec::new()
+            };
+            pace_frames(&mut stereo, &mut produced, expected, &mut empty_ticks);
+            if tick % 3 != 0 {
+                assert!(stereo.is_empty(), "tick {tick} unexpectedly inserted gap");
+            } else {
+                assert_eq!(stereo.len(), (frames_10ms * 3 * 2) as usize);
+                assert!(stereo.iter().all(|&s| (s - 0.25).abs() < 1e-6));
+            }
+        }
+        assert_eq!(produced, 9 * frames_10ms);
+
+        // 2. Idle WASAPI loopback (silent for 20 ticks = 200 ms): once past 40 ms, `produced`
+        // tracks `expected` at 0 ms lag so newly arriving sound lands at `t = now`, not 70-95 ms
+        // early.
+        let mut lb_produced = 0u64;
+        let mut lb_empty = 0u32;
+        for tick in 1..=20u64 {
+            let expected = tick * frames_10ms;
+            let mut stereo = Vec::new();
+            pace_frames(&mut stereo, &mut lb_produced, expected, &mut lb_empty);
+            if tick >= u64::from(SILENCE_TICKS_BEFORE_PAD) {
+                assert_eq!(
+                    lb_produced, expected,
+                    "silent loopback lagged at tick {tick}"
+                );
+            }
+        }
+        // Sound starts at tick 21 (10 ms packet): lands right at 210 ms with 0 ms offset.
+        let mut sound = vec![0.5f32; (frames_10ms * 2) as usize];
+        pace_frames(
+            &mut sound,
+            &mut lb_produced,
+            21 * frames_10ms,
+            &mut lb_empty,
+        );
+        assert_eq!(lb_produced, 21 * frames_10ms);
+        assert_eq!(sound.len(), (frames_10ms * 2) as usize);
+        assert!((sound[0] - 0.5).abs() < 1e-6);
+
+        // 3. After a >50 ms stall, silence is prepended BEFORE the newly arrived audio so the
+        // audio sits at the end (wall-clock `now`), not shifted into the past.
+        let mut resumed = vec![0.75f32; (frames_10ms * 2) as usize];
+        let mut stall_prod = 0u64;
+        let mut stall_empty = 0u32;
+        pace_frames(
+            &mut resumed,
+            &mut stall_prod,
+            10 * frames_10ms,
+            &mut stall_empty,
+        );
+        assert_eq!(stall_prod, 10 * frames_10ms);
+        assert_eq!(resumed[0], 0.0, "leading gap must be silence");
+        assert!(
+            (*resumed.last().unwrap() - 0.75).abs() < 1e-6,
+            "resumed audio must sit at the end (wall-clock now)"
+        );
     }
 }

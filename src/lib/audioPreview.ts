@@ -269,7 +269,7 @@ export function useMultiTrackAudioPreview({
           !node.audio.seeking
         ) {
           const drift = Math.abs(node.audio.currentTime - target);
-          const threshold = forceSeek ? 0.01 : node.audio.paused ? 0.06 : 0.15;
+          const threshold = forceSeek ? 0.01 : 0.06;
           if (node.audio.ended || drift > threshold) {
             try {
               node.audio.currentTime = target;
@@ -278,7 +278,7 @@ export function useMultiTrackAudioPreview({
             }
           }
         }
-        if (shouldPlay && !node.audio.ended) {
+        if (shouldPlay && !node.audio.ended && node.audio.readyState >= 1) {
           if (node.audio.paused) {
             void node.audio.play().catch(() => {});
           }

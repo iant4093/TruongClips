@@ -229,8 +229,8 @@ pub struct LiveCaptureSupervisor {
     stopping_ring_children: Arc<AtomicUsize>,
     started_at: Option<Instant>,
     last_segment_progress_at: Option<Instant>,
-    last_seen_seg_count: usize,
-    last_seen_seg_bytes: u64,
+    last_seen_newest_seq: Option<u64>,
+    last_seen_newest_bytes: u64,
     produced_finalized_segment: bool,
     profiles: Vec<CaptureProfile>,
     active_profile_idx: usize,
@@ -266,8 +266,8 @@ impl LiveCaptureSupervisor {
             stopping_ring_children: Arc::new(AtomicUsize::new(0)),
             started_at: None,
             last_segment_progress_at: None,
-            last_seen_seg_count: 0,
-            last_seen_seg_bytes: 0,
+            last_seen_newest_seq: None,
+            last_seen_newest_bytes: 0,
             produced_finalized_segment: false,
             profiles,
             active_profile_idx: 0,
@@ -292,8 +292,8 @@ impl LiveCaptureSupervisor {
     pub fn take_ring_child(&mut self) -> Option<DetachedRingChild> {
         self.started_at = None;
         self.last_segment_progress_at = None;
-        self.last_seen_seg_count = 0;
-        self.last_seen_seg_bytes = 0;
+        self.last_seen_newest_seq = None;
+        self.last_seen_newest_bytes = 0;
         self.produced_finalized_segment = false;
         let feed_stop = self.feed_stop.take();
         if let Some(child) = self.child.take() {
@@ -461,8 +461,8 @@ impl LiveCaptureSupervisor {
                     self.child = None;
                     self.started_at = None;
                     self.last_segment_progress_at = None;
-                    self.last_seen_seg_count = 0;
-                    self.last_seen_seg_bytes = 0;
+                    self.last_seen_newest_seq = None;
+                    self.last_seen_newest_bytes = 0;
                     self.produced_finalized_segment = false;
                     if let Some(stop) = self.feed_stop.take() {
                         stop.store(true, Ordering::Relaxed);
@@ -478,16 +478,19 @@ impl LiveCaptureSupervisor {
                 Ok(None) => {
                     // Stall watchdog: ensure the active FFmpeg process is actually writing and
                     // rotating segments rather than silently hung on D3D11/WGC/AVFoundation/audio.
+                    // Track the newest segment's monotonic sequence number and byte size (NOT
+                    // total ring count/bytes, which stay flat or drop once `prune_old_segments()`
+                    // caps the full 60s ring and deletes older larger segments).
                     let gen_segs = list_ring_segments(&self.ring_dir, &[self.generation]);
                     let seg_count = gen_segs.len();
-                    let seg_bytes: u64 = gen_segs.iter().map(|s| s.bytes).sum();
                     if seg_count >= 2 && gen_segs[..seg_count - 1].iter().any(|s| s.bytes > 1024) {
                         self.produced_finalized_segment = true;
                     }
-                    if seg_count != self.last_seen_seg_count || seg_bytes > self.last_seen_seg_bytes
-                    {
-                        self.last_seen_seg_count = seg_count;
-                        self.last_seen_seg_bytes = seg_bytes;
+                    if update_segment_progress(
+                        &gen_segs,
+                        &mut self.last_seen_newest_seq,
+                        &mut self.last_seen_newest_bytes,
+                    ) {
                         self.last_segment_progress_at = Some(Instant::now());
                     }
 
@@ -623,8 +626,8 @@ impl LiveCaptureSupervisor {
                 self.feed_stop = Some(feeds.stop_handle());
                 self.started_at = Some(now);
                 self.last_segment_progress_at = Some(now);
-                self.last_seen_seg_count = 0;
-                self.last_seen_seg_bytes = 0;
+                self.last_seen_newest_seq = None;
+                self.last_seen_newest_bytes = 0;
                 self.produced_finalized_segment = false;
             }
             Err(err) => {
@@ -646,8 +649,8 @@ impl LiveCaptureSupervisor {
         }
         self.started_at = None;
         self.last_segment_progress_at = None;
-        self.last_seen_seg_count = 0;
-        self.last_seen_seg_bytes = 0;
+        self.last_seen_newest_seq = None;
+        self.last_seen_newest_bytes = 0;
         self.produced_finalized_segment = false;
     }
 
@@ -863,6 +866,24 @@ struct RingSegment {
     path: PathBuf,
     bytes: u64,
     modified: Option<std::time::SystemTime>,
+}
+
+/// Checks whether the active capture generation has advanced by looking at its newest segment's
+/// strictly monotonic sequence number and current file size (unaffected by pruning old segments).
+fn update_segment_progress(
+    gen_segs: &[RingSegment],
+    last_newest_seq: &mut Option<u64>,
+    last_newest_bytes: &mut u64,
+) -> bool {
+    let Some(newest) = gen_segs.last() else {
+        return false;
+    };
+    let progressed = *last_newest_seq != Some(newest.seq) || newest.bytes > *last_newest_bytes;
+    if progressed {
+        *last_newest_seq = Some(newest.seq);
+        *last_newest_bytes = newest.bytes;
+    }
+    progressed
 }
 
 /// Segments of the given capture runs, in recording order.
@@ -2412,5 +2433,66 @@ mod tests {
         assert_eq!(dxgi_unrotate_filter(90), Some("transpose=2"));
         assert_eq!(dxgi_unrotate_filter(180), Some("hflip,vflip"));
         assert_eq!(dxgi_unrotate_filter(270), Some("transpose=1"));
+    }
+
+    #[test]
+    fn watchdog_detects_progress_when_full_ring_prunes_larger_old_segments() {
+        // Regression test: once the 60s ring reaches max_keep (32 segments), every new 2s segment
+        // causes an old segment to be pruned so total segment count stays constant and total ring
+        // bytes can drop when transitioning from high-motion gameplay to a static desktop.
+        let mk = |seq: u64, bytes: u64| RingSegment {
+            path: PathBuf::from(format!("seg_g000001_{seq:06}.mkv")),
+            generation: 1,
+            seq,
+            bytes,
+            modified: None,
+        };
+        let mut last_seq = None;
+        let mut last_bytes = 0u64;
+
+        // Initial full ring of 32 large (4 MB) segments: seq 0..32
+        let mut segs: Vec<RingSegment> = (0..32).map(|i| mk(i, 4_000_000)).collect();
+        assert!(update_segment_progress(
+            &segs,
+            &mut last_seq,
+            &mut last_bytes
+        ));
+        assert_eq!(last_seq, Some(31));
+        assert_eq!(last_bytes, 4_000_000);
+
+        // No change on same tick -> no progress (true stall detection still works).
+        assert!(!update_segment_progress(
+            &segs,
+            &mut last_seq,
+            &mut last_bytes
+        ));
+
+        // Prune oldest 4 MB segment (seq 0) and create a brand-new smaller 0-byte segment (seq 32):
+        // total count stays 32 and total bytes DROP by 4 MB, yet seq advanced -> MUST be progress!
+        segs.remove(0);
+        segs.push(mk(32, 0));
+        assert!(update_segment_progress(
+            &segs,
+            &mut last_seq,
+            &mut last_bytes
+        ));
+        assert_eq!(last_seq, Some(32));
+        assert_eq!(last_bytes, 0);
+
+        // FFmpeg writes 300 KB into seq 32 -> progress!
+        segs.last_mut().unwrap().bytes = 300_000;
+        assert!(update_segment_progress(
+            &segs,
+            &mut last_seq,
+            &mut last_bytes
+        ));
+        assert_eq!(last_bytes, 300_000);
+
+        // Still stuck at seq 32, 300 KB -> no progress.
+        assert!(!update_segment_progress(
+            &segs,
+            &mut last_seq,
+            &mut last_bytes
+        ));
     }
 }
