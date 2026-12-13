@@ -529,9 +529,29 @@ fn mac_keycode(key: &str) -> Option<(u16, bool)> {
         "NUMPADSUBTRACT" => 78,
         "NUMPADDECIMAL" => 65,
         "NUMPADDIVIDE" => 75,
+        // PrintScreen maps to F13 (105) on macOS keyboards.
+        "PRINTSCREEN" | "SNAPSHOT" => 105,
+        // macOS NX_SYSDEFINED media keys (bit 15 marks NX key type so they never collide with 0..127).
+        "VOLUMEUP" => 0x8000,
+        "VOLUMEDOWN" => 0x8001,
+        "VOLUMEMUTE" => 0x8007,
+        "MEDIAPLAYPAUSE" => 0x8010,
+        "MEDIANEXTTRACK" => 0x8011,
+        "MEDIAPREVTRACK" => 0x8012,
         _ => return None,
     };
-    let standalone = key.starts_with('F');
+    let standalone = key.starts_with('F')
+        || matches!(
+            key,
+            "PRINTSCREEN"
+                | "SNAPSHOT"
+                | "VOLUMEUP"
+                | "VOLUMEDOWN"
+                | "VOLUMEMUTE"
+                | "MEDIAPLAYPAUSE"
+                | "MEDIANEXTTRACK"
+                | "MEDIAPREVTRACK"
+        );
     Some((code, standalone))
 }
 
@@ -588,6 +608,7 @@ mod mac {
     const HEAD_INSERT: u32 = 0;
     const LISTEN_ONLY: u32 = 1;
     const KEY_DOWN: u32 = 10;
+    const NX_SYSDEFINED: u32 = 14;
     const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
     const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
     const FIELD_AUTOREPEAT: u32 = 8;
@@ -596,6 +617,63 @@ mod mac {
     const FLAG_CONTROL: u64 = 0x0004_0000;
     const FLAG_ALT: u64 = 0x0008_0000;
     const FLAG_COMMAND: u64 = 0x0010_0000;
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+        fn sel_registerName(name: *const std::ffi::c_char) -> *const c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    /// Extracts `(0x8000 | nx_key)` on non-repeat key-down from a macOS `NX_SYSDEFINED` media key event.
+    fn decode_nx_media_key_down(event: *mut c_void) -> Option<u16> {
+        let pool = unsafe { objc_autoreleasePoolPush() };
+        let res = (|| {
+            let cls = unsafe { objc_getClass(c"NSEvent".as_ptr()) };
+            if cls.is_null() {
+                return None;
+            }
+            let sel_from_cg = unsafe { sel_registerName(c"eventWithCGEvent:".as_ptr()) };
+            let from_cg: unsafe extern "C" fn(
+                *mut c_void,
+                *const c_void,
+                *mut c_void,
+            ) -> *mut c_void =
+                unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+            let ns_ev = unsafe { from_cg(cls, sel_from_cg, event) };
+            if ns_ev.is_null() {
+                return None;
+            }
+            let sel_subtype = unsafe { sel_registerName(c"subtype".as_ptr()) };
+            let get_subtype: unsafe extern "C" fn(*mut c_void, *const c_void) -> i16 =
+                unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+            // NX_SUBTYPE_AUX_CONTROL_BUTTONS == 8
+            if unsafe { get_subtype(ns_ev, sel_subtype) } != 8 {
+                return None;
+            }
+            let sel_data1 = unsafe { sel_registerName(c"data1".as_ptr()) };
+            let get_data1: unsafe extern "C" fn(*mut c_void, *const c_void) -> isize =
+                unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+            let data1 = unsafe { get_data1(ns_ev, sel_data1) } as u64;
+            let key_code = ((data1 & 0xFFFF_0000) >> 16) as u16;
+            let key_flags = data1 & 0x0000_FFFF;
+            let key_state = (key_flags & 0xFF00) >> 8;
+            let is_repeat = (key_flags & 0x1) != 0;
+            // 0x0A == NX_KEYDOWN
+            if key_state == 0x0A && !is_repeat {
+                Some(0x8000 | key_code)
+            } else {
+                None
+            }
+        })();
+        unsafe { objc_autoreleasePoolPop(pool) };
+        res
+    }
 
     type Bindings = Arc<Mutex<Vec<(u64, u16, HotkeyAction)>>>;
 
@@ -666,13 +744,22 @@ mod mac {
             }
             return event;
         }
-        if event_type != KEY_DOWN || event.is_null() {
+        if event.is_null() {
             return event;
         }
-        if unsafe { CGEventGetIntegerValueField(event, FIELD_AUTOREPEAT) } != 0 {
+        let code = if event_type == KEY_DOWN {
+            if unsafe { CGEventGetIntegerValueField(event, FIELD_AUTOREPEAT) } != 0 {
+                return event;
+            }
+            (unsafe { CGEventGetIntegerValueField(event, FIELD_KEYCODE) }) as u16
+        } else if event_type == NX_SYSDEFINED {
+            let Some(media_code) = decode_nx_media_key_down(event) else {
+                return event;
+            };
+            media_code
+        } else {
             return event;
-        }
-        let code = unsafe { CGEventGetIntegerValueField(event, FIELD_KEYCODE) } as u16;
+        };
         let flags = unsafe { CGEventGetFlags(event) }
             & (FLAG_SHIFT | FLAG_CONTROL | FLAG_ALT | FLAG_COMMAND);
         let action = ctx.bindings.lock().ok().and_then(|b| {
@@ -772,7 +859,7 @@ mod mac {
                     SESSION_TAP,
                     HEAD_INSERT,
                     LISTEN_ONLY,
-                    1u64 << KEY_DOWN,
+                    (1u64 << KEY_DOWN) | (1u64 << NX_SYSDEFINED),
                     tap_callback,
                     ctx_ptr.cast(),
                 )

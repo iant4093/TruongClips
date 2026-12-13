@@ -155,6 +155,8 @@ export const clipThumbnail = (clipId: string) =>
   isTauriRuntime() ? invoke<string | null>('clip_thumbnail', { clipId }) : Promise.resolve(null);
 export const setCoverFrame = (clipId: string, coverFrameMs: number) =>
   invoke<boolean>('set_cover_frame', { clipId, coverFrameMs });
+export const renameClip = (clipId: string, title: string | null) =>
+  invoke<boolean>('rename_clip', { clipId, title });
 export const softDeleteClip = (clipId: string) =>
   invoke<boolean>('soft_delete_clip', { clipId });
 export const restoreClip = (clipId: string) => invoke<boolean>('restore_clip', { clipId });

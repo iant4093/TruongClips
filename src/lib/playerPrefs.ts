@@ -61,6 +61,10 @@ export const CAPTION_FONTS: readonly CaptionFontOption[] = [
 
 const loadedCustomFonts = new Set<string>();
 
+export function forgetCustomCaptionFont(fontId: string): void {
+  loadedCustomFonts.delete(fontId);
+}
+
 export function customFontCssFamily(fontId: string): string {
   const safe = fontId.replace(/[^a-zA-Z0-9_-]/g, '_');
   return `TruongClipsCustom_${safe}`;

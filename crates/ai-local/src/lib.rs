@@ -1276,31 +1276,62 @@ where
     let mut tok_arg = OsString::from("--tokens=");
     tok_arg.push(model_dir.join("tokens.txt").as_os_str());
 
-    let mut args: Vec<OsString> = vec![
-        enc_arg,
-        dec_arg,
-        join_arg,
-        tok_arg,
-        OsString::from("--model-type=nemo_transducer"),
-        OsString::from("--decoding-method=greedy_search"),
-        OsString::from("--provider=cpu"),
-        OsString::from(format!("--num-threads={threads}")),
-    ];
-    for (wav, _, _) in &chunk_specs {
-        args.push(wav.as_os_str().to_os_string());
-    }
+    let build_parakeet_args = |provider: &str| -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec![
+            enc_arg.clone(),
+            dec_arg.clone(),
+            join_arg.clone(),
+            tok_arg.clone(),
+            OsString::from("--model-type=nemo_transducer"),
+            OsString::from("--decoding-method=greedy_search"),
+            OsString::from(format!("--provider={provider}")),
+            OsString::from(format!("--num-threads={threads}")),
+        ];
+        for (wav, _, _) in &chunk_specs {
+            args.push(wav.as_os_str().to_os_string());
+        }
+        args
+    };
 
     let audio_secs = (total_ms.max(0) / 1_000) as u64;
     let timeout = Duration::from_secs((audio_secs.saturating_mul(2) + 5 * 60).max(10 * 60));
 
-    let (status, stdout, stderr) = run_binary_cancellable_background(
-        sherpa_bin,
-        &args,
-        timeout,
-        cancel,
-        4 * 1024 * 1024,
-        128 * 1024,
-    )?;
+    // On Apple Silicon macOS, try CoreML acceleration first and fall back seamlessly to CPU if
+    // the ONNX Runtime build or model op rejects CoreML.
+    let (status, stdout, stderr) = if cfg!(target_os = "macos") {
+        let coreml_args = build_parakeet_args("coreml");
+        let res = run_binary_cancellable_background(
+            sherpa_bin,
+            &coreml_args,
+            timeout,
+            cancel,
+            4 * 1024 * 1024,
+            128 * 1024,
+        )?;
+        if res.0.success() {
+            res
+        } else {
+            let cpu_args = build_parakeet_args("cpu");
+            run_binary_cancellable_background(
+                sherpa_bin,
+                &cpu_args,
+                timeout,
+                cancel,
+                4 * 1024 * 1024,
+                128 * 1024,
+            )?
+        }
+    } else {
+        let cpu_args = build_parakeet_args("cpu");
+        run_binary_cancellable_background(
+            sherpa_bin,
+            &cpu_args,
+            timeout,
+            cancel,
+            4 * 1024 * 1024,
+            128 * 1024,
+        )?
+    };
 
     if !status.success() {
         return Err(AiError::ExecutionFailed(summarize_cli_error(

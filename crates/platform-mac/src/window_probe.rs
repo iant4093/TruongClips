@@ -1,7 +1,8 @@
 //! Cheap, in-process probes for the 2-second watcher loop: whether an app has a window covering a
-//! whole display (fullscreen game or video), and free space on a volume. No child processes.
+//! whole display (fullscreen game or video), screen lock state, display geometry/rotation/ProMotion
+//! refresh rates, and free space on a volume. No child processes.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
 
 #[repr(C)]
@@ -25,6 +26,16 @@ struct CGRect {
     size: CGSize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CVTime {
+    time_value: i64,
+    time_scale: i32,
+    flags: i32,
+}
+
+const CV_TIME_IS_INDEFINITE: i32 = 1;
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     static kCGWindowOwnerPID: *const c_void;
@@ -34,6 +45,7 @@ extern "C" {
     fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> bool;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayRotation(display: u32) -> f64;
     fn CGDisplayIsMain(display: u32) -> u32;
     fn CGDisplayIsBuiltin(display: u32) -> u32;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
@@ -41,6 +53,14 @@ extern "C" {
     fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
     fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
     fn CGDisplayModeRelease(mode: *const c_void);
+    fn CGSessionCopyCurrentDictionary() -> *const c_void;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    fn CVDisplayLinkCreateWithCGDisplay(display_id: u32, out_link: *mut *mut c_void) -> i32;
+    fn CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link: *mut c_void) -> CVTime;
+    fn CVDisplayLinkRelease(link: *mut c_void);
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -49,12 +69,19 @@ extern "C" {
     fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
     fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
     fn CFNumberGetValue(number: *const c_void, the_type: isize, value: *mut c_void) -> bool;
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
     fn CFRelease(cf: *const c_void);
 }
 
 const ON_SCREEN_ONLY: u32 = 1;
 const EXCLUDE_DESKTOP: u32 = 16;
 const CF_NUMBER_SINT64: isize = 4;
+const CF_STRING_UTF8: u32 = 0x0800_0100;
 
 fn dict_i64(dict: *const c_void, key: *const c_void) -> Option<i64> {
     let num = unsafe { CFDictionaryGetValue(dict, key) };
@@ -64,6 +91,46 @@ fn dict_i64(dict: *const c_void, key: *const c_void) -> Option<i64> {
     let mut out = 0i64;
     let ok = unsafe { CFNumberGetValue(num, CF_NUMBER_SINT64, (&mut out as *mut i64).cast()) };
     ok.then_some(out)
+}
+
+/// Returns `true` when the macOS user session screen is locked (e.g., `Ctrl+Cmd+Q`, Fast User
+/// Switching, or idle lock). Works reliably in-process with zero TCC permissions required.
+pub fn is_session_screen_locked() -> bool {
+    let dict = unsafe { CGSessionCopyCurrentDictionary() };
+    if dict.is_null() {
+        return false;
+    }
+    let Ok(key_c) = CString::new("CGSSessionScreenIsLocked") else {
+        unsafe { CFRelease(dict) };
+        return false;
+    };
+    let key =
+        unsafe { CFStringCreateWithCString(std::ptr::null(), key_c.as_ptr(), CF_STRING_UTF8) };
+    let locked = if !key.is_null() {
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
+        let is_locked = !val.is_null() && unsafe { CFBooleanGetValue(val) } != 0;
+        unsafe { CFRelease(key) };
+        is_locked
+    } else {
+        false
+    };
+    unsafe { CFRelease(dict) };
+    locked
+}
+
+fn nominal_refresh_hz(display_id: u32) -> Option<u32> {
+    let mut link: *mut c_void = std::ptr::null_mut();
+    if unsafe { CVDisplayLinkCreateWithCGDisplay(display_id, &mut link) } != 0 || link.is_null() {
+        return None;
+    }
+    let period = unsafe { CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link) };
+    unsafe { CVDisplayLinkRelease(link) };
+    if period.flags & CV_TIME_IS_INDEFINITE != 0 || period.time_value <= 0 || period.time_scale <= 0
+    {
+        return None;
+    }
+    let hz = (f64::from(period.time_scale) / period.time_value as f64).round() as u32;
+    (15..=480).contains(&hz).then_some(hz)
 }
 
 fn display_rects() -> Vec<CGRect> {
@@ -101,9 +168,14 @@ pub fn active_displays() -> Vec<ActiveDisplay> {
         .iter()
         .map(|&id| {
             let bounds = unsafe { CGDisplayBounds(id) };
-            let mut width = bounds.size.width.max(0.0) as u32;
-            let mut height = bounds.size.height.max(0.0) as u32;
-            let mut refresh_hz = 60;
+            let logical_w = bounds.size.width.max(0.0) as u32;
+            let logical_h = bounds.size.height.max(0.0) as u32;
+            let mut width = logical_w;
+            let mut height = logical_h;
+            let mut refresh_hz = 0u32;
+            let rot = unsafe { CGDisplayRotation(id) }.rem_euclid(360.0);
+            let rotated_portrait = (rot - 90.0).abs() < 1.0 || (rot - 270.0).abs() < 1.0;
+
             let mode = unsafe { CGDisplayCopyDisplayMode(id) };
             if !mode.is_null() {
                 let (w, h, hz) = unsafe {
@@ -114,13 +186,26 @@ pub fn active_displays() -> Vec<ActiveDisplay> {
                     )
                 };
                 if w > 0 && h > 0 {
-                    width = u32::try_from(w).unwrap_or(width);
-                    height = u32::try_from(h).unwrap_or(height);
+                    let mut pw = u32::try_from(w).unwrap_or(width);
+                    let mut ph = u32::try_from(h).unwrap_or(height);
+                    // `CGDisplayModeGetPixelWidth/Height` returns unrotated physical panel dims on
+                    // macOS even when rotated 90°/270°; align with logical orientation so portrait
+                    // monitors report true portrait pixel dimensions (`height > width`).
+                    let logical_is_portrait = logical_h > logical_w;
+                    if (rotated_portrait && pw > ph) || (logical_is_portrait && pw > ph) {
+                        std::mem::swap(&mut pw, &mut ph);
+                    }
+                    width = pw;
+                    height = ph;
                 }
                 if hz >= 1.0 {
                     refresh_hz = hz.round() as u32;
                 }
                 unsafe { CGDisplayModeRelease(mode) };
+            }
+            if refresh_hz == 0 {
+                // Built-in Apple Silicon ProMotion displays report 0.0 Hz from `CGDisplayModeGetRefreshRate`.
+                refresh_hz = nominal_refresh_hz(id).unwrap_or(60);
             }
             ActiveDisplay {
                 width,

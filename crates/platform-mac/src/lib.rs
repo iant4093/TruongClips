@@ -26,11 +26,161 @@ pub const AUDIO_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
 pub const MIC_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+pub const INPUT_MONITORING_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "AVFoundation", kind = "framework")]
+extern "C" {}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_mic_permission() -> TccGrantState {
+    use std::ffi::{c_char, c_void, CString};
+    type Id = *mut c_void;
+    type Sel = *const c_void;
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    let result = (|| {
+        let av_cls = unsafe { objc_getClass(c"AVCaptureDevice".as_ptr()) };
+        let ns_str_cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
+        if av_cls.is_null() || ns_str_cls.is_null() {
+            return TccGrantState::Granted;
+        }
+        let sel_utf8 = unsafe { sel_registerName(c"stringWithUTF8String:".as_ptr()) };
+        let sel_auth = unsafe { sel_registerName(c"authorizationStatusForMediaType:".as_ptr()) };
+        let Ok(soun) = CString::new("soun") else {
+            return TccGrantState::Granted;
+        };
+        let make_str: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        let media_type = unsafe { make_str(ns_str_cls, sel_utf8, soun.as_ptr()) };
+        if media_type.is_null() {
+            return TccGrantState::Granted;
+        }
+        let get_status: unsafe extern "C" fn(Id, Sel, Id) -> isize =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        // AVAuthorizationStatus: 0 = NotDetermined, 1 = Restricted, 2 = Denied, 3 = Authorized.
+        let status = unsafe { get_status(av_cls, sel_auth, media_type) };
+        if status == 3 {
+            TccGrantState::Granted
+        } else {
+            TccGrantState::DeniedOrStale
+        }
+    })();
+    unsafe { objc_autoreleasePoolPop(pool) };
+    result
+}
+
+/// Stops orphaned copies of a bundled helper binary (`ffmpeg`, `whisper-cli`) whose parent died
+/// and reparented to `launchd` (PID 1). Never touches unrelated PATH binaries.
+pub fn stop_orphaned_copies(exe: &Path) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::c_void;
+        use std::path::PathBuf;
+
+        let Ok(want_path) = exe.canonicalize() else {
+            return 0;
+        };
+        let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if bytes <= 0 {
+            return 0;
+        }
+        let cap = (bytes as usize / std::mem::size_of::<libc::pid_t>()) + 64;
+        let mut pids = vec![0 as libc::pid_t; cap];
+        let filled = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr() as *mut c_void,
+                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        if filled <= 0 {
+            return 0;
+        }
+        let me = std::process::id() as libc::pid_t;
+        let count = (filled as usize).min(pids.len());
+        let mut path_buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let mut stopped = 0usize;
+        for &pid in &pids[..count] {
+            if pid <= 1 || pid == me {
+                continue;
+            }
+            let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    &mut bsd as *mut libc::proc_bsdinfo as *mut c_void,
+                    std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+                )
+            };
+            if got <= 0 || bsd.pbi_ppid != 1 {
+                continue;
+            }
+            let plen = unsafe {
+                libc::proc_pidpath(
+                    pid,
+                    path_buf.as_mut_ptr() as *mut c_void,
+                    path_buf.len() as u32,
+                )
+            };
+            if plen <= 0 {
+                continue;
+            }
+            let raw_path =
+                String::from_utf8_lossy(&path_buf[..(plen as usize).min(path_buf.len())]);
+            let cand = PathBuf::from(raw_path.as_ref());
+            if cand.canonicalize().ok().as_ref() == Some(&want_path)
+                && unsafe { libc::kill(pid, libc::SIGTERM) } == 0
+            {
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = exe;
+        0
+    }
+}
+
+/// Identifies known competing screen recorders on macOS from an executable path.
+pub fn match_mac_competing_recorder(exe_path: &str) -> Option<(&'static str, &'static str)> {
+    let lower = exe_path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if base == "obs" || lower.contains("/obs.app/contents/macos/obs") {
+        Some(("OBS Studio", "OBS"))
+    } else if base == "screenflow" || lower.contains("/screenflow.app/contents/macos/") {
+        Some(("ScreenFlow", "ScreenFlow"))
+    } else if base == "cleanshot x" || lower.contains("/cleanshot x.app/contents/macos/") {
+        Some(("CleanShot X", "CleanShot X"))
+    } else if base == "loom" || lower.contains("/loom.app/contents/macos/loom") {
+        Some(("Loom", "Loom"))
+    } else if base == "kap" || lower.contains("/kap.app/contents/macos/kap") {
+        Some(("Kap", "Kap"))
+    } else if base == "screencapture" {
+        Some(("macOS Screen Capture", "screencapture"))
+    } else {
+        None
+    }
 }
 
 pub fn probe_gpu_capabilities() -> GpuCapabilities {
@@ -184,18 +334,31 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
     }
 }
 
-/// Checks macOS Screen Recording / System Audio / Microphone TCC readiness and post-update marker.
+/// Checks macOS Screen Recording / System Audio / Microphone / Input Monitoring TCC readiness.
 pub fn check_tcc_permissions(data_dir: &Path) -> MacPermissionStatus {
     #[cfg(target_os = "macos")]
     {
         let post_update = data_dir.join("post_update_relaunch").exists();
         let screen_granted = unsafe { CGPreflightScreenCaptureAccess() };
+        let input_granted = unsafe { CGPreflightListenEventAccess() };
+        let mic_live = probe_macos_mic_permission();
         let screen_state = if post_update || !screen_granted {
             TccGrantState::DeniedOrStale
         } else {
             TccGrantState::Granted
         };
-        let audio_state = if post_update {
+        let audio_state =
+            if post_update || audio_capture::system_tap_permission_state() == Some(false) {
+                TccGrantState::DeniedOrStale
+            } else {
+                TccGrantState::Granted
+            };
+        let mic_state = if post_update {
+            TccGrantState::DeniedOrStale
+        } else {
+            mic_live
+        };
+        let input_state = if post_update || !input_granted {
             TccGrantState::DeniedOrStale
         } else {
             TccGrantState::Granted
@@ -203,11 +366,17 @@ pub fn check_tcc_permissions(data_dir: &Path) -> MacPermissionStatus {
         MacPermissionStatus {
             screen_recording: screen_state,
             system_audio: audio_state,
-            microphone: audio_state,
-            post_update_regrant_recommended: post_update || !screen_granted,
+            microphone: mic_state,
+            input_monitoring: input_state,
+            post_update_regrant_recommended: post_update
+                || !screen_granted
+                || audio_state != TccGrantState::Granted
+                || mic_state != TccGrantState::Granted
+                || !input_granted,
             screen_settings_url: SCREEN_SETTINGS_URL.into(),
             audio_settings_url: AUDIO_SETTINGS_URL.into(),
             mic_settings_url: MIC_SETTINGS_URL.into(),
+            input_monitoring_settings_url: INPUT_MONITORING_SETTINGS_URL.into(),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -217,10 +386,12 @@ pub fn check_tcc_permissions(data_dir: &Path) -> MacPermissionStatus {
             screen_recording: TccGrantState::NotApplicable,
             system_audio: TccGrantState::NotApplicable,
             microphone: TccGrantState::NotApplicable,
+            input_monitoring: TccGrantState::NotApplicable,
             post_update_regrant_recommended: false,
             screen_settings_url: SCREEN_SETTINGS_URL.into(),
             audio_settings_url: AUDIO_SETTINGS_URL.into(),
             mic_settings_url: MIC_SETTINGS_URL.into(),
+            input_monitoring_settings_url: INPUT_MONITORING_SETTINGS_URL.into(),
         }
     }
 }
@@ -507,10 +678,70 @@ impl MacAppDetector {
     }
 }
 
+impl MacAppDetector {
+    /// Stops a known competing screen recorder on macOS after verifying its live executable path
+    /// still matches our allowlist (preventing arbitrary PID termination).
+    pub fn stop_competing_recorder(pid: u32) -> Result<(), CaptureError> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::c_void;
+            if pid <= 1 || pid == std::process::id() {
+                return Err(CaptureError::Backend(
+                    "Refusing to stop invalid PID.".into(),
+                ));
+            }
+            let mut path_buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            let plen = unsafe {
+                libc::proc_pidpath(
+                    pid as libc::pid_t,
+                    path_buf.as_mut_ptr() as *mut c_void,
+                    path_buf.len() as u32,
+                )
+            };
+            if plen <= 0 {
+                return Err(CaptureError::TargetUnavailable(
+                    "That recorder is no longer running.".into(),
+                ));
+            }
+            let raw = String::from_utf8_lossy(&path_buf[..(plen as usize).min(path_buf.len())]);
+            if match_mac_competing_recorder(raw.as_ref()).is_none() {
+                return Err(CaptureError::PermissionDenied(
+                    "Process is not a recognized competing recorder.".into(),
+                ));
+            }
+            if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
+                return Err(CaptureError::Backend(
+                    "Couldn't stop the other recorder.".into(),
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pid;
+            Err(CaptureError::Unsupported(
+                "macOS competing recorder control is only available on macOS.".into(),
+            ))
+        }
+    }
+}
+
 impl AppDetector for MacAppDetector {
     fn foreground_app(&self) -> Result<Option<ForegroundApp>, CaptureError> {
         #[cfg(target_os = "macos")]
         {
+            // Check session screen lock in-process first (handles Ctrl+Cmd+Q even when `lsappinfo`
+            // still reports the previous app as frontmost).
+            if window_probe::is_session_screen_locked() {
+                return Ok(Some(ForegroundApp {
+                    pid: 0,
+                    executable_or_bundle_id: "com.apple.loginwindow".into(),
+                    display_name: "Lock Screen".into(),
+                    window_title: "Lock Screen".into(),
+                    is_fullscreen: false,
+                    is_lock_screen: true,
+                }));
+            }
             // Use `lsappinfo` (LaunchServices) — requires ZERO Automation/System Events TCC prompts.
             let front = std::process::Command::new("/usr/bin/lsappinfo")
                 .arg("front")
@@ -655,7 +886,61 @@ impl AppDetector for MacAppDetector {
     }
 
     fn detect_competing_recorders(&self) -> Result<Vec<CompetingRecorder>, CaptureError> {
-        Ok(Vec::new())
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::c_void;
+            let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+            if bytes <= 0 {
+                return Ok(Vec::new());
+            }
+            let cap = (bytes as usize / std::mem::size_of::<libc::pid_t>()) + 64;
+            let mut pids = vec![0 as libc::pid_t; cap];
+            let filled = unsafe {
+                libc::proc_listallpids(
+                    pids.as_mut_ptr() as *mut c_void,
+                    (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+                )
+            };
+            if filled <= 0 {
+                return Ok(Vec::new());
+            }
+            let me = std::process::id() as libc::pid_t;
+            let count = (filled as usize).min(pids.len());
+            let mut path_buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            let mut found = Vec::new();
+            let mut seen_names = std::collections::HashSet::new();
+            for &pid in &pids[..count] {
+                if pid <= 1 || pid == me {
+                    continue;
+                }
+                let plen = unsafe {
+                    libc::proc_pidpath(
+                        pid,
+                        path_buf.as_mut_ptr() as *mut c_void,
+                        path_buf.len() as u32,
+                    )
+                };
+                if plen <= 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&path_buf[..(plen as usize).min(path_buf.len())]);
+                let Some((friendly, proc_name)) = match_mac_competing_recorder(raw.as_ref()) else {
+                    continue;
+                };
+                if seen_names.insert(friendly) {
+                    found.push(CompetingRecorder {
+                        name: friendly.to_string(),
+                        process_name: proc_name.to_string(),
+                        pid: pid as u32,
+                    });
+                }
+            }
+            Ok(found)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(Vec::new())
+        }
     }
 
     fn resolve_volume_for_path(&self, path: &Path) -> Result<Option<VolumeInfo>, CaptureError> {
@@ -828,5 +1113,23 @@ mod tests {
         assert!(plist.contains("com.truong.clips.daemon"));
         assert!(plist.contains("--delay-secs"));
         assert!(plist.contains("<string>20</string>"));
+    }
+
+    #[test]
+    fn matches_known_macos_competing_recorders() {
+        assert_eq!(
+            match_mac_competing_recorder("/Applications/OBS.app/Contents/MacOS/OBS"),
+            Some(("OBS Studio", "OBS"))
+        );
+        assert_eq!(
+            match_mac_competing_recorder(
+                "/Applications/CleanShot X.app/Contents/MacOS/CleanShot X"
+            ),
+            Some(("CleanShot X", "CleanShot X"))
+        );
+        assert_eq!(
+            match_mac_competing_recorder("/Applications/Safari.app/Contents/MacOS/Safari"),
+            None
+        );
     }
 }

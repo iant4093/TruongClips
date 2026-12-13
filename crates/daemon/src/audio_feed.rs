@@ -26,12 +26,12 @@ use tracing::{info, warn};
 #[cfg(target_os = "macos")]
 use truongclips_platform_mac::audio_capture::{
     active_audio_session_roots, exe_matches_app_list, find_matching_process_roots,
-    resolve_process_tree_root, PcmCapture,
+    resolve_process_tree_root, supports_multi_exclude, PcmCapture,
 };
 #[cfg(not(target_os = "macos"))]
 use truongclips_platform_win::wasapi_capture::{
     active_audio_session_roots, exe_matches_app_list, find_matching_process_roots,
-    resolve_process_tree_root, PcmCapture,
+    resolve_process_tree_root, supports_multi_exclude, PcmCapture,
 };
 
 /// Privacy mode: when set, the microphone device is closed and the mic track carries silence.
@@ -139,11 +139,11 @@ enum SystemCaptureMode {
     /// capture the full default render loopback.
     #[default]
     FullSystemLoopback,
-    /// Exactly one process tree (`game_root` or a single `voice_root`) is isolated:
-    /// Windows Audio Engine excludes that tree bit-accurately while capturing everything else.
-    ExcludeTree(u32),
-    /// Multiple trees are isolated (e.g., Game + Discord simultaneously): capture each active
-    /// non-game, non-voice render audio session root directly so zero Game/Voice audio bleeds in.
+    /// Exclude one or more isolated process trees natively in a single stream (1 tree on Windows
+    /// WASAPI; arbitrarily many trees simultaneously on macOS Core Audio `CATapDescription`).
+    ExcludeTrees(Vec<u32>),
+    /// Multiple trees are isolated on an OS that only supports single-PID exclusion (Windows):
+    /// capture each active non-game, non-voice render audio session root directly.
     IncludeOtherRoots(Vec<u32>),
 }
 
@@ -185,6 +185,7 @@ fn compute_routing_snapshot(
     mut voice_roots: Vec<u32>,
     active_other_roots: Vec<u32>,
     process_loopback_disabled: bool,
+    multi_exclude: bool,
 ) -> RoutingSnapshot {
     if process_loopback_disabled {
         return RoutingSnapshot {
@@ -207,7 +208,8 @@ fn compute_routing_snapshot(
 
     let system_mode = match isolated.as_slice() {
         [] => SystemCaptureMode::FullSystemLoopback,
-        [single] => SystemCaptureMode::ExcludeTree(*single),
+        [single] => SystemCaptureMode::ExcludeTrees(vec![*single]),
+        _ if multi_exclude => SystemCaptureMode::ExcludeTrees(isolated),
         _ => {
             let mut others: Vec<u32> = active_other_roots
                 .into_iter()
@@ -261,7 +263,7 @@ fn current_routing_snapshot() -> RoutingSnapshot {
             isolated.push(g);
         }
         isolated.extend_from_slice(&v_roots);
-        let others = if isolated.len() >= 2 {
+        let others = if isolated.len() >= 2 && !supports_multi_exclude() {
             active_audio_session_roots(&isolated)
         } else {
             Vec::new()
@@ -282,12 +284,24 @@ fn current_routing_snapshot() -> RoutingSnapshot {
                 && resolve_process_tree_root(pid).is_some()
         });
         let retained_others: Vec<u32> = cache.recent_other_roots.keys().copied().collect();
-        let snap = compute_routing_snapshot(game_root, voice_roots, retained_others, disabled);
+        let snap = compute_routing_snapshot(
+            game_root,
+            voice_roots,
+            retained_others,
+            disabled,
+            supports_multi_exclude(),
+        );
         cache.snapshot = snap.clone();
         cache.refreshed_at = Some(now);
         snap
     } else {
-        compute_routing_snapshot(game_root, voice_roots, active_others, disabled)
+        compute_routing_snapshot(
+            game_root,
+            voice_roots,
+            active_others,
+            disabled,
+            supports_multi_exclude(),
+        )
     }
 }
 
@@ -770,7 +784,7 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
     #[derive(PartialEq, Eq)]
     enum ActiveSingleMode {
         Full,
-        Exclude(u32),
+        Exclude(Vec<u32>),
     }
 
     let mut single_mode: Option<ActiveSingleMode> = None;
@@ -836,29 +850,31 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
                     }
                 }
             }
-            SystemCaptureMode::ExcludeTree(excluded_pid) => {
+            SystemCaptureMode::ExcludeTrees(excluded_pids) => {
                 multi.clear();
-                if single_mode != Some(ActiveSingleMode::Exclude(excluded_pid)) {
+                if single_mode.as_ref() != Some(&ActiveSingleMode::Exclude(excluded_pids.clone())) {
                     single_capture = None;
-                    single_mode = Some(ActiveSingleMode::Exclude(excluded_pid));
+                    single_mode = Some(ActiveSingleMode::Exclude(excluded_pids.clone()));
                     next_open = now;
                 }
                 if single_capture.is_none() && now >= next_open {
-                    match PcmCapture::open_process_loopback(excluded_pid, false) {
+                    match PcmCapture::open_multi_process_loopback(&excluded_pids, false) {
                         Ok(c) => {
                             info!(
-                                "Recording system audio (excluding PID {}) at {} Hz, {} ch",
-                                excluded_pid,
+                                "Recording system audio (excluding PIDs {:?}) at {} Hz, {} ch",
+                                excluded_pids,
                                 c.sample_rate(),
                                 c.channels()
                             );
                             single_converter = Converter::new(c.sample_rate(), c.channels());
                             single_capture = Some(c);
                             open_failed_logged = false;
+                            next_default_check = Instant::now() + DEFAULT_CHECK_EVERY;
                         }
                         Err(e) => {
                             warn!(
-                                "Could not open exclude-tree loopback for PID {excluded_pid}: {e}"
+                                "Could not open exclude-tree loopback for PIDs {:?}: {e}",
+                                excluded_pids
                             );
                             if looks_like_unsupported_os_error(&e) {
                                 PROCESS_LOOPBACK_DISABLED.store(true, Ordering::Relaxed);
@@ -870,9 +886,14 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
                 }
                 if let Some(c) = single_capture.as_mut() {
                     raw.clear();
-                    if c.read_into(&mut raw).is_err() {
+                    let mut lost = c.read_into(&mut raw).is_err();
+                    if !lost && now >= next_default_check {
+                        next_default_check = now + DEFAULT_CHECK_EVERY;
+                        lost = c.default_changed();
+                    }
+                    if lost {
                         single_capture = None;
-                        next_open = now + REOPEN_DELAY;
+                        next_open = now;
                     } else {
                         stereo.clear();
                         single_converter.process(&raw, &mut stereo);
@@ -977,34 +998,48 @@ mod tests {
     #[test]
     fn routing_plan_separates_game_voice_and_system_without_overlap() {
         // 1. Neither game nor voice app running -> full system loopback
-        let idle = compute_routing_snapshot(None, vec![], vec![], false);
+        let idle = compute_routing_snapshot(None, vec![], vec![], false, false);
         assert_eq!(idle.game_root, None);
         assert!(idle.voice_roots.is_empty());
         assert_eq!(idle.system_mode, SystemCaptureMode::FullSystemLoopback);
 
         // 2. Discord running, no game -> Voice includes Discord, System excludes Discord
-        let voice_only = compute_routing_snapshot(None, vec![4200], vec![999], false);
+        let voice_only = compute_routing_snapshot(None, vec![4200], vec![999], false, false);
         assert_eq!(voice_only.game_root, None);
         assert_eq!(voice_only.voice_roots, vec![4200]);
-        assert_eq!(voice_only.system_mode, SystemCaptureMode::ExcludeTree(4200));
+        assert_eq!(
+            voice_only.system_mode,
+            SystemCaptureMode::ExcludeTrees(vec![4200])
+        );
 
         // 3. Fullscreen game running, no voice app -> Game includes Game, System excludes Game
-        let game_only = compute_routing_snapshot(Some(1337), vec![], vec![999], false);
+        let game_only = compute_routing_snapshot(Some(1337), vec![], vec![999], false, false);
         assert_eq!(game_only.game_root, Some(1337));
         assert!(game_only.voice_roots.is_empty());
-        assert_eq!(game_only.system_mode, SystemCaptureMode::ExcludeTree(1337));
-
-        // 4. Both Game and Discord running -> Game + Voice isolated, System captures other apps
-        let both = compute_routing_snapshot(Some(1337), vec![4200], vec![4200, 8888, 1337], false);
-        assert_eq!(both.game_root, Some(1337));
-        assert_eq!(both.voice_roots, vec![4200]);
         assert_eq!(
-            both.system_mode,
+            game_only.system_mode,
+            SystemCaptureMode::ExcludeTrees(vec![1337])
+        );
+
+        // 4. Both Game and Discord on Windows (single-PID exclude) -> IncludeOtherRoots
+        let both_win =
+            compute_routing_snapshot(Some(1337), vec![4200], vec![4200, 8888, 1337], false, false);
+        assert_eq!(both_win.game_root, Some(1337));
+        assert_eq!(both_win.voice_roots, vec![4200]);
+        assert_eq!(
+            both_win.system_mode,
             SystemCaptureMode::IncludeOtherRoots(vec![8888])
         );
 
-        // 5. Fallback when process loopback disabled
-        let fallback = compute_routing_snapshot(Some(1337), vec![4200], vec![8888], true);
+        // 5. Both Game and Discord on macOS (multi-PID exclude) -> single native ExcludeTrees
+        let both_mac = compute_routing_snapshot(Some(1337), vec![4200], vec![8888], false, true);
+        assert_eq!(
+            both_mac.system_mode,
+            SystemCaptureMode::ExcludeTrees(vec![1337, 4200])
+        );
+
+        // 6. Fallback when process loopback disabled
+        let fallback = compute_routing_snapshot(Some(1337), vec![4200], vec![8888], true, false);
         assert_eq!(fallback.game_root, None);
         assert!(fallback.voice_roots.is_empty());
         assert_eq!(fallback.system_mode, SystemCaptureMode::FullSystemLoopback);

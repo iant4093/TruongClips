@@ -22,8 +22,14 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-/// Stops the recorder cleanly, then exits (tray menu, mini view's Quit button).
+/// Guard so `Cmd+Q` / `ExitRequested` triggers `quit_app` once and lets `ah.exit(0)` finish.
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stops the recorder cleanly, then exits (tray menu, mini view's Quit button, or macOS Cmd+Q).
 fn quit_app(app: &tauri::AppHandle) {
+    if QUITTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let ah = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(st) = ah.try_state::<AppState>() {
@@ -420,6 +426,10 @@ pub fn run() {
                 });
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
+                #[cfg(target_os = "macos")]
+                {
+                    tray_builder = tray_builder.icon_as_template(true);
+                }
             }
             let _ = tray_builder.build(app)?;
             Ok(())
@@ -468,6 +478,7 @@ pub fn run() {
             commands::mark_clip_watched,
             commands::toggle_favorite,
             commands::set_cover_frame,
+            commands::rename_clip,
             commands::soft_delete_clip,
             commands::restore_clip,
             commands::permanently_delete_clip,
@@ -519,6 +530,12 @@ pub fn run() {
                     let _ = window.show();
                     let _ = window.unminimize();
                     let _ = window.set_focus();
+                }
+            }
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+                if code.is_none() && !QUITTING.load(std::sync::atomic::Ordering::Acquire) {
+                    api.prevent_exit();
+                    quit_app(app_handle);
                 }
             }
             if let tauri::RunEvent::Exit = &event {

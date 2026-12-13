@@ -220,7 +220,9 @@ export const LiveBufferView: React.FC = () => {
         </div>
         <div className="card">
           <div className="card-body stack">
-            <span className="muted">Graphics card</span>
+            <span className="muted">
+              {daemonStatus?.platform === 'mac_os' ? 'Encoder' : 'Graphics card'}
+            </span>
             <strong>{daemonStatus?.gpu.adapter_name ?? '—'}</strong>
             <span className="muted">
               {daemonStatus?.health.active_encoder

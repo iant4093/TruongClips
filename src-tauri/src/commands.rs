@@ -742,10 +742,20 @@ pub async fn stop_competing_recorder(
         .await
         .map_err(|e| e.to_string())?
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(move || {
+            truongclips_platform_mac::MacAppDetector::stop_competing_recorder(pid)
+                .map_err(|e| e.to_string())?;
+            Ok::<String, String>(format!("Stopped the other recorder (PID {pid})."))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = pid;
-        Ok("This only works on Windows.".into())
+        Ok("Not supported on this platform.".into())
     }
 }
 
@@ -1391,6 +1401,17 @@ pub fn set_cover_frame(
 ) -> Result<bool, String> {
     let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
     db.set_cover_frame(&clip_id, cover_frame_ms)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rename_clip(
+    state: State<'_, AppState>,
+    clip_id: String,
+    title: Option<String>,
+) -> Result<bool, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.rename_clip(&clip_id, title.as_deref())
         .map_err(|e| e.to_string())
 }
 
@@ -3370,6 +3391,7 @@ mod tests {
             watched_at: None,
             is_favorite: false,
             deleted_at: None,
+            title: None,
         }
     }
 

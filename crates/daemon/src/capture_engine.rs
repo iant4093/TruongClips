@@ -16,8 +16,25 @@ use truongclips_capture_traits::MonitorInfo;
 use truongclips_core::{AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec};
 use truongclips_media::{encoder_quality_args, ffmpeg_video_encoder_name, locate_binary};
 
+#[cfg(target_os = "macos")]
+use std::os::unix::process::CommandExt as UnixCommandExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "macos")]
+fn apply_low_cpu_priority(cmd: &mut Command) {
+    extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    // SAFETY: `setpriority(PRIO_PROCESS = 0, 0, 10)` is async-signal-safe and only lowers the
+    // spawned FFmpeg capture child's scheduling priority so games and UI stay responsive.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = setpriority(0, 0, 10);
+            Ok(())
+        });
+    }
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -94,6 +111,8 @@ pub fn spawn_session_recording_off_lock(
         .stderr(Stdio::null());
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    #[cfg(target_os = "macos")]
+    apply_low_cpu_priority(&mut cmd);
 
     let child = cmd.spawn().map_err(|e| {
         feeds.stop();
@@ -576,6 +595,8 @@ impl LiveCaptureSupervisor {
             .stderr(Stdio::null());
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        #[cfg(target_os = "macos")]
+        apply_low_cpu_priority(&mut cmd);
 
         match cmd.spawn() {
             Ok(child) => {
@@ -1395,7 +1416,7 @@ fn probe_avfoundation_indices(
             }
         }
     }
-    ("1".to_string(), Some("0".to_string()))
+    ("0".to_string(), Some("0".to_string()))
 }
 
 fn is_hardware_encoder_backend(backend: EncoderBackend) -> bool {
@@ -2079,7 +2100,13 @@ fn build_capture_profiles(
 
     #[cfg(target_os = "macos")]
     {
-        let vt_enc = ffmpeg_video_encoder_name(EncoderBackend::VideoToolbox, codec);
+        // Apple Silicon VideoToolbox supports hardware H.264 and HEVC encoding (AV1 is decode-only);
+        // never route live VideoToolbox capture to CPU `libsvtav1`.
+        let vt_codec = match codec {
+            VideoCodec::Hevc => VideoCodec::Hevc,
+            _ => VideoCodec::H264,
+        };
+        let vt_enc = ffmpeg_video_encoder_name(EncoderBackend::VideoToolbox, vt_codec);
         let selected_mon_info = match &config.recording.capture_target {
             CaptureTarget::Monitor { id, .. } => monitors.iter().find(|m| m.id == *id),
             _ => monitors
@@ -2118,27 +2145,61 @@ fn build_capture_profiles(
             "-i".into(),
             format!("{screen_idx}:none"),
         ]);
+        let bt709_tags = [
+            "-color_primaries".to_string(),
+            "bt709".to_string(),
+            "-color_trc".to_string(),
+            "bt709".to_string(),
+            "-colorspace".to_string(),
+            "bt709".to_string(),
+        ];
+        let mut vt_video_args = video_encode_args(
+            Some(scale_vf.clone()),
+            fps,
+            vt_enc,
+            encoder_quality_args(EncoderBackend::VideoToolbox, vt_codec, cqp, true),
+        );
+        vt_video_args.extend(["-realtime".into(), "true".into()]);
+        vt_video_args.extend(bt709_tags.iter().cloned());
         profiles.push(CaptureProfile {
             label: format!("macOS AVFoundation + {vt_enc}"),
             input_args: input_args.clone(),
             video_inputs: 1,
             video_map: "0:v".into(),
-            video_args: video_encode_args(
-                Some(scale_vf),
-                fps,
-                vt_enc,
-                encoder_quality_args(EncoderBackend::VideoToolbox, codec, cqp, true),
-            ),
+            video_args: vt_video_args,
             anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::VideoToolbox,
-            codec,
+            codec: vt_codec,
         });
+        if vt_codec != VideoCodec::H264 {
+            let mut h264_vt_args = video_encode_args(
+                Some(scale_vf),
+                fps,
+                "h264_videotoolbox",
+                encoder_quality_args(EncoderBackend::VideoToolbox, VideoCodec::H264, cqp, true),
+            );
+            h264_vt_args.extend(["-realtime".into(), "true".into()]);
+            h264_vt_args.extend(bt709_tags.iter().cloned());
+            profiles.push(CaptureProfile {
+                label: "macOS AVFoundation + h264_videotoolbox".into(),
+                input_args: input_args.clone(),
+                video_inputs: 1,
+                video_map: "0:v".into(),
+                video_args: h264_vt_args,
+                anchor: AudioAnchor::InputOpen,
+                backend: EncoderBackend::VideoToolbox,
+                codec: VideoCodec::H264,
+            });
+        }
+        let mut x264_args =
+            video_encode_args(Some(x264_scale_vf), fps, "libx264", x264_quality(cqp));
+        x264_args.extend(bt709_tags);
         profiles.push(CaptureProfile {
             label: "macOS AVFoundation + CPU x264".into(),
             input_args,
             video_inputs: 1,
             video_map: "0:v".into(),
-            video_args: video_encode_args(Some(x264_scale_vf), fps, "libx264", x264_quality(cqp)),
+            video_args: x264_args,
             anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,

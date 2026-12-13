@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-custom-caption-fonts"
+description = "Enables the list_custom_caption_fonts command without any pre-configured scope."
+commands.allow = ["list_custom_caption_fonts"]
+
+[[permission]]
+identifier = "deny-list-custom-caption-fonts"
+description = "Denies the list_custom_caption_fonts command without any pre-configured scope."
+commands.deny = ["list_custom_caption_fonts"]

@@ -2,6 +2,11 @@
 //! microphone audio into the capture FFmpeg process. Each `PcmCapture` must be opened, read and
 //! dropped on the same thread.
 
+/// Windows WASAPI process loopback accepts one target PID per stream.
+pub const fn supports_multi_exclude() -> bool {
+    false
+}
+
 /// Interleaved 32-bit float PCM capture from the default render device (loopback), a specific
 /// process tree (Windows 10 20348+ / Windows 11 application loopback), or the default microphone,
 /// in the stream's own mix format.
@@ -35,6 +40,14 @@ impl PcmCapture {
         {
             let _ = (pid, include_tree);
             Err("Process loopback capture is only implemented on Windows in this crate.".into())
+        }
+    }
+
+    /// Multi-PID convenience wrapper (Windows supports one target PID per loopback client).
+    pub fn open_multi_process_loopback(pids: &[u32], include_tree: bool) -> Result<Self, String> {
+        match pids {
+            [pid] => Self::open_process_loopback(*pid, include_tree),
+            _ => Err("Windows WASAPI process loopback supports one target PID per client.".into()),
         }
     }
 

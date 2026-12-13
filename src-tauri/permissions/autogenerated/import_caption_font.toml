@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-caption-font"
+description = "Enables the import_caption_font command without any pre-configured scope."
+commands.allow = ["import_caption_font"]
+
+[[permission]]
+identifier = "deny-import-caption-font"
+description = "Denies the import_caption_font command without any pre-configured scope."
+commands.deny = ["import_caption_font"]

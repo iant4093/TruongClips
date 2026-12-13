@@ -5,7 +5,7 @@ use std::path::Path;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 3;
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
 /// Finished export jobs kept in the Exports list.
 const MAX_EXPORT_JOB_HISTORY: i64 = 300;
 
@@ -40,6 +40,8 @@ pub struct ClipRecord {
     pub watched_at: Option<i64>,
     pub is_favorite: bool,
     pub deleted_at: Option<i64>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +165,7 @@ fn map_clip_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRecord> {
         watched_at: row.get(16)?,
         is_favorite: row.get::<_, i32>(17)? != 0,
         deleted_at: row.get(18)?,
+        title: row.get(19)?,
     })
 }
 
@@ -345,6 +348,14 @@ impl Database {
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (3, strftime('%s','now'))",
                     [],
                 )?;
+                current = 3;
+            }
+            if current < 4 {
+                self.conn.execute_batch(MIGRATION_V4)?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (4, strftime('%s','now'))",
+                    [],
+                )?;
             }
             Ok(())
         })
@@ -422,6 +433,7 @@ impl Database {
                 watched_at: None,
                 is_favorite: false,
                 deleted_at: None,
+                title: None,
             })
         })
     }
@@ -720,7 +732,7 @@ impl Database {
             .query_row(
                 "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
                         duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                        cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+                        cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at, title
                  FROM clips WHERE id = ?1",
                 params![clip_id],
                 map_clip_row,
@@ -729,17 +741,44 @@ impl Database {
             .map_err(DbError::from)
     }
 
+    pub fn rename_clip(&self, clip_id: &str, title: Option<&str>) -> Result<bool, DbError> {
+        let cleaned = title
+            .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty());
+        self.with_immediate_tx(|| {
+            let updated = self.conn.execute(
+                "UPDATE clips SET title = ?1 WHERE id = ?2",
+                params![cleaned, clip_id],
+            )?;
+            if updated > 0 {
+                self.conn.execute(
+                    "DELETE FROM transcripts_fts WHERE clip_id = ?1 AND source_kind = 'title'",
+                    params![clip_id],
+                )?;
+                if let Some(ref t) = cleaned {
+                    self.conn.execute(
+                        "INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
+                         VALUES (?1, 'title', ?1, ?2)",
+                        params![clip_id, t],
+                    )?;
+                }
+            }
+            Ok(updated > 0)
+        })
+    }
+
     pub fn list_clips(&self, include_deleted: bool) -> Result<Vec<ClipRecord>, DbError> {
         let sql = if include_deleted {
             "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
                     duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at, title
              FROM clips
              ORDER BY created_at DESC"
         } else {
             "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
                     duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at, title
              FROM clips
              WHERE deleted_at IS NULL
              ORDER BY created_at DESC"
@@ -769,7 +808,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
                     duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at, title
              FROM clips
              WHERE deleted_at IS NOT NULL
              ORDER BY deleted_at DESC",
@@ -1215,7 +1254,7 @@ impl Database {
             let mut stmt = self.conn.prepare(
                 "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
                         duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                        cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
+                        cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at, title
                  FROM clips
                  WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
             )?;
@@ -1740,7 +1779,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT c.id, c.file_path, c.drive_uuid, c.game_name, c.session_id, c.created_at,
                     c.duration_ms, c.width, c.height, c.fps, c.codec, c.is_hdr, c.file_size_bytes,
-                    c.cover_frame_ms, c.tracks_json, c.health_json, c.watched_at, c.is_favorite, c.deleted_at
+                    c.cover_frame_ms, c.tracks_json, c.health_json, c.watched_at, c.is_favorite, c.deleted_at, c.title
              FROM clips c
              LEFT JOIN clip_edits e ON e.clip_id = c.id
              WHERE c.deleted_at IS NULL
@@ -1997,6 +2036,10 @@ CREATE INDEX IF NOT EXISTS idx_export_jobs_clip ON export_jobs (clip_id);
 // save and every imported file scanned the whole library, which got slow with thousands of clips.
 const MIGRATION_V3: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_clips_path_folded ON clips (LOWER(REPLACE(file_path, '/', '\')));
+"#;
+
+const MIGRATION_V4: &str = r#"
+ALTER TABLE clips ADD COLUMN title TEXT;
 "#;
 
 fn compute_kept_intervals_abs(
@@ -2363,5 +2406,42 @@ mod tests {
         assert_eq!(db.search_fts("after", 10).expect("fts after").len(), 1);
         assert!(db.search_fts("inside", 10).expect("fts cut").is_empty());
         assert!(db.search_fts("before", 10).expect("fts before").is_empty());
+    }
+
+    #[test]
+    fn rename_clip_persists_title_and_indexes_in_fts() {
+        let db = Database::open_in_memory().expect("db");
+        let clip = db
+            .insert_clip(&NewClip {
+                file_path: "C:\\Clips\\Valorant\\ace.mp4".into(),
+                drive_uuid: None,
+                game_name: "Valorant".into(),
+                session_id: None,
+                created_at: 1_795_725_100,
+                duration_ms: 15_000,
+                width: 2560,
+                height: 1440,
+                fps: 60.0,
+                codec: "h264".into(),
+                is_hdr: false,
+                file_size_bytes: 12_000_000,
+                tracks_json: "[]".into(),
+                health_json: "{}".into(),
+            })
+            .expect("insert");
+        assert_eq!(clip.title, None);
+
+        assert!(db
+            .rename_clip(&clip.id, Some("Clutch 1v5 Ace"))
+            .expect("rename"));
+        let reloaded = db.get_clip(&clip.id).expect("get").expect("present");
+        assert_eq!(reloaded.title.as_deref(), Some("Clutch 1v5 Ace"));
+        assert_eq!(db.search_fts("Clutch", 10).expect("fts").len(), 1);
+
+        // Clearing title resets back to None and removes title FTS entry.
+        assert!(db.rename_clip(&clip.id, Some("   ")).expect("clear"));
+        let cleared = db.get_clip(&clip.id).expect("get").expect("present");
+        assert_eq!(cleared.title, None);
+        assert!(db.search_fts("Clutch", 10).expect("fts cleared").is_empty());
     }
 }

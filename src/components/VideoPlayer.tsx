@@ -285,7 +285,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
     };
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    let unlistenResize: (() => void) | undefined;
+    if (enteredNativeFsRef.current && isTauriRuntime()) {
+      const win = getCurrentWindow();
+      void win
+        .onResized(() => {
+          void win
+            .isFullscreen()
+            .then((fs) => {
+              if (!fs && enteredNativeFsRef.current) {
+                enteredNativeFsRef.current = false;
+                setFilled(false);
+              }
+            })
+            .catch(() => {});
+        })
+        .then((fn) => {
+          unlistenResize = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      unlistenResize?.();
+    };
   }, [filled, exitNativeFilled]);
 
   useEffect(

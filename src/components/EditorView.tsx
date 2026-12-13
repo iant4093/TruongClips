@@ -17,6 +17,7 @@ import {
   Image as ImageIcon,
   Mic,
   Monitor,
+  Pencil,
   RotateCcw,
   Scissors,
   Sparkles,
@@ -33,6 +34,7 @@ import { useMultiTrackAudioPreview } from '../lib/audioPreview';
 import {
   CAPTION_FONTS,
   ensureCustomCaptionFontLoaded,
+  forgetCustomCaptionFont,
   getCaptionFontOption,
   isValidCaptionFont,
   loadCaptionFont,
@@ -256,6 +258,7 @@ export const EditorView: React.FC = () => {
     config,
     setActiveView,
     refreshLibrary,
+    renameClip,
     refreshWhisperModels,
     saveConfig,
     pushToast,
@@ -321,6 +324,8 @@ export const EditorView: React.FC = () => {
   const [waveform, setWaveform] = useState<number[]>([]);
   const [audioStems, setAudioStems] = useState<AudioPreviewStem[]>([]);
   const [exportPreset, setExportPreset] = useState<ExportPreset>('original_quality');
+  const [editingClipTitle, setEditingClipTitle] = useState(false);
+  const [clipTitleDraft, setClipTitleDraft] = useState('');
   const [collapsedSections, setCollapsedSections] = useState<
     Record<InspectorSectionKey, boolean>
   >(() => loadCollapsedSections());
@@ -357,6 +362,7 @@ export const EditorView: React.FC = () => {
   useEffect(() => {
     autoRetryCountRef.current = 0;
     pendingResumeSecRef.current = null;
+    setEditingClipTitle(false);
   }, [clipId]);
 
   // A new clip (or a rewritten/retried file) gets a fresh chance to play
@@ -416,6 +422,7 @@ export const EditorView: React.FC = () => {
     if (!api.isTauriRuntime() || !fontId.startsWith('custom:')) return;
     try {
       await api.deleteCustomCaptionFont(fontId);
+      forgetCustomCaptionFont(fontId);
       setCustomFonts((prev) => prev.filter((f) => f.id !== fontId));
       saveCaptionFont('sans');
       setEdit((prev) => ({ ...prev, caption_font: 'sans' }));
@@ -1607,9 +1614,63 @@ export const EditorView: React.FC = () => {
           </button>
           <div className="editor-topbar-meta">
             <div className="editor-title-row">
-              <h2 className="editor-title" title={clip.game_name}>
-                {clip.game_name}
-              </h2>
+              {(() => {
+                const displayTitle = clip.title?.trim() || clip.game_name;
+                const isRenamed = Boolean(clip.title?.trim() && clip.title.trim() !== clip.game_name);
+                const commitTitle = () => {
+                  const trimmed = clipTitleDraft.trim();
+                  const next = trimmed.length === 0 || trimmed === clip.game_name ? null : trimmed;
+                  setEditingClipTitle(false);
+                  if ((clip.title ?? null) !== next) {
+                    void renameClip(clip.id, next);
+                  }
+                };
+                return editingClipTitle ? (
+                  <input
+                    autoFocus
+                    type="text"
+                    className="clip-rename-input"
+                    aria-label="Clip name"
+                    maxLength={120}
+                    style={{ maxWidth: 260, fontSize: 15 }}
+                    placeholder={clip.game_name}
+                    value={clipTitleDraft}
+                    onChange={(e) => setClipTitleDraft(e.target.value)}
+                    onBlur={commitTitle}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitTitle();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setEditingClipTitle(false);
+                      }
+                    }}
+                  />
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="clip-title-btn"
+                      title="Click to rename clip"
+                      aria-label={`Rename ${displayTitle}`}
+                      onClick={() => {
+                        setClipTitleDraft(displayTitle);
+                        setEditingClipTitle(true);
+                      }}
+                    >
+                      <h2 className="editor-title">{displayTitle}</h2>
+                      <Pencil size={12} className="clip-rename-hint" />
+                    </button>
+                    {isRenamed && (
+                      <span className="badge" title={`Recorded from ${clip.game_name}`}>
+                        {clip.game_name}
+                      </span>
+                    )}
+                  </>
+                );
+              })()}
               <span className="badge tabular">
                 {displayResP}p · {Math.round(clip.fps)} fps
               </span>
@@ -1839,13 +1900,13 @@ export const EditorView: React.FC = () => {
                   </span>
                 )}
               </button>
-              <span className="editor-card-summary">
-                {collapsedSections.audio
-                  ? tracks.length === 0
+              {collapsedSections.audio && (
+                <span className="editor-card-summary">
+                  {tracks.length === 0
                     ? 'No sound'
-                    : `${Math.max(1, tracks.filter((t) => t.role !== 'mix').length || tracks.length)} track${(tracks.filter((t) => t.role !== 'mix').length || tracks.length) === 1 ? '' : 's'}`
-                  : 'Heard live in preview & exports'}
-              </span>
+                    : `${Math.max(1, tracks.filter((t) => t.role !== 'mix').length || tracks.length)} track${(tracks.filter((t) => t.role !== 'mix').length || tracks.length) === 1 ? '' : 's'}`}
+                </span>
+              )}
             </div>
             {!collapsedSections.audio && (
             <div id="inspector-section-audio" className="card-body stack-md">
@@ -1872,27 +1933,21 @@ export const EditorView: React.FC = () => {
                 const trackHint = (role: ClipTrackMeta['role'] | undefined): string => {
                   switch (role) {
                     case 'game':
-                      if (hasDedicatedVoiceTrack && hasDedicatedSystemTrack) {
-                        return 'Active game audio only';
-                      }
-                      if (hasDedicatedVoiceTrack) {
-                        return 'Game and desktop audio (voice chat separated)';
-                      }
-                      return 'Game, Discord, and desktop audio';
+                      return hasDedicatedVoiceTrack && hasDedicatedSystemTrack
+                        ? 'Game audio'
+                        : 'Game & desktop';
                     case 'voice':
-                      return 'Discord and voice chat apps';
+                      return 'Discord & voice apps';
                     case 'system_other':
-                      return hasDedicatedVoiceTrack
-                        ? 'Desktop, browser, and other app audio'
-                        : 'Desktop and system audio';
+                      return 'Desktop & browser';
                     case 'mic':
-                      return 'Your microphone voice recording';
+                      return 'Your mic';
                     case 'music':
-                      return 'Background music audio';
+                      return 'Music';
                     case 'mix':
-                      return 'Combined audio track';
+                      return 'Combined mix';
                     default:
-                      return 'Recorded audio track';
+                      return 'Audio track';
                   }
                 };
                 const trackIcon = (role: ClipTrackMeta['role'] | undefined) => {
@@ -2072,12 +2127,10 @@ export const EditorView: React.FC = () => {
               <div className="editor-audio-toggles">
                 <label className="toggle-row" style={{ marginBottom: 0 }}>
                   <div>
-                    <div>Lower game sound while I talk</div>
-                    <div className="toggle-description">
-                      {canDuck
-                        ? 'Automatically ducks game volume when you speak'
-                        : 'Needs separate game and mic tracks'}
-                    </div>
+                    <div>Duck game when speaking</div>
+                    {!canDuck && (
+                      <div className="toggle-description">Needs separate game &amp; mic tracks</div>
+                    )}
                   </div>
                   <input
                     type="checkbox"
@@ -2098,10 +2151,7 @@ export const EditorView: React.FC = () => {
                   style={{ marginBottom: 0, cursor: tracks.length > 0 ? 'pointer' : 'not-allowed' }}
                 >
                   <div>
-                    <div>Even out loudness</div>
-                    <div className="toggle-description">
-                      Balances quiet and loud parts for sharing (-14 LUFS on export)
-                    </div>
+                    <div>Normalize loudness (-14 LUFS)</div>
                   </div>
                   <input
                     type="checkbox"
@@ -2145,11 +2195,11 @@ export const EditorView: React.FC = () => {
                 <Crop size={14} />
                 <strong>Crop &amp; Framing</strong>
               </button>
-              <span className="editor-card-summary">
-                {collapsedSections.crop
-                  ? (cropPresets.find((p) => p.id === edit.crop.preset)?.label ?? 'Full Frame')
-                  : 'Guides appear over video'}
-              </span>
+              {collapsedSections.crop && (
+                <span className="editor-card-summary">
+                  {cropPresets.find((p) => p.id === edit.crop.preset)?.label ?? 'Full Frame'}
+                </span>
+              )}
             </div>
             {!collapsedSections.crop && (
             <div id="inspector-section-crop" className="card-body stack-md">
@@ -2197,7 +2247,7 @@ export const EditorView: React.FC = () => {
               )}
 
               <div className="muted" style={{ fontSize: 11.5 }}>
-                Vertical presets frame a 9:16 slice for TikTok, Reels, and Shorts.
+                9:16 presets frame for TikTok, Reels &amp; Shorts.
               </div>
             </div>
             )}
@@ -2393,12 +2443,12 @@ export const EditorView: React.FC = () => {
 
               {captions.length === 0 ? (
                 <div className="muted" style={{ fontSize: 12 }}>
-                  Press Generate to transcribe speech offline. Captions appear live in the player using your chosen font.
+                  Click Generate to transcribe speech offline.
                 </div>
               ) : (
                 <div className="stack" style={{ gap: 6 }}>
                   <div className="row-between muted" style={{ fontSize: 11.5 }}>
-                    <span>Click any timestamp to jump there. Edits save automatically.</span>
+                    <span>Click a time to jump · auto-saves</span>
                     <span className="tabular">{captions.length} lines</span>
                   </div>
                   <div className="editor-captions-list">
@@ -2473,13 +2523,11 @@ export const EditorView: React.FC = () => {
                   <span className="editor-tab-count">{bookmarks.length}</span>
                 )}
               </button>
-              <span className="editor-card-summary">
-                {collapsedSections.bookmarks
-                  ? bookmarks.length > 0
-                    ? `${bookmarks.length} saved`
-                    : 'None'
-                  : 'Mark moments on timeline'}
-              </span>
+              {collapsedSections.bookmarks && (
+                <span className="editor-card-summary">
+                  {bookmarks.length > 0 ? `${bookmarks.length} saved` : 'None'}
+                </span>
+              )}
             </div>
             {!collapsedSections.bookmarks && (
             <div id="inspector-section-bookmarks" className="card-body stack-md">
@@ -2504,7 +2552,7 @@ export const EditorView: React.FC = () => {
               </div>
               {bookmarks.length === 0 ? (
                 <div className="muted" style={{ fontSize: 12 }}>
-                  Drop bookmarks to mark clutch moments on the timeline.
+                  No bookmarks yet.
                 </div>
               ) : (
                 <div className="editor-bookmarks-list">

@@ -215,7 +215,22 @@ export function useMultiTrackAudioPreview({
         lastDriftCheckMs = nowMs;
       }
       if (shouldPlay && !videoAtEnd && ctx && ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
+        void ctx
+          .resume()
+          .then(() => {
+            if (!disposed && ctx && ctx.state !== 'running') {
+              // WKWebView can refuse Web Audio resume outside a direct gesture; fall back to the
+              // video's baked track-0 mix so playback never goes silent.
+              video.muted = mixRef.current.masterMuted;
+              video.volume = mixRef.current.masterVolume;
+            }
+          })
+          .catch(() => {
+            if (!disposed) {
+              video.muted = mixRef.current.masterMuted;
+              video.volume = mixRef.current.masterVolume;
+            }
+          });
       }
       for (const node of nodes) {
         const trk = getTrackSetting(node.trackIndex);

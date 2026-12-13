@@ -58,6 +58,7 @@ interface StudioState {
   hydrate: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
   removeClipsLocally: (clipIds: string[]) => void;
+  renameClip: (clipId: string, title: string | null) => Promise<void>;
   refreshWhisperModels: () => Promise<void>;
   refreshDaemon: () => Promise<void>;
   startDaemon: () => Promise<void>;
@@ -258,6 +259,20 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         trashedClips: removed.length > 0 ? [...removed, ...s.trashedClips] : s.trashedClips,
       };
     });
+  },
+
+  renameClip: async (clipId, rawTitle) => {
+    const cleaned = rawTitle?.trim() ? rawTitle.trim().slice(0, 120) : null;
+    set((s) => ({
+      clips: s.clips.map((c) => (c.id === clipId ? { ...c, title: cleaned } : c)),
+    }));
+    if (!api.isTauriRuntime()) return;
+    try {
+      await api.renameClip(clipId, cleaned);
+    } catch (err) {
+      get().pushToast('error', `Could not rename clip: ${String(err)}`);
+      await get().refreshLibrary();
+    }
   },
 
   refreshWhisperModels: async () => {

@@ -174,6 +174,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
         <video
           src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}`}
           muted
+          playsInline
           preload="metadata"
           onError={() => setVideoFailed(true)}
           onLoadedData={() => setVideoReady(true)}
@@ -271,6 +272,7 @@ export const LibraryView: React.FC = () => {
     openClipInEditor,
     refreshLibrary,
     removeClipsLocally,
+    renameClip,
     startDaemon,
     pingDaemon,
     stopCompetingRecorder,
@@ -284,6 +286,8 @@ export const LibraryView: React.FC = () => {
   // Clip ids in the open collection; null while loading or when no collection is open.
   const [collectionIds, setCollectionIds] = useState<Set<string> | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
+  const [renamingClipId, setRenamingClipId] = useState<string | null>(null);
+  const [renameClipDraft, setRenameClipDraft] = useState('');
   const [confirmDeleteCollection, setConfirmDeleteCollection] = useState(false);
   const [newCollectionForSelection, setNewCollectionForSelection] = useState<string | null>(null);
 
@@ -620,6 +624,7 @@ export const LibraryView: React.FC = () => {
       if (formatFilter === 'hdr' && !clip.is_hdr) return false;
 
       if (!q) return true;
+      if (clip.title && clip.title.toLowerCase().includes(q)) return true;
       if (clip.game_name.toLowerCase().includes(q)) return true;
       if (clip.file_path.toLowerCase().includes(q)) return true;
       if (ftsIds?.has(clip.id)) return true;
@@ -790,6 +795,15 @@ export const LibraryView: React.FC = () => {
       await api.revealInFolder(filePath);
     } catch (err) {
       pushToast('error', String(err));
+    }
+  };
+
+  const commitClipRename = async (clip: ClipRecord) => {
+    const trimmed = renameClipDraft.trim();
+    const next = trimmed.length === 0 || trimmed === clip.game_name ? null : trimmed;
+    setRenamingClipId(null);
+    if ((clip.title ?? null) !== next) {
+      await renameClip(clip.id, next);
     }
   };
 
@@ -1251,13 +1265,25 @@ export const LibraryView: React.FC = () => {
                 </div>
               )}
               <div className="grid-3">
-                {list.map((clip) => (
+                {list.map((clip) => {
+                  const displayTitle = clip.title?.trim() || clip.game_name;
+                  const isRenamed = Boolean(clip.title?.trim() && clip.title.trim() !== clip.game_name);
+                  const isVertical = clip.height > clip.width && clip.width > 0;
+                  const resLabel = isVertical
+                    ? `${clip.width}p Vertical`
+                    : clip.height > 0
+                      ? `${clip.height}p`
+                      : '';
+                  const fpsLabel = clip.fps > 0 ? `${Math.round(clip.fps)}fps` : '';
+                  const isRenamingThis = renamingClipId === clip.id;
+                  return (
                   <div
                     key={clip.id}
                     className={`selectable-card ${selectedSet.has(clip.id) ? 'is-selected' : ''} ${inSelectMode ? 'is-select-mode' : ''}`}
                     role="button"
                     tabIndex={0}
                     onClick={(e) => {
+                      if (isRenamingThis) return;
                       if (inSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
                         toggleSelectClip(clip.id, e.shiftKey);
                       } else {
@@ -1265,7 +1291,7 @@ export const LibraryView: React.FC = () => {
                       }
                     }}
                     onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return;
+                      if (isRenamingThis || e.target !== e.currentTarget) return;
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         if (inSelectMode) {
@@ -1300,18 +1326,66 @@ export const LibraryView: React.FC = () => {
                     </div>
 
                     <div className="row-between" style={{ gap: 6 }}>
-                      <div className="row" style={{ gap: 6 }}>
+                      <div className="row" style={{ gap: 6, minWidth: 0, flex: 1 }}>
                         <input
                           type="checkbox"
-                          aria-label={`Select ${clip.game_name}`}
+                          aria-label={`Select ${displayTitle}`}
                           title="Select"
                           checked={selectedSet.has(clip.id)}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => toggleSelectClip(clip.id)}
                         />
-                        <strong style={{ fontSize: 13 }}>{clip.game_name}</strong>
+                        {isRenamingThis ? (
+                          <input
+                            autoFocus
+                            type="text"
+                            className="clip-rename-input"
+                            aria-label="Clip name"
+                            maxLength={120}
+                            placeholder={clip.game_name}
+                            value={renameClipDraft}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => setRenameClipDraft(e.target.value)}
+                            onBlur={() => void commitClipRename(clip)}
+                            onKeyDown={(e) => {
+                              e.stopPropagation();
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void commitClipRename(clip);
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setRenamingClipId(null);
+                              }
+                            }}
+                          />
+                        ) : (
+                          <strong
+                            style={{
+                              fontSize: 13,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                            title={displayTitle}
+                          >
+                            {displayTitle}
+                          </strong>
+                        )}
                       </div>
-                      <div className="row" style={{ gap: 2 }}>
+                      <div className="row" style={{ gap: 2, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={`Rename ${displayTitle}`}
+                          title="Rename clip"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRenamingClipId(clip.id);
+                            setRenameClipDraft(clip.title?.trim() || clip.game_name);
+                          }}
+                        >
+                          <Pencil size={12} />
+                        </button>
                         {api.isTauriRuntime() && (
                           <button
                             type="button"
@@ -1354,7 +1428,7 @@ export const LibraryView: React.FC = () => {
                           type="button"
                           className="icon-button"
                           aria-label="Move to Recently Deleted"
-                          title="Move to Recently Deleted"
+                          title="Delete"
                           onClick={(e) => void handleDelete(e, clip.id)}
                         >
                           <Trash2 size={13} />
@@ -1362,14 +1436,18 @@ export const LibraryView: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="row-between muted tabular" style={{ fontSize: 11 }}>
-                      <span>{formatClipDate(clip.created_at)}</span>
+                    <div className="clip-card-meta-row tabular">
+                      {isRenamed && (
+                        <span className="clip-card-app-pill" title={`Recorded from ${clip.game_name}`}>
+                          {clip.game_name}
+                        </span>
+                      )}
                       <span>
-                        {clip.height > clip.width && clip.width > 0
-                          ? `${clip.width}p Vertical`
-                          : `${clip.height}p`}{' '}
-                        · {formatBytes(clip.file_size_bytes)}
+                        {[resLabel, fpsLabel, formatBytes(clip.file_size_bytes)]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </span>
+                      <span style={{ marginLeft: 'auto' }}>{formatClipDate(clip.created_at)}</span>
                     </div>
 
                     {droppedFrames(clip.health_json) > 0 && (
@@ -1380,7 +1458,8 @@ export const LibraryView: React.FC = () => {
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           ))}

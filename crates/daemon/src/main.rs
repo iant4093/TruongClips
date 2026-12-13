@@ -239,7 +239,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         // A crash or forced stop of an older recorder could leave its screen capture running
         // with nothing to stop it. Clear those out, then make sure it can't happen again.
@@ -247,11 +247,20 @@ async fn main() -> anyhow::Result<()> {
         let app_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        #[cfg(target_os = "macos")]
+        let app_root = app_dir
+            .as_ref()
+            .and_then(|dir| dir.parent().map(std::path::Path::to_path_buf));
+        #[cfg(not(target_os = "macos"))]
+        let app_root = app_dir;
         for tool in ["ffmpeg", "whisper-cli"] {
             let bundled = truongclips_media::locate_binary(tool)
-                .filter(|exe| app_dir.as_ref().is_some_and(|dir| exe.starts_with(dir)));
+                .filter(|exe| app_root.as_ref().is_some_and(|dir| exe.starts_with(dir)));
             if let Some(exe) = bundled {
+                #[cfg(target_os = "windows")]
                 let stopped = truongclips_platform_win::stop_orphaned_copies(&exe);
+                #[cfg(target_os = "macos")]
+                let stopped = truongclips_platform_mac::stop_orphaned_copies(&exe);
                 if stopped > 0 {
                     tracing::warn!(
                         "Stopped {stopped} leftover {tool} process(es) from an earlier run"
@@ -259,6 +268,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
         if let Err(e) = truongclips_platform_win::close_child_programs_on_exit() {
             tracing::warn!("Could not tie helper programs to the recorder's life: {e}");
         }

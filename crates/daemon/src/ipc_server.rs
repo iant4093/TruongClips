@@ -100,7 +100,7 @@ impl Drop for TempFileGuard {
 }
 
 struct WatcherSideEffects {
-    ring_child_to_stop: Option<DetachedRingChild>,
+    ring_children_to_stop: Vec<DetachedRingChild>,
     orphaned_ring_child: Option<DetachedRingChild>,
     sleep_guard_to_drop: Option<SleepGuard>,
     session_to_finalize: Option<(Child, PathBuf, PathBuf, String)>,
@@ -309,7 +309,7 @@ impl DaemonState {
 
     fn apply_watcher_probe(&mut self, probe: WatcherProbeResult) -> WatcherSideEffects {
         let mut effects = WatcherSideEffects {
-            ring_child_to_stop: None,
+            ring_children_to_stop: Vec::new(),
             orphaned_ring_child: None,
             sleep_guard_to_drop: None,
             session_to_finalize: None,
@@ -402,22 +402,26 @@ impl DaemonState {
             self.on_battery_cached = on_batt;
             self.competing_recorders = recorders;
             if !monitors.is_empty() {
-                if monitors != self.monitors_cached {
+                let monitors_changed = monitors != self.monitors_cached;
+                if monitors_changed {
                     self.monitors_cached = monitors;
                 }
-                // Reconfigure capture automatically if monitor geometry changed OR if Windows HDR
-                // / display rotation changed on the active monitor (`reconfigure` is a no-op when
-                // the built profile signatures are identical).
-                let ring_dir = effective_ring_dir(&self.data_dir, &self.config);
-                let cfg = self.config.clone();
-                let gpu = self.gpu.clone();
-                let mons = self.monitors_cached.clone();
-                let preprobed = PreprobedCaptureDevices::default();
-                if let Some(prev) = self
-                    .capture
-                    .reconfigure(ring_dir, &cfg, &gpu, &mons, &preprobed)
-                {
-                    effects.ring_child_to_stop = Some(prev);
+                // On Windows, HDR state or display rotation can change without altering monitor
+                // rectangles; on macOS, only reconfigure when display geometry actually changed
+                // so we never spawn `ffmpeg -f avfoundation -list_devices` every 10s on-lock.
+                let should_reconfigure = cfg!(target_os = "windows") || monitors_changed;
+                if should_reconfigure {
+                    let ring_dir = effective_ring_dir(&self.data_dir, &self.config);
+                    let cfg = self.config.clone();
+                    let gpu = self.gpu.clone();
+                    let mons = self.monitors_cached.clone();
+                    let preprobed = PreprobedCaptureDevices::default();
+                    if let Some(prev) = self
+                        .capture
+                        .reconfigure(ring_dir, &cfg, &gpu, &mons, &preprobed)
+                    {
+                        effects.ring_children_to_stop.push(prev);
+                    }
                 }
             }
         }
@@ -440,9 +444,12 @@ impl DaemonState {
             }
         }
 
-        // 5. Sync pause state cleanly (detaching any child to stop off-lock)
+        // 5. Sync pause state cleanly (detaching any child to stop off-lock without clobbering
+        //    a child already detached by display reconfiguration above)
         let should_pause = !self.replay_enabled || self.sensitive_paused || self.low_disk_paused;
-        effects.ring_child_to_stop = self.capture.set_paused(should_pause);
+        if let Some(prev) = self.capture.set_paused(should_pause) {
+            effects.ring_children_to_stop.push(prev);
+        }
 
         if self.low_disk_paused {
             if self.recorder_state == RecorderState::RecordingSession {
@@ -785,7 +792,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
             return;
         }
         let eff = guard.apply_watcher_probe(probe);
-        let has_side_effects = eff.ring_child_to_stop.is_some()
+        let has_side_effects = !eff.ring_children_to_stop.is_empty()
             || eff.orphaned_ring_child.is_some()
             || eff.sleep_guard_to_drop.is_some()
             || eff.session_to_finalize.is_some()
@@ -805,15 +812,15 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
     };
 
     // Stop detached FFmpeg children, drop SleepGuard, or finalize/salvage recordings off-lock.
-    if effects.ring_child_to_stop.is_some()
+    if !effects.ring_children_to_stop.is_empty()
         || effects.orphaned_ring_child.is_some()
         || effects.sleep_guard_to_drop.is_some()
     {
-        let c1 = effects.ring_child_to_stop;
+        let children = effects.ring_children_to_stop;
         let c2 = effects.orphaned_ring_child;
         let sg = effects.sleep_guard_to_drop;
         let _ = tokio::task::spawn_blocking(move || {
-            if let Some(child) = c1 {
+            for child in children {
                 child.stop_blocking();
             }
             if let Some(child) = c2 {
@@ -1209,12 +1216,48 @@ async fn dispatch_request(
                     ),
                 }
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            {
+                let res = tokio::task::spawn_blocking(move || {
+                    truongclips_platform_mac::MacAppDetector::stop_competing_recorder(pid)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        state
+                            .write()
+                            .await
+                            .competing_recorders
+                            .retain(|r| r.pid != pid);
+                        (
+                            IpcResponse::Ack {
+                                message: "Stopped the other recorder.".into(),
+                            },
+                            false,
+                        )
+                    }
+                    Ok(Err(err)) => (
+                        IpcResponse::Error {
+                            code: "stop_recorder_failed".into(),
+                            message: err.to_string(),
+                        },
+                        false,
+                    ),
+                    Err(err) => (
+                        IpcResponse::Error {
+                            code: "stop_recorder_failed".into(),
+                            message: err.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
                 let _ = pid;
                 (
                     IpcResponse::Ack {
-                        message: "This only works on Windows.".into(),
+                        message: "Not supported on this platform.".into(),
                     },
                     false,
                 )

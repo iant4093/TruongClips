@@ -278,13 +278,21 @@ pub enum TccGrantState {
     NotApplicable,
 }
 
+fn default_tcc_not_applicable() -> TccGrantState {
+    TccGrantState::NotApplicable
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacPermissionStatus {
     pub screen_recording: TccGrantState,
     pub system_audio: TccGrantState,
     pub microphone: TccGrantState,
+    #[serde(default = "default_tcc_not_applicable")]
+    pub input_monitoring: TccGrantState,
     pub post_update_regrant_recommended: bool,
     pub screen_settings_url: String,
     pub audio_settings_url: String,
     pub mic_settings_url: String,
+    #[serde(default)]
+    pub input_monitoring_settings_url: String,
 }

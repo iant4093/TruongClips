@@ -119,10 +119,12 @@ export interface MacPermissionStatus {
   screen_recording: 'granted' | 'denied_or_stale' | 'not_applicable';
   system_audio: 'granted' | 'denied_or_stale' | 'not_applicable';
   microphone: 'granted' | 'denied_or_stale' | 'not_applicable';
+  input_monitoring?: 'granted' | 'denied_or_stale' | 'not_applicable';
   post_update_regrant_recommended: boolean;
   screen_settings_url: string;
   audio_settings_url: string;
   mic_settings_url: string;
+  input_monitoring_settings_url?: string;
 }
 
 export interface AppInfo {
@@ -191,6 +193,7 @@ export interface ClipRecord {
   watched_at: number | null;
   is_favorite: boolean;
   deleted_at: number | null;
+  title?: string | null;
 }
 
 export interface TimeRangeMs {

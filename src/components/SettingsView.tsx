@@ -201,7 +201,11 @@ function keyboardEventToHotkey(
   if (e.metaKey) mods.push(isMac ? 'Cmd' : 'Win');
 
   if (mods.length === 0 && !standaloneAllowed) {
-    return { error: 'Hold Ctrl, Alt, or Shift when binding letters, numbers, or navigation keys.' };
+    return {
+      error: isMac
+        ? 'Hold Command, Option, Control, or Shift with letters or numbers.'
+        : 'Hold Ctrl, Alt, or Shift with letters or numbers.',
+    };
   }
 
   return { combo: [...mods, primaryKey].join('+') };
@@ -478,58 +482,38 @@ export const SettingsView: React.FC = () => {
         <>
           <div className="section-title">Mac Permissions</div>
           <div className="card">
-            <div className="folder-row">
-              <div className="stack">
-                <strong>Screen Recording</strong>
-                <span className="muted">For video</span>
+            {(
+              [
+                ['Screen Recording', 'Video', macPermissions.screen_recording, macPermissions.screen_settings_url],
+                ['System Audio', 'Game & voice apps', macPermissions.system_audio, macPermissions.audio_settings_url],
+                ['Microphone', 'Your voice', macPermissions.microphone, macPermissions.mic_settings_url],
+                [
+                  'Input Monitoring',
+                  'Global hotkeys',
+                  macPermissions.input_monitoring ?? 'granted',
+                  macPermissions.input_monitoring_settings_url || INPUT_MONITORING_SETTINGS_URL,
+                ],
+              ] as const
+            ).map(([title, sub, state, url]) => (
+              <div key={title} className="folder-row">
+                <div className="stack">
+                  <div className="row" style={{ gap: 8 }}>
+                    <strong>{title}</strong>
+                    <span className={`badge ${state === 'granted' ? 'badge-ok' : 'badge-warn'}`}>
+                      {state === 'granted' ? 'On' : 'Needed'}
+                    </span>
+                  </div>
+                  <span className="muted">{sub}</span>
+                </div>
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => openMacSetting(url)}
+                >
+                  <ExternalLink size={13} /> Open Settings
+                </button>
               </div>
-              <button
-                type="button"
-                className="button"
-                onClick={() => openMacSetting(macPermissions.screen_settings_url)}
-              >
-                <ExternalLink size={13} /> Open Settings
-              </button>
-            </div>
-            <div className="folder-row">
-              <div className="stack">
-                <strong>System Audio Recording</strong>
-                <span className="muted">For game sound</span>
-              </div>
-              <button
-                type="button"
-                className="button"
-                onClick={() => openMacSetting(macPermissions.audio_settings_url)}
-              >
-                <ExternalLink size={13} /> Open Settings
-              </button>
-            </div>
-            <div className="folder-row">
-              <div className="stack">
-                <strong>Microphone</strong>
-                <span className="muted">For your voice</span>
-              </div>
-              <button
-                type="button"
-                className="button"
-                onClick={() => openMacSetting(macPermissions.mic_settings_url)}
-              >
-                <ExternalLink size={13} /> Open Settings
-              </button>
-            </div>
-            <div className="folder-row">
-              <div className="stack">
-                <strong>Input Monitoring</strong>
-                <span className="muted">For hotkeys</span>
-              </div>
-              <button
-                type="button"
-                className="button"
-                onClick={() => openMacSetting(INPUT_MONITORING_SETTINGS_URL)}
-              >
-                <ExternalLink size={13} /> Open Settings
-              </button>
-            </div>
+            ))}
           </div>
         </>
       )}
@@ -597,36 +581,42 @@ export const SettingsView: React.FC = () => {
                 }
               />
             </div>
-            <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>HDR display color</span>
-              <Dropdown
-                label="HDR display color"
-                disabled={!draft}
-                value={hdrMode}
-                options={HDR_MODES}
-                onChange={(mode) =>
-                  draft &&
-                  setDraft({
-                    ...draft,
-                    recording: {
-                      ...draft.recording,
-                      hdr_enabled: mode === 'hdr',
-                      hdr_auto_tonemap: mode === 'auto_sdr',
-                    },
-                  })
-                }
-              />
+            {!isMac && (
+              <div className="settings-field" style={{ marginBottom: 0 }}>
+                <span>HDR display color</span>
+                <Dropdown
+                  label="HDR display color"
+                  disabled={!draft}
+                  value={hdrMode}
+                  options={HDR_MODES}
+                  onChange={(mode) =>
+                    draft &&
+                    setDraft({
+                      ...draft,
+                      recording: {
+                        ...draft.recording,
+                        hdr_enabled: mode === 'hdr',
+                        hdr_auto_tonemap: mode === 'auto_sdr',
+                      },
+                    })
+                  }
+                />
+              </div>
+            )}
+          </div>
+          {!isMac && (
+            <div className="muted" style={{ fontSize: 12 }}>
+              For Windows HDR displays. Tone-mapping uses extra memory at 1440p/4K.
             </div>
-          </div>
-          <div className="muted" style={{ fontSize: 12 }}>
-            Only matters when Windows HDR is on. Converting or recording HDR copies every frame through your PC&rsquo;s memory, which can slow a game down at 1440p or 4K.
-          </div>
+          )}
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Keep running in system tray when closed</div>
+              <div>{isMac ? 'Keep running in menu bar when closed' : 'Keep running in system tray when closed'}</div>
               <div className="toggle-description">
-                Closing the window hides it to the tray and keeps recording replays. Right-click the tray icon to quit.
+                {isMac
+                  ? 'Hides window to the menu bar and keeps recording.'
+                  : 'Hides window to the tray and keeps recording.'}
               </div>
             </div>
             <input
@@ -716,7 +706,7 @@ export const SettingsView: React.FC = () => {
               }}
             />
             <span className="muted" style={{ fontSize: 11.5 }}>
-              Comma-separated app names captured on their own Voice Chat track so you can adjust or caption them separately from Game, System, and Microphone audio.
+              Split onto a separate Voice Chat track for mixing &amp; captions.
             </span>
           </label>
 
@@ -910,7 +900,7 @@ export const SettingsView: React.FC = () => {
           <div className="stack" style={{ minWidth: 0, flex: 1 }}>
             <strong>Clips folder</strong>
             <span className="mono muted" style={{ overflowWrap: 'anywhere' }}>
-              {draft?.output_dir ?? 'Videos/TruongClips'}
+              {draft?.output_dir ?? (isMac ? 'Movies/TruongClips' : 'Videos/TruongClips')}
             </span>
           </div>
           <div className="row" style={{ gap: 6, flexShrink: 0 }}>
@@ -937,9 +927,9 @@ export const SettingsView: React.FC = () => {
         <div className="card-body stack-md">
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Folder per game</div>
+              <div>Folder per app</div>
               <div className="toggle-description">
-                Like Valorant or Desktop
+                Organize clips into app subfolders
               </div>
             </div>
             <input

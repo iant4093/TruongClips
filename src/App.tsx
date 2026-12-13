@@ -361,23 +361,50 @@ export const App: React.FC = () => {
               void refreshDaemon();
             }}
           >
-            <div className="resource-row">
-              <span className="row" style={{ gap: 6 }}>
-                <span className={`ws-dot ${daemonConnected ? 'is-connected' : 'is-warn'}`} />
-                Recorder
-              </span>
-              <span>{daemonConnected ? formatStateLabel(daemonStatus?.state) : 'Off'}</span>
-            </div>
-            <div className="resource-row">
-              <span>Replay</span>
-              <span>
-                {!daemonStatus
-                  ? '—'
-                  : daemonStatus.replay_enabled === false
-                    ? 'Off'
-                    : `Last ${formatSeconds(daemonStatus.buffer.target_secs)}`}
-              </span>
-            </div>
+            {(() => {
+              const st = daemonStatus?.state;
+              const replayOn = daemonStatus?.replay_enabled !== false;
+              const dotClass = !daemonConnected
+                ? 'is-off'
+                : st === 'recording_session'
+                  ? 'is-recording'
+                  : st === 'buffering' && replayOn
+                    ? 'is-connected'
+                    : st === 'idle' || !replayOn
+                      ? 'is-off'
+                      : 'is-warn';
+              const micMuted = daemonStatus?.privacy_mode_active ?? false;
+              return (
+                <>
+                  <div className="resource-row">
+                    <span className="row" style={{ gap: 6 }}>
+                      <span className={`ws-dot ${dotClass}`} />
+                      Recorder
+                    </span>
+                    <span>{daemonConnected ? formatStateLabel(st) : 'Off'}</span>
+                  </div>
+                  <div className="resource-row">
+                    <span>Replay</span>
+                    <span>
+                      {!daemonConnected || !daemonStatus
+                        ? 'Off'
+                        : !replayOn
+                          ? 'Off'
+                          : `Last ${formatSeconds(daemonStatus.buffer.target_secs)}`}
+                    </span>
+                  </div>
+                  <div className="resource-row">
+                    <span>Mic</span>
+                    <span className="row" style={{ gap: 5 }}>
+                      <span
+                        className={`ws-dot ${!daemonConnected ? 'is-off' : micMuted ? 'is-warn' : 'is-connected'}`}
+                      />
+                      {!daemonConnected ? '—' : micMuted ? 'Muted' : 'On'}
+                    </span>
+                  </div>
+                </>
+              );
+            })()}
           </button>
           {navButton(SETTINGS_NAV)}
         </nav>
@@ -448,39 +475,43 @@ export const App: React.FC = () => {
           aria-labelledby="tcc-modal-title"
         >
           <div className="panel confirm-dialog">
-            <h3 id="tcc-modal-title">Turn recording back on</h3>
+            <h3 id="tcc-modal-title">macOS Permissions Needed</h3>
             <p>
-              After an update, macOS may stop TruongClips from recording. In System Settings, turn{' '}
-              <strong>Screen Recording</strong> and <strong>System Audio Recording</strong> off and
-              on again for TruongClips.
+              Allow TruongClips in System Settings so screen, audio, mic, and global hotkeys work.
+              After an update, toggle them off and back on if needed.
             </p>
             <div className="stack" style={{ gap: 8 }}>
-              <button
-                type="button"
-                className="button"
-                onClick={() => {
-                  if (isTauriRuntime()) {
-                    void openShellUrl(macPermissions.screen_settings_url).catch((err) =>
-                      pushToast('error', String(err)),
-                    );
-                  }
-                }}
-              >
-                <ExternalLink size={13} /> Screen Recording
-              </button>
-              <button
-                type="button"
-                className="button"
-                onClick={() => {
-                  if (isTauriRuntime()) {
-                    void openShellUrl(macPermissions.audio_settings_url).catch((err) =>
-                      pushToast('error', String(err)),
-                    );
-                  }
-                }}
-              >
-                <ExternalLink size={13} /> System Audio Recording
-              </button>
+              {(
+                [
+                  ['Screen Recording', macPermissions.screen_recording, macPermissions.screen_settings_url],
+                  ['System Audio', macPermissions.system_audio, macPermissions.audio_settings_url],
+                  ['Microphone', macPermissions.microphone, macPermissions.mic_settings_url],
+                  [
+                    'Input Monitoring (Hotkeys)',
+                    macPermissions.input_monitoring ?? 'granted',
+                    macPermissions.input_monitoring_settings_url ||
+                      'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent',
+                  ],
+                ] as const
+              ).map(([label, state, url]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="button row-between"
+                  onClick={() => {
+                    if (isTauriRuntime()) {
+                      void openShellUrl(url).catch((err) => pushToast('error', String(err)));
+                    }
+                  }}
+                >
+                  <span className="row" style={{ gap: 6 }}>
+                    <ExternalLink size={13} /> {label}
+                  </span>
+                  <span className={`badge ${state === 'granted' ? 'badge-ok' : 'badge-warn'}`}>
+                    {state === 'granted' ? 'On' : 'Needed'}
+                  </span>
+                </button>
+              ))}
             </div>
             <div className="confirm-actions">
               <button

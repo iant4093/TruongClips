@@ -166,8 +166,9 @@ describe('TruongClips Studio Shell', () => {
     });
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText('Turn recording back on')).toBeInTheDocument();
+      expect(screen.getByText('macOS Permissions Needed')).toBeInTheDocument();
     });
+    expect(screen.getByRole('button', { name: /Input Monitoring/i })).toBeInTheDocument();
   });
 
   it('supports Zoom 16:9 slider, removable middle-cut blocks, and Replace Original confirmation in Editor', async () => {
@@ -320,5 +321,67 @@ describe('TruongClips Studio Shell', () => {
     fireEvent.click(audioToggle);
     expect(audioToggle).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByLabelText('Voice Chat volume')).toBeInTheDocument();
+  });
+
+  it('supports inline clip renaming with app pill and shows accurate sidebar recorder & mic status', async () => {
+    useStudioStore.setState({
+      activeView: 'library',
+      clips: [sampleClip],
+      daemonConnected: true,
+      daemonStatus: {
+        protocol_version: 1,
+        daemon_version: '0.1.175',
+        pid: 1234,
+        platform: 'windows',
+        uptime_secs: 60,
+        state: 'idle',
+        replay_enabled: false,
+        active_game: null,
+        capture_target: { kind: 'active_game_or_display' },
+        privacy_mode_active: true,
+        buffer: {
+          mode: 'crash_safe_disk',
+          buffered_secs: 0,
+          target_secs: 120,
+          memory_bytes: 0,
+          disk_bytes: 0,
+        },
+        gpu: {
+          adapter_name: 'RTX',
+          available_backends: ['nvenc'],
+          supported_codecs: ['h264'],
+          software_fallback_only: false,
+        },
+        health: {
+          avg_fps: 60,
+          dropped_frames: 0,
+          encoder_load_pct: null,
+          active_encoder: null,
+          active_codec: null,
+          silent_mic_warning: false,
+          on_battery: false,
+          sleep_guard_active: false,
+        },
+        competing_recorders: [],
+      },
+    });
+    const { container } = render(<App />);
+
+    // Bottom-left status card shows gray dot (not green) when Instant Replay is Off, plus Mic Muted
+    const dots = container.querySelectorAll('.sidebar-resources .ws-dot');
+    expect(dots[0]?.classList.contains('is-off')).toBe(true);
+    expect(dots[0]?.classList.contains('is-connected')).toBe(false);
+    expect(screen.getByText('Mic')).toBeInTheDocument();
+    expect(screen.getByText('Muted')).toBeInTheDocument();
+
+    // Rename clip inline from Library card -> shows custom title + source app pill
+    fireEvent.click(screen.getByRole('button', { name: 'Rename Valorant' }));
+    const input = screen.getByLabelText('Clip name');
+    fireEvent.change(input, { target: { value: 'Clutch Ace' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => {
+      expect(screen.getByText('Clutch Ace')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Valorant')).toBeInTheDocument();
   });
 });

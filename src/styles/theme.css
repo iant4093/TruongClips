@@ -90,9 +90,69 @@ button svg { flex-shrink: 0; }
 .sidebar-resources.is-active { background: rgba(255, 255, 255, 0.075); border-color: var(--border-strong); }
 .resource-row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .resource-row > span:first-child { color: var(--text-secondary); }
-.ws-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #666; }
+.ws-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #666; flex-shrink: 0; }
 .ws-dot.is-connected { background: var(--ok); }
+.ws-dot.is-recording { background: var(--danger-text); }
 .ws-dot.is-warn { background: var(--warn-text); }
+.ws-dot.is-off { background: #666; }
+
+/* Inline Clip Rename */
+.clip-rename-input {
+  width: 100%;
+  min-width: 120px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: #141416;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 500;
+  outline: none;
+}
+.clip-title-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.clip-title-btn:hover .clip-rename-hint {
+  opacity: 0.9;
+}
+.clip-rename-hint {
+  opacity: 0.35;
+  flex-shrink: 0;
+  transition: opacity 120ms ease;
+}
+.clip-card-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+.clip-card-app-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* Workspace Header & Windows 11 Caption Buttons */
 .workspace { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
