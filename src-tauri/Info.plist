@@ -8,5 +8,8 @@
   <string>TruongClips uses Screen Recording to capture your games and display into the local instant-replay buffer.</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>TruongClips uses System Audio Recording to capture game and app audio tracks locally without virtual drivers.</string>
+  <!-- Tells TruongLauncher this build handles --uninstall-cleanup. -->
+  <key>TruongUninstallCleanup</key>
+  <true/>
 </dict>
 </plist>
