@@ -74,16 +74,15 @@ describe('TruongClips Studio Shell', () => {
     expect(screen.getByRole('slider', { name: 'Trim start' })).toBeInTheDocument();
     expect(screen.getByRole('slider', { name: 'Trim end' })).toBeInTheDocument();
     expect(screen.getByText('Discord 10 MB')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('tab', { name: /Crop/i }));
     expect(screen.getByText('Vertical (Center)')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('tab', { name: /Captions/i }));
     expect(screen.getByRole('button', { name: /Generate/i })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Caption font' })).toBeInTheDocument();
     expect(screen.getByRole('combobox', { name: 'Caption engine' })).toBeInTheDocument();
     expect(screen.getByRole('combobox', { name: 'Caption accuracy tier' })).toBeInTheDocument();
 
-    // Switching Caption engine to NVIDIA Parakeet updates the tier details to Parakeet TDT
+    // Switching Caption font persists selection and switching engine to Parakeet updates tier details
+    fireEvent.click(screen.getByRole('combobox', { name: 'Caption font' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Bold Impact' }));
     fireEvent.click(screen.getByRole('combobox', { name: 'Caption engine' }));
     fireEvent.click(screen.getByRole('option', { name: 'NVIDIA Parakeet' }));
     expect(screen.getByText('NVIDIA Parakeet · Balanced')).toBeInTheDocument();
@@ -178,10 +177,11 @@ describe('TruongClips Studio Shell', () => {
       clips: [sampleClip],
     });
     render(<App />);
-    fireEvent.click(screen.getByRole('tab', { name: /Crop/i }));
     await waitFor(() => {
       expect(screen.getByText('Zoom')).toBeInTheDocument();
     });
+    expect(screen.getByLabelText('Caption font')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Export Clip/i })).toBeInTheDocument();
     fireEvent.click(screen.getByText('Zoom'));
     expect(screen.getByText(/Zoom Level/i)).toBeInTheDocument();
 

@@ -324,6 +324,52 @@ pub fn dxgi_adapter_and_output_for_device(device_name: &str) -> Option<(u32, u32
     }
 }
 
+/// Returns the Windows DXGI display rotation in clockwise degrees (`0`, `90`, `180`, or `270`) for
+/// `device_name` (e.g. `\\.\DISPLAY2`). Vertical/portrait monitors rotated in Windows Display
+/// Settings report `90` or `270`; DXGI `ddagrab` captures the unrotated scanout buffer unless
+/// rotated back or captured via WGC (`gfxcapture`), which delivers already-rotated portrait frames.
+pub fn windows_display_rotation_deg(device_name: &str) -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
+        };
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+            let mut adapter_idx = 0u32;
+            while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                let mut out_idx = 0u32;
+                while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
+                    if let Ok(desc) = unsafe { output.GetDesc() } {
+                        let end = desc
+                            .DeviceName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.DeviceName.len());
+                        let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                        if name.eq_ignore_ascii_case(device_name) {
+                            return match desc.Rotation {
+                                r if r == DXGI_MODE_ROTATION_ROTATE90 => 90,
+                                r if r == DXGI_MODE_ROTATION_ROTATE180 => 180,
+                                r if r == DXGI_MODE_ROTATION_ROTATE270 => 270,
+                                _ => 0,
+                            };
+                        }
+                    }
+                    out_idx += 1;
+                }
+                adapter_idx += 1;
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = device_name;
+        0
+    }
+}
+
 /// Classifies a Windows GPU adapter description & PCI vendor ID into hardware encoding capabilities.
 /// Automatically detects encoder-less GPUs (e.g. GT 1030, RX 6400, RX 6500 XT) and falls back to x264.
 pub fn classify_windows_gpu(vendor_id: u32, adapter_name: &str) -> GpuCapabilities {

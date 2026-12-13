@@ -1810,6 +1810,7 @@ pub fn save_clip_edit(
             "ducking": edit.ducking,
             "hdr_to_sdr": edit.hdr_to_sdr,
             "burn_captions": edit.burn_captions,
+            "caption_font": edit.caption_font,
         }))
         .map_err(|e| e.to_string())?,
         crop_json: serde_json::to_string(&edit.crop).map_err(|e| e.to_string())?,

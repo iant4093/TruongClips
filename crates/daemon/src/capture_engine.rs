@@ -1459,6 +1459,30 @@ fn recording_box(config: &AppConfig) -> (u32, u32) {
     }
 }
 
+/// Rotates a landscape bounding box `(max_w, max_h)` into portrait `(max_h, max_w)` whenever the
+/// captured monitor is vertical (`height > width`), so a 1440x2560 or 1080x1920 vertical monitor
+/// records at true full portrait resolution instead of being crushed to a 16:9 landscape height cap.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn orient_box_for_monitor(max_w: u32, max_h: u32, mon: Option<&MonitorInfo>) -> (u32, u32) {
+    if mon.is_some_and(|m| m.height > m.width) && max_w > max_h {
+        (max_h, max_w)
+    } else {
+        (max_w, max_h)
+    }
+}
+
+/// FFmpeg filter that restores an unrotated DXGI `ddagrab` scanout buffer back to upright desktop
+/// orientation for a display rotated `rotation_deg` degrees clockwise in Windows Display Settings.
+#[cfg(any(target_os = "windows", test))]
+fn dxgi_unrotate_filter(rotation_deg: u32) -> Option<&'static str> {
+    match rotation_deg {
+        90 => Some("transpose=2"),
+        180 => Some("hflip,vflip"),
+        270 => Some("transpose=1"),
+        _ => None,
+    }
+}
+
 /// CPU scale filter that only ever shrinks the picture to fit `max_w`x`max_h`, keeps its shape
 /// (no black bars) and keeps both sides even for the encoder.
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
@@ -1546,23 +1570,26 @@ fn build_capture_profiles(
             .iter()
             .copied()
             .find(|b| is_hardware_encoder_backend(*b));
-        let (target_w, target_h) = recording_box(config);
-        // Paths that convert colour on the CPU stop at 1440p, so a 4K screen on those fallbacks
-        // doesn't eat a whole CPU core just reshuffling pixels.
-        let cpu_scale_vf = |pix_fmt: &str| {
-            shrink_to_fit_vf(
-                target_w.min(CPU_CONVERT_MAX_W),
-                target_h.min(CPU_CONVERT_MAX_H),
-                pix_fmt,
-            )
-        };
-        let x264_scale_vf =
-            shrink_to_fit_vf(target_w.min(CPU_MAX_W), target_h.min(CPU_MAX_H), "yuv420p");
         let is_window_target = matches!(
             config.recording.capture_target,
             CaptureTarget::Window { .. }
         );
         let selected_mon = resolve_windows_monitor(monitors, &config.recording.capture_target);
+        let selected_mon_info = selected_mon.map(|(_, m)| m);
+        let (raw_target_w, raw_target_h) = recording_box(config);
+        let (target_w, target_h) =
+            orient_box_for_monitor(raw_target_w, raw_target_h, selected_mon_info);
+        let (cpu_conv_w, cpu_conv_h) =
+            orient_box_for_monitor(CPU_CONVERT_MAX_W, CPU_CONVERT_MAX_H, selected_mon_info);
+        let (cpu_max_w, cpu_max_h) =
+            orient_box_for_monitor(CPU_MAX_W, CPU_MAX_H, selected_mon_info);
+        // Paths that convert colour on the CPU stop at 1440p (or 1440x2560 on portrait screens),
+        // so a 4K screen on those fallbacks doesn't eat a whole CPU core just reshuffling pixels.
+        let cpu_scale_vf = |pix_fmt: &str| {
+            shrink_to_fit_vf(target_w.min(cpu_conv_w), target_h.min(cpu_conv_h), pix_fmt)
+        };
+        let x264_scale_vf =
+            shrink_to_fit_vf(target_w.min(cpu_max_w), target_h.min(cpu_max_h), "yuv420p");
         let mut gdi_input_args = base_args();
         gdi_input_args.extend([
             "-f".into(),
@@ -1602,6 +1629,10 @@ fn build_capture_profiles(
                 let hdr_info = selected_mon
                     .map(|(_, m)| truongclips_platform_win::windows_display_hdr_info(&m.id))
                     .unwrap_or_default();
+                let rotation_deg = selected_mon
+                    .map(|(_, m)| truongclips_platform_win::windows_display_rotation_deg(&m.id))
+                    .unwrap_or(0);
+                let unrotate_vf = dxgi_unrotate_filter(rotation_deg);
                 let mut dda_args = base_args();
                 if adapter_idx > 0 {
                     dda_args.extend([
@@ -1612,9 +1643,12 @@ fn build_capture_profiles(
                     ]);
                 }
                 let grab = format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1");
-                // Windows Graphics Capture (`gfxcapture`) composites the real native cursor onto
-                // 16-bit HDR (`rgbaf16`) cleanly without `ddagrab`'s FP16 black-box cursor bug.
+                // Windows Graphics Capture (`gfxcapture`) composites the real native cursor AND
+                // delivers already-rotated logical portrait/landscape frames from DWM cleanly.
                 let wgc_mon_idx = selected_mon.map_or(0, |(idx, _)| idx as u32);
+                let grab_wgc_sdr = format!(
+                    "gfxcapture=monitor_idx={wgc_mon_idx}:max_framerate={fps}:capture_cursor=1:display_border=0"
+                );
                 let grab_wgc_hdr = format!(
                     "gfxcapture=monitor_idx={wgc_mon_idx}:max_framerate={fps}:capture_cursor=1:display_border=0:output_fmt=16bit"
                 );
@@ -1629,8 +1663,8 @@ fn build_capture_profiles(
                     fit_within(
                         m.width,
                         m.height,
-                        target_w.min(CPU_CONVERT_MAX_W),
-                        target_h.min(CPU_CONVERT_MAX_H),
+                        target_w.min(cpu_conv_w),
+                        target_h.min(cpu_conv_h),
                     )
                 });
                 let placebo_size = hdr_scaled_dims
@@ -1741,22 +1775,136 @@ fn build_capture_profiles(
                     }
                 }
 
-                // Fastest path for SDR displays (and fallback if Vulkan libplacebo is unavailable):
-                // frames stay on the GPU from capture to encoder.
-                if matches!(backend, EncoderBackend::Nvenc | EncoderBackend::Amf) {
-                    let mut filter = grab.clone();
-                    if let Some((w, h)) = scaled_dims {
-                        filter.push_str(&format!(",scale_d3d11=width={w}:height={h}:format=nv12"));
-                    } else {
-                        // Convert to NV12 on the GPU at full size too, so the encoder gets the
-                        // same video colour format as before instead of raw desktop RGB.
-                        filter.push_str(",scale_d3d11=format=nv12");
+                // Fastest path for unrotated SDR displays: zero-copy `ddagrab` -> `scale_d3d11` on GPU.
+                // For rotated displays (e.g. vertical/portrait monitors), `ddagrab` outputs the raw
+                // sideways hardware scanout buffer; prefer WGC (`gfxcapture`), which delivers upright
+                // portrait frames directly from DWM, with `ddagrab` + `transpose` as fallback.
+                if let Some(rot_filter) = unrotate_vf {
+                    let sdr_placebo_size = scaled_dims
+                        .map(|(w, h)| format!("w={w}:h={h}:"))
+                        .unwrap_or_default();
+                    let wgc_gpu_filter = format!(
+                        "{grab_wgc_sdr},hwdownload,format=bgra,\
+                         libplacebo=fps={fps}:{sdr_placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
+                         color_primaries=bt709:color_trc=bt709:range=tv:\
+                         dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
+                    );
+                    let mut wgc_gpu_input = base_args();
+                    wgc_gpu_input.extend(["-filter_complex".into(), wgc_gpu_filter]);
+                    let mut wgc_gpu_video = video_encode_args(
+                        None,
+                        fps,
+                        enc,
+                        encoder_quality_args(backend, codec, cqp, true),
+                    );
+                    wgc_gpu_video.extend([
+                        "-color_primaries".into(),
+                        "bt709".into(),
+                        "-color_trc".into(),
+                        "bt709".into(),
+                        "-colorspace".into(),
+                        "bt709".into(),
+                        "-color_range".into(),
+                        "tv".into(),
+                    ]);
+                    profiles.push(CaptureProfile {
+                        label: format!("Windows WGC Portrait GPU (monitor {wgc_mon_idx}) + {enc}"),
+                        input_args: wgc_gpu_input,
+                        video_inputs: 0,
+                        video_map: "[v]".into(),
+                        video_args: wgc_gpu_video,
+                        anchor: AudioAnchor::FfmpegStart,
+                        backend,
+                        codec,
+                    });
+
+                    let wgc_cpu_filter = format!(
+                        "{grab_wgc_sdr},hwdownload,format=bgra,{}[v]",
+                        cpu_scale_vf(hw_pix_fmt)
+                    );
+                    let mut wgc_cpu_input = base_args();
+                    wgc_cpu_input.extend(["-filter_complex".into(), wgc_cpu_filter]);
+                    profiles.push(CaptureProfile {
+                        label: format!("Windows WGC Portrait (monitor {wgc_mon_idx}) + {enc}"),
+                        input_args: wgc_cpu_input,
+                        video_inputs: 0,
+                        video_map: "[v]".into(),
+                        video_args: video_encode_args(
+                            None,
+                            fps,
+                            enc,
+                            encoder_quality_args(backend, codec, cqp, true),
+                        ),
+                        anchor: AudioAnchor::FfmpegStart,
+                        backend,
+                        codec,
+                    });
+
+                    let dda_rot_filter = format!(
+                        "{grab},hwdownload,format=bgra,{rot_filter},{}[v]",
+                        cpu_scale_vf(hw_pix_fmt)
+                    );
+                    let mut input_args = dda_args;
+                    input_args.extend(["-filter_complex".into(), dda_rot_filter]);
+                    profiles.push(CaptureProfile {
+                        label: format!(
+                            "Windows DXGI ddagrab rotated {rotation_deg}° (monitor {output_idx}) + {enc}"
+                        ),
+                        input_args,
+                        video_inputs: 0,
+                        video_map: "[v]".into(),
+                        video_args: video_encode_args(
+                            None,
+                            fps,
+                            enc,
+                            encoder_quality_args(backend, codec, cqp, true),
+                        ),
+                        anchor: AudioAnchor::FfmpegStart,
+                        backend,
+                        codec,
+                    });
+                } else {
+                    if matches!(backend, EncoderBackend::Nvenc | EncoderBackend::Amf) {
+                        let mut filter = grab.clone();
+                        if let Some((w, h)) = scaled_dims {
+                            filter.push_str(&format!(
+                                ",scale_d3d11=width={w}:height={h}:format=nv12"
+                            ));
+                        } else {
+                            // Convert to NV12 on the GPU at full size too, so the encoder gets the
+                            // same video colour format as before instead of raw desktop RGB.
+                            filter.push_str(",scale_d3d11=format=nv12");
+                        }
+                        filter.push_str("[v]");
+                        let mut input_args = dda_args.clone();
+                        input_args.extend(["-filter_complex".into(), filter]);
+                        profiles.push(CaptureProfile {
+                            label: format!(
+                                "Windows DXGI ddagrab GPU (monitor {output_idx}) + {enc}"
+                            ),
+                            input_args,
+                            video_inputs: 0,
+                            video_map: "[v]".into(),
+                            video_args: video_encode_args(
+                                None,
+                                fps,
+                                enc,
+                                encoder_quality_args(backend, codec, cqp, true),
+                            ),
+                            anchor: AudioAnchor::FfmpegStart,
+                            backend,
+                            codec,
+                        });
                     }
-                    filter.push_str("[v]");
-                    let mut input_args = dda_args.clone();
+
+                    let filter = format!(
+                        "{grab},hwdownload,format=bgra,{}[v]",
+                        cpu_scale_vf(hw_pix_fmt)
+                    );
+                    let mut input_args = dda_args;
                     input_args.extend(["-filter_complex".into(), filter]);
                     profiles.push(CaptureProfile {
-                        label: format!("Windows DXGI ddagrab GPU (monitor {output_idx}) + {enc}"),
+                        label: format!("Windows DXGI ddagrab (monitor {output_idx}) + {enc}"),
                         input_args,
                         video_inputs: 0,
                         video_map: "[v]".into(),
@@ -1771,28 +1919,6 @@ fn build_capture_profiles(
                         codec,
                     });
                 }
-
-                let filter = format!(
-                    "{grab},hwdownload,format=bgra,{}[v]",
-                    cpu_scale_vf(hw_pix_fmt)
-                );
-                let mut input_args = dda_args;
-                input_args.extend(["-filter_complex".into(), filter]);
-                profiles.push(CaptureProfile {
-                    label: format!("Windows DXGI ddagrab (monitor {output_idx}) + {enc}"),
-                    input_args,
-                    video_inputs: 0,
-                    video_map: "[v]".into(),
-                    video_args: video_encode_args(
-                        None,
-                        fps,
-                        enc,
-                        encoder_quality_args(backend, codec, cqp, true),
-                    ),
-                    anchor: AudioAnchor::FfmpegStart,
-                    backend,
-                    codec,
-                });
             }
 
             profiles.push(CaptureProfile {
@@ -1826,14 +1952,24 @@ fn build_capture_profiles(
 
     #[cfg(target_os = "macos")]
     {
-        let _ = monitors;
         let vt_enc = ffmpeg_video_encoder_name(EncoderBackend::VideoToolbox, codec);
-        let (target_w, target_h) = recording_box(config);
+        let selected_mon_info = match &config.recording.capture_target {
+            CaptureTarget::Monitor { id, .. } => monitors.iter().find(|m| m.id == *id),
+            _ => monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| monitors.first()),
+        };
+        let (raw_target_w, raw_target_h) = recording_box(config);
+        let (target_w, target_h) =
+            orient_box_for_monitor(raw_target_w, raw_target_h, selected_mon_info);
+        let (cpu_max_w, cpu_max_h) =
+            orient_box_for_monitor(CPU_MAX_W, CPU_MAX_H, selected_mon_info);
         // NV12 straight from the screen grabber is VideoToolbox's native format, which skips a
         // full-frame colour conversion on the CPU for every frame.
         let scale_vf = shrink_to_fit_vf(target_w, target_h, "nv12");
         let x264_scale_vf =
-            shrink_to_fit_vf(target_w.min(CPU_MAX_W), target_h.min(CPU_MAX_H), "yuv420p");
+            shrink_to_fit_vf(target_w.min(cpu_max_w), target_h.min(cpu_max_h), "yuv420p");
         let screen_idx = preprobed
             .avfoundation
             .clone()
@@ -2049,5 +2185,44 @@ mod tests {
         // Two 5-second runs: nearly all of both made it into the clip.
         assert!(text.contains("codec_type=video|duration=9."), "{text}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portrait_monitor_orients_recording_box_and_maps_dxgi_rotation() {
+        let portrait = MonitorInfo {
+            id: r"\\.\DISPLAY2".into(),
+            name: "Display 2".into(),
+            width: 1440,
+            height: 2560,
+            offset_x: 2560,
+            offset_y: 0,
+            refresh_hz: 144,
+            is_primary: false,
+        };
+        let landscape = MonitorInfo {
+            width: 2560,
+            height: 1440,
+            ..portrait.clone()
+        };
+
+        assert_eq!(
+            orient_box_for_monitor(3840, 2160, Some(&portrait)),
+            (2160, 3840)
+        );
+        assert_eq!(
+            orient_box_for_monitor(1920, 1080, Some(&portrait)),
+            (1080, 1920)
+        );
+        assert_eq!(
+            orient_box_for_monitor(3840, 2160, Some(&landscape)),
+            (3840, 2160)
+        );
+        assert_eq!(fit_within(1440, 2560, 2160, 3840), None);
+        assert_eq!(fit_within(1440, 2560, 1080, 1920), Some((1080, 1920)));
+
+        assert_eq!(dxgi_unrotate_filter(0), None);
+        assert_eq!(dxgi_unrotate_filter(90), Some("transpose=2"));
+        assert_eq!(dxgi_unrotate_filter(180), Some("hflip,vflip"));
+        assert_eq!(dxgi_unrotate_filter(270), Some("transpose=1"));
     }
 }

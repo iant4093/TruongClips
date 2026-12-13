@@ -28,12 +28,14 @@ describe('VideoPlayer', () => {
     const { container } = render(
       <VideoPlayer
         src="clip.mp4"
+        captionFont="impact"
         captions={[{ id: 1, start_ms: 0, end_ms: 5000, text: 'Clip that!' }]}
       />,
     );
     const overlay = container.querySelector('.player-caption-overlay') as HTMLDivElement;
     expect(overlay.textContent).toBe('Clip that!');
     expect(overlay.style.display).toBe('block');
+    expect(overlay.style.fontFamily).toContain('Impact');
 
     const ccBtn = screen.getByRole('button', { name: 'Hide captions' });
     fireEvent.click(ccBtn);

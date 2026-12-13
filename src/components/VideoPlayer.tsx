@@ -3,12 +3,13 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Maximize, Minimize, Pause, Play, Subtitles, Volume1, Volume2, VolumeX } from 'lucide-react';
 import { isTauriRuntime } from '../lib/tauri';
 import {
+  getCaptionFontOption,
   loadPreviewMuted,
   loadPreviewVolume,
   savePreviewMuted,
   savePreviewVolume,
 } from '../lib/playerPrefs';
-import type { CaptionSegment } from '../types/ipc';
+import type { CaptionFontId, CaptionSegment } from '../types/ipc';
 
 function formatClock(totalSecs: number): string {
   if (!Number.isFinite(totalSecs) || totalSecs < 0) return '0:00';
@@ -27,6 +28,8 @@ interface VideoPlayerProps extends VideoProps {
   overlay?: React.ReactNode;
   /** Optional caption segments rendered live inside the player stage (normal + fullscreen). */
   captions?: CaptionSegment[];
+  /** Selected caption font style applied to live captions (normal + fullscreen). */
+  captionFont?: CaptionFontId;
   /** Hides the floating player scrub/control overlay while inline (e.g. inside the NLE Editor), showing controls only when fullscreen. */
   hideInlineControls?: boolean;
   /** Controlled captions visibility when the host renders its own CC toggle. */
@@ -52,6 +55,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   videoRef: externalRef,
   overlay,
   captions,
+  captionFont,
   hideInlineControls = false,
   showCaptions: controlledShowCaptions,
   onToggleCaptions,
@@ -397,7 +401,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         ref={captionRef}
         className="player-caption-overlay"
         aria-live="off"
-        style={{ display: 'none' }}
+        style={{
+          display: 'none',
+          fontFamily: getCaptionFontOption(captionFont).fontFamily,
+          fontWeight: getCaptionFontOption(captionFont).fontWeight,
+          letterSpacing: getCaptionFontOption(captionFont).letterSpacing,
+        }}
       />
       {showOverlayControls && (
         <div className="player-controls" onClick={(e) => e.stopPropagation()}>

@@ -589,6 +589,19 @@ pub fn choose_export_encoder(
     (EncoderBackend::X264, VideoCodec::H264)
 }
 
+/// Maps a user-selected caption font preset ID to a safe, allowlisted FFmpeg/libass `force_style`
+/// string using cross-platform fonts present on both Windows and macOS.
+fn caption_force_style(font_id: Option<&str>) -> &'static str {
+    match font_id.unwrap_or("sans") {
+        "impact" => "FontName=Impact,FontSize=22,Bold=0,Outline=2.2,Shadow=1,MarginV=22",
+        "rounded" => "FontName=Trebuchet MS,FontSize=20,Bold=1,Outline=1.8,Shadow=0.8,MarginV=22",
+        "serif" => "FontName=Georgia,FontSize=20,Bold=1,Outline=1.6,Shadow=0.8,MarginV=22",
+        "mono" => "FontName=Courier New,FontSize=19,Bold=1,Outline=1.6,Shadow=0.8,MarginV=22",
+        "playful" => "FontName=Comic Sans MS,FontSize=20,Bold=1,Outline=1.8,Shadow=0.8,MarginV=22",
+        _ => "FontName=Arial,FontSize=20,Bold=1,Outline=1.8,Shadow=0.8,MarginV=22",
+    }
+}
+
 /// Escapes a filesystem path for FFmpeg's `subtitles=filename='...'` single-quoted option.
 /// Strips control characters and applies FFmpeg's two-level quoting (`'` -> `'\\\''`, `:` -> `\:`).
 pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
@@ -1013,7 +1026,10 @@ pub fn build_export_plan(
     if edit.burn_captions {
         if let Some(srt) = captions_srt_path {
             let escaped = escape_ffmpeg_filter_path(srt);
-            vfilters.push(format!("subtitles=filename='{escaped}'"));
+            let style = caption_force_style(edit.caption_font.as_deref());
+            vfilters.push(format!(
+                "subtitles=filename='{escaped}':force_style='{style}'"
+            ));
         }
     }
 
@@ -3776,5 +3792,37 @@ mod tests {
         assert!(cut_plan.args.windows(2).any(|w| w == ["-map", "[aout_1]"]));
         assert!(cut_plan.args.windows(2).any(|w| w == ["-map", "[aout_2]"]));
         assert!(!cut_plan.args.iter().any(|a| a.contains("amix=")));
+    }
+
+    #[test]
+    fn burn_captions_applies_allowlisted_font_force_style() {
+        let edit = ClipEditPayload {
+            burn_captions: true,
+            caption_font: Some("impact".into()),
+            ..Default::default()
+        };
+        let plan = build_export_plan(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            10_000,
+            1,
+            &edit,
+            ExportPreset::OriginalQuality,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            false,
+            Some(Path::new("captions.srt")),
+            false,
+        );
+        assert!(
+            plan.args
+                .iter()
+                .any(|a| a.contains("subtitles=") && a.contains("FontName=Impact")),
+            "expected Impact force_style in {:?}",
+            plan.args
+        );
+
+        // Unknown / untrusted font IDs always fall back to safe allowlisted Arial.
+        assert!(caption_force_style(Some("evil';drop")).contains("FontName=Arial"));
     }
 }

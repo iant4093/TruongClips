@@ -352,18 +352,71 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   flex-wrap: wrap;
   flex-shrink: 0;
 }
-.editor-inspector-grid {
+.editor-tools-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   align-items: start;
+  margin-bottom: 14px;
+}
+.editor-tools-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.editor-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.015);
+}
+.editor-captions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.editor-bookmarks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.editor-export-bottom {
+  margin-bottom: 16px;
+}
+.editor-export-bottom-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(260px, 1fr);
+  gap: 18px;
+  align-items: stretch;
+}
+.editor-export-actions-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 14px;
+  padding-left: 18px;
+  border-left: 1px solid var(--border-subtle);
 }
 @media (max-width: 960px) {
-  .editor-inspector-grid { grid-template-columns: 1fr; }
-}
-.editor-export-card {
-  position: sticky;
-  top: 0;
+  .editor-tools-grid { grid-template-columns: 1fr; }
+  .editor-export-bottom-grid { grid-template-columns: 1fr; }
+  .editor-export-actions-col {
+    padding-left: 0;
+    padding-top: 14px;
+    border-left: none;
+    border-top: 1px solid var(--border-subtle);
+  }
 }
 .audio-track-card {
   padding: 12px;
@@ -469,6 +522,14 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
 }
 .export-preset-grid.is-video {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.export-preset-grid.is-video-row {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@media (max-width: 720px) {
+  .export-preset-grid.is-video-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .export-preset-grid.is-compact {
   grid-template-columns: repeat(4, minmax(0, 1fr));

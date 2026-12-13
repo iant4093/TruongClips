@@ -251,6 +251,8 @@ pub struct ClipEditPayload {
     pub ducking: DuckingSettings,
     pub hdr_to_sdr: bool,
     pub burn_captions: bool,
+    #[serde(default)]
+    pub caption_font: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

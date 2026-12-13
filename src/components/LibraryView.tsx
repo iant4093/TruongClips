@@ -94,6 +94,8 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
   const scrubMs = scrubRatio !== null ? scrubRatio * totalMs : 0;
   // Clamp the floating timestamp pill inside the thumbnail bounds so it never clips on the sides.
   const tipLeftPct = Math.min(84, Math.max(16, scrubPct));
+  const isVertical = clip.height > clip.width && clip.width > 0;
+  const mediaFit: React.CSSProperties['objectFit'] = isVertical ? 'contain' : 'cover';
 
   return (
     <div
@@ -139,7 +141,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
           loading="lazy"
           decoding="async"
           onError={() => setThumb(null)}
-          style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+          style={{ width: '100%', height: '100%', objectFit: mediaFit, display: 'block' }}
         />
       )}
       {noPicture && (
@@ -184,7 +186,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
             inset: 0,
             width: '100%',
             height: '100%',
-            objectFit: 'cover',
+            objectFit: mediaFit,
             opacity: videoReady ? 1 : 0,
             transition: 'opacity 100ms ease-out',
           }}
@@ -1005,7 +1007,10 @@ export const LibraryView: React.FC = () => {
                     <div className="row-between muted tabular" style={{ fontSize: 11 }}>
                       <span>{formatClipDate(clip.created_at)}</span>
                       <span>
-                        {clip.height}p · {formatBytes(clip.file_size_bytes)}
+                        {clip.height > clip.width && clip.width > 0
+                          ? `${clip.width}p Vertical`
+                          : `${clip.height}p`}{' '}
+                        · {formatBytes(clip.file_size_bytes)}
                       </span>
                     </div>
 

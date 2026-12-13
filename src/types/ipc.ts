@@ -224,6 +224,8 @@ export interface DuckingSettings {
   attenuation_db: number;
 }
 
+export type CaptionFontId = 'sans' | 'impact' | 'rounded' | 'serif' | 'mono' | 'playful';
+
 export interface ClipEditPayload {
   trim_start_ms: number;
   trim_end_ms: number | null;
@@ -234,6 +236,7 @@ export interface ClipEditPayload {
   ducking: DuckingSettings;
   hdr_to_sdr: boolean;
   burn_captions: boolean;
+  caption_font?: CaptionFontId;
 }
 
 export interface ClipEditRecord {
