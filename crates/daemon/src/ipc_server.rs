@@ -45,6 +45,8 @@ pub struct PendingBookmark {
 struct WatcherProbeResult {
     fg: Option<ForegroundApp>,
     volume: Option<VolumeInfo>,
+    /// The drive that holds the replay cache, when it is not the one clips are saved to.
+    cache_volume: Option<VolumeInfo>,
     slow_poll: Option<(bool, Vec<CompetingRecorderSummary>)>,
 }
 
@@ -342,17 +344,22 @@ impl DaemonState {
         }
 
         // 2. Low-Disk Safety Brake (uses Option<u64> so 0 bytes free stays paused!)
-        if let Some(vol) = probe.volume {
+        // Both the drive clips are saved to and the drive that holds the replay cache count: a
+        // full system drive makes all of Windows stall.
+        let free = [probe.volume.as_ref(), probe.cache_volume.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.available_bytes)
+            .min();
+        if let Some(avail) = free {
             let threshold_bytes =
                 u64::from(self.config.buffer.low_disk_threshold_gb) * 1024 * 1024 * 1024;
-            if let Some(avail) = vol.available_bytes {
-                let now_low = avail < threshold_bytes;
-                if now_low && !self.low_disk_paused {
-                    warn!("Low-disk safety brake triggered ({avail} bytes free); pausing capture.");
-                    self.play_chime(ChimeKind::Warning);
-                }
-                self.low_disk_paused = now_low;
+            let now_low = avail < threshold_bytes;
+            if now_low && !self.low_disk_paused {
+                warn!("Low-disk safety brake triggered ({avail} bytes free); pausing capture.");
+                self.play_chime(ChimeKind::Warning);
             }
+            self.low_disk_paused = now_low;
         }
 
         // 3. Slow-poll updates (battery + competing recorders)
@@ -640,7 +647,7 @@ fn index_saved_clip_detached(
 }
 
 async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
-    let (output_dir, do_slow_poll) = {
+    let (output_dir, ring_dir, do_slow_poll) = {
         let guard = state.read().await;
         if guard.shutting_down {
             return;
@@ -648,7 +655,11 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         let slow = guard
             .last_slow_poll
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
-        (guard.config.output_dir.clone(), slow)
+        (
+            guard.config.output_dir.clone(),
+            guard.capture.ring_dir().to_path_buf(),
+            slow,
+        )
     };
 
     // Execute all potentially blocking OS probes off the Tokio runtime and without holding any lock!
@@ -656,6 +667,15 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         let detector = platform_detector();
         let fg = detector.foreground_app().ok().flatten();
         let volume = detector.resolve_volume_for_path(&output_dir).ok().flatten();
+        let cache_volume = detector
+            .resolve_volume_for_path(&ring_dir)
+            .ok()
+            .flatten()
+            .filter(|cache| {
+                volume
+                    .as_ref()
+                    .is_none_or(|out| out.mount_point != cache.mount_point)
+            });
         let slow_poll = if do_slow_poll {
             let on_batt = is_on_battery();
             let recorders = detector
@@ -675,6 +695,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         WatcherProbeResult {
             fg,
             volume,
+            cache_volume,
             slow_poll,
         }
     })

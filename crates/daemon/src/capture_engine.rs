@@ -23,6 +23,10 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The recorder runs in the background next to games: it waits its turn for the CPU so it can
+/// never make the PC itself slow to respond. The video work happens on the GPU either way.
+#[cfg(target_os = "windows")]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -91,7 +95,7 @@ pub fn spawn_session_recording_off_lock(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 
     let child = cmd.spawn().map_err(|e| {
         feeds.stop();
@@ -496,7 +500,7 @@ impl LiveCaptureSupervisor {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 
         match cmd.spawn() {
             Ok(child) => {

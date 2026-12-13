@@ -13,6 +13,140 @@ use truongclips_capture_traits::{
 };
 use truongclips_core::{EncoderBackend, GpuCapabilities, VideoCodec};
 
+/// Makes Windows close every program this process starts (FFmpeg, the voice checker) when this
+/// process ends for any reason, even a crash or a forced stop. Without this, a capture could keep
+/// running with nothing left to stop it, and each one holds the GPU and fills the disk.
+pub fn close_child_programs_on_exit() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+
+        let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|e| e.to_string())?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        let assigned =
+            set.and_then(|()| unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) });
+        if let Err(e) = assigned {
+            let _ = unsafe { CloseHandle(job) };
+            return Err(e.to_string());
+        }
+        // The handle stays open for the life of this process on purpose: Windows closes it when
+        // the process ends, and that is what stops the child programs.
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(())
+    }
+}
+
+/// Stops copies of the program at `exe` whose parent program is no longer running (left behind
+/// by a crash or a forced stop of an older version). Copies started by a running program, such
+/// as an export from the app window, are left alone. Returns how many were stopped.
+pub fn stop_orphaned_copies(exe: &Path) -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        };
+
+        let Some(want_name) = exe.file_name().and_then(|n| n.to_str()) else {
+            return 0;
+        };
+        let want_path = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+        let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+            return 0;
+        };
+        let mut all = Vec::new();
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                all.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+                if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = unsafe { CloseHandle(snap) };
+
+        let running: HashSet<u32> = all.iter().map(|(pid, _, _)| *pid).collect();
+        let me = std::process::id();
+        let mut stopped = 0;
+        for (pid, parent, name) in &all {
+            if *pid == me || !name.eq_ignore_ascii_case(want_name) || running.contains(parent) {
+                continue;
+            }
+            let Ok(handle) = (unsafe {
+                OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    *pid,
+                )
+            }) else {
+                continue;
+            };
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            let same_program = unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                )
+            }
+            .is_ok()
+                && {
+                    let found = PathBuf::from(String::from_utf16_lossy(&buf[..size as usize]));
+                    found.canonicalize().unwrap_or(found) == want_path
+                };
+            if same_program && unsafe { TerminateProcess(handle, 1) }.is_ok() {
+                stopped += 1;
+            }
+            let _ = unsafe { CloseHandle(handle) };
+        }
+        stopped
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exe;
+        0
+    }
+}
+
 /// HDR status and Windows SDR content brightness (white level in nits) for a Windows display.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowsDisplayHdrInfo {

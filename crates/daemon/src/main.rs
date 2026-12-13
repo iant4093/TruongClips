@@ -239,6 +239,31 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    #[cfg(target_os = "windows")]
+    {
+        // A crash or forced stop of an older recorder could leave its screen capture running
+        // with nothing to stop it. Clear those out, then make sure it can't happen again.
+        // Only ever the copies bundled with this app, never an FFmpeg found on the PATH.
+        let app_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        for tool in ["ffmpeg", "whisper-cli"] {
+            let bundled = truongclips_media::locate_binary(tool)
+                .filter(|exe| app_dir.as_ref().is_some_and(|dir| exe.starts_with(dir)));
+            if let Some(exe) = bundled {
+                let stopped = truongclips_platform_win::stop_orphaned_copies(&exe);
+                if stopped > 0 {
+                    tracing::warn!(
+                        "Stopped {stopped} leftover {tool} process(es) from an earlier run"
+                    );
+                }
+            }
+        }
+        if let Err(e) = truongclips_platform_win::close_child_programs_on_exit() {
+            tracing::warn!("Could not tie helper programs to the recorder's life: {e}");
+        }
+    }
+
     let delay_secs = parse_delay_secs();
     if delay_secs > 0 {
         info!(

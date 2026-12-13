@@ -39,9 +39,9 @@ const QUALITIES: Array<{ cqp: number; label: string }> = [
 type HdrMode = 'auto_sdr' | 'hdr' | 'off';
 
 const HDR_MODES: Array<[HdrMode, string]> = [
-  ['auto_sdr', 'Convert HDR to normal color (recommended)'],
+  ['off', 'Off (fastest)'],
+  ['auto_sdr', 'Convert HDR to normal color'],
   ['hdr', 'Record in HDR (10-bit)'],
-  ['off', 'Off (standard SDR display)'],
 ];
 
 const REPLAY_PRESETS: Array<[number, string]> = [
@@ -92,7 +92,7 @@ function defaultHotkeys(isMac: boolean): AppConfig['hotkeys'] {
 
 function hdrModeOf(cfg: AppConfig): HdrMode {
   if (cfg.recording.hdr_enabled) return 'hdr';
-  if (cfg.recording.hdr_auto_tonemap !== false) return 'auto_sdr';
+  if (cfg.recording.hdr_auto_tonemap === true) return 'auto_sdr';
   return 'off';
 }
 
@@ -365,7 +365,7 @@ export const SettingsView: React.FC = () => {
       numDrafts.duration_secs !== String(config.buffer.duration_secs) ||
       numDrafts.low_disk_threshold_gb !== String(config.buffer.low_disk_threshold_gb));
   const resId = draft ? resolutionId(draft) : 'native';
-  const hdrMode = draft ? hdrModeOf(draft) : 'auto_sdr';
+  const hdrMode = draft ? hdrModeOf(draft) : 'off';
   const fpsOptions = Array.from(new Set([30, 60, 120, 144, draft?.recording.fps ?? 60])).sort(
     (a, b) => a - b,
   );
@@ -579,7 +579,7 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
           <div className="muted" style={{ fontSize: 12 }}>
-            When Windows HDR is enabled, &ldquo;Convert HDR to normal color&rdquo; automatically tone-maps clips on your GPU so they look right on Discord and SDR screens instead of blown out.
+            Only matters when Windows HDR is on. Converting or recording HDR copies every frame through your PC&rsquo;s memory, which can slow a game down at 1440p or 4K.
           </div>
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
