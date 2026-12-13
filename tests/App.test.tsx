@@ -207,6 +207,38 @@ describe('TruongClips Studio Shell', () => {
     expect(screen.getByRole('button', { name: /Delete \(2\)/i })).toBeInTheDocument();
   });
 
+  it('opens fine-grained Filters panel in Library for game, format, sort, and grouping', async () => {
+    useStudioStore.setState({
+      clips: [
+        sampleClip,
+        {
+          ...sampleClip,
+          id: 'clip-vert',
+          game_name: 'CS2',
+          width: 1440,
+          height: 2560,
+          duration_ms: 45_000,
+        },
+      ],
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Filters/i }));
+    expect(screen.getByRole('combobox', { name: 'Filter by game' })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Group clips by' })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Filter by format' })).toBeInTheDocument();
+
+    // Filter to Vertical clips only -> CS2 stays, Valorant hidden
+    fireEvent.click(screen.getByRole('combobox', { name: 'Filter by format' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Vertical' }));
+    expect(screen.getByText('CS2', { selector: 'strong' })).toBeInTheDocument();
+    expect(screen.queryByText('Valorant', { selector: 'strong' })).not.toBeInTheDocument();
+
+    // Clear all restores both clips
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+    expect(screen.getByText('Valorant', { selector: 'strong' })).toBeInTheDocument();
+    expect(screen.getByText('CS2', { selector: 'strong' })).toBeInTheDocument();
+  });
+
   it('requires confirmation before emptying Trash and distinguishes unmatched library search', async () => {
     useStudioStore.setState({
       clips: [sampleClip],

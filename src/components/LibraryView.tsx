@@ -5,11 +5,13 @@ import {
   FolderMinus,
   FolderOpen,
   FolderPlus,
-  Layers,
   Pencil,
+  RotateCcw,
   Search,
+  SlidersHorizontal,
   Star,
   Trash2,
+  X,
 } from 'lucide-react';
 import { displayHotkey, formatBytes, formatSeconds } from '../lib/format';
 import * as api from '../lib/tauri';
@@ -17,6 +19,12 @@ import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/th
 import { useStudioStore } from '../store/useStudioStore';
 import type { ClipRecord, LibrarySearchHit } from '../types/ipc';
 import { Dropdown } from './Dropdown';
+
+type LibraryGroupBy = 'none' | 'day' | 'game';
+type LibrarySortBy = 'newest' | 'oldest' | 'longest' | 'shortest' | 'largest' | 'smallest';
+type LibraryDateFilter = 'any' | 'today' | '7d' | '30d';
+type LibraryLengthFilter = 'any' | 'short' | 'medium' | 'long';
+type LibraryFormatFilter = 'any' | 'landscape' | 'vertical' | 'hdr';
 
 function formatDuration(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -281,8 +289,15 @@ export const LibraryView: React.FC = () => {
 
   const [query, setQuery] = useState('');
   const [ftsHits, setFtsHits] = useState<LibrarySearchHit[] | null>(null);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [selectedGame, setSelectedGame] = useState<string>('ALL');
-  const [groupBySession, setGroupBySession] = useState(false);
+  const [groupBy, setGroupBy] = useState<LibraryGroupBy>('none');
+  const [sortBy, setSortBy] = useState<LibrarySortBy>('newest');
+  const [dateFilter, setDateFilter] = useState<LibraryDateFilter>('any');
+  const [lengthFilter, setLengthFilter] = useState<LibraryLengthFilter>('any');
+  const [formatFilter, setFormatFilter] = useState<LibraryFormatFilter>('any');
+  const [filterFavorites, setFilterFavorites] = useState(false);
+  const [filterUnwatched, setFilterUnwatched] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const inSelectMode = selectedIds.length > 0;
@@ -457,29 +472,194 @@ export const LibraryView: React.FC = () => {
     ? `Press ${displayHotkey(config.hotkeys.save_replay, appInfo?.platform === 'mac_os')} to save the last ${formatSeconds(config.buffer.duration_secs)}`
     : '';
 
-  const games = useMemo(() => {
-    const set = new Set<string>();
-    clips.forEach((c) => set.add(c.game_name));
-    return ['ALL', ...Array.from(set).sort()];
+  const gameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of clips) {
+      counts.set(c.game_name, (counts.get(c.game_name) ?? 0) + 1);
+    }
+    return counts;
   }, [clips]);
 
+  const games = useMemo(() => {
+    return ['ALL', ...Array.from(gameCounts.keys()).sort((a, b) => a.localeCompare(b))];
+  }, [gameCounts]);
+
   const activeGame = games.includes(selectedGame) ? selectedGame : 'ALL';
+
+  const activeFilterChips = useMemo(() => {
+    const chips: Array<{ id: string; label: string; clear: () => void }> = [];
+    if (activeGame !== 'ALL') {
+      chips.push({ id: 'game', label: `Game: ${activeGame}`, clear: () => setSelectedGame('ALL') });
+    }
+    if (groupBy !== 'none') {
+      chips.push({
+        id: 'group',
+        label: groupBy === 'day' ? 'Grouped by Day' : 'Grouped by Game',
+        clear: () => setGroupBy('none'),
+      });
+    }
+    if (sortBy !== 'newest') {
+      const sortLabels: Record<LibrarySortBy, string> = {
+        newest: 'Newest',
+        oldest: 'Oldest',
+        longest: 'Longest',
+        shortest: 'Shortest',
+        largest: 'Largest',
+        smallest: 'Smallest',
+      };
+      chips.push({
+        id: 'sort',
+        label: `Sort: ${sortLabels[sortBy]}`,
+        clear: () => setSortBy('newest'),
+      });
+    }
+    if (dateFilter !== 'any') {
+      const dateLabels: Record<LibraryDateFilter, string> = {
+        any: 'Any time',
+        today: 'Today',
+        '7d': 'Last 7 days',
+        '30d': 'Last 30 days',
+      };
+      chips.push({
+        id: 'date',
+        label: dateLabels[dateFilter],
+        clear: () => setDateFilter('any'),
+      });
+    }
+    if (lengthFilter !== 'any') {
+      const lenLabels: Record<LibraryLengthFilter, string> = {
+        any: 'Any length',
+        short: 'Under 30s',
+        medium: '30s – 2 min',
+        long: 'Over 2 min',
+      };
+      chips.push({
+        id: 'length',
+        label: lenLabels[lengthFilter],
+        clear: () => setLengthFilter('any'),
+      });
+    }
+    if (formatFilter !== 'any') {
+      const fmtLabels: Record<LibraryFormatFilter, string> = {
+        any: 'All formats',
+        landscape: 'Landscape',
+        vertical: 'Vertical',
+        hdr: 'HDR',
+      };
+      chips.push({
+        id: 'format',
+        label: fmtLabels[formatFilter],
+        clear: () => setFormatFilter('any'),
+      });
+    }
+    if (!favoritesOnly && filterFavorites) {
+      chips.push({
+        id: 'fav',
+        label: 'Favorites',
+        clear: () => setFilterFavorites(false),
+      });
+    }
+    if (filterUnwatched) {
+      chips.push({
+        id: 'unwatched',
+        label: 'Unwatched',
+        clear: () => setFilterUnwatched(false),
+      });
+    }
+    return chips;
+  }, [
+    activeGame,
+    groupBy,
+    sortBy,
+    dateFilter,
+    lengthFilter,
+    formatFilter,
+    favoritesOnly,
+    filterFavorites,
+    filterUnwatched,
+  ]);
+
+  const clearAllFilters = () => {
+    setSelectedGame('ALL');
+    setGroupBy('none');
+    setSortBy('newest');
+    setDateFilter('any');
+    setLengthFilter('any');
+    setFormatFilter('any');
+    setFilterFavorites(false);
+    setFilterUnwatched(false);
+  };
 
   const filteredClips = useMemo(() => {
     const q = query.trim().toLowerCase();
     const ftsIds = ftsHits ? new Set(ftsHits.map((h) => h.clip_id)) : null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todaySec = Math.floor(startOfToday.getTime() / 1000);
 
-    return clips.filter((clip) => {
+    const matched = clips.filter((clip) => {
       if (activeGame !== 'ALL' && clip.game_name !== activeGame) return false;
-      if (favoritesOnly && !clip.is_favorite) return false;
+      if ((favoritesOnly || filterFavorites) && !clip.is_favorite) return false;
+      if (filterUnwatched && clip.watched_at !== null) return false;
       if (activeCollection && !collectionIds?.has(clip.id)) return false;
+
+      if (dateFilter === 'today' && clip.created_at < todaySec) return false;
+      if (dateFilter === '7d' && clip.created_at < nowSec - 7 * 86400) return false;
+      if (dateFilter === '30d' && clip.created_at < nowSec - 30 * 86400) return false;
+
+      if (lengthFilter === 'short' && clip.duration_ms >= 30_000) return false;
+      if (lengthFilter === 'medium' && (clip.duration_ms < 30_000 || clip.duration_ms > 120_000)) {
+        return false;
+      }
+      if (lengthFilter === 'long' && clip.duration_ms <= 120_000) return false;
+
+      const isVert = clip.height > clip.width && clip.width > 0;
+      if (formatFilter === 'vertical' && !isVert) return false;
+      if (formatFilter === 'landscape' && isVert) return false;
+      if (formatFilter === 'hdr' && !clip.is_hdr) return false;
+
       if (!q) return true;
       if (clip.game_name.toLowerCase().includes(q)) return true;
       if (clip.file_path.toLowerCase().includes(q)) return true;
       if (ftsIds?.has(clip.id)) return true;
       return false;
     });
-  }, [clips, activeGame, favoritesOnly, activeCollection, collectionIds, query, ftsHits]);
+
+    if (sortBy === 'newest') return matched;
+    const sorted = [...matched];
+    sorted.sort((a, b) => {
+      switch (sortBy) {
+        case 'oldest':
+          return a.created_at - b.created_at;
+        case 'longest':
+          return b.duration_ms - a.duration_ms;
+        case 'shortest':
+          return a.duration_ms - b.duration_ms;
+        case 'largest':
+          return b.file_size_bytes - a.file_size_bytes;
+        case 'smallest':
+          return a.file_size_bytes - b.file_size_bytes;
+        default:
+          return b.created_at - a.created_at;
+      }
+    });
+    return sorted;
+  }, [
+    clips,
+    activeGame,
+    favoritesOnly,
+    filterFavorites,
+    filterUnwatched,
+    activeCollection,
+    collectionIds,
+    dateFilter,
+    lengthFilter,
+    formatFilter,
+    sortBy,
+    query,
+    ftsHits,
+  ]);
 
   const shownCount = filteredClips.length;
   const filteredCountLabel = `${shownCount} ${shownCount === 1 ? 'clip' : 'clips'}`;
@@ -491,7 +671,19 @@ export const LibraryView: React.FC = () => {
 
   useEffect(() => {
     setRenderLimit(CLIPS_PER_PAGE);
-  }, [activeGame, favoritesOnly, libraryScope, query, groupBySession]);
+  }, [
+    activeGame,
+    favoritesOnly,
+    filterFavorites,
+    filterUnwatched,
+    libraryScope,
+    query,
+    groupBy,
+    sortBy,
+    dateFilter,
+    lengthFilter,
+    formatFilter,
+  ]);
 
   const hasMore = filteredClips.length > renderLimit;
   useEffect(() => {
@@ -511,18 +703,19 @@ export const LibraryView: React.FC = () => {
 
   const grouped = useMemo(() => {
     const shown = filteredClips.slice(0, renderLimit);
-    if (!groupBySession) {
+    if (groupBy === 'none') {
       return [['All Clips', shown] as const];
     }
     const map = new Map<string, ClipRecord[]>();
     for (const clip of shown) {
-      const key = clip.session_id ?? 'Other clips';
+      const key =
+        groupBy === 'game' ? clip.game_name || 'Desktop' : (clip.session_id ?? 'Other clips');
       const arr = map.get(key) ?? [];
       arr.push(clip);
       map.set(key, arr);
     }
     return Array.from(map.entries());
-  }, [filteredClips, groupBySession, renderLimit]);
+  }, [filteredClips, groupBy, renderLimit]);
 
   const handleImportFolder = async () => {
     if (importing) return;
@@ -840,28 +1033,179 @@ export const LibraryView: React.FC = () => {
         <div className="row-wrap">
           <button
             type="button"
-            className={`button ${groupBySession ? 'button-primary' : ''}`}
-            aria-pressed={groupBySession}
-            onClick={() => setGroupBySession((v) => !v)}
+            className={`button ${filtersOpen || activeFilterChips.length > 0 ? 'button-primary' : ''}`}
+            aria-expanded={filtersOpen}
+            aria-controls="library-filter-panel"
+            onClick={() => setFiltersOpen((v) => !v)}
           >
-            <Layers size={13} /> Group by Day
+            <SlidersHorizontal size={13} /> Filters
+            {activeFilterChips.length > 0 && (
+              <span className="filter-count-pill tabular">{activeFilterChips.length}</span>
+            )}
           </button>
         </div>
       </div>
 
-      {games.length > 2 && (
-        <div className="segmented-control" style={{ marginBottom: 16 }}>
-          {games.map((g) => (
-            <button
-              key={g}
-              type="button"
-              className="button"
-              aria-pressed={activeGame === g}
-              onClick={() => setSelectedGame(g)}
-            >
-              {g === 'ALL' ? 'All Games' : g}
-            </button>
+      {filtersOpen && (
+        <div id="library-filter-panel" className="card library-filter-panel">
+          <div className="card-body stack-md">
+            <div className="library-filter-grid">
+              <div className="library-filter-field">
+                <span>Game / App</span>
+                <Dropdown
+                  label="Filter by game"
+                  className="dropdown-compact"
+                  value={activeGame}
+                  options={games.map((g) => [
+                    g,
+                    g === 'ALL'
+                      ? `All Games (${clips.length})`
+                      : `${g} (${gameCounts.get(g) ?? 0})`,
+                  ] as const)}
+                  onChange={setSelectedGame}
+                />
+              </div>
+
+              <div className="library-filter-field">
+                <span>Group by</span>
+                <Dropdown
+                  label="Group clips by"
+                  className="dropdown-compact"
+                  value={groupBy}
+                  options={[
+                    ['none', 'No grouping'] as const,
+                    ['day', 'Day'] as const,
+                    ['game', 'Game / App'] as const,
+                  ]}
+                  onChange={setGroupBy}
+                />
+              </div>
+
+              <div className="library-filter-field">
+                <span>Sort by</span>
+                <Dropdown
+                  label="Sort clips by"
+                  className="dropdown-compact"
+                  value={sortBy}
+                  options={[
+                    ['newest', 'Newest first'] as const,
+                    ['oldest', 'Oldest first'] as const,
+                    ['longest', 'Longest first'] as const,
+                    ['shortest', 'Shortest first'] as const,
+                    ['largest', 'Largest file'] as const,
+                    ['smallest', 'Smallest file'] as const,
+                  ]}
+                  onChange={setSortBy}
+                />
+              </div>
+
+              <div className="library-filter-field">
+                <span>Date</span>
+                <Dropdown
+                  label="Filter by date"
+                  className="dropdown-compact"
+                  value={dateFilter}
+                  options={[
+                    ['any', 'Any time'] as const,
+                    ['today', 'Today'] as const,
+                    ['7d', 'Last 7 days'] as const,
+                    ['30d', 'Last 30 days'] as const,
+                  ]}
+                  onChange={setDateFilter}
+                />
+              </div>
+
+              <div className="library-filter-field">
+                <span>Length</span>
+                <Dropdown
+                  label="Filter by length"
+                  className="dropdown-compact"
+                  value={lengthFilter}
+                  options={[
+                    ['any', 'Any length'] as const,
+                    ['short', 'Under 30s'] as const,
+                    ['medium', '30s – 2 min'] as const,
+                    ['long', 'Over 2 min'] as const,
+                  ]}
+                  onChange={setLengthFilter}
+                />
+              </div>
+
+              <div className="library-filter-field">
+                <span>Format</span>
+                <Dropdown
+                  label="Filter by format"
+                  className="dropdown-compact"
+                  value={formatFilter}
+                  options={[
+                    ['any', 'All formats'] as const,
+                    ['landscape', 'Landscape'] as const,
+                    ['vertical', 'Vertical'] as const,
+                    ['hdr', 'HDR only'] as const,
+                  ]}
+                  onChange={setFormatFilter}
+                />
+              </div>
+            </div>
+
+            <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <div className="row-wrap" style={{ gap: 6 }}>
+                {!favoritesOnly && (
+                  <button
+                    type="button"
+                    className={`button timeline-mini-btn ${filterFavorites ? 'button-primary' : ''}`}
+                    aria-pressed={filterFavorites}
+                    onClick={() => setFilterFavorites((v) => !v)}
+                  >
+                    <Star size={11} /> Favorites only
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`button timeline-mini-btn ${filterUnwatched ? 'button-primary' : ''}`}
+                  aria-pressed={filterUnwatched}
+                  onClick={() => setFilterUnwatched((v) => !v)}
+                >
+                  Unwatched only
+                </button>
+              </div>
+              {activeFilterChips.length > 0 && (
+                <button
+                  type="button"
+                  className="button button-quiet timeline-mini-btn"
+                  onClick={clearAllFilters}
+                >
+                  <RotateCcw size={11} /> Reset filters
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeFilterChips.length > 0 && (
+        <div className="library-active-chips">
+          {activeFilterChips.map((chip) => (
+            <span key={chip.id} className="badge library-filter-chip">
+              {chip.label}
+              <button
+                type="button"
+                className="icon-button"
+                style={{ width: 14, height: 14 }}
+                aria-label={`Clear ${chip.label}`}
+                onClick={chip.clear}
+              >
+                <X size={10} />
+              </button>
+            </span>
           ))}
+          <button
+            type="button"
+            className="button button-quiet timeline-mini-btn"
+            onClick={clearAllFilters}
+          >
+            Clear all
+          </button>
         </div>
       )}
 
@@ -884,14 +1228,28 @@ export const LibraryView: React.FC = () => {
                 ? 'Tick clips in Clips, then choose Add to collection.'
                 : favoritesOnly && !clips.some((c) => c.is_favorite)
                   ? 'Star a clip to add it here.'
-                  : 'Try another search.'}
+                  : 'Try another search or adjust your filters.'}
           </div>
+          {activeFilterChips.length > 0 && (
+            <button
+              type="button"
+              className="button"
+              style={{ marginTop: 12 }}
+              onClick={clearAllFilters}
+            >
+              <RotateCcw size={12} /> Reset filters
+            </button>
+          )}
         </div>
       ) : (
         <div className="stack-md">
           {grouped.map(([sectionTitle, list]) => (
             <div key={sectionTitle}>
-              {groupBySession && <div className="section-title">{sessionTitle(sectionTitle)}</div>}
+              {groupBy !== 'none' && (
+                <div className="section-title">
+                  {groupBy === 'day' ? sessionTitle(sectionTitle) : sectionTitle}
+                </div>
+              )}
               <div className="grid-3">
                 {list.map((clip) => (
                   <div
