@@ -116,13 +116,14 @@ export const WindowsCaptionButtons: React.FC = () => {
   }, []);
   return (
     <div className="caption-buttons">
-      <button type="button" className="caption-button" aria-label="Minimize" onClick={run((w) => w.minimize())}>
+      <button type="button" className="caption-button" aria-label="Minimize window" title="Minimize" onClick={run((w) => w.minimize())}>
         <Glyph kind="minimize" />
       </button>
       <button
         type="button"
         className="caption-button"
-        aria-label={maximized ? 'Restore' : 'Maximize'}
+        aria-label={maximized ? 'Restore window' : 'Maximize window'}
+        title={maximized ? 'Restore Down' : 'Maximize'}
         onClick={run(async (w) => {
           await w.toggleMaximize();
           syncWindowState();
@@ -130,7 +131,7 @@ export const WindowsCaptionButtons: React.FC = () => {
       >
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
       </button>
-      <button type="button" className="caption-button caption-close" aria-label="Close" onClick={run((w) => w.close())}>
+      <button type="button" className="caption-button caption-close" aria-label="Close window" title="Close" onClick={run((w) => w.close())}>
         <Glyph kind="close" />
       </button>
     </div>
