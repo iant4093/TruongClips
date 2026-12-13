@@ -351,10 +351,23 @@ async function stageMacOs() {
   console.log(`[sidecars] Verified: ${fpVer}`);
 }
 
+function resolveTarBinary() {
+  if (isWin) {
+    // Under Git Bash (`shell: bash`), MSYS GNU `tar` appears first on PATH and treats `C:\...`
+    // as a remote host `C` ("Cannot connect to C: resolve failed"). Windows' built-in bsdtar
+    // handles native drive paths cleanly.
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const winTar = join(systemRoot, 'System32', 'tar.exe');
+    if (existsSync(winTar)) return winTar;
+  }
+  return 'tar';
+}
+
 function extractSafeTarBz2Members(archivePath, wantedMap, outDir) {
+  const tarBin = resolveTarBinary();
   // Inspect archive listing first via `tar -tvjf` to reject symlinks, hardlinks, and path
   // traversal, then extract ONLY the exact matched regular entries via `tar -xjf` into outDir.
-  const listing = execFileSync('tar', ['-tvjf', archivePath], {
+  const listing = execFileSync(tarBin, ['-tvjf', archivePath], {
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
   }).split(/\r?\n/);
@@ -397,7 +410,7 @@ function extractSafeTarBz2Members(archivePath, wantedMap, outDir) {
 
   const extractTmp = join(outDir, 'raw');
   mkdirSync(extractTmp, { recursive: true });
-  execFileSync('tar', ['-xjf', archivePath, '-C', extractTmp, ...matched.values()], {
+  execFileSync(tarBin, ['-xjf', archivePath, '-C', extractTmp, ...matched.values()], {
     stdio: 'inherit',
   });
 
