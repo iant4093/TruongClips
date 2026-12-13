@@ -140,7 +140,7 @@ impl AudioFeeds {
                 "-ac".into(),
                 "2".into(),
                 "-i".into(),
-                format!("tcp://127.0.0.1:{port}?recv_buffer_size=65536"),
+                format!("tcp://127.0.0.1:{port}?recv_buffer_size=262144"),
             ]);
         }
         args
@@ -177,12 +177,14 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
         return;
     };
     drop(listener);
-    let _ = stream.set_nonblocking(false);
+    // Non-blocking TCP avoids Winsock2's fatal `SO_SNDTIMEO` socket-abort behavior: on Windows,
+    // when a blocking `send()` with `SO_SNDTIMEO` times out (for example while FFmpeg initializes
+    // Vulkan/`libplacebo` or pauses briefly), Winsock leaves the TCP stream in an aborted state
+    // and permanently kills audio for the rest of the session. Non-blocking `write()` cleanly
+    // returns `WouldBlock` and resumes intact as soon as FFmpeg reads again.
+    let _ = stream.set_nonblocking(true);
     let _ = stream.set_nodelay(true);
-    // 64 KB socket buffer (~170 ms of 48 kHz stereo f32 PCM) absorbs brief GPU/Vulkan frame
-    // hiccups (such as HDR-to-SDR shader setup) without starving or distorting audio.
-    let _ = socket2::SockRef::from(&stream).set_send_buffer_size(65536);
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(20)));
+    let _ = socket2::SockRef::from(&stream).set_send_buffer_size(262_144);
 
     // The device is opened and read on its own thread, so a slow or stuck open (a permission
     // prompt, a device that is switching) can never stop the paced silence FFmpeg needs.
@@ -275,7 +277,10 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
                     break;
                 }
                 // FFmpeg closed the connection: the capture ended.
-                Err(_) => return,
+                Err(e) => {
+                    warn!("Audio feed ({}) disconnected: {e}", source.label());
+                    return;
+                }
             }
         }
         let unsent = pending.len() - sent;
@@ -518,6 +523,38 @@ mod tests {
         }
         // Around 0.4-0.7 s of stereo float audio arrived.
         assert!(total > 48_000 * 8 / 4, "only {total} bytes");
+        feeds.stop();
+    }
+
+    #[test]
+    fn feeds_survive_reader_stall_without_aborting_tcp_socket() {
+        // Simulates FFmpeg pausing reads during Vulkan/libplacebo startup until the TCP send
+        // buffer completely fills: non-blocking writes must return WouldBlock and resume cleanly
+        // (regression test for Winsock2 SO_SNDTIMEO aborting the socket and causing silent clips).
+        let feeds = AudioFeeds::start(AudioAnchor::FfmpegStart).expect("listen");
+        let port = feeds.ports[0];
+        let mut conn = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect");
+        let _ = socket2::SockRef::from(&conn).set_recv_buffer_size(16_384);
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        // Stall reader for 1.5s (> 576 KB of 48kHz stereo f32 PCM, overflowing the TCP buffers).
+        std::thread::sleep(Duration::from_millis(1500));
+
+        // Drain queued data and verify audio keeps streaming continuously afterward (not EOF).
+        let mut buf = [0u8; 65536];
+        let mut after_resume = 0usize;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(600) {
+            match std::io::Read::read(&mut conn, &mut buf) {
+                Ok(0) => panic!("audio feed prematurely closed TCP socket after reader stall"),
+                Ok(n) => after_resume += n,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            after_resume > 48_000 * 8 / 2,
+            "expected continuous audio after stall, got only {after_resume} bytes"
+        );
         feeds.stop();
     }
 }
