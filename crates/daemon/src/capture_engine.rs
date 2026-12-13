@@ -13,9 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use truongclips_capture_traits::MonitorInfo;
-use truongclips_core::{
-    AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec, MIX_TRACK_NAME,
-};
+use truongclips_core::{AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec};
 use truongclips_media::{encoder_quality_args, ffmpeg_video_encoder_name, locate_binary};
 
 #[cfg(target_os = "windows")]
@@ -1475,9 +1473,9 @@ fn segment_output_args(segment_secs: u32, list_name: &str) -> Vec<String> {
     ]
 }
 
-/// Video inputs/encoding plus the two daemon audio feeds, ready for an output to be appended.
-/// Every recording gets the same three audio tracks (mix, game, mic) so segments from any
-/// capture run stitch.
+/// Video inputs/encoding plus the four daemon audio feeds (`Game`, `Voice Chat`, `System`,
+/// `Microphone`), ready for an output to be appended. Every recording gets the same five audio
+/// tracks (All Audio mix + 4 isolated source tracks) so segments from any capture run stitch.
 fn assemble_capture_args(
     profile: &CaptureProfile,
     feeds: &AudioFeeds,
@@ -1486,18 +1484,27 @@ fn assemble_capture_args(
     let mut args = profile.input_args.clone();
     args.extend(feeds.input_args());
     let game = profile.video_inputs;
-    let mic = game + 1;
+    let voice = game + 1;
+    let system = game + 2;
+    let mic = game + 3;
     args.extend([
-        // Track 1 mixes game and mic, because players (the app's own, Discord, browsers) only
-        // play the first track. Tracks 2 and 3 keep them apart for the editor.
+        // Track 1 mixes all four isolated source streams so standard players (browsers, Discord,
+        // Windows Media Player) hear everything cleanly without double-counting. Tracks 2–5 keep
+        // Game, Voice Chat, System, and Microphone apart for mixing and per-track captioning.
         "-filter_complex".into(),
-        format!("[{game}:a][{mic}:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[mixa]"),
+        format!(
+            "[{game}:a][{voice}:a][{system}:a][{mic}:a]amix=inputs=4:duration=longest:dropout_transition=0:normalize=0[mixa]"
+        ),
         "-map".into(),
         profile.video_map.clone(),
         "-map".into(),
         "[mixa]".into(),
         "-map".into(),
         format!("{game}:a"),
+        "-map".into(),
+        format!("{voice}:a"),
+        "-map".into(),
+        format!("{system}:a"),
         "-map".into(),
         format!("{mic}:a"),
     ]);
@@ -1509,16 +1516,24 @@ fn assemble_capture_args(
         format!("{}k", audio_kbps.clamp(64, 320)),
         // `title` names the tracks in MKV, `handler_name` survives the copy to MP4.
         "-metadata:s:a:0".into(),
-        format!("title={MIX_TRACK_NAME}"),
+        "title=All Audio".into(),
         "-metadata:s:a:0".into(),
-        format!("handler_name={MIX_TRACK_NAME}"),
+        "handler_name=All Audio".into(),
         "-metadata:s:a:1".into(),
-        "title=Game / System audio".into(),
+        "title=Game Audio".into(),
         "-metadata:s:a:1".into(),
-        "handler_name=Game / System audio".into(),
+        "handler_name=Game Audio".into(),
         "-metadata:s:a:2".into(),
+        "title=Voice Chat".into(),
+        "-metadata:s:a:2".into(),
+        "handler_name=Voice Chat".into(),
+        "-metadata:s:a:3".into(),
+        "title=System Audio".into(),
+        "-metadata:s:a:3".into(),
+        "handler_name=System Audio".into(),
+        "-metadata:s:a:4".into(),
         "title=Microphone".into(),
-        "-metadata:s:a:2".into(),
+        "-metadata:s:a:4".into(),
         "handler_name=Microphone".into(),
     ]);
     args

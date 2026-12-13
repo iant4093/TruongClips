@@ -34,6 +34,13 @@ impl PcmCapture {
         }
     }
 
+    /// Process-tree loopback stub on macOS (macOS currently routes all desktop audio through the
+    /// global Core Audio tap on the System Audio track).
+    pub fn open_process_loopback(pid: u32, include_tree: bool) -> Result<Self, String> {
+        let _ = (pid, include_tree);
+        Err("Per-process audio loopback is not yet implemented on macOS.".into())
+    }
+
     pub fn sample_rate(&self) -> u32 {
         #[cfg(target_os = "macos")]
         {
@@ -81,6 +88,46 @@ impl PcmCapture {
             Ok(())
         }
     }
+}
+
+/// Normalizes an executable/bundle name token for matching.
+pub fn normalize_app_token(raw: &str) -> String {
+    let base = raw
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".app"))
+        .unwrap_or(&base)
+        .trim()
+        .to_string()
+}
+
+/// Returns `true` when an executable/bundle name matches any configured app token.
+pub fn exe_matches_app_list(exe_name: &str, app_names: &[String]) -> bool {
+    let proc_stem = normalize_app_token(exe_name);
+    if proc_stem.is_empty() {
+        return false;
+    }
+    app_names.iter().any(|entry| {
+        let needle = normalize_app_token(entry);
+        needle.len() >= 3 && (proc_stem == needle || proc_stem.starts_with(&needle))
+    })
+}
+
+pub fn find_matching_process_roots(_app_names: &[String]) -> Vec<u32> {
+    Vec::new()
+}
+
+pub fn resolve_process_tree_root(_pid: u32) -> Option<u32> {
+    None
+}
+
+pub fn active_audio_session_roots(_exclude_roots: &[u32]) -> Vec<u32> {
+    Vec::new()
 }
 
 #[cfg(target_os = "macos")]

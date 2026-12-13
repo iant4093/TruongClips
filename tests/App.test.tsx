@@ -273,11 +273,52 @@ describe('TruongClips Studio Shell', () => {
     expect(screen.getByText(/Only the collection goes away/)).toBeInTheDocument();
   });
 
-  it('offers the voice phrase in Settings', async () => {
+  it('offers the voice phrase and voice chat app separation in Settings', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     await waitFor(() => {
       expect(screen.getByText('Save a replay when I say')).toBeInTheDocument();
     });
+    expect(screen.getByLabelText('Voice chat apps (separated audio track)')).toBeInTheDocument();
+  });
+
+  it('collapses right-hand inspector modules independently while keeping timeline visible and displays separated audio tracks', async () => {
+    window.localStorage.removeItem('truongclips.editor.collapsed.v1');
+    const multiTrackClip = {
+      ...sampleClip,
+      id: 'clip-5tracks',
+      tracks_json: JSON.stringify([
+        { index: 0, role: 'mix', label: 'All Audio', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
+        { index: 1, role: 'game', label: 'Game Audio', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
+        { index: 2, role: 'voice', label: 'Voice Chat', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
+        { index: 3, role: 'system_other', label: 'System Audio', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
+        { index: 4, role: 'mic', label: 'Microphone', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
+      ]),
+    };
+    useStudioStore.setState({
+      activeView: 'editor',
+      selectedClipId: multiTrackClip.id,
+      clips: [multiTrackClip],
+    });
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('Game Audio volume')).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText('Voice Chat volume')).toBeInTheDocument();
+    expect(screen.getByLabelText('System Audio volume')).toBeInTheDocument();
+    expect(screen.getByLabelText('Microphone volume')).toBeInTheDocument();
+
+    // Collapse Audio Mix -> sliders hide while the left-hand Timeline stays visible
+    const audioToggle = screen.getByRole('button', { name: /Audio Mix/i });
+    expect(audioToggle).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(audioToggle);
+    expect(audioToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByLabelText('Voice Chat volume')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Cut 2\.5s/i })).toBeInTheDocument();
+
+    // Expand Audio Mix back
+    fireEvent.click(audioToggle);
+    expect(audioToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText('Voice Chat volume')).toBeInTheDocument();
   });
 });

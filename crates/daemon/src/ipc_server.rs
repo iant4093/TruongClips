@@ -199,6 +199,7 @@ impl DaemonState {
         let privacy_mode = config.audio.privacy_mode_active;
         let replay_enabled = config.buffer.enabled;
         crate::audio_feed::set_mic_muted(privacy_mode);
+        crate::audio_feed::set_voice_apps(config.audio.voice_apps.clone());
         let capture_target = config.recording.capture_target.clone();
         let ring_dir = effective_ring_dir(&data_dir, &config);
         let mut capture = LiveCaptureSupervisor::new(ring_dir, &config, &gpu, &monitors_cached);
@@ -354,15 +355,19 @@ impl DaemonState {
                     let id = fg.executable_or_bundle_id.to_ascii_lowercase();
                     id.contains("truongclips") || id == "com.truong.clips"
                 };
-                if fg.is_fullscreen && !own_app {
+                let is_voice_app = crate::audio_feed::is_voice_app_exe(&fg.executable_or_bundle_id)
+                    || crate::audio_feed::is_voice_app_exe(&fg.display_name);
+                if fg.is_fullscreen && !own_app && !is_voice_app {
                     self.active_game = Some(fg.display_name);
                     self.last_game_seen_at = Some(Instant::now());
+                    crate::audio_feed::set_active_game_pid(fg.pid);
                 } else if let Some(last) = self.last_game_seen_at {
                     let grace =
                         Duration::from_secs(u64::from(self.config.buffer.post_exit_grace_secs));
                     if last.elapsed() > grace {
                         self.active_game = None;
                         self.last_game_seen_at = None;
+                        crate::audio_feed::set_active_game_pid(0);
                     }
                 }
             }
@@ -1273,6 +1278,7 @@ async fn dispatch_request(
                 guard.privacy_mode = cfg.audio.privacy_mode_active;
                 guard.replay_enabled = cfg.buffer.enabled;
                 crate::audio_feed::set_mic_muted(guard.privacy_mode);
+                crate::audio_feed::set_voice_apps(cfg.audio.voice_apps.clone());
                 guard.capture_target = cfg.recording.capture_target.clone();
                 guard.cfr_pacer = CfrPacer::new(cfg.recording.fps);
                 guard.monitors_cached = mons;

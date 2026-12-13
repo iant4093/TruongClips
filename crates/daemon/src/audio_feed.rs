@@ -1,23 +1,38 @@
-//! Feeds game/system audio and the microphone into the capture FFmpeg process.
+//! Feeds separated Game, Voice Chat, System, and Microphone audio into the capture FFmpeg process.
 //!
-//! FFmpeg's screen inputs (ddagrab, gdigrab, AVFoundation screens) carry no game sound, so the
-//! daemon captures both audio streams itself (WASAPI on Windows, Core Audio on macOS) and streams
-//! them to FFmpeg as raw 48 kHz stereo float PCM over loopback TCP. FFmpeg connects to one local
-//! port per stream (`-f f32le -i tcp://127.0.0.1:PORT`). Each feed thread keeps the stream paced
-//! to the wall clock (silence fills gaps, such as when nothing is playing), follows default-device
-//! changes, and exits by itself once FFmpeg closes the connection.
+//! FFmpeg's screen inputs (ddagrab, gfxcapture, gdigrab, AVFoundation) carry no app sound, so the
+//! daemon captures audio itself (WASAPI + per-process Application Loopback on Windows, Core Audio
+//! on macOS) and streams 4 raw 48 kHz stereo float PCM feeds over loopback TCP (`Game`, `Voice`,
+//! `System`, `Mic`).
+//!
+//! On Windows 10 20348+ / Windows 11, WASAPI Application Loopback cleanly isolates:
+//! - **Game Audio**: active fullscreen game process tree (`INCLUDE_TARGET_PROCESS_TREE`)
+//! - **Voice Chat**: talking apps matching `config.audio.voice_apps` (`INCLUDE_TARGET_PROCESS_TREE`)
+//! - **System Audio**: everything else (`EXCLUDE_TARGET_PROCESS_TREE` when one tree is active, or
+//!   active non-game/non-voice render audio sessions when both Game and Voice Chat run simultaneously)
+//! - **Microphone**: default capture endpoint (also tapped for the wake-word listener)
+//!
+//! Each feed keeps its stream paced to the wall clock (silence fills gaps), follows default-device
+//! changes, and exits cleanly once FFmpeg disconnects or `stop()` is called.
 
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 #[cfg(target_os = "macos")]
-use truongclips_platform_mac::audio_capture::PcmCapture;
+use truongclips_platform_mac::audio_capture::{
+    active_audio_session_roots, exe_matches_app_list, find_matching_process_roots,
+    resolve_process_tree_root, PcmCapture,
+};
 #[cfg(not(target_os = "macos"))]
-use truongclips_platform_win::wasapi_capture::PcmCapture;
+use truongclips_platform_win::wasapi_capture::{
+    active_audio_session_roots, exe_matches_app_list, find_matching_process_roots,
+    resolve_process_tree_root, PcmCapture,
+};
 
 /// Privacy mode: when set, the microphone device is closed and the mic track carries silence.
 static MIC_MUTED: AtomicBool = AtomicBool::new(false);
@@ -26,9 +41,62 @@ pub fn set_mic_muted(muted: bool) {
     MIC_MUTED.store(muted, Ordering::Relaxed);
 }
 
-type VoiceTap = std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Vec<f32>>>>;
+/// Active fullscreen game PID reported by the daemon watcher (`0` = no fullscreen game active).
+static ACTIVE_GAME_PID: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_active_game_pid(pid: u32) {
+    let prev = ACTIVE_GAME_PID.swap(pid, Ordering::Relaxed);
+    if prev != pid {
+        invalidate_routing_cache();
+    }
+}
+
+/// Configured voice chat application tokens (e.g. `Discord`, `TeamSpeak`, `Mumble`, `Vesktop`).
+static VOICE_APPS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn voice_apps_slot() -> &'static Mutex<Vec<String>> {
+    VOICE_APPS.get_or_init(|| {
+        Mutex::new(vec![
+            "Discord".into(),
+            "Vesktop".into(),
+            "TeamSpeak".into(),
+            "ts3client".into(),
+            "ts5client".into(),
+            "Mumble".into(),
+            "Slack".into(),
+            "Zoom".into(),
+            "ms-teams".into(),
+            "Guilded".into(),
+        ])
+    })
+}
+
+pub fn set_voice_apps(apps: Vec<String>) {
+    if let Ok(mut slot) = voice_apps_slot().lock() {
+        if *slot != apps {
+            *slot = apps;
+            drop(slot);
+            invalidate_routing_cache();
+        }
+    }
+}
+
+/// Returns `true` if `exe_or_name` matches any configured voice chat app (used so a fullscreen
+/// voice app window is never misclassified as the active game).
+pub fn is_voice_app_exe(exe_or_name: &str) -> bool {
+    voice_apps_slot()
+        .lock()
+        .map(|apps| exe_matches_app_list(exe_or_name, &apps))
+        .unwrap_or(false)
+}
+
+/// Set if Windows rejects process loopback with an unsupported-OS error so System falls back to
+/// full loopback instead of dropping desktop sound on older Windows 10 (< 20348) builds.
+static PROCESS_LOOPBACK_DISABLED: AtomicBool = AtomicBool::new(false);
+
+type VoiceTap = Mutex<Option<std::sync::mpsc::SyncSender<Vec<f32>>>>;
 /// Where a copy of the microphone audio goes while the wake phrase listener runs.
-static VOICE_TAP: VoiceTap = std::sync::Mutex::new(None);
+static VOICE_TAP: VoiceTap = Mutex::new(None);
 
 pub fn set_voice_tap(tap: Option<std::sync::mpsc::SyncSender<Vec<f32>>>) {
     if let Ok(mut slot) = VOICE_TAP.lock() {
@@ -53,6 +121,8 @@ const BYTES_PER_FRAME: usize = 8; // stereo f32
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
 const REOPEN_DELAY: Duration = Duration::from_secs(3);
 const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(3);
+const ROUTING_REFRESH_EVERY: Duration = Duration::from_millis(1500);
+const OTHER_SESSION_RETENTION: Duration = Duration::from_secs(30);
 /// Fill with silence once the device has delivered this much less than real time.
 const MAX_BEHIND_FRAMES: u64 = RATE as u64 / 10;
 /// Drop audio once the device has delivered this much more than real time.
@@ -62,19 +132,180 @@ const MAX_AHEAD_FRAMES: u64 = RATE as u64 / 5;
 /// and permanently shift audio behind video).
 const MAX_PENDING_BYTES: usize = RATE as usize * BYTES_PER_FRAME * 30;
 
+/// How the `System Audio` feed captures non-game, non-voice desktop audio without overlap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum SystemCaptureMode {
+    /// Neither a game nor a voice app is isolated (or process loopback isn't supported):
+    /// capture the full default render loopback.
+    #[default]
+    FullSystemLoopback,
+    /// Exactly one process tree (`game_root` or a single `voice_root`) is isolated:
+    /// Windows Audio Engine excludes that tree bit-accurately while capturing everything else.
+    ExcludeTree(u32),
+    /// Multiple trees are isolated (e.g., Game + Discord simultaneously): capture each active
+    /// non-game, non-voice render audio session root directly so zero Game/Voice audio bleeds in.
+    IncludeOtherRoots(Vec<u32>),
+}
+
+/// Synchronized audio routing snapshot shared by Game, Voice, and System capture threads so all
+/// three switch targets together without transient double-capture windows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RoutingSnapshot {
+    game_root: Option<u32>,
+    voice_roots: Vec<u32>,
+    system_mode: SystemCaptureMode,
+}
+
+struct RoutingCache {
+    snapshot: RoutingSnapshot,
+    refreshed_at: Option<Instant>,
+    recent_other_roots: HashMap<u32, Instant>,
+}
+
+static ROUTING_CACHE: OnceLock<Mutex<RoutingCache>> = OnceLock::new();
+
+fn routing_cache() -> &'static Mutex<RoutingCache> {
+    ROUTING_CACHE.get_or_init(|| {
+        Mutex::new(RoutingCache {
+            snapshot: RoutingSnapshot::default(),
+            refreshed_at: None,
+            recent_other_roots: HashMap::new(),
+        })
+    })
+}
+
+fn invalidate_routing_cache() {
+    if let Ok(mut cache) = routing_cache().lock() {
+        cache.refreshed_at = None;
+    }
+}
+
+fn compute_routing_snapshot(
+    game_root: Option<u32>,
+    mut voice_roots: Vec<u32>,
+    active_other_roots: Vec<u32>,
+    process_loopback_disabled: bool,
+) -> RoutingSnapshot {
+    if process_loopback_disabled {
+        return RoutingSnapshot {
+            game_root: None,
+            voice_roots: Vec::new(),
+            system_mode: SystemCaptureMode::FullSystemLoopback,
+        };
+    }
+
+    voice_roots.sort_unstable();
+    voice_roots.dedup();
+    // Never assign the same root PID to both Game and Voice.
+    let game_root = game_root.filter(|g| !voice_roots.contains(g));
+
+    let mut isolated: Vec<u32> = Vec::new();
+    if let Some(g) = game_root {
+        isolated.push(g);
+    }
+    isolated.extend_from_slice(&voice_roots);
+
+    let system_mode = match isolated.as_slice() {
+        [] => SystemCaptureMode::FullSystemLoopback,
+        [single] => SystemCaptureMode::ExcludeTree(*single),
+        _ => {
+            let mut others: Vec<u32> = active_other_roots
+                .into_iter()
+                .filter(|pid| !isolated.contains(pid))
+                .collect();
+            others.sort_unstable();
+            others.dedup();
+            others.truncate(4);
+            SystemCaptureMode::IncludeOtherRoots(others)
+        }
+    };
+
+    RoutingSnapshot {
+        game_root,
+        voice_roots,
+        system_mode,
+    }
+}
+
+fn current_routing_snapshot() -> RoutingSnapshot {
+    let now = Instant::now();
+    {
+        if let Ok(cache) = routing_cache().lock() {
+            if cache
+                .refreshed_at
+                .is_some_and(|t| now.duration_since(t) < ROUTING_REFRESH_EVERY)
+            {
+                return cache.snapshot.clone();
+            }
+        }
+    }
+
+    let disabled = PROCESS_LOOPBACK_DISABLED.load(Ordering::Relaxed);
+    let voice_apps = voice_apps_slot()
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    let raw_game_pid = ACTIVE_GAME_PID.load(Ordering::Relaxed);
+
+    let (game_root, voice_roots, active_others) = if disabled {
+        (None, Vec::new(), Vec::new())
+    } else {
+        let v_roots = find_matching_process_roots(&voice_apps);
+        let g_root = if raw_game_pid != 0 {
+            resolve_process_tree_root(raw_game_pid).filter(|r| !v_roots.contains(r))
+        } else {
+            None
+        };
+        let mut isolated = Vec::new();
+        if let Some(g) = g_root {
+            isolated.push(g);
+        }
+        isolated.extend_from_slice(&v_roots);
+        let others = if isolated.len() >= 2 {
+            active_audio_session_roots(&isolated)
+        } else {
+            Vec::new()
+        };
+        (g_root, v_roots, others)
+    };
+
+    if let Ok(mut cache) = routing_cache().lock() {
+        // Keep recently active non-game/non-voice apps attached for 30s (while alive) so brief
+        // silence between YouTube videos or tracks never misses the next syllable.
+        for &pid in &active_others {
+            cache.recent_other_roots.insert(pid, now);
+        }
+        cache.recent_other_roots.retain(|&pid, seen_at| {
+            now.duration_since(*seen_at) <= OTHER_SESSION_RETENTION
+                && game_root != Some(pid)
+                && !voice_roots.contains(&pid)
+                && resolve_process_tree_root(pid).is_some()
+        });
+        let retained_others: Vec<u32> = cache.recent_other_roots.keys().copied().collect();
+        let snap = compute_routing_snapshot(game_root, voice_roots, retained_others, disabled);
+        cache.snapshot = snap.clone();
+        cache.refreshed_at = Some(now);
+        snap
+    } else {
+        compute_routing_snapshot(game_root, voice_roots, active_others, disabled)
+    }
+}
+
 /// How the video input's timestamps start, which decides how the audio is lined up with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioAnchor {
-    /// The video clock starts when FFmpeg starts processing (ddagrab filter source), so the
-    /// audio clock restarts when FFmpeg first starts reading after opening its inputs.
+    /// The video clock starts when FFmpeg starts processing (ddagrab/gfxcapture filter source), so
+    /// the audio clock restarts when FFmpeg first starts reading after opening its inputs.
     FfmpegStart,
     /// The video input is a demuxer whose first frame is taken while FFmpeg opens it
     /// (gdigrab, AVFoundation), so audio simply starts when FFmpeg connects.
     InputOpen,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
+    Game,
+    Voice,
     System,
     Mic,
 }
@@ -82,31 +313,30 @@ enum Source {
 impl Source {
     fn label(self) -> &'static str {
         match self {
-            Source::System => "game/system audio",
+            Source::Game => "game audio",
+            Source::Voice => "voice chat audio",
+            Source::System => "system audio",
             Source::Mic => "microphone",
-        }
-    }
-
-    fn open(self) -> Result<PcmCapture, String> {
-        match self {
-            Source::System => PcmCapture::open_system_loopback(),
-            Source::Mic => PcmCapture::open_default_mic(),
         }
     }
 }
 
-/// Two listening audio feeds. Dropping this does not stop them; each feed ends by itself when
-/// FFmpeg disconnects, never connects, or `stop()` is called.
+/// Four listening audio feeds (`Game`, `Voice Chat`, `System`, `Microphone`). Dropping this does
+/// not stop them; each feed ends by itself when FFmpeg disconnects, never connects, or `stop()` is
+/// called.
 pub struct AudioFeeds {
-    ports: [u16; 2],
+    ports: [u16; 4],
     stop: Arc<AtomicBool>,
 }
 
 impl AudioFeeds {
     pub fn start(anchor: AudioAnchor) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let mut ports = [0u16; 2];
-        for (i, source) in [Source::System, Source::Mic].into_iter().enumerate() {
+        let mut ports = [0u16; 4];
+        for (i, source) in [Source::Game, Source::Voice, Source::System, Source::Mic]
+            .into_iter()
+            .enumerate()
+        {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
             ports[i] = listener.local_addr()?.port();
             let thread_stop = Arc::clone(&stop);
@@ -121,7 +351,8 @@ impl AudioFeeds {
         Ok(Self { ports, stop })
     }
 
-    /// FFmpeg input arguments for the two streams: input N is game/system audio, N+1 the mic.
+    /// FFmpeg input arguments for the four streams in order:
+    /// `N`: Game Audio, `N+1`: Voice Chat, `N+2`: System Audio, `N+3`: Microphone.
     pub fn input_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         for port in self.ports {
@@ -188,13 +419,13 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
 
     // The device is opened and read on its own thread, so a slow or stuck open (a permission
     // prompt, a device that is switching) can never stop the paced silence FFmpeg needs.
-    let captured = Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+    let captured = Arc::new(Mutex::new(Vec::<f32>::new()));
     let feed_done = Arc::new(AtomicBool::new(false));
     {
         let captured = Arc::clone(&captured);
         let feed_done = Arc::clone(&feed_done);
         let spawned = std::thread::Builder::new()
-            .name("audio-capture".into())
+            .name(format!("audio-cap-{}", source.label()))
             .spawn(move || run_capture(source, &captured, &feed_done));
         if let Err(e) = spawned {
             warn!(
@@ -229,8 +460,8 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
         }
         let mut new_frames = (stereo.len() / 2) as u64;
 
-        // Keep the stream on the wall clock: fill gaps (loopback delivers nothing while the PC
-        // is silent) and trim a device that runs fast.
+        // Keep the stream on the wall clock: fill gaps (loopback delivers nothing while silent)
+        // and trim a device that runs fast.
         let expected = (now.duration_since(anchor_at).as_secs_f64() * f64::from(RATE)) as u64;
         let total = produced + new_frames;
         if total + MAX_BEHIND_FRAMES < expected {
@@ -262,8 +493,8 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
                             && since.elapsed() >= Duration::from_millis(50);
                         if restarted {
                             // FFmpeg just started reading after opening its inputs: that moment
-                            // is time zero for the ddagrab video, so start the audio clock there
-                            // and drop what queued up while it was opening (once per feed).
+                            // is time zero for the ddagrab/gfxcapture video, so start the audio
+                            // clock there and drop what queued up while it was opening (once).
                             did_startup_reanchor = true;
                             anchor_at = Instant::now();
                             produced = 0;
@@ -311,9 +542,151 @@ impl Drop for SetOnDrop {
     }
 }
 
-/// Opens, reads and converts one audio device to 48 kHz stereo, appending to `out`, and follows
-/// default-device changes and mic privacy mode until `done` is set.
-fn run_capture(source: Source, out: &std::sync::Mutex<Vec<f32>>, done: &AtomicBool) {
+fn push_stereo(out: &Mutex<Vec<f32>>, stereo: &[f32]) {
+    if stereo.is_empty() {
+        return;
+    }
+    if let Ok(mut buf) = out.lock() {
+        buf.extend_from_slice(stereo);
+        // The feed drains this every 10 ms; never hold more than a second.
+        let max = RATE as usize * 2;
+        if buf.len() > max {
+            let extra = buf.len() - max;
+            buf.drain(..extra);
+        }
+    }
+}
+
+struct ManagedProcessStream {
+    pid: u32,
+    capture: PcmCapture,
+    converter: Converter,
+}
+
+/// Manages 0..N `INCLUDE_TARGET_PROCESS_TREE` streams for a feed (`Game`, `Voice`, or `System`
+/// when in `IncludeOtherRoots` mode), keeping unchanged PIDs open seamlessly and summing active
+/// streams sample-by-sample into 48 kHz stereo.
+struct MultiProcessCapture {
+    label: &'static str,
+    streams: Vec<ManagedProcessStream>,
+    failed_until: HashMap<u32, Instant>,
+    raw: Vec<f32>,
+    part: Vec<f32>,
+}
+
+impl MultiProcessCapture {
+    fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            streams: Vec::new(),
+            failed_until: HashMap::new(),
+            raw: Vec::new(),
+            part: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.streams.clear();
+    }
+
+    fn sync_targets(&mut self, targets: &[u32], now: Instant) {
+        self.streams.retain(|s| targets.contains(&s.pid));
+        self.failed_until.retain(|pid, _| targets.contains(pid));
+
+        for &pid in targets {
+            if self.streams.iter().any(|s| s.pid == pid) {
+                continue;
+            }
+            if self
+                .failed_until
+                .get(&pid)
+                .is_some_and(|until| now < *until)
+            {
+                continue;
+            }
+            match PcmCapture::open_process_loopback(pid, true) {
+                Ok(c) => {
+                    info!(
+                        "Recording {} (PID {}) at {} Hz, {} ch",
+                        self.label,
+                        pid,
+                        c.sample_rate(),
+                        c.channels()
+                    );
+                    let converter = Converter::new(c.sample_rate(), c.channels());
+                    self.streams.push(ManagedProcessStream {
+                        pid,
+                        capture: c,
+                        converter,
+                    });
+                    self.failed_until.remove(&pid);
+                }
+                Err(e) => {
+                    warn!("Could not open {} for PID {pid}: {e}", self.label);
+                    if looks_like_unsupported_os_error(&e) {
+                        PROCESS_LOOPBACK_DISABLED.store(true, Ordering::Relaxed);
+                        invalidate_routing_cache();
+                    }
+                    self.failed_until.insert(pid, now + REOPEN_DELAY);
+                }
+            }
+        }
+    }
+
+    fn read_mixed(&mut self, stereo_out: &mut Vec<f32>, now: Instant) {
+        stereo_out.clear();
+        let mut dropped_pids = Vec::new();
+        for s in &mut self.streams {
+            self.raw.clear();
+            if s.capture.read_into(&mut self.raw).is_err() {
+                dropped_pids.push(s.pid);
+                continue;
+            }
+            if self.raw.is_empty() {
+                continue;
+            }
+            self.part.clear();
+            s.converter.process(&self.raw, &mut self.part);
+            if stereo_out.is_empty() {
+                stereo_out.extend_from_slice(&self.part);
+            } else {
+                if self.part.len() > stereo_out.len() {
+                    stereo_out.resize(self.part.len(), 0.0);
+                }
+                for (dst, &src) in stereo_out.iter_mut().zip(self.part.iter()) {
+                    *dst = (*dst + src).clamp(-1.0, 1.0);
+                }
+            }
+        }
+        if !dropped_pids.is_empty() {
+            self.streams.retain(|s| !dropped_pids.contains(&s.pid));
+            for pid in dropped_pids {
+                self.failed_until.insert(pid, now + REOPEN_DELAY);
+            }
+        }
+    }
+}
+
+fn looks_like_unsupported_os_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("e_nointerface")
+        || low.contains("e_notimpl")
+        || low.contains("0x80004002")
+        || low.contains("0x80004001")
+        || low.contains("not yet implemented")
+}
+
+/// Dispatches each feed's capture loop according to its role.
+fn run_capture(source: Source, out: &Mutex<Vec<f32>>, done: &AtomicBool) {
+    match source {
+        Source::Mic => run_mic_capture(out, done),
+        Source::Game => run_target_pid_capture(source, out, done),
+        Source::Voice => run_target_pid_capture(source, out, done),
+        Source::System => run_system_capture(out, done),
+    }
+}
+
+fn run_mic_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
     let mut capture: Option<PcmCapture> = None;
     let mut next_open = Instant::now();
     let mut next_default_check = next_open + DEFAULT_CHECK_EVERY;
@@ -323,15 +696,13 @@ fn run_capture(source: Source, out: &std::sync::Mutex<Vec<f32>>, done: &AtomicBo
     let mut stereo: Vec<f32> = Vec::new();
     while !done.load(Ordering::Relaxed) {
         let now = Instant::now();
-        let muted = matches!(source, Source::Mic) && MIC_MUTED.load(Ordering::Relaxed);
-        if muted {
+        if MIC_MUTED.load(Ordering::Relaxed) {
             capture = None;
         } else if capture.is_none() && now >= next_open {
-            match source.open() {
+            match PcmCapture::open_default_mic() {
                 Ok(c) => {
                     info!(
-                        "Recording {} at {} Hz, {} ch",
-                        source.label(),
+                        "Recording microphone at {} Hz, {} ch",
                         c.sample_rate(),
                         c.channels()
                     );
@@ -341,9 +712,8 @@ fn run_capture(source: Source, out: &std::sync::Mutex<Vec<f32>>, done: &AtomicBo
                     next_default_check = Instant::now() + DEFAULT_CHECK_EVERY;
                 }
                 Err(e) => {
-                    // Log once per outage so a missing device can't grow the log.
                     if !open_failed_logged {
-                        warn!("Could not open {} (recording silence): {e}", source.label());
+                        warn!("Could not open microphone (recording silence): {e}");
                         open_failed_logged = true;
                     }
                     next_open = Instant::now() + REOPEN_DELAY;
@@ -358,23 +728,166 @@ fn run_capture(source: Source, out: &std::sync::Mutex<Vec<f32>>, done: &AtomicBo
                 lost = c.default_changed();
             }
             if lost {
-                info!("Switching {} to the current default device", source.label());
+                info!("Switching microphone to the current default device");
                 capture = None;
                 next_open = now;
             } else {
                 stereo.clear();
                 converter.process(&raw, &mut stereo);
-                if !stereo.is_empty() {
-                    if let Ok(mut buf) = out.lock() {
-                        buf.extend_from_slice(&stereo);
-                        // The feed takes this every 10 ms; never hold more than a second.
-                        let max = RATE as usize * 2;
-                        if buf.len() > max {
-                            let extra = buf.len() - max;
-                            buf.drain(..extra);
+                push_stereo(out, &stereo);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_target_pid_capture(source: Source, out: &Mutex<Vec<f32>>, done: &AtomicBool) {
+    let mut multi = MultiProcessCapture::new(source.label());
+    let mut stereo: Vec<f32> = Vec::new();
+    while !done.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        let snap = current_routing_snapshot();
+        match source {
+            Source::Game => {
+                if let Some(pid) = snap.game_root {
+                    multi.sync_targets(&[pid], now);
+                } else {
+                    multi.clear();
+                }
+            }
+            Source::Voice => {
+                multi.sync_targets(&snap.voice_roots, now);
+            }
+            _ => {}
+        }
+        multi.read_mixed(&mut stereo, now);
+        push_stereo(out, &stereo);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
+    #[derive(PartialEq, Eq)]
+    enum ActiveSingleMode {
+        Full,
+        Exclude(u32),
+    }
+
+    let mut single_mode: Option<ActiveSingleMode> = None;
+    let mut single_capture: Option<PcmCapture> = None;
+    let mut single_converter = Converter::new(RATE, 2);
+    let mut next_open = Instant::now();
+    let mut next_default_check = next_open + DEFAULT_CHECK_EVERY;
+    let mut open_failed_logged = false;
+
+    let mut multi = MultiProcessCapture::new("system audio");
+    let mut raw: Vec<f32> = Vec::new();
+    let mut stereo: Vec<f32> = Vec::new();
+
+    while !done.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        let snap = current_routing_snapshot();
+
+        match snap.system_mode {
+            SystemCaptureMode::FullSystemLoopback => {
+                multi.clear();
+                if single_mode != Some(ActiveSingleMode::Full) {
+                    single_capture = None;
+                    single_mode = Some(ActiveSingleMode::Full);
+                    next_open = now;
+                }
+                if single_capture.is_none() && now >= next_open {
+                    match PcmCapture::open_system_loopback() {
+                        Ok(c) => {
+                            info!(
+                                "Recording system audio (full loopback) at {} Hz, {} ch",
+                                c.sample_rate(),
+                                c.channels()
+                            );
+                            single_converter = Converter::new(c.sample_rate(), c.channels());
+                            single_capture = Some(c);
+                            open_failed_logged = false;
+                            next_default_check = Instant::now() + DEFAULT_CHECK_EVERY;
+                        }
+                        Err(e) => {
+                            if !open_failed_logged {
+                                warn!("Could not open system audio (recording silence): {e}");
+                                open_failed_logged = true;
+                            }
+                            next_open = Instant::now() + REOPEN_DELAY;
                         }
                     }
                 }
+                if let Some(c) = single_capture.as_mut() {
+                    raw.clear();
+                    let mut lost = c.read_into(&mut raw).is_err();
+                    if !lost && now >= next_default_check {
+                        next_default_check = now + DEFAULT_CHECK_EVERY;
+                        lost = c.default_changed();
+                    }
+                    if lost {
+                        info!("Switching system audio to the current default device");
+                        single_capture = None;
+                        next_open = now;
+                    } else {
+                        stereo.clear();
+                        single_converter.process(&raw, &mut stereo);
+                        push_stereo(out, &stereo);
+                    }
+                }
+            }
+            SystemCaptureMode::ExcludeTree(excluded_pid) => {
+                multi.clear();
+                if single_mode != Some(ActiveSingleMode::Exclude(excluded_pid)) {
+                    single_capture = None;
+                    single_mode = Some(ActiveSingleMode::Exclude(excluded_pid));
+                    next_open = now;
+                }
+                if single_capture.is_none() && now >= next_open {
+                    match PcmCapture::open_process_loopback(excluded_pid, false) {
+                        Ok(c) => {
+                            info!(
+                                "Recording system audio (excluding PID {}) at {} Hz, {} ch",
+                                excluded_pid,
+                                c.sample_rate(),
+                                c.channels()
+                            );
+                            single_converter = Converter::new(c.sample_rate(), c.channels());
+                            single_capture = Some(c);
+                            open_failed_logged = false;
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Could not open exclude-tree loopback for PID {excluded_pid}: {e}"
+                            );
+                            if looks_like_unsupported_os_error(&e) {
+                                PROCESS_LOOPBACK_DISABLED.store(true, Ordering::Relaxed);
+                                invalidate_routing_cache();
+                            }
+                            next_open = Instant::now() + REOPEN_DELAY;
+                        }
+                    }
+                }
+                if let Some(c) = single_capture.as_mut() {
+                    raw.clear();
+                    if c.read_into(&mut raw).is_err() {
+                        single_capture = None;
+                        next_open = now + REOPEN_DELAY;
+                    } else {
+                        stereo.clear();
+                        single_converter.process(&raw, &mut stereo);
+                        push_stereo(out, &stereo);
+                    }
+                }
+            }
+            SystemCaptureMode::IncludeOtherRoots(other_roots) => {
+                if single_capture.is_some() || single_mode.is_some() {
+                    single_capture = None;
+                    single_mode = None;
+                }
+                multi.sync_targets(&other_roots, now);
+                multi.read_mixed(&mut stereo, now);
+                push_stereo(out, &stereo);
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -462,6 +975,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routing_plan_separates_game_voice_and_system_without_overlap() {
+        // 1. Neither game nor voice app running -> full system loopback
+        let idle = compute_routing_snapshot(None, vec![], vec![], false);
+        assert_eq!(idle.game_root, None);
+        assert!(idle.voice_roots.is_empty());
+        assert_eq!(idle.system_mode, SystemCaptureMode::FullSystemLoopback);
+
+        // 2. Discord running, no game -> Voice includes Discord, System excludes Discord
+        let voice_only = compute_routing_snapshot(None, vec![4200], vec![999], false);
+        assert_eq!(voice_only.game_root, None);
+        assert_eq!(voice_only.voice_roots, vec![4200]);
+        assert_eq!(voice_only.system_mode, SystemCaptureMode::ExcludeTree(4200));
+
+        // 3. Fullscreen game running, no voice app -> Game includes Game, System excludes Game
+        let game_only = compute_routing_snapshot(Some(1337), vec![], vec![999], false);
+        assert_eq!(game_only.game_root, Some(1337));
+        assert!(game_only.voice_roots.is_empty());
+        assert_eq!(game_only.system_mode, SystemCaptureMode::ExcludeTree(1337));
+
+        // 4. Both Game and Discord running -> Game + Voice isolated, System captures other apps
+        let both = compute_routing_snapshot(Some(1337), vec![4200], vec![4200, 8888, 1337], false);
+        assert_eq!(both.game_root, Some(1337));
+        assert_eq!(both.voice_roots, vec![4200]);
+        assert_eq!(
+            both.system_mode,
+            SystemCaptureMode::IncludeOtherRoots(vec![8888])
+        );
+
+        // 5. Fallback when process loopback disabled
+        let fallback = compute_routing_snapshot(Some(1337), vec![4200], vec![8888], true);
+        assert_eq!(fallback.game_root, None);
+        assert!(fallback.voice_roots.is_empty());
+        assert_eq!(fallback.system_mode, SystemCaptureMode::FullSystemLoopback);
+    }
+
+    #[test]
     fn dropping_unsent_audio_keeps_frames_aligned() {
         let mut pending: Vec<u8> = (0..40).collect();
         // 3 bytes of a frame already went out: the other 5 must stay.
@@ -507,7 +1056,7 @@ mod tests {
     fn feeds_send_paced_silence_and_stop_on_disconnect() {
         // No audio device in CI: the feed must still deliver wall-clock silence.
         let feeds = AudioFeeds::start(AudioAnchor::InputOpen).expect("listen");
-        let port = feeds.ports[0];
+        let port = feeds.ports[2];
         let mut conn = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect");
         conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         std::thread::sleep(Duration::from_millis(400));
@@ -532,7 +1081,7 @@ mod tests {
         // buffer completely fills: non-blocking writes must return WouldBlock and resume cleanly
         // (regression test for Winsock2 SO_SNDTIMEO aborting the socket and causing silent clips).
         let feeds = AudioFeeds::start(AudioAnchor::FfmpegStart).expect("listen");
-        let port = feeds.ports[0];
+        let port = feeds.ports[2];
         let mut conn = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect");
         let _ = socket2::SockRef::from(&conn).set_recv_buffer_size(16_384);
         conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

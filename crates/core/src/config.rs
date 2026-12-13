@@ -125,9 +125,15 @@ impl Default for AudioConfig {
             privacy_mode_active: false,
             voice_apps: vec![
                 "Discord".into(),
+                "Vesktop".into(),
                 "TeamSpeak".into(),
+                "ts3client".into(),
+                "ts5client".into(),
                 "Mumble".into(),
                 "Slack".into(),
+                "Zoom".into(),
+                "ms-teams".into(),
+                "Guilded".into(),
             ],
             music_apps: vec!["Spotify".into(), "Apple Music".into(), "Music".into()],
         }

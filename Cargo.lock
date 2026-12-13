@@ -5135,6 +5135,7 @@ dependencies = [
  "truongclips-capture-traits",
  "truongclips-core",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

@@ -5,13 +5,18 @@ import {
   Bookmark,
   Camera,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Crop,
   Download,
   Film,
   FolderOpen,
+  Gamepad2,
+  Headphones,
   Image as ImageIcon,
   Mic,
+  Monitor,
   RotateCcw,
   Scissors,
   Sparkles,
@@ -214,6 +219,34 @@ function sanitizeFilenamePart(name: string): string {
   return cleaned.length > 0 ? cleaned.slice(0, 64) : 'Clip';
 }
 
+type InspectorSectionKey = 'audio' | 'crop' | 'captions' | 'bookmarks' | 'export';
+
+const INSPECTOR_COLLAPSED_STORAGE_KEY = 'truongclips.editor.collapsed.v1';
+const DEFAULT_COLLAPSED_SECTIONS: Record<InspectorSectionKey, boolean> = {
+  audio: false,
+  crop: false,
+  captions: false,
+  bookmarks: false,
+  export: false,
+};
+
+function loadCollapsedSections(): Record<InspectorSectionKey, boolean> {
+  try {
+    const raw = window.localStorage.getItem(INSPECTOR_COLLAPSED_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_COLLAPSED_SECTIONS };
+    const parsed = JSON.parse(raw) as Partial<Record<InspectorSectionKey, boolean>>;
+    return {
+      audio: Boolean(parsed.audio),
+      crop: Boolean(parsed.crop),
+      captions: Boolean(parsed.captions),
+      bookmarks: Boolean(parsed.bookmarks),
+      export: Boolean(parsed.export),
+    };
+  } catch {
+    return { ...DEFAULT_COLLAPSED_SECTIONS };
+  }
+}
+
 export const EditorView: React.FC = () => {
   const {
     appInfo,
@@ -288,6 +321,20 @@ export const EditorView: React.FC = () => {
   const [waveform, setWaveform] = useState<number[]>([]);
   const [audioStems, setAudioStems] = useState<AudioPreviewStem[]>([]);
   const [exportPreset, setExportPreset] = useState<ExportPreset>('original_quality');
+  const [collapsedSections, setCollapsedSections] = useState<
+    Record<InspectorSectionKey, boolean>
+  >(() => loadCollapsedSections());
+  const toggleSection = (section: InspectorSectionKey) => {
+    setCollapsedSections((prev) => {
+      const next = { ...prev, [section]: !prev[section] };
+      try {
+        window.localStorage.setItem(INSPECTOR_COLLAPSED_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota / private mode errors
+      }
+      return next;
+    });
+  };
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
   const [syncDrafts, setSyncDrafts] = useState<Record<number, string>>({});
@@ -1762,8 +1809,25 @@ export const EditorView: React.FC = () => {
         <div className="editor-inspector-pane">
           {/* Audio Mix Card */}
           <div className="card">
-            <div className="editor-card-header">
-              <div className="row" style={{ gap: 7 }}>
+            <div
+              className={`editor-card-header is-collapsible ${collapsedSections.audio ? 'is-collapsed' : ''}`}
+              onClick={() => toggleSection('audio')}
+            >
+              <button
+                type="button"
+                className="editor-card-toggle"
+                aria-expanded={!collapsedSections.audio}
+                aria-controls="inspector-section-audio"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleSection('audio');
+                }}
+              >
+                {collapsedSections.audio ? (
+                  <ChevronRight size={14} className="editor-card-chevron" />
+                ) : (
+                  <ChevronDown size={14} className="editor-card-chevron" />
+                )}
                 <Volume2 size={14} />
                 <strong>Audio Mix</strong>
                 {multiTrackPreviewActive && (
@@ -1774,12 +1838,17 @@ export const EditorView: React.FC = () => {
                     Live Preview
                   </span>
                 )}
-              </div>
-              <span className="muted" style={{ fontSize: 11.5 }}>
-                Heard live in preview &amp; exports
+              </button>
+              <span className="editor-card-summary">
+                {collapsedSections.audio
+                  ? tracks.length === 0
+                    ? 'No sound'
+                    : `${Math.max(1, tracks.filter((t) => t.role !== 'mix').length || tracks.length)} track${(tracks.filter((t) => t.role !== 'mix').length || tracks.length) === 1 ? '' : 's'}`
+                  : 'Heard live in preview & exports'}
               </span>
             </div>
-            <div className="card-body stack-md">
+            {!collapsedSections.audio && (
+            <div id="inspector-section-audio" className="card-body stack-md">
               {tracks.length === 0 && (
                 <div className="audio-track-card muted" style={{ fontSize: 12 }}>
                   No sound in this clip.
@@ -1787,9 +1856,9 @@ export const EditorView: React.FC = () => {
               )}
 
               {(() => {
-                // Recordings store Track 1 (`mix`) only for basic players and separate Game + Mic
-                // on Tracks 2 & 3 for clean mixing; hide the muted compatibility mix track when
-                // separate source tracks exist so users only see the sliders that actually matter.
+                // Recordings store Track 1 (`mix`) only for basic players and keep individual
+                // source tracks on subsequent streams for clean mixing; hide the muted
+                // compatibility mix track when separate source tracks exist.
                 const hasSeparateSources = tracks.some((t) => t.role !== 'mix');
                 const visibleTracks = edit.tracks.filter((trk) => {
                   const meta = tracks.find((t) => t.index === trk.track_index);
@@ -1798,14 +1867,26 @@ export const EditorView: React.FC = () => {
                   }
                   return true;
                 });
+                const hasDedicatedVoiceTrack = tracks.some((t) => t.role === 'voice');
+                const hasDedicatedSystemTrack = tracks.some((t) => t.role === 'system_other');
                 const trackHint = (role: ClipTrackMeta['role'] | undefined): string => {
                   switch (role) {
                     case 'game':
+                      if (hasDedicatedVoiceTrack && hasDedicatedSystemTrack) {
+                        return 'Active game audio only';
+                      }
+                      if (hasDedicatedVoiceTrack) {
+                        return 'Game and desktop audio (voice chat separated)';
+                      }
                       return 'Game, Discord, and desktop audio';
+                    case 'voice':
+                      return 'Discord and voice chat apps';
+                    case 'system_other':
+                      return hasDedicatedVoiceTrack
+                        ? 'Desktop, browser, and other app audio'
+                        : 'Desktop and system audio';
                     case 'mic':
                       return 'Your microphone voice recording';
-                    case 'voice':
-                      return 'Voice chat audio';
                     case 'music':
                       return 'Background music audio';
                     case 'mix':
@@ -1814,10 +1895,23 @@ export const EditorView: React.FC = () => {
                       return 'Recorded audio track';
                   }
                 };
+                const trackIcon = (role: ClipTrackMeta['role'] | undefined) => {
+                  switch (role) {
+                    case 'game':
+                      return <Gamepad2 size={13} />;
+                    case 'voice':
+                      return <Headphones size={13} />;
+                    case 'system_other':
+                      return <Monitor size={13} />;
+                    case 'mic':
+                      return <Mic size={13} />;
+                    default:
+                      return <Volume2 size={13} />;
+                  }
+                };
                 return visibleTracks.map((trk) => {
                   const meta = tracks.find((t) => t.index === trk.track_index);
                   const trackLabel = meta?.label ?? `Track ${trk.track_index + 1}`;
-                  const isMic = meta?.role === 'mic' || meta?.role === 'voice';
                   const isModified = Math.abs(trk.volume - 1) > 0.01 || trk.sync_offset_ms !== 0;
                   return (
                     <div
@@ -1827,7 +1921,7 @@ export const EditorView: React.FC = () => {
                       <div className="row-between" style={{ marginBottom: 10 }}>
                         <div className="row" style={{ gap: 9, minWidth: 0 }}>
                           <span className="audio-track-icon" aria-hidden="true">
-                            {isMic ? <Mic size={13} /> : <Volume2 size={13} />}
+                            {trackIcon(meta?.role)}
                           </span>
                           <div style={{ minWidth: 0 }}>
                             <div style={{ fontWeight: 500, lineHeight: 1.25 }}>{trackLabel}</div>
@@ -2024,20 +2118,41 @@ export const EditorView: React.FC = () => {
                 </label>
               </div>
             </div>
+            )}
           </div>
 
           {/* Crop & Framing Card */}
           <div className="card">
-            <div className="editor-card-header">
-              <div className="row" style={{ gap: 7 }}>
+            <div
+              className={`editor-card-header is-collapsible ${collapsedSections.crop ? 'is-collapsed' : ''}`}
+              onClick={() => toggleSection('crop')}
+            >
+              <button
+                type="button"
+                className="editor-card-toggle"
+                aria-expanded={!collapsedSections.crop}
+                aria-controls="inspector-section-crop"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleSection('crop');
+                }}
+              >
+                {collapsedSections.crop ? (
+                  <ChevronRight size={14} className="editor-card-chevron" />
+                ) : (
+                  <ChevronDown size={14} className="editor-card-chevron" />
+                )}
                 <Crop size={14} />
                 <strong>Crop &amp; Framing</strong>
-              </div>
-              <span className="muted" style={{ fontSize: 11.5 }}>
-                Guides appear over video
+              </button>
+              <span className="editor-card-summary">
+                {collapsedSections.crop
+                  ? (cropPresets.find((p) => p.id === edit.crop.preset)?.label ?? 'Full Frame')
+                  : 'Guides appear over video'}
               </span>
             </div>
-            <div className="card-body stack-md">
+            {!collapsedSections.crop && (
+            <div id="inspector-section-crop" className="card-body stack-md">
               <div className="segmented-control">
                 {cropPresets.map((p) => (
                   <button
@@ -2085,18 +2200,40 @@ export const EditorView: React.FC = () => {
                 Vertical presets frame a 9:16 slice for TikTok, Reels, and Shorts.
               </div>
             </div>
+            )}
           </div>
           {/* Captions Card */}
           <div className="card">
-            <div className="editor-card-header">
-              <div className="row" style={{ gap: 7 }}>
+            <div
+              className={`editor-card-header is-collapsible ${collapsedSections.captions ? 'is-collapsed' : ''}`}
+              onClick={() => toggleSection('captions')}
+            >
+              <button
+                type="button"
+                className="editor-card-toggle"
+                aria-expanded={!collapsedSections.captions}
+                aria-controls="inspector-section-captions"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleSection('captions');
+                }}
+              >
+                {collapsedSections.captions ? (
+                  <ChevronRight size={14} className="editor-card-chevron" />
+                ) : (
+                  <ChevronDown size={14} className="editor-card-chevron" />
+                )}
                 <Subtitles size={14} />
                 <strong>Captions</strong>
                 {captions.length > 0 && (
                   <span className="editor-tab-count">{captions.length}</span>
                 )}
-              </div>
-              <div className="row" style={{ gap: 5 }}>
+              </button>
+              <div
+                className="row"
+                style={{ gap: 5 }}
+                onClick={(e) => e.stopPropagation()}
+              >
                 <Dropdown
                   label="Caption font"
                   className="dropdown-compact"
@@ -2130,7 +2267,8 @@ export const EditorView: React.FC = () => {
                 </button>
               </div>
             </div>
-            <div className="card-body stack-md">
+            {!collapsedSections.captions && (
+            <div id="inspector-section-captions" className="card-body stack-md">
               <div className="stack" style={{ gap: 8 }}>
                 <div className="row-wrap" style={{ gap: 8 }}>
                   {tracks.length > 1 && (
@@ -2305,23 +2443,46 @@ export const EditorView: React.FC = () => {
                 </div>
               )}
             </div>
+            )}
           </div>
 
           {/* Bookmarks Card */}
           <div className="card">
-            <div className="editor-card-header">
-              <div className="row" style={{ gap: 7 }}>
+            <div
+              className={`editor-card-header is-collapsible ${collapsedSections.bookmarks ? 'is-collapsed' : ''}`}
+              onClick={() => toggleSection('bookmarks')}
+            >
+              <button
+                type="button"
+                className="editor-card-toggle"
+                aria-expanded={!collapsedSections.bookmarks}
+                aria-controls="inspector-section-bookmarks"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleSection('bookmarks');
+                }}
+              >
+                {collapsedSections.bookmarks ? (
+                  <ChevronRight size={14} className="editor-card-chevron" />
+                ) : (
+                  <ChevronDown size={14} className="editor-card-chevron" />
+                )}
                 <Bookmark size={14} />
                 <strong>Bookmarks</strong>
                 {bookmarks.length > 0 && (
                   <span className="editor-tab-count">{bookmarks.length}</span>
                 )}
-              </div>
-              <span className="muted" style={{ fontSize: 11.5 }}>
-                Mark moments on timeline
+              </button>
+              <span className="editor-card-summary">
+                {collapsedSections.bookmarks
+                  ? bookmarks.length > 0
+                    ? `${bookmarks.length} saved`
+                    : 'None'
+                  : 'Mark moments on timeline'}
               </span>
             </div>
-            <div className="card-body stack-md">
+            {!collapsedSections.bookmarks && (
+            <div id="inspector-section-bookmarks" className="card-body stack-md">
               <div className="row" style={{ gap: 6 }}>
                 <input
                   type="text"
@@ -2371,21 +2532,40 @@ export const EditorView: React.FC = () => {
                 </div>
               )}
             </div>
+            )}
           </div>
       {/* Export Card at the Bottom of the Inspector */}
       <div className="card editor-export-card">
-        <div className="editor-card-header">
-          <div className="row" style={{ gap: 7 }}>
+        <div
+          className={`editor-card-header is-collapsible ${collapsedSections.export ? 'is-collapsed' : ''}`}
+          onClick={() => toggleSection('export')}
+        >
+          <button
+            type="button"
+            className="editor-card-toggle"
+            aria-expanded={!collapsedSections.export}
+            aria-controls="inspector-section-export"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleSection('export');
+            }}
+          >
+            {collapsedSections.export ? (
+              <ChevronRight size={14} className="editor-card-chevron" />
+            ) : (
+              <ChevronDown size={14} className="editor-card-chevron" />
+            )}
             <Download size={14} />
             <strong>Export</strong>
-          </div>
+          </button>
           {!trimEndUnbounded && (
             <span className="badge tabular" title="Length of exported clip">
               Final {formatMs(keptDurationMs)}
             </span>
           )}
         </div>
-        <div className="card-body stack-md">
+        {!collapsedSections.export && (
+        <div id="inspector-section-export" className="card-body stack-md">
           <div className="export-preset-section">
             <div className="export-preset-group-label">Video</div>
             <div className="export-preset-grid is-video">
@@ -2501,6 +2681,7 @@ export const EditorView: React.FC = () => {
             </button>
           </div>
         </div>
+        )}
       </div>
         </div>
       </div>

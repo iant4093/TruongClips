@@ -2319,19 +2319,21 @@ fn probe_clip_with_sig_cancellable(
                     });
                     let role = match named {
                         Some("Microphone") => AudioTrackRole::Mic,
-                        Some("Game / System audio") => AudioTrackRole::Game,
-                        Some(MIX_TRACK_NAME) => AudioTrackRole::Mix,
+                        Some("Game / System audio") | Some("Game Audio") => AudioTrackRole::Game,
+                        Some("Voice Chat") | Some("Discord / Voice") => AudioTrackRole::Voice,
+                        Some("System Audio") => AudioTrackRole::SystemOther,
+                        Some(MIX_TRACK_NAME) | Some("All Audio") => AudioTrackRole::Mix,
                         _ => role,
                     };
                     let label = named
                         .map(ToString::to_string)
                         .unwrap_or_else(|| match role {
-                            AudioTrackRole::Game => "Game".into(),
-                            AudioTrackRole::Voice => "Discord / Voice".into(),
+                            AudioTrackRole::Game => "Game Audio".into(),
+                            AudioTrackRole::Voice => "Voice Chat".into(),
                             AudioTrackRole::Music => "Music".into(),
                             AudioTrackRole::Mic => "Microphone".into(),
-                            AudioTrackRole::SystemOther => format!("Track {}", audio_idx + 1),
-                            AudioTrackRole::Mix => MIX_TRACK_NAME.into(),
+                            AudioTrackRole::SystemOther => "System Audio".into(),
+                            AudioTrackRole::Mix => "All Audio".into(),
                         });
                     let raw_audio_codec = s["codec_name"].as_str().unwrap_or("").to_string();
                     let audio_codec = if raw_audio_codec == "opus" {

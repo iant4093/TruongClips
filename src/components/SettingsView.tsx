@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
 import {
@@ -224,6 +224,9 @@ export const SettingsView: React.FC = () => {
     duration_secs: String(config?.buffer.duration_secs ?? 120),
     low_disk_threshold_gb: String(config?.buffer.low_disk_threshold_gb ?? 5),
   });
+  const [voiceAppsText, setVoiceAppsText] = useState(
+    (config?.audio.voice_apps ?? []).join(', '),
+  );
   const [recordingHotkey, setRecordingHotkey] = useState<HotkeyField | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -237,10 +240,29 @@ export const SettingsView: React.FC = () => {
         duration_secs: String(config.buffer.duration_secs),
         low_disk_threshold_gb: String(config.buffer.low_disk_threshold_gb),
       });
+      setVoiceAppsText((config.audio.voice_apps ?? []).join(', '));
     }
   }, [config]);
 
-  // Capture a custom hotkey cleanly while a hotkey button is armed.
+  const draftRef = useRef<AppConfig | null>(draft);
+  draftRef.current = draft;
+
+  const persistHotkeysImmediately = async (nextHotkeys: AppConfig['hotkeys']) => {
+    const vals = Object.values(nextHotkeys).map((v) => v.trim().toLowerCase());
+    if (new Set(vals).size !== vals.length) return;
+    const base = draftRef.current ?? config;
+    if (!base) return;
+    const nextCfg: AppConfig = { ...base, hotkeys: nextHotkeys };
+    setSaving(true);
+    try {
+      await saveConfig(nextCfg);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Capture a custom hotkey cleanly while a hotkey button is armed and persist it immediately
+  // so hotkeys are never lost on navigation or app updates.
   useEffect(() => {
     if (!recordingHotkey) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -258,18 +280,19 @@ export const SettingsView: React.FC = () => {
         return;
       }
       if (res.combo) {
-        setDraft((prev) =>
-          prev
-            ? { ...prev, hotkeys: { ...prev.hotkeys, [recordingHotkey]: res.combo! } }
-            : prev,
-        );
+        const current = draftRef.current ?? config;
+        if (current) {
+          const nextHotkeys = { ...current.hotkeys, [recordingHotkey]: res.combo };
+          setDraft({ ...current, hotkeys: nextHotkeys });
+          void persistHotkeysImmediately(nextHotkeys);
+        }
         setRecordingHotkey(null);
         setHotkeyError(null);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recordingHotkey, isMac]);
+  }, [recordingHotkey, isMac, config]);
 
   const clampInt = (raw: string, min: number, max: number, fallback: number): number => {
     const trimmed = raw.trim();
@@ -665,6 +688,38 @@ export const SettingsView: React.FC = () => {
             />
           </label>
 
+          <label className="settings-field" style={{ marginBottom: 0 }}>
+            <span>Voice chat apps (separated audio track)</span>
+            <input
+              type="text"
+              aria-label="Voice chat apps (separated audio track)"
+              className="text-input"
+              disabled={!draft}
+              placeholder="Discord, TeamSpeak, Mumble, Vesktop"
+              value={voiceAppsText}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setVoiceAppsText(raw);
+                if (!draft) return;
+                const parsed = raw
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                setDraft({
+                  ...draft,
+                  audio: { ...draft.audio, voice_apps: parsed },
+                });
+              }}
+              onBlur={() => {
+                if (!draft) return;
+                setVoiceAppsText((draft.audio.voice_apps ?? []).join(', '));
+              }}
+            />
+            <span className="muted" style={{ fontSize: 11.5 }}>
+              Comma-separated app names captured on their own Voice Chat track so you can adjust or caption them separately from Game, System, and Microphone audio.
+            </span>
+          </label>
+
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
               <div>Pause on private windows</div>
@@ -925,7 +980,9 @@ export const SettingsView: React.FC = () => {
             onClick={() => {
               setRecordingHotkey(null);
               setHotkeyError(null);
-              setDraft({ ...draft, hotkeys: defaultHotkeys(isMac) });
+              const nextHotkeys = defaultHotkeys(isMac);
+              setDraft({ ...draft, hotkeys: nextHotkeys });
+              void persistHotkeysImmediately(nextHotkeys);
             }}
           >
             <RotateCcw size={11} /> Reset defaults
@@ -965,7 +1022,7 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
         <div className="card-body muted" style={{ fontSize: 12 }}>
-          Click any shortcut to set your own. Works inside games after you click Save Changes.
+          Click any shortcut to set your own. Shortcuts save automatically and survive app updates.
           {isMac ? ' Allow Input Monitoring when macOS asks; hold Fn for F-keys on laptops.' : ''}
         </div>
       </div>
@@ -1021,6 +1078,20 @@ export const SettingsView: React.FC = () => {
         releasesUrl={appInfo?.releases_url ?? 'https://github.com/iant4093/TruongClips/releases'}
         onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)}
       />
+
+      {unsaved && draft && (
+        <div className="settings-sticky-save" role="region" aria-label="Unsaved settings">
+          <span>You have unsaved settings changes</span>
+          <button
+            type="button"
+            className="button button-primary"
+            disabled={saving || duplicateHotkeys}
+            onClick={() => void handleSave()}
+          >
+            <Save size={14} /> {saving ? 'Saving…' : 'Save Changes'}
+          </button>
+        </div>
+      )}
     </div>
   );
 };
