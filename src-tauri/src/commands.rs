@@ -1424,9 +1424,26 @@ fn clip_thumb_dir(data_dir: &Path, clip_id: &str) -> Option<PathBuf> {
     Some(data_dir.join("previews").join("thumbs").join(safe_id))
 }
 
-/// Removes the cached library stills of a clip that is gone for good.
+fn clip_audio_stems_dir(data_dir: &Path, clip_id: &str) -> Option<PathBuf> {
+    let safe_id: String = clip_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_id.is_empty() {
+        return None;
+    }
+    Some(data_dir.join("previews").join("audio_stems").join(safe_id))
+}
+
+/// Removes the cached library stills and audio preview stems of a clip that is gone for good.
 pub fn remove_clip_thumbnails(data_dir: &Path, clip_id: &str) {
-    if let Some(dir) = clip_thumb_dir(data_dir, clip_id) {
+    for dir in [
+        clip_thumb_dir(data_dir, clip_id),
+        clip_audio_stems_dir(data_dir, clip_id),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
             let _ = fs::remove_dir_all(dir);
         }
@@ -1965,6 +1982,92 @@ async fn resolve_clip_audio_tracks(
     .map_err(|e| e.to_string())?
 }
 
+async fn resolve_clip_audio_tracks_meta(
+    clip: &ClipRecord,
+    validated_path: &Path,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Vec<truongclips_core::ClipTrackMeta>, String> {
+    if let Ok(parsed) =
+        serde_json::from_str::<Vec<truongclips_core::ClipTrackMeta>>(&clip.tracks_json)
+    {
+        if !parsed.is_empty() || clip.duration_ms > 0 {
+            return Ok(parsed);
+        }
+    }
+    let path = validated_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        truongclips_media::probe_clip_cancellable(&path, Some(&cancel_flag))
+            .map(|p| p.tracks)
+            .map_err(|e| format!("Failed to probe clip audio tracks: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Extracts separate audio tracks into lightweight cached `.m4a` stems so the editor preview can
+/// play back the live multi-track audio mix (volumes, mutes, sync offset, spot-mutes, ducking).
+#[tauri::command]
+pub async fn prepare_audio_preview_tracks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<Vec<truongclips_media::AudioPreviewStem>, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Ok(Vec::new());
+    }
+    let cancel_flag = state.cancel_flag();
+    let prep_app = app.clone();
+    let prep_id = clip_id.clone();
+    let (clip, orig, stems_dir) = tokio::task::spawn_blocking(move || {
+        let st = prep_app.state::<AppState>();
+        let clip = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.get_clip(&prep_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Clip not found.".to_string())?
+        };
+        let orig = validate_media_input_path(&clip.file_path)?;
+        let Some(dir) = clip_audio_stems_dir(&canonical_data_dir(&st), &clip.id) else {
+            return Err("Invalid clip ID.".into());
+        };
+        Ok::<(ClipRecord, PathBuf, PathBuf), String>((clip, orig, dir))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let all_tracks = resolve_clip_audio_tracks_meta(&clip, &orig, cancel_flag.clone()).await?;
+    if all_tracks.len() <= 1 {
+        return Ok(Vec::new());
+    }
+    let has_separate = all_tracks
+        .iter()
+        .any(|t| t.role != truongclips_core::AudioTrackRole::Mix);
+    let target_tracks: Vec<truongclips_core::ClipTrackMeta> = if has_separate {
+        all_tracks
+            .into_iter()
+            .filter(|t| t.role != truongclips_core::AudioTrackRole::Mix)
+            .collect()
+    } else {
+        all_tracks
+    };
+    if target_tracks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cache_prefix = format!("s{}_{}", clip.file_size_bytes, clip.duration_ms);
+    tokio::task::spawn_blocking(move || {
+        truongclips_media::extract_audio_preview_stems_cancellable(
+            &orig,
+            &target_tracks,
+            &stems_dir,
+            &cache_prefix,
+            Some(&cancel_flag),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn replace_original_lossless_trim(
     app: AppHandle,
@@ -2015,48 +2118,38 @@ pub async fn replace_original_lossless_trim(
         nanos
     ));
     let tmp = PathBuf::from(tmp_os);
-    let preset = if smart_cut {
-        ExportPreset::LosslessSmartCut
-    } else {
-        ExportPreset::LosslessKeyframeCopy
-    };
-    let input_audio_tracks = resolve_clip_audio_tracks(&clip, &orig, state.cancel_flag()).await?;
+    let input_tracks = resolve_clip_audio_tracks_meta(&clip, &orig, state.cancel_flag()).await?;
     let caps = state.gpu_caps();
-    let plan = truongclips_media::build_export_plan(
+    let plan = truongclips_media::build_multitrack_trim_plan(
         &orig,
         &tmp,
         clip.duration_ms,
-        input_audio_tracks,
+        &input_tracks,
         &edit,
-        preset,
+        smart_cut,
         &caps.available_backends,
         &caps.supported_codecs,
-        false,
-        None,
-        false,
     );
 
     let orig_for_swap = orig.clone();
     let tmp_for_swap = tmp.clone();
     let edit_for_fallback = edit.clone();
+    let tracks_for_fallback = input_tracks.clone();
     let clip_dur_for_fallback = clip.duration_ms;
     let cancel_flag = state.cancel_flag();
     let probed = tokio::task::spawn_blocking(move || {
         if let Err(err) = run_export_plan_with_x264_fallback(
             &plan,
             || {
-                truongclips_media::build_export_plan(
+                truongclips_media::build_multitrack_trim_plan(
                     &orig_for_swap,
                     &tmp_for_swap,
                     clip_dur_for_fallback,
-                    input_audio_tracks,
+                    &tracks_for_fallback,
                     &edit_for_fallback,
-                    preset,
+                    smart_cut,
                     &[truongclips_core::EncoderBackend::X264],
                     &[truongclips_core::VideoCodec::H264],
-                    false,
-                    None,
-                    false,
                 )
             },
             &tmp_for_swap,
@@ -2103,6 +2196,13 @@ pub async fn replace_original_lossless_trim(
     }
     tokio::task::spawn_blocking(move || {
         let st = app.state::<AppState>();
+        if let Some(stems_dir) = clip_audio_stems_dir(&canonical_data_dir(&st), &clip_id) {
+            if fs::symlink_metadata(&stems_dir)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                let _ = fs::remove_dir_all(stems_dir);
+            }
+        }
         let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
         db.update_clip_after_replace(
             &clip_id,

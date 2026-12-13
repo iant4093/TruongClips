@@ -10,6 +10,8 @@ import {
   Film,
   FolderOpen,
   Image as ImageIcon,
+  Mic,
+  RotateCcw,
   Save,
   Scissors,
   Sparkles,
@@ -20,11 +22,13 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
+import { useMultiTrackAudioPreview } from '../lib/audioPreview';
 import { VideoPlayer } from './VideoPlayer';
 import { TimelineEditor } from './TimelineEditor';
 import { Dropdown } from './Dropdown';
 import { useStudioStore } from '../store/useStudioStore';
 import type {
+  AudioPreviewStem,
   BookmarkRecord,
   CaptionSegment,
   ClipEditPayload,
@@ -215,6 +219,7 @@ export const EditorView: React.FC = () => {
   const [whisperTrackIdx, setWhisperTrackIdx] = useState<number>(0);
   const [whisperDlText, setWhisperDlText] = useState<string | null>(null);
   const [waveform, setWaveform] = useState<number[]>([]);
+  const [audioStems, setAudioStems] = useState<AudioPreviewStem[]>([]);
   const [exportPreset, setExportPreset] = useState<ExportPreset>('original_quality');
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('audio');
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -269,19 +274,75 @@ export const EditorView: React.FC = () => {
     };
   }, [selectedWhisperModel]);
 
-  // Sync primary track volume/mute live to the video preview element
+  // Prepare lightweight per-track audio stems for multi-track clips so the preview plays the live mix.
+  const clipSizeBytes = clip?.file_size_bytes ?? 0;
+  useEffect(() => {
+    if (!clipId || tracks.length <= 1 || !api.isTauriRuntime()) {
+      setAudioStems([]);
+      return;
+    }
+    let cancelled = false;
+    setAudioStems([]);
+    void api
+      .prepareAudioPreviewTracks(clipId)
+      .then((stems) => {
+        if (!cancelled) setAudioStems(stems);
+      })
+      .catch(() => {
+        if (!cancelled) setAudioStems([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [clipId, clipSizeBytes, clipDurationMs, mediaVersion, tracks.length]);
+
+  const videoMountKey = `${clipId ?? 'none'}-${clipSizeBytes}-${clipDurationMs}-${mediaVersion}`;
+  const { active: multiTrackPreviewActive } = useMultiTrackAudioPreview({
+    videoRef,
+    stems: audioStems,
+    tracks: edit.tracks,
+    ducking: edit.ducking,
+    masterVolume: playerVolume,
+    masterMuted: playerMuted,
+    mountKey: videoMountKey,
+    suspended: videoSuspended,
+  });
+
+  // For single-track clips (or while multi-track stems load), sync track mute/volume/spot-mutes
+  // combined with master preview volume directly to the <video> element.
   useEffect(() => {
     const v = videoRef.current;
-    if (!v || edit.tracks.length === 0) return;
+    if (!v || multiTrackPreviewActive) return;
+    if (edit.tracks.length === 0) {
+      v.muted = playerMuted;
+      v.volume = Math.min(1, Math.max(0, playerVolume));
+      return;
+    }
     const active = edit.tracks.filter((t) => !t.muted);
-    if (active.length === 0) {
+    if (active.length === 0 || playerMuted) {
       v.muted = true;
     } else {
-      v.muted = false;
-      const avgVol = active.reduce((acc, t) => acc + t.volume, 0) / active.length;
-      v.volume = Math.min(1, Math.max(0, avgVol));
+      const inSpotMute = active.every((t) =>
+        t.spot_mutes.some((m) => currentMs >= m.start_ms && currentMs <= m.end_ms),
+      );
+      if (inSpotMute) {
+        v.muted = true;
+      } else {
+        v.muted = false;
+        const avgVol = active.reduce((acc, t) => acc + t.volume, 0) / active.length;
+        v.volume = Math.min(1, Math.max(0, avgVol * playerVolume));
+      }
     }
-  }, [edit.tracks, videoSuspended, clipId, mediaVersion]);
+  }, [
+    edit.tracks,
+    playerMuted,
+    playerVolume,
+    currentMs,
+    multiTrackPreviewActive,
+    videoSuspended,
+    clipId,
+    mediaVersion,
+  ]);
 
   // Load SQLite metadata keyed ONLY on clipId + mediaVersion (never wiped on unrelated library refresh)
   useEffect(() => {
@@ -1081,24 +1142,86 @@ export const EditorView: React.FC = () => {
   );
 
   const selectedModelSpec = whisperModels.find((m) => m.id === selectedWhisperModel);
+  const keptDurationMs = useMemo(() => {
+    if (trimEnd <= trimStart) return 0;
+    const clamped = edit.middle_cuts
+      .map((c) => ({
+        start_ms: Math.max(trimStart, Math.min(trimEnd, c.start_ms)),
+        end_ms: Math.max(trimStart, Math.min(trimEnd, c.end_ms)),
+      }))
+      .filter((c) => c.end_ms > c.start_ms)
+      .sort((a, b) => a.start_ms - b.start_ms);
+    let cutTotal = 0;
+    let curS = -1;
+    let curE = -1;
+    for (const c of clamped) {
+      if (curS < 0) {
+        curS = c.start_ms;
+        curE = c.end_ms;
+      } else if (c.start_ms <= curE) {
+        curE = Math.max(curE, c.end_ms);
+      } else {
+        cutTotal += curE - curS;
+        curS = c.start_ms;
+        curE = c.end_ms;
+      }
+    }
+    if (curS >= 0) cutTotal += curE - curS;
+    return Math.max(0, trimEnd - trimStart - cutTotal);
+  }, [trimStart, trimEnd, edit.middle_cuts]);
+
+  const handleMasterToggleMute = () => {
+    if (multiTrackPreviewActive) {
+      setPlayerMuted((prev) => {
+        const next = !prev;
+        if (!next && playerVolume === 0) setPlayerVolume(0.5);
+        return next;
+      });
+      return;
+    }
+    const v = videoRef.current;
+    if (!v) return;
+    const nextMuted = !playerMuted;
+    const nextVol = !nextMuted && playerVolume === 0 ? 0.5 : playerVolume;
+    setPlayerMuted(nextMuted);
+    setPlayerVolume(nextVol);
+    v.muted = nextMuted;
+    v.volume = nextVol;
+  };
+
+  const handleMasterChangeVolume = (next: number) => {
+    setPlayerVolume(next);
+    setPlayerMuted(next === 0);
+    if (!multiTrackPreviewActive && videoRef.current) {
+      videoRef.current.volume = next;
+      videoRef.current.muted = next === 0;
+    }
+  };
+
+  const exportPresetSummary: Record<ExportPreset, string> = {
+    original_quality: 'MP4 · Full resolution and high quality with your audio mix.',
+    discord10_mb: 'MP4 (H.264) · Auto-sized under 10 MB for free Discord uploads.',
+    discord25_mb: 'MP4 (H.264) · Auto-sized under 25 MB for Discord Nitro Basic.',
+    discord50_mb: 'MP4 (H.264) · Auto-sized under 50 MB for Discord Nitro.',
+    gif: 'Animated GIF · 15 fps looping clip (no audio).',
+    animated_webp: 'Animated WebP · 20 fps sharper loop with smaller file size (no audio).',
+    audio_mp3: 'MP3 audio only · 192 kbps mixed track for soundboards or sharing.',
+    audio_wav: 'WAV audio only · Uncompressed lossless PCM audio.',
+    lossless_keyframe_copy: 'MP4 · Instant keyframe copy.',
+    lossless_smart_cut: 'MP4 · Frame-accurate trim.',
+  };
 
   return (
     <div className="view-content editor-view-shell">
       <div className="editor-header">
         <div className="editor-header-top">
-          <div className="row" style={{ gap: 8 }}>
-            <button
-              type="button"
-              className="button button-quiet"
-              onClick={() => setActiveView('library')}
-            >
-              <ArrowLeft size={14} /> Clips
-            </button>
-            <span className="badge tabular">
-              {clip.height}p · {Math.round(clip.fps)} fps
-            </span>
-            {clip.is_hdr && <span className="badge badge-info">HDR</span>}
-          </div>
+          <button
+            type="button"
+            className="button button-quiet"
+            onClick={() => setActiveView('library')}
+          >
+            <ArrowLeft size={14} /> Clips
+          </button>
           <div className="editor-header-actions">
             <button
               type="button"
@@ -1130,9 +1253,15 @@ export const EditorView: React.FC = () => {
           </div>
         </div>
         <div className="editor-title-block">
-          <h2 className="editor-title" title={clip.game_name}>
-            {clip.game_name}
-          </h2>
+          <div className="editor-title-row">
+            <h2 className="editor-title" title={clip.game_name}>
+              {clip.game_name}
+            </h2>
+            <span className="badge tabular">
+              {clip.height}p · {Math.round(clip.fps)} fps
+            </span>
+            {clip.is_hdr && <span className="badge badge-info">HDR</span>}
+          </div>
           <div className="editor-file-row">
             <span className="editor-filename mono muted" title={clip.file_path}>
               {fileBasename(clip.file_path)}
@@ -1156,17 +1285,22 @@ export const EditorView: React.FC = () => {
         <div className="editor-stage-wrap">
           {!videoSuspended ? (
             <VideoPlayer
-              key={`${clip.id}-${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
+              key={videoMountKey}
               videoRef={videoRef}
               fullscreenControlRef={fullscreenControlRef}
               hideInlineControls
               showCaptions={showCaptions}
               onToggleCaptions={() => setShowCaptions((v) => !v)}
+              externalMuted={playerMuted}
+              externalVolume={playerVolume}
+              onExternalToggleMute={handleMasterToggleMute}
+              onExternalChangeVolume={handleMasterChangeVolume}
               src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
               captions={captions}
               onPlay={() => setIsPlaying(true)}
               onPause={() => setIsPlaying(false)}
               onVolumeChange={(e) => {
+                if (multiTrackPreviewActive) return;
                 setPlayerMuted(e.currentTarget.muted);
                 setPlayerVolume(e.currentTarget.volume);
               }}
@@ -1222,22 +1356,8 @@ export const EditorView: React.FC = () => {
               else v.pause();
             }}
             onStepSeconds={(deltaSec) => seekTo(currentMs + deltaSec * 1000)}
-            onToggleMute={() => {
-              const v = videoRef.current;
-              if (!v) return;
-              v.muted = !v.muted;
-              if (!v.muted && v.volume === 0) v.volume = 0.5;
-              setPlayerMuted(v.muted);
-              setPlayerVolume(v.volume);
-            }}
-            onChangeVolume={(next) => {
-              const v = videoRef.current;
-              if (!v) return;
-              v.volume = next;
-              v.muted = next === 0;
-              setPlayerVolume(next);
-              setPlayerMuted(next === 0);
-            }}
+            onToggleMute={handleMasterToggleMute}
+            onChangeVolume={handleMasterChangeVolume}
             onToggleCaptions={() => setShowCaptions((v) => !v)}
             onToggleFullscreen={() => fullscreenControlRef.current?.()}
             onToggleAbLoop={() => setAbLoop((v) => !v)}
@@ -1312,33 +1432,25 @@ export const EditorView: React.FC = () => {
               <>
                 <div className="row-between">
                   <div>
-                    <strong>Export Audio Mix</strong>
+                    <div className="row" style={{ gap: 8 }}>
+                      <strong>Audio Mix</strong>
+                      {multiTrackPreviewActive && (
+                        <span
+                          className="badge badge-ok"
+                          title="Your track volumes, mutes, sync offset, bleeps, and ducking are playing live in the video preview"
+                        >
+                          Live Preview
+                        </span>
+                      )}
+                    </div>
                     <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-                      Controls how loud each sound source is in your exported video.
+                      Adjust each track — you&apos;ll hear changes right in the video preview and in exports.
                     </div>
                   </div>
-                  <label
-                    className="row muted"
-                    title="Balances quiet and loud audio to standard sharing volume (-14 LUFS)"
-                    style={{ gap: 6, cursor: tracks.length > 0 ? 'pointer' : 'not-allowed' }}
-                  >
-                    <input
-                      type="checkbox"
-                      disabled={tracks.length === 0}
-                      checked={tracks.length > 0 && edit.auto_normalize_lufs !== null}
-                      onChange={(e) =>
-                        setEdit((prev) => ({
-                          ...prev,
-                          auto_normalize_lufs: e.target.checked ? -14.0 : null,
-                        }))
-                      }
-                    />
-                    Even out loudness
-                  </label>
                 </div>
 
                 {tracks.length === 0 && (
-                  <div className="panel muted" style={{ padding: 10, background: '#1c1c1c', fontSize: 12 }}>
+                  <div className="audio-track-card muted" style={{ fontSize: 12 }}>
                     No sound in this clip.
                   </div>
                 )}
@@ -1374,26 +1486,51 @@ export const EditorView: React.FC = () => {
                   return visibleTracks.map((trk) => {
                     const meta = tracks.find((t) => t.index === trk.track_index);
                     const trackLabel = meta?.label ?? `Track ${trk.track_index + 1}`;
+                    const isMic = meta?.role === 'mic' || meta?.role === 'voice';
+                    const isModified = Math.abs(trk.volume - 1) > 0.01 || trk.sync_offset_ms !== 0;
                     return (
                       <div
                         key={trk.track_index}
-                        className="panel"
-                        style={{ padding: 11, background: '#1c1c1c' }}
+                        className={`audio-track-card ${trk.muted ? 'is-muted' : ''}`}
                       >
-                        <div className="row-between" style={{ marginBottom: 8 }}>
-                          <div>
-                            <div style={{ fontWeight: 500 }}>{trackLabel}</div>
-                            <div className="muted" style={{ fontSize: 11 }}>
-                              {trackHint(meta?.role)}
+                        <div className="row-between" style={{ marginBottom: 10 }}>
+                          <div className="row" style={{ gap: 9, minWidth: 0 }}>
+                            <span className="audio-track-icon" aria-hidden="true">
+                              {isMic ? <Mic size={13} /> : <Volume2 size={13} />}
+                            </span>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 500, lineHeight: 1.25 }}>{trackLabel}</div>
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                {trackHint(meta?.role)}
+                              </div>
                             </div>
                           </div>
-                          <div className="row" style={{ gap: 6 }}>
+                          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
                             <span className="badge tabular">
                               {trk.muted ? 'Muted' : `${Math.round(trk.volume * 100)}%`}
                             </span>
+                            {isModified && (
+                              <button
+                                type="button"
+                                className="icon-button"
+                                style={{ width: 24, height: 24 }}
+                                title="Reset track volume and sync offset"
+                                aria-label={`Reset ${trackLabel}`}
+                                onClick={() => {
+                                  updateTrack(trk.track_index, { volume: 1.0, sync_offset_ms: 0 });
+                                  setSyncDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[trk.track_index];
+                                    return next;
+                                  });
+                                }}
+                              >
+                                <RotateCcw size={11} />
+                              </button>
+                            )}
                             <button
                               type="button"
-                              className={`button timeline-mini-btn ${trk.muted ? 'button-danger' : 'button-quiet'}`}
+                              className={`button timeline-mini-btn ${trk.muted ? 'button-danger' : ''}`}
                               onClick={() => updateTrack(trk.track_index, { muted: !trk.muted })}
                               aria-label={`Mute ${trackLabel}`}
                               aria-pressed={trk.muted}
@@ -1403,33 +1540,57 @@ export const EditorView: React.FC = () => {
                             </button>
                           </div>
                         </div>
-                        <input
-                          type="range"
-                          aria-label={`${trackLabel} volume`}
-                          min={0}
-                          max={2}
-                          step={0.05}
-                          disabled={trk.muted}
-                          value={trk.volume}
-                          style={{ width: '100%' }}
-                          onChange={(e) =>
-                            updateTrack(trk.track_index, { volume: Number(e.target.value) })
-                          }
-                        />
-                        <div className="row-between muted" style={{ marginTop: 8, fontSize: 11 }}>
+
+                        <div className="audio-slider-wrap">
+                          <input
+                            type="range"
+                            className="studio-range"
+                            aria-label={`${trackLabel} volume`}
+                            min={0}
+                            max={2}
+                            step={0.05}
+                            disabled={trk.muted}
+                            value={trk.volume}
+                            onChange={(e) =>
+                              updateTrack(trk.track_index, { volume: Number(e.target.value) })
+                            }
+                          />
+                          <div className="audio-slider-scale muted tabular" aria-hidden="true">
+                            <span>0%</span>
+                            <span>100%</span>
+                            <span>200%</span>
+                          </div>
+                        </div>
+
+                        <div className="audio-track-footer">
+                          <button
+                            type="button"
+                            className="button button-quiet timeline-mini-btn"
+                            title="Silence 1.5 seconds of this track starting at the current playhead"
+                            onClick={() =>
+                              updateTrack(trk.track_index, {
+                                spot_mutes: [
+                                  ...trk.spot_mutes,
+                                  { start_ms: currentMs, end_ms: currentMs + 1500 },
+                                ],
+                              })
+                            }
+                          >
+                            <VolumeX size={11} /> Bleep 1.5s Here
+                          </button>
                           <label
-                            className="row"
-                            style={{ gap: 5 }}
+                            className="row muted"
+                            style={{ gap: 5, fontSize: 11 }}
                             title="Shift this track earlier (negative) or later (positive) if audio is out of sync"
                           >
-                            Sync offset (ms):
+                            Sync (ms)
                             <input
                               type="number"
                               step={1}
                               min={-5000}
                               max={5000}
                               className="text-input"
-                              style={{ width: 68, minHeight: 24, padding: '2px 6px', fontSize: 11 }}
+                              style={{ width: 66, minHeight: 24, padding: '2px 6px', fontSize: 11 }}
                               value={syncDrafts[trk.track_index] ?? String(trk.sync_offset_ms)}
                               onChange={(e) => {
                                 const raw = e.target.value;
@@ -1455,28 +1616,12 @@ export const EditorView: React.FC = () => {
                               }}
                             />
                           </label>
-                          <button
-                            type="button"
-                            className="button button-quiet"
-                            style={{ minHeight: 24, padding: '2px 8px', fontSize: 11 }}
-                            title="Silence 1.5 seconds of this track starting at the current playhead"
-                            onClick={() =>
-                              updateTrack(trk.track_index, {
-                                spot_mutes: [
-                                  ...trk.spot_mutes,
-                                  { start_ms: currentMs, end_ms: currentMs + 1500 },
-                                ],
-                              })
-                            }
-                          >
-                            Bleep 1.5s Here
-                          </button>
                         </div>
                         {trk.spot_mutes.length > 0 && (
-                          <div className="row-wrap" style={{ marginTop: 6, gap: 4 }}>
+                          <div className="row-wrap" style={{ marginTop: 8, gap: 4 }}>
                             {trk.spot_mutes.map((sm, smIdx) => (
                               <span key={`${sm.start_ms}-${smIdx}`} className="badge tabular">
-                                Muted {formatMs(sm.start_ms)}–{formatMs(sm.end_ms)}
+                                Bleeped {formatMs(sm.start_ms)}–{formatMs(sm.end_ms)}
                                 <button
                                   type="button"
                                   className="icon-button"
@@ -1499,28 +1644,54 @@ export const EditorView: React.FC = () => {
                   });
                 })()}
 
-                <label className="toggle-row" style={{ marginBottom: 0 }}>
-                  <div>
-                    <div>Lower game sound while I talk</div>
-                    <div className="toggle-description">
-                      {canDuck
-                        ? 'Game gets quieter when you talk'
-                        : 'Needs separate game and mic tracks'}
+                <div className="editor-audio-toggles">
+                  <label className="toggle-row" style={{ marginBottom: 0 }}>
+                    <div>
+                      <div>Lower game sound while I talk</div>
+                      <div className="toggle-description">
+                        {canDuck
+                          ? 'Automatically ducks game volume when you speak'
+                          : 'Needs separate game and mic tracks'}
+                      </div>
                     </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    className="toggle-switch"
-                    disabled={!canDuck}
-                    checked={canDuck && edit.ducking.enabled}
-                    onChange={(e) =>
-                      setEdit((prev) => ({
-                        ...prev,
-                        ducking: { ...prev.ducking, enabled: e.target.checked },
-                      }))
-                    }
-                  />
-                </label>
+                    <input
+                      type="checkbox"
+                      className="toggle-switch"
+                      disabled={!canDuck}
+                      checked={canDuck && edit.ducking.enabled}
+                      onChange={(e) =>
+                        setEdit((prev) => ({
+                          ...prev,
+                          ducking: { ...prev.ducking, enabled: e.target.checked },
+                        }))
+                      }
+                    />
+                  </label>
+
+                  <label
+                    className="toggle-row"
+                    style={{ marginBottom: 0, cursor: tracks.length > 0 ? 'pointer' : 'not-allowed' }}
+                  >
+                    <div>
+                      <div>Even out loudness</div>
+                      <div className="toggle-description">
+                        Balances quiet and loud parts for sharing (-14 LUFS on export)
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="toggle-switch"
+                      disabled={tracks.length === 0}
+                      checked={tracks.length > 0 && edit.auto_normalize_lufs !== null}
+                      onChange={(e) =>
+                        setEdit((prev) => ({
+                          ...prev,
+                          auto_normalize_lufs: e.target.checked ? -14.0 : null,
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
               </>
             )}
 
@@ -1671,6 +1842,7 @@ export const EditorView: React.FC = () => {
                     <span>Zoom Level ({edit.crop.zoom.toFixed(2)}×)</span>
                     <input
                       type="range"
+                      className="studio-range"
                       min={1.1}
                       max={3.0}
                       step={0.05}
@@ -1747,22 +1919,50 @@ export const EditorView: React.FC = () => {
         </div>
 
         {/* Always-Available Export Panel */}
-        <div className="card">
+        <div className="card editor-export-card">
           <div className="card-body stack-md">
-            <div className="row" style={{ gap: 6 }}>
-              <Download size={14} />
-              <strong>Export</strong>
+            <div className="row-between">
+              <div className="row" style={{ gap: 6 }}>
+                <Download size={14} />
+                <strong>Export</strong>
+              </div>
+              {!trimEndUnbounded && (
+                <span className="badge tabular" title="Length of exported clip">
+                  Final {formatMs(keptDurationMs)}
+                </span>
+              )}
             </div>
 
-            <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Format</span>
-              <div className="segmented-control">
+            <div className="export-preset-section">
+              <div className="export-preset-group-label">Video</div>
+              <div className="export-preset-grid is-video">
                 {(
                   [
-                    ['original_quality', 'Full Quality'],
-                    ['discord10_mb', 'Discord 10 MB'],
-                    ['discord25_mb', '25 MB'],
-                    ['discord50_mb', '50 MB'],
+                    ['original_quality', 'Full Quality', 'MP4'],
+                    ['discord10_mb', 'Discord 10 MB', 'Free'],
+                    ['discord25_mb', 'Discord 25 MB', 'Nitro Basic'],
+                    ['discord50_mb', 'Discord 50 MB', 'Nitro'],
+                  ] as Array<[ExportPreset, string, string]>
+                ).map(([id, label, sub]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`export-preset-btn ${exportPreset === id ? 'is-selected' : ''}`}
+                    aria-pressed={exportPreset === id}
+                    onClick={() => setExportPreset(id)}
+                  >
+                    <span className="export-preset-title">{label}</span>
+                    <span className="export-preset-sub">{sub}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="export-preset-section">
+              <div className="export-preset-group-label">Loop &amp; Audio Only</div>
+              <div className="export-preset-grid is-compact">
+                {(
+                  [
                     ['gif', 'GIF'],
                     ['animated_webp', 'WebP'],
                     ['audio_mp3', 'MP3'],
@@ -1775,18 +1975,22 @@ export const EditorView: React.FC = () => {
                     <button
                       key={id}
                       type="button"
-                      className="button"
+                      className={`export-preset-btn is-compact ${exportPreset === id ? 'is-selected' : ''}`}
                       disabled={presetDisabled}
                       title={presetDisabled ? 'Needs sound' : undefined}
                       aria-pressed={exportPreset === id}
                       onClick={() => setExportPreset(id)}
                     >
-                      {label}
+                      <span className="export-preset-title">{label}</span>
                     </button>
                   );
                 })}
               </div>
             </div>
+
+            <div className="export-preset-note muted">{exportPresetSummary[exportPreset]}</div>
+
+            <div className="export-options-divider" />
 
             {(clip.is_hdr || edit.hdr_to_sdr) && (
               <label className="toggle-row" style={{ marginBottom: 0 }}>
@@ -1824,23 +2028,25 @@ export const EditorView: React.FC = () => {
               />
             </label>
 
-            <button
-              type="button"
-              className="button button-primary"
-              disabled={busyAction !== null}
-              onClick={() => void handleExport()}
-            >
-              <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
-            </button>
-            <button
-              type="button"
-              className="button"
-              disabled={busyAction !== null || !api.isTauriRuntime()}
-              title="Makes a Discord-size copy and puts it on your clipboard"
-              onClick={() => void handleCopyForDiscord()}
-            >
-              <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
-            </button>
+            <div className="stack" style={{ gap: 8, marginTop: 2 }}>
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={busyAction !== null}
+                onClick={() => void handleExport()}
+              >
+                <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
+              </button>
+              <button
+                type="button"
+                className="button"
+                disabled={busyAction !== null || !api.isTauriRuntime()}
+                title="Makes a Discord-size copy and puts it on your clipboard"
+                onClick={() => void handleCopyForDiscord()}
+              >
+                <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
+              </button>
+            </div>
           </div>
         </div>
       </div>

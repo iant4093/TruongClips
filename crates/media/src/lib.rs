@@ -9,14 +9,15 @@ pub use cfr_muxer::{CfrPacer, PaceDecision};
 pub use disk_buffer::{DiskBufferError, DiskRingBuffer, DiskSegment, LowDiskAction};
 pub use ffmpeg::{
     atomic_write_verify_swap, atomic_write_verify_swap_cancellable, build_export_plan,
-    calculate_target_video_kbps, choose_export_encoder, compute_kept_intervals_rel,
-    encode_timeout_for, encoder_quality_args, extract_frame_grab, extract_frame_grab_cancellable,
+    build_multitrack_trim_plan, calculate_target_video_kbps, choose_export_encoder,
+    compute_kept_intervals_rel, encode_timeout_for, encoder_quality_args,
+    extract_audio_preview_stems_cancellable, extract_frame_grab, extract_frame_grab_cancellable,
     extract_thumbnail_cancellable, extract_waveform_peaks, extract_waveform_peaks_cancellable,
     ffmpeg_video_encoder_name, generate_hover_sprite_sheet, hevc_mp4_tag_args, locate_binary,
     locate_bundled_daemon, probe_clip, probe_clip_cancellable, render_srt,
     render_srt_for_intervals, render_srt_shifted, run_binary_cancellable,
     run_binary_cancellable_background, run_ffmpeg, run_ffmpeg_cancellable, stitch_montage_clips,
-    stitch_montage_clips_cancellable, ExportPlan, MediaError, ProbedClipInfo,
+    stitch_montage_clips_cancellable, AudioPreviewStem, ExportPlan, MediaError, ProbedClipInfo,
 };
 pub use ring_buffer::RamRingBuffer;
 

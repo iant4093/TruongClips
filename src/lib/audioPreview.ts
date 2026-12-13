@@ -1,0 +1,328 @@
+import { useEffect, useRef, useState } from 'react';
+import * as api from './tauri';
+import type { AudioPreviewStem, DuckingSettings, TrackEditSettings } from '../types/ipc';
+
+interface StemNode {
+  trackIndex: number;
+  audio: HTMLAudioElement;
+  gain: GainNode | null;
+  analyser: AnalyserNode | null;
+  analyserBuf: Float32Array<ArrayBuffer> | null;
+}
+
+interface UseMultiTrackAudioPreviewOptions {
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  stems: AudioPreviewStem[];
+  tracks: TrackEditSettings[];
+  ducking: DuckingSettings;
+  masterVolume: number;
+  masterMuted: boolean;
+  /** Increment when the underlying video element remounts (clip change, trim reload, resume). */
+  mountKey: string;
+  suspended: boolean;
+}
+
+/**
+ * Plays extracted per-track audio stems in lockstep with the editor's `<video>` element using
+ * Web Audio GainNodes so volume (0%–200%), mute, sync offset, spot-mutes (bleeps), and live
+ * mic-triggered ducking are audible immediately in the preview without re-encoding.
+ */
+export function useMultiTrackAudioPreview({
+  videoRef,
+  stems,
+  tracks,
+  ducking,
+  masterVolume,
+  masterMuted,
+  mountKey,
+  suspended,
+}: UseMultiTrackAudioPreviewOptions): { active: boolean } {
+  const [active, setActive] = useState(false);
+
+  // Latest reactive mix settings read inside the RAF / audio sync loop without tearing down elements.
+  const mixRef = useRef({
+    tracks,
+    ducking,
+    masterVolume,
+    masterMuted,
+  });
+  mixRef.current = { tracks, ducking, masterVolume, masterMuted };
+
+  const applyGainsRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (suspended || !video || stems.length === 0) {
+      setActive(false);
+      applyGainsRef.current = null;
+      return;
+    }
+
+    let disposed = false;
+    let rafId = 0;
+    let duckMult = 1.0;
+
+    // Mute the video element's baked track-0 mix while separated stems handle live preview playback.
+    video.muted = true;
+
+    let ctx: AudioContext | null = null;
+    let masterGain: GainNode | null = null;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        ctx = new AudioCtx();
+        masterGain = ctx.createGain();
+        masterGain.gain.value = mixRef.current.masterMuted ? 0 : mixRef.current.masterVolume;
+        masterGain.connect(ctx.destination);
+      }
+    } catch {
+      ctx = null;
+      masterGain = null;
+    }
+
+    const nodes: StemNode[] = stems.map((stem) => {
+      const audio = new Audio();
+      audio.crossOrigin = 'anonymous';
+      audio.preload = 'auto';
+      audio.src = api.toAssetUrl(stem.file_path);
+      audio.playbackRate = video.playbackRate || 1;
+
+      let gain: GainNode | null = null;
+      let analyser: AnalyserNode | null = null;
+      let analyserBuf: Float32Array<ArrayBuffer> | null = null;
+      if (ctx && masterGain) {
+        try {
+          const src = ctx.createMediaElementSource(audio);
+          analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          analyser.smoothingTimeConstant = 0.35;
+          analyserBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+          gain = ctx.createGain();
+          src.connect(analyser);
+          analyser.connect(gain);
+          gain.connect(masterGain);
+        } catch {
+          gain = null;
+          analyser = null;
+          analyserBuf = null;
+        }
+      }
+
+      return {
+        trackIndex: stem.track_index,
+        audio,
+        gain,
+        analyser,
+        analyserBuf,
+      };
+    });
+
+    const getTrackSetting = (trackIndex: number): TrackEditSettings | undefined =>
+      mixRef.current.tracks.find((t) => t.track_index === trackIndex);
+
+    const computeTargetTime = (videoTime: number, trk?: TrackEditSettings): number => {
+      const offsetSec = (trk?.sync_offset_ms ?? 0) / 1000;
+      return videoTime - offsetSec;
+    };
+
+    const applyGains = () => {
+      if (disposed) return;
+      const { ducking: dk, masterVolume: mVol, masterMuted: mMuted } = mixRef.current;
+      const vTime = video.currentTime;
+      const videoMs = vTime * 1000;
+      const isPlaying = !video.paused && !video.ended;
+
+      // Real-time sidechain ducking envelope driven by trigger track RMS level.
+      let targetDuck = 1.0;
+      if (dk.enabled && isPlaying && dk.trigger_track_index !== dk.target_track_index) {
+        const trigNode = nodes.find((n) => n.trackIndex === dk.trigger_track_index);
+        const trigCfg = getTrackSetting(dk.trigger_track_index);
+        if (trigNode?.analyser && trigNode.analyserBuf && trigCfg && !trigCfg.muted && trigCfg.volume > 0.01) {
+          trigNode.analyser.getFloatTimeDomainData(trigNode.analyserBuf);
+          let sumSq = 0;
+          for (let i = 0; i < trigNode.analyserBuf.length; i += 1) {
+            const s = trigNode.analyserBuf[i];
+            sumSq += s * s;
+          }
+          const rms = Math.sqrt(sumSq / trigNode.analyserBuf.length);
+          if (rms > 0.032) {
+            const attenDb = Math.max(-24, Math.min(-1, dk.attenuation_db || -8));
+            targetDuck = Math.pow(10, attenDb / 20);
+          }
+        }
+      }
+      // Fast attack when voice starts, smooth release when voice pauses.
+      const alpha = targetDuck < duckMult ? 0.28 : 0.07;
+      duckMult += (targetDuck - duckMult) * alpha;
+      if (Math.abs(1 - duckMult) < 0.005 && targetDuck === 1) {
+        duckMult = 1;
+      }
+
+      const effMaster = mMuted ? 0 : Math.max(0, Math.min(1, mVol));
+      if (ctx && masterGain) {
+        masterGain.gain.setTargetAtTime(effMaster, ctx.currentTime, 0.015);
+      }
+
+      for (const node of nodes) {
+        const trk = getTrackSetting(node.trackIndex);
+        const targetTime = computeTargetTime(vTime, trk);
+        const dur = node.audio.duration;
+        const outOfRange = targetTime < -0.02 || (Number.isFinite(dur) && dur > 0 && targetTime >= dur);
+        const inSpotMute =
+          trk?.spot_mutes.some((m) => videoMs >= m.start_ms && videoMs <= m.end_ms) ?? false;
+        const muted = !trk || trk.muted || inSpotMute || outOfRange;
+        const rawVol = muted ? 0 : Math.max(0, Math.min(3, trk.volume));
+        const isDuckTarget =
+          dk.enabled &&
+          dk.trigger_track_index !== dk.target_track_index &&
+          node.trackIndex === dk.target_track_index;
+        const finalGain = isDuckTarget ? rawVol * duckMult : rawVol;
+
+        if (ctx && node.gain) {
+          node.gain.gain.setTargetAtTime(finalGain, ctx.currentTime, 0.015);
+          node.audio.muted = false;
+          node.audio.volume = 1;
+        } else {
+          const fallbackVol = Math.max(0, Math.min(1, finalGain * effMaster));
+          node.audio.muted = fallbackVol <= 0.0001;
+          node.audio.volume = fallbackVol;
+        }
+      }
+    };
+
+    applyGainsRef.current = applyGains;
+
+    const syncAll = (forceSeek: boolean, shouldPlay: boolean) => {
+      if (disposed) return;
+      video.muted = true;
+      const vTime = video.currentTime;
+      const rate = video.playbackRate || 1;
+      if (shouldPlay && ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      for (const node of nodes) {
+        const trk = getTrackSetting(node.trackIndex);
+        const target = computeTargetTime(vTime, trk);
+        const dur = node.audio.duration;
+        if (node.audio.playbackRate !== rate) {
+          node.audio.playbackRate = rate;
+        }
+        if (target < 0 || (Number.isFinite(dur) && dur > 0 && target >= dur)) {
+          if (!node.audio.paused) node.audio.pause();
+          if (target < 0 && node.audio.readyState >= 1 && node.audio.currentTime !== 0) {
+            try {
+              node.audio.currentTime = 0;
+            } catch {
+              // ignore seek errors before metadata loads
+            }
+          }
+          continue;
+        }
+        const drift = Math.abs(node.audio.currentTime - target);
+        const threshold = forceSeek ? 0.005 : 0.07;
+        if (node.audio.readyState >= 1 && drift > threshold) {
+          try {
+            node.audio.currentTime = target;
+          } catch {
+            // ignore seek errors before metadata loads
+          }
+        }
+        if (shouldPlay) {
+          if (node.audio.paused) {
+            void node.audio.play().catch(() => {});
+          }
+        } else if (!node.audio.paused) {
+          node.audio.pause();
+        }
+      }
+      applyGains();
+    };
+
+    const startLoop = () => {
+      if (rafId) return;
+      const tick = () => {
+        if (disposed) return;
+        if (video.paused || video.ended) {
+          rafId = 0;
+          return;
+        }
+        syncAll(false, true);
+        rafId = window.requestAnimationFrame(tick);
+      };
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    const stopLoop = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const onPlay = () => {
+      syncAll(true, true);
+      startLoop();
+    };
+    const onPause = () => {
+      stopLoop();
+      syncAll(false, false);
+    };
+    const onSeeked = () => {
+      syncAll(true, !video.paused && !video.ended);
+    };
+    const onRateChange = () => {
+      syncAll(false, !video.paused && !video.ended);
+    };
+    const onLoadedMeta = () => {
+      syncAll(true, !video.paused && !video.ended);
+    };
+
+    video.addEventListener('play', onPlay);
+    video.addEventListener('pause', onPause);
+    video.addEventListener('ended', onPause);
+    video.addEventListener('seeking', onSeeked);
+    video.addEventListener('seeked', onSeeked);
+    video.addEventListener('ratechange', onRateChange);
+
+    for (const node of nodes) {
+      node.audio.addEventListener('loadedmetadata', onLoadedMeta);
+    }
+
+    setActive(true);
+    applyGains();
+    if (!video.paused && !video.ended) {
+      syncAll(true, true);
+      startLoop();
+    }
+
+    return () => {
+      disposed = true;
+      applyGainsRef.current = null;
+      stopLoop();
+      video.removeEventListener('play', onPlay);
+      video.removeEventListener('pause', onPause);
+      video.removeEventListener('ended', onPause);
+      video.removeEventListener('seeking', onSeeked);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('ratechange', onRateChange);
+      for (const node of nodes) {
+        node.audio.removeEventListener('loadedmetadata', onLoadedMeta);
+        node.audio.pause();
+        node.audio.removeAttribute('src');
+        node.audio.load();
+      }
+      if (ctx) {
+        void ctx.close().catch(() => {});
+      }
+    };
+  }, [stems, mountKey, suspended, videoRef]);
+
+  // Apply slider/mute/offset/ducking changes immediately without restarting playback.
+  useEffect(() => {
+    applyGainsRef.current?.();
+  }, [tracks, ducking, masterVolume, masterMuted]);
+
+  return { active };
+}

@@ -31,12 +31,15 @@ function formatDuration(ms: number): string {
 const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
   const boxRef = useRef<HTMLDivElement | null>(null);
   const lastSeekRef = useRef(0);
+  const scrubRatioRef = useRef<number | null>(null);
   const [nearViewport, setNearViewport] = useState(
     () => typeof IntersectionObserver === 'undefined',
   );
   const [thumb, setThumb] = useState<string | null>(null);
   const [thumbDone, setThumbDone] = useState(false);
   const [hovered, setHovered] = useState(false);
+  const [scrubRatio, setScrubRatio] = useState<number | null>(null);
+  const [videoDurationSec, setVideoDurationSec] = useState<number | null>(null);
   const [videoFailed, setVideoFailed] = useState(false);
 
   useEffect(() => {
@@ -54,6 +57,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
     setThumb(null);
     setThumbDone(false);
     setVideoFailed(false);
+    setVideoDurationSec(null);
   }, [clip.id, clip.file_size_bytes, clip.cover_frame_ms]);
 
   useEffect(() => {
@@ -75,22 +79,48 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
 
   const showVideo = nearViewport && hovered && !videoFailed;
   const noPicture = thumbDone && !thumb && (videoFailed || !hovered);
+  const totalMs =
+    videoDurationSec !== null && Number.isFinite(videoDurationSec) && videoDurationSec > 0
+      ? videoDurationSec * 1000
+      : clip.duration_ms;
+  const isScrubbing = hovered && scrubRatio !== null && !videoFailed && totalMs > 0;
+  const scrubPct = scrubRatio !== null ? scrubRatio * 100 : 0;
+  const scrubMs = scrubRatio !== null ? scrubRatio * totalMs : 0;
+  // Clamp the floating timestamp pill inside the thumbnail bounds so it never clips on the sides.
+  const tipLeftPct = Math.min(84, Math.max(16, scrubPct));
 
   return (
     <div
       ref={boxRef}
       style={{ position: 'absolute', inset: 0 }}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      onMouseMove={(e) => {
-        // Seek at most about 12 times a second while scrubbing, so the decoder can keep up.
-        const now = performance.now();
-        if (now - lastSeekRef.current < 80) return;
-        const video = e.currentTarget.querySelector('video');
+      onMouseEnter={(e) => {
+        setHovered(true);
         const rect = e.currentTarget.getBoundingClientRect();
-        if (rect.width > 0 && video && Number.isFinite(video.duration) && video.duration > 0) {
-          lastSeekRef.current = now;
+        if (rect.width > 0) {
           const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+          scrubRatioRef.current = ratio;
+          setScrubRatio(ratio);
+        }
+      }}
+      onMouseLeave={() => {
+        setHovered(false);
+        scrubRatioRef.current = null;
+        setScrubRatio(null);
+      }}
+      onMouseMove={(e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+        scrubRatioRef.current = ratio;
+        setScrubRatio(ratio);
+
+        // Seek video at most ~14 times a second while scrubbing so the decoder keeps up smoothly,
+        // while the scrub bar and timestamp HUD glide at full 60fps.
+        const now = performance.now();
+        if (now - lastSeekRef.current < 70) return;
+        const video = e.currentTarget.querySelector('video');
+        if (video && Number.isFinite(video.duration) && video.duration > 0) {
+          lastSeekRef.current = now;
           video.currentTime = ratio * video.duration;
         }
       }}
@@ -130,15 +160,14 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
           preload="metadata"
           onError={() => setVideoFailed(true)}
           onLoadedMetadata={(e) => {
-            if (
-              clip.cover_frame_ms &&
-              clip.cover_frame_ms > 0 &&
-              Number.isFinite(e.currentTarget.duration)
-            ) {
-              e.currentTarget.currentTime = Math.min(
-                e.currentTarget.duration,
-                clip.cover_frame_ms / 1000,
-              );
+            const dur = e.currentTarget.duration;
+            if (Number.isFinite(dur) && dur > 0) {
+              setVideoDurationSec(dur);
+              if (scrubRatioRef.current !== null) {
+                e.currentTarget.currentTime = scrubRatioRef.current * dur;
+              } else if (clip.cover_frame_ms && clip.cover_frame_ms > 0) {
+                e.currentTarget.currentTime = Math.min(dur, clip.cover_frame_ms / 1000);
+              }
             }
           }}
           style={{
@@ -149,6 +178,29 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
             objectFit: 'cover',
           }}
         />
+      )}
+
+      {isScrubbing ? (
+        <div className="thumb-scrub-hud" aria-hidden="true">
+          <div className="thumb-scrub-line" style={{ left: `${scrubPct.toFixed(2)}%` }} />
+          <span
+            className="thumb-scrub-pill tabular"
+            style={{ left: `${tipLeftPct.toFixed(2)}%` }}
+          >
+            {formatDuration(scrubMs)} / {formatDuration(totalMs)}
+          </span>
+          <div className="thumb-scrub-track">
+            <div className="thumb-scrub-fill" style={{ width: `${scrubPct.toFixed(2)}%` }} />
+            <span className="thumb-scrub-dot" style={{ left: `${scrubPct.toFixed(2)}%` }} />
+          </div>
+        </div>
+      ) : (
+        <span
+          className="badge tabular"
+          style={{ position: 'absolute', right: 6, bottom: 6, pointerEvents: 'none' }}
+        >
+          {formatDuration(clip.duration_ms)}
+        </span>
       )}
     </div>
   );
@@ -836,16 +888,10 @@ export const LibraryView: React.FC = () => {
                       }}
                     >
                       <ClipThumb clip={clip} />
-                      <span
-                        className="badge tabular"
-                        style={{ position: 'absolute', right: 6, bottom: 6 }}
-                      >
-                        {formatDuration(clip.duration_ms)}
-                      </span>
                       {clip.is_hdr && (
                         <span
                           className="badge badge-info"
-                          style={{ position: 'absolute', left: 6, top: 6 }}
+                          style={{ position: 'absolute', left: 6, top: 6, pointerEvents: 'none' }}
                         >
                           HDR
                         </span>

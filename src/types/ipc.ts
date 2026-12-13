@@ -165,6 +165,11 @@ export interface ClipTrackMeta {
   channels: number;
 }
 
+export interface AudioPreviewStem {
+  track_index: number;
+  file_path: string;
+}
+
 export interface ClipRecord {
   id: string;
   file_path: string;

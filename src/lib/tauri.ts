@@ -4,6 +4,7 @@ import type {
   AppConfig,
   AppInfo,
   AudioDeviceSummary,
+  AudioPreviewStem,
   BookmarkRecord,
   CaptionSegment,
   CaptureTarget,
@@ -211,6 +212,10 @@ export const deleteBookmark = (bookmarkId: string) =>
 
 export const extractWaveform = (filePath: string, trackIndex: number, buckets = 160) =>
   invoke<number[]>('extract_waveform', { filePath, trackIndex, buckets });
+export const prepareAudioPreviewTracks = (clipId: string) =>
+  isTauriRuntime()
+    ? invoke<AudioPreviewStem[]>('prepare_audio_preview_tracks', { clipId })
+    : Promise.resolve([]);
 export const grabFrame = (filePath: string, timestampMs: number, outputPath: string) =>
   invoke<string>('grab_frame', { filePath, timestampMs, outputPath });
 export const replaceOriginalLosslessTrim = (

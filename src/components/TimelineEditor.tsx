@@ -650,18 +650,35 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               className="timeline-ruler"
               onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
             >
-              {ticks.values.map((t) => (
-                <div
-                  key={t}
-                  className="timeline-tick"
-                  style={{ left: toPct(t) }}
-                >
-                  <span className="timeline-tick-line" />
-                  <span className="timeline-tick-label tabular">
-                    {formatRulerTick(t, ticks.subSecond)}
-                  </span>
-                </div>
-              ))}
+              {ticks.values.map((t) => {
+                const px = (t / safeDur) * canvasWidth;
+                const distRight = canvasWidth - px;
+                const isRightEdge = distRight < 40;
+                // Avoid colliding intermediate tick labels with the right-edge end tick.
+                if (t > 0 && t < safeDur && distRight < 46) {
+                  return (
+                    <div
+                      key={t}
+                      className="timeline-tick"
+                      style={{ left: toPct(t) }}
+                    >
+                      <span className="timeline-tick-line" />
+                    </div>
+                  );
+                }
+                return (
+                  <div
+                    key={t}
+                    className={`timeline-tick ${isRightEdge ? 'is-edge-right' : ''}`}
+                    style={{ left: toPct(t) }}
+                  >
+                    <span className="timeline-tick-line" />
+                    <span className="timeline-tick-label tabular">
+                      {formatRulerTick(t, ticks.subSecond)}
+                    </span>
+                  </div>
+                );
+              })}
               {bookmarks.map((bm) => (
                 <button
                   key={bm.id}
@@ -824,16 +841,35 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               </div>
             </div>
 
-            {/* Hover Scrub Hairline (kept inside timeline-canvas bounds so no vertical scroll ever triggers) */}
-            {hoverMs !== null && !drag && (
-              <div
-                className="timeline-hover-line"
-                style={{ left: toPct(hoverMs) }}
-                aria-hidden="true"
-              >
-                <span className="timeline-hover-tip tabular">{formatTimecode(hoverMs)}</span>
-              </div>
-            )}
+            {/* Hover / Drag Scrub Time Readout (flips left near right edge so it never clips off-screen) */}
+            {(() => {
+              const activeMs =
+                drag !== null
+                  ? drag.kind === 'trim_start'
+                    ? trimStartMs
+                    : drag.kind === 'trim_end'
+                      ? trimEndMs
+                      : drag.kind === 'cut_start'
+                        ? (middleCuts[drag.index]?.start_ms ?? currentMs)
+                        : drag.kind === 'cut_end'
+                          ? (middleCuts[drag.index]?.end_ms ?? currentMs)
+                          : currentMs
+                  : hoverMs;
+              if (activeMs === null) return null;
+              const px = (activeMs / safeDur) * canvasWidth;
+              const flipLeft = canvasWidth - px < 58;
+              return (
+                <div
+                  className={`timeline-hover-line ${drag ? 'is-dragging' : ''}`}
+                  style={{ left: toPct(activeMs) }}
+                  aria-hidden="true"
+                >
+                  <span className={`timeline-hover-tip tabular ${flipLeft ? 'is-flip-left' : ''}`}>
+                    {formatTimecode(activeMs)}
+                  </span>
+                </div>
+              );
+            })()}
 
             {/* Playhead Needle (spans full ruler + track inside timeline-canvas bounds) */}
             <div

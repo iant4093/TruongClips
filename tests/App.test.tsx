@@ -69,7 +69,7 @@ describe('TruongClips Studio Shell', () => {
     render(<App />);
     fireEvent.click(screen.getByText('Valorant', { selector: 'strong' }));
     await waitFor(() => {
-      expect(screen.getByText('Export Audio Mix', { selector: 'strong' })).toBeInTheDocument();
+      expect(screen.getByText('Audio Mix', { selector: 'strong' })).toBeInTheDocument();
     });
     expect(screen.getByRole('slider', { name: 'Trim start' })).toBeInTheDocument();
     expect(screen.getByRole('slider', { name: 'Trim end' })).toBeInTheDocument();

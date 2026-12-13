@@ -435,6 +435,7 @@ pub fn run() {
             commands::delete_bookmark,
             commands::extract_waveform,
             commands::grab_frame,
+            commands::prepare_audio_preview_tracks,
             commands::replace_original_lossless_trim,
             commands::list_export_jobs,
             commands::enqueue_and_run_export,

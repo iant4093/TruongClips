@@ -478,8 +478,12 @@ pub fn choose_export_encoder(
     supported_codecs: &[VideoCodec],
 ) -> (EncoderBackend, VideoCodec) {
     let codec_order: &[VideoCodec] = match preset {
-        ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb => {
-            // H.264 is the only codec Discord previews play on every client (phones and browsers).
+        ExportPreset::Discord10Mb
+        | ExportPreset::Discord25Mb
+        | ExportPreset::Discord50Mb
+        | ExportPreset::LosslessSmartCut => {
+            // H.264 plays everywhere — on every Discord client AND in TruongClips's own Windows
+            // WebView2 player (where HEVC renders as a black screen without paid OS codecs).
             &[VideoCodec::H264]
         }
         _ => &[VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
@@ -1280,6 +1284,369 @@ pub fn build_export_plan(
         selected_encoder: encoder_name.into(),
         target_video_kbps,
     }
+}
+
+/// Builds an FFmpeg argument vector for in-place original clip trimming (`Trim File`).
+/// Unlike share/Discord exports (which mix all audio down into a single stream), trimming a library
+/// clip preserves EVERY audio track separately along with its original track title/handler name
+/// (e.g. `Game + Microphone`, `Game / System audio`, `Microphone`) and always uses H.264 (`yuv420p`)
+/// when re-encoding so the trimmed file stays 100% playable in the built-in preview player.
+#[allow(clippy::too_many_arguments)]
+pub fn build_multitrack_trim_plan(
+    input_path: &Path,
+    output_path: &Path,
+    clip_duration_ms: i64,
+    input_tracks: &[ClipTrackMeta],
+    edit: &ClipEditPayload,
+    smart_cut: bool,
+    available_backends: &[EncoderBackend],
+    supported_codecs: &[VideoCodec],
+) -> ExportPlan {
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-v".into(),
+        "error".into(),
+    ];
+
+    const UNBOUNDED_END_MS: i64 = i64::MAX / 4;
+
+    let trim_start_ms = edit.trim_start_ms.max(0);
+    let min_end_ms = trim_start_ms.saturating_add(200);
+    let unbounded_end = clip_duration_ms <= 0 && edit.trim_end_ms.is_none();
+    let raw_end_ms = match edit.trim_end_ms {
+        Some(end) if clip_duration_ms > 0 => {
+            end.min(clip_duration_ms.max(min_end_ms)).max(min_end_ms)
+        }
+        Some(end) => end.max(min_end_ms),
+        None if unbounded_end => UNBOUNDED_END_MS.max(min_end_ms),
+        None => clip_duration_ms.max(min_end_ms),
+    };
+
+    let bounded_cuts = &edit.middle_cuts[..edit.middle_cuts.len().min(64)];
+    let kept_rel = compute_kept_intervals_rel(trim_start_ms, raw_end_ms, bounded_cuts);
+    let has_middle_cuts = kept_rel.len() >= 2;
+    let open_tail_rel_ms = raw_end_ms.saturating_sub(trim_start_ms);
+    let is_open_tail = |e_ms: i64| unbounded_end && e_ms >= open_tail_rel_ms;
+
+    let (seek_ms, span_secs) = if !has_middle_cuts {
+        let (rel_s, rel_e) = kept_rel[0];
+        let s_ms = trim_start_ms.saturating_add(rel_s);
+        let dur = (rel_e.saturating_sub(rel_s).max(200) as f64) / 1000.0;
+        (s_ms, dur)
+    } else {
+        let raw_span = (raw_end_ms.saturating_sub(trim_start_ms).max(200) as f64) / 1000.0;
+        (trim_start_ms, raw_span)
+    };
+
+    let trim_start_secs = (seek_ms as f64) / 1000.0;
+    if trim_start_secs > 0.0 {
+        args.extend(["-ss".into(), format!("{trim_start_secs:.3}")]);
+    }
+    args.extend(["-i".into(), input_path.to_string_lossy().into_owned()]);
+
+    let omit_duration_cap = !has_middle_cuts && is_open_tail(kept_rel[0].1);
+    if !has_middle_cuts && !omit_duration_cap {
+        args.extend(["-t".into(), format!("{span_secs:.3}")]);
+    }
+
+    let capped_audio_count = input_tracks.len().min(16);
+
+    let append_audio_track_metadata = |args: &mut Vec<String>| {
+        for (out_idx, trk) in input_tracks.iter().take(capped_audio_count).enumerate() {
+            let clean_label: String = trk.label.chars().filter(|c| !c.is_control()).collect();
+            if !clean_label.is_empty() {
+                args.extend([
+                    format!("-metadata:s:a:{out_idx}"),
+                    format!("title={clean_label}"),
+                    format!("-metadata:s:a:{out_idx}"),
+                    format!("handler_name={clean_label}"),
+                ]);
+            }
+        }
+    };
+
+    // Keyframe stream-copy mode: fastest, zero re-encode, preserves all video + audio streams.
+    if !smart_cut {
+        if has_middle_cuts && !unbounded_end {
+            args.extend(["-t".into(), format!("{span_secs:.3}")]);
+        }
+        args.extend([
+            "-map".into(),
+            "0:v:0?".into(),
+            "-map".into(),
+            "0:a?".into(),
+            "-c".into(),
+            "copy".into(),
+        ]);
+        append_audio_track_metadata(&mut args);
+        if supports_mp4_faststart(output_path) {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+        args.push(output_path.to_string_lossy().into_owned());
+        return ExportPlan {
+            args,
+            selected_encoder: "copy".into(),
+            target_video_kbps: None,
+        };
+    }
+
+    // Frame-accurate Smart Cut mode: always encodes H.264 yuv420p so trimmed library clips play
+    // cleanly in WebView2, and keeps every audio track separate with its original track names.
+    let mut vfilters: Vec<String> = vec!["scale=trunc(iw/2)*2:trunc(ih/2)*2".into()];
+    if edit.hdr_to_sdr {
+        vfilters.push(
+            "zscale=tin=smpte2084:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100:m=bt709:p=bt709:r=tv,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+                .into(),
+        );
+    }
+
+    if has_middle_cuts {
+        let mut fc_parts: Vec<String> = Vec::new();
+        let mut v_concat_in = String::new();
+        for (i, (s_ms, e_ms)) in kept_rel.iter().enumerate() {
+            let s = (*s_ms as f64) / 1000.0;
+            if is_open_tail(*e_ms) {
+                fc_parts.push(format!(
+                    "[0:v:0]trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                ));
+            } else {
+                let e = (*e_ms as f64) / 1000.0;
+                fc_parts.push(format!(
+                    "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                ));
+            }
+            v_concat_in.push_str(&format!("[vseg{i}]"));
+        }
+        fc_parts.push(format!(
+            "{v_concat_in}concat=n={}:v=1:a=0[vcat]",
+            kept_rel.len()
+        ));
+        fc_parts.push(format!("[vcat]{}[vout]", vfilters.join(",")));
+
+        for t in 0..capped_audio_count {
+            let mut a_concat_in = String::new();
+            for (i, (s_ms, e_ms)) in kept_rel.iter().enumerate() {
+                let s = (*s_ms as f64) / 1000.0;
+                if is_open_tail(*e_ms) {
+                    fc_parts.push(format!(
+                        "[0:a:{t}]atrim=start={s:.3},asetpts=PTS-STARTPTS[a{t}_seg{i}]"
+                    ));
+                } else {
+                    let e = (*e_ms as f64) / 1000.0;
+                    fc_parts.push(format!(
+                        "[0:a:{t}]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[a{t}_seg{i}]"
+                    ));
+                }
+                a_concat_in.push_str(&format!("[a{t}_seg{i}]"));
+            }
+            fc_parts.push(format!(
+                "{a_concat_in}concat=n={}:v=0:a=1[aout_{t}]",
+                kept_rel.len()
+            ));
+        }
+
+        args.extend([
+            "-filter_complex".into(),
+            fc_parts.join(";"),
+            "-map".into(),
+            "[vout]".into(),
+        ]);
+        for t in 0..capped_audio_count {
+            args.extend(["-map".into(), format!("[aout_{t}]")]);
+        }
+    } else {
+        args.extend([
+            "-vf".into(),
+            vfilters.join(","),
+            "-map".into(),
+            "0:v:0".into(),
+        ]);
+        if capped_audio_count > 0 {
+            for t in 0..capped_audio_count {
+                args.extend(["-map".into(), format!("0:a:{t}")]);
+            }
+        } else {
+            args.extend(["-map".into(), "0:a?".into()]);
+        }
+    }
+
+    let (backend, codec) = choose_export_encoder(
+        ExportPreset::LosslessSmartCut,
+        available_backends,
+        supported_codecs,
+    );
+    let encoder_name = ffmpeg_video_encoder_name(backend, codec);
+    args.extend(["-c:v".into(), encoder_name.into()]);
+    if backend == EncoderBackend::Qsv {
+        args.extend(["-pix_fmt".into(), "nv12".into()]);
+    } else {
+        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    }
+    args.extend(encoder_quality_args(backend, codec, 20, false));
+
+    if capped_audio_count > 0 {
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+        append_audio_track_metadata(&mut args);
+    }
+
+    if supports_mp4_faststart(output_path) {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.push(output_path.to_string_lossy().into_owned());
+
+    ExportPlan {
+        args,
+        selected_encoder: encoder_name.into(),
+        target_video_kbps: None,
+    }
+}
+
+/// Extracted single-track audio stem for real-time multi-track mixing in the editor preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioPreviewStem {
+    pub track_index: u32,
+    pub file_path: String,
+}
+
+/// Extracts separate audio tracks of a clip into lightweight cached `.m4a` stems in a single
+/// FFmpeg pass (`-c:a copy` for AAC tracks, fast AAC re-encode otherwise) so the editor can mix
+/// individual tracks live during video playback.
+pub fn extract_audio_preview_stems_cancellable(
+    input_path: &Path,
+    tracks: &[ClipTrackMeta],
+    out_dir: &Path,
+    cache_prefix: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<AudioPreviewStem>, MediaError> {
+    if tracks.is_empty() {
+        return Ok(Vec::new());
+    }
+    fs::create_dir_all(out_dir)?;
+
+    let mut targets: Vec<(&ClipTrackMeta, PathBuf)> = Vec::with_capacity(tracks.len());
+    let mut missing: Vec<(&ClipTrackMeta, PathBuf, PathBuf)> = Vec::new();
+    for trk in tracks.iter().take(16) {
+        let final_path = out_dir.join(format!("{cache_prefix}_t{}.m4a", trk.index));
+        if !fs::metadata(&final_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = out_dir.join(format!(
+                "{cache_prefix}_t{}.{}.{}.tmp.m4a",
+                trk.index,
+                std::process::id(),
+                seq
+            ));
+            missing.push((trk, tmp_path, final_path.clone()));
+        }
+        targets.push((trk, final_path));
+    }
+
+    if !missing.is_empty() {
+        // Sweep any stale stems belonging to older trims/sizes of this clip.
+        if let Ok(entries) = fs::read_dir(out_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if !name.starts_with(cache_prefix) && p.is_file() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-nostats".into(),
+            "-v".into(),
+            "error".into(),
+            "-i".into(),
+            input_path.to_string_lossy().into_owned(),
+        ];
+        for (trk, tmp_path, _) in &missing {
+            args.extend([
+                "-map".into(),
+                format!("0:a:{}", trk.index),
+                "-vn".into(),
+                "-sn".into(),
+                "-dn".into(),
+            ]);
+            if trk.codec == AudioCodec::Aac {
+                args.extend(["-c:a".into(), "copy".into()]);
+            } else {
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+            }
+            args.extend([
+                "-movflags".into(),
+                "+faststart".into(),
+                tmp_path.to_string_lossy().into_owned(),
+            ]);
+        }
+
+        let res = run_ffmpeg_cancellable(&args, Duration::from_secs(60), cancel);
+        if let Err(err) = res {
+            for (_, tmp_path, _) in &missing {
+                let _ = fs::remove_file(tmp_path);
+            }
+            // Retry with AAC transcode if stream-copy failed (e.g. exotic audio codec tag in MKV).
+            if matches!(err, MediaError::CommandFailed { .. }) {
+                let mut fb_args: Vec<String> = vec![
+                    "-y".into(),
+                    "-hide_banner".into(),
+                    "-nostats".into(),
+                    "-v".into(),
+                    "error".into(),
+                    "-i".into(),
+                    input_path.to_string_lossy().into_owned(),
+                ];
+                for (trk, tmp_path, _) in &missing {
+                    fb_args.extend([
+                        "-map".into(),
+                        format!("0:a:{}", trk.index),
+                        "-vn".into(),
+                        "-sn".into(),
+                        "-dn".into(),
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "128k".into(),
+                        "-movflags".into(),
+                        "+faststart".into(),
+                        tmp_path.to_string_lossy().into_owned(),
+                    ]);
+                }
+                if let Err(fb_err) =
+                    run_ffmpeg_cancellable(&fb_args, Duration::from_secs(90), cancel)
+                {
+                    for (_, tmp_path, _) in &missing {
+                        let _ = fs::remove_file(tmp_path);
+                    }
+                    return Err(fb_err);
+                }
+            } else {
+                return Err(err);
+            }
+        }
+
+        for (_, tmp_path, final_path) in &missing {
+            if fs::rename(tmp_path, final_path).is_err() {
+                let _ = fs::remove_file(final_path);
+                if let Err(e) = fs::rename(tmp_path, final_path) {
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(MediaError::Io(e));
+                }
+            }
+        }
+    }
+
+    Ok(targets
+        .into_iter()
+        .map(|(trk, p)| AudioPreviewStem {
+            track_index: trk.index,
+            file_path: p.to_string_lossy().into_owned(),
+        })
+        .collect())
 }
 
 fn build_post_concat_audio_mastering(
@@ -3239,5 +3606,88 @@ mod tests {
                 plan.args
             );
         }
+    }
+
+    #[test]
+    fn multitrack_trim_plan_keeps_h264_and_all_audio_tracks_with_names() {
+        let tracks = vec![
+            ClipTrackMeta {
+                index: 0,
+                role: AudioTrackRole::Mix,
+                label: MIX_TRACK_NAME.into(),
+                codec: AudioCodec::Aac,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            ClipTrackMeta {
+                index: 1,
+                role: AudioTrackRole::Game,
+                label: "Game / System audio".into(),
+                codec: AudioCodec::Aac,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            ClipTrackMeta {
+                index: 2,
+                role: AudioTrackRole::Mic,
+                label: "Microphone".into(),
+                codec: AudioCodec::Aac,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+        ];
+        let edit = ClipEditPayload {
+            trim_start_ms: 2_000,
+            trim_end_ms: Some(12_000),
+            ..Default::default()
+        };
+        let plan = build_multitrack_trim_plan(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            20_000,
+            &tracks,
+            &edit,
+            true,
+            &[EncoderBackend::Nvenc, EncoderBackend::X264],
+            &[VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
+        );
+        // Must pick H.264 (never HEVC) so trimmed library clips never black-screen in WebView2.
+        assert_eq!(plan.selected_encoder, "h264_nvenc");
+        assert!(plan.args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        // Must map all 3 audio tracks separately (never amix down to 1 track) and preserve names.
+        assert!(plan.args.windows(2).any(|w| w == ["-map", "0:a:0"]));
+        assert!(plan.args.windows(2).any(|w| w == ["-map", "0:a:1"]));
+        assert!(plan.args.windows(2).any(|w| w == ["-map", "0:a:2"]));
+        assert!(!plan.args.iter().any(|a| a.contains("amix=")));
+        assert!(plan
+            .args
+            .iter()
+            .any(|a| a == "handler_name=Game / System audio"));
+        assert!(plan.args.iter().any(|a| a == "handler_name=Microphone"));
+
+        // Middle cuts must also concat each audio track independently.
+        let cut_edit = ClipEditPayload {
+            trim_start_ms: 0,
+            trim_end_ms: Some(10_000),
+            middle_cuts: vec![TimeRangeMs {
+                start_ms: 3_000,
+                end_ms: 5_000,
+            }],
+            ..Default::default()
+        };
+        let cut_plan = build_multitrack_trim_plan(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            10_000,
+            &tracks,
+            &cut_edit,
+            true,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+        );
+        assert!(cut_plan.args.windows(2).any(|w| w == ["-map", "[aout_0]"]));
+        assert!(cut_plan.args.windows(2).any(|w| w == ["-map", "[aout_1]"]));
+        assert!(cut_plan.args.windows(2).any(|w| w == ["-map", "[aout_2]"]));
+        assert!(!cut_plan.args.iter().any(|a| a.contains("amix=")));
     }
 }

@@ -26,6 +26,11 @@ interface VideoPlayerProps extends VideoProps {
   /** Controlled captions visibility when the host renders its own CC toggle. */
   showCaptions?: boolean;
   onToggleCaptions?: () => void;
+  /** Optional external master volume controls (used when multi-track Web Audio owns preview sound). */
+  externalMuted?: boolean;
+  externalVolume?: number;
+  onExternalToggleMute?: () => void;
+  onExternalChangeVolume?: (volume: number) => void;
   /** Optional ref populated with a callback that toggles fullscreen on this player stage. */
   fullscreenControlRef?: React.MutableRefObject<(() => void) | null>;
   className?: string;
@@ -44,6 +49,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   hideInlineControls = false,
   showCaptions: controlledShowCaptions,
   onToggleCaptions,
+  externalMuted,
+  externalVolume,
+  onExternalToggleMute,
+  onExternalChangeVolume,
   fullscreenControlRef,
   className,
   stageStyle,
@@ -169,6 +178,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const toggleMute = () => {
+    if (onExternalToggleMute) {
+      onExternalToggleMute();
+      return;
+    }
     const v = innerRef.current;
     if (!v) return;
     v.muted = !v.muted;
@@ -271,7 +284,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     idleTimer.current = window.setTimeout(() => setIdle(true), 2500);
   };
 
-  const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
+  const effectiveMuted = externalMuted ?? muted;
+  const effectiveVolume = externalVolume ?? volume;
+  const VolumeIcon =
+    effectiveMuted || effectiveVolume === 0
+      ? VolumeX
+      : effectiveVolume < 0.5
+        ? Volume1
+        : Volume2;
   const isFull = fullscreen || filled;
   const showOverlayControls = !hideInlineControls || isFull;
   const hideControls = showOverlayControls && idle && !paused;
@@ -359,8 +379,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             type="button"
             className="player-button"
             onMouseDown={(e) => e.preventDefault()}
-            aria-label={muted ? 'Unmute' : 'Mute'}
-            title={muted ? 'Unmute' : 'Mute'}
+            aria-label={effectiveMuted ? 'Unmute' : 'Mute'}
+            title={effectiveMuted ? 'Unmute' : 'Mute'}
             onClick={toggleMute}
           >
             <VolumeIcon size={15} />
@@ -372,11 +392,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             min={0}
             max={1}
             step={0.05}
-            value={muted ? 0 : volume}
+            value={effectiveMuted ? 0 : effectiveVolume}
             onChange={(e) => {
+              const next = Number(e.target.value);
+              if (onExternalChangeVolume) {
+                onExternalChangeVolume(next);
+                return;
+              }
               const v = innerRef.current;
               if (!v) return;
-              const next = Number(e.target.value);
               v.volume = next;
               v.muted = next === 0;
             }}
