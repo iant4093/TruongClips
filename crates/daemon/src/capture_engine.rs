@@ -1524,11 +1524,17 @@ fn build_capture_profiles(
                     ]);
                 }
                 let grab = format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1");
-                // FFmpeg's `ddagrab` D3D11 FP16 cursor shader blends monochrome/masked cursors
-                // incorrectly onto `output_fmt=16bit` (`R16G16B16A16_FLOAT`), producing a solid
-                // black 32x32 square. Disable `draw_mouse` on 16-bit HDR grabs until upstream fixes it.
-                let grab_hdr =
-                    format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=0");
+                // Windows Graphics Capture (`gfxcapture`) composites the real native cursor onto
+                // 16-bit HDR (`rgbaf16`) cleanly without `ddagrab`'s FP16 black-box cursor bug.
+                let wgc_mon_idx = selected_mon.map_or(0, |(idx, _)| idx as u32);
+                let grab_wgc_hdr = format!(
+                    "gfxcapture=monitor_idx={wgc_mon_idx}:max_framerate={fps}:capture_cursor=1:display_border=0:output_fmt=16bit"
+                );
+                // Fallback for older Windows builds without WGC: disable `ddagrab`'s broken FP16
+                // cursor shader (`draw_mouse=0`) so no black box appears.
+                let grab_dda_hdr = format!(
+                    "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=0:output_fmt=16bit"
+                );
                 let scaled_dims = selected_mon
                     .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h));
                 let hdr_scaled_dims = selected_mon.and_then(|(_, m)| {
@@ -1545,8 +1551,9 @@ fn build_capture_profiles(
 
                 // When Windows HDR is active on the captured display, capturing 8-bit BGRA clips
                 // linear scRGB highlights > 1.0 and blows out SDR windows & games. Capture 16-bit
-                // float scRGB and either encode true 10-bit PQ HDR or GPU tone-map to BT.709 SDR
-                // using Windows' exact SDR white level.
+                // float scRGB (preferring WGC `gfxcapture` for native cursor rendering, with
+                // `ddagrab` fallback) and either encode true 10-bit PQ HDR or GPU tone-map to
+                // BT.709 SDR using Windows' exact SDR white level.
                 if hdr_info.is_hdr {
                     if config.recording.hdr_enabled {
                         let hdr_codec = if gpu.supported_codecs.contains(&VideoCodec::Hevc) {
@@ -1557,82 +1564,92 @@ fn build_capture_profiles(
                             codec
                         };
                         let hdr_enc = ffmpeg_video_encoder_name(backend, hdr_codec);
-                        let filter = format!(
-                            "{grab_hdr}:output_fmt=16bit,hwdownload,format=rgbaf16le,\
-                             libplacebo={placebo_size}format=p010le:colorspace=bt2020nc:\
-                             color_primaries=bt2020:color_trc=smpte2084:range=tv:\
-                             dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
-                        );
-                        let mut input_args = dda_args.clone();
-                        input_args.extend(["-filter_complex".into(), filter]);
-                        let mut video_args = video_encode_args(
-                            None,
-                            fps,
-                            hdr_enc,
-                            encoder_quality_args(backend, hdr_codec, cqp, true),
-                        );
-                        video_args.extend([
-                            "-color_primaries".into(),
-                            "bt2020".into(),
-                            "-color_trc".into(),
-                            "smpte2084".into(),
-                            "-colorspace".into(),
-                            "bt2020nc".into(),
-                            "-color_range".into(),
-                            "tv".into(),
-                        ]);
-                        profiles.push(CaptureProfile {
-                            label: format!("Windows DXGI HDR10 (monitor {output_idx}) + {hdr_enc}"),
-                            input_args,
-                            video_inputs: 0,
-                            video_map: "[v]".into(),
-                            video_args,
-                            anchor: AudioAnchor::FfmpegStart,
-                            backend,
-                            codec: hdr_codec,
-                        });
+                        for (kind_label, grab_src) in [
+                            ("Windows WGC HDR10", &grab_wgc_hdr),
+                            ("Windows DXGI HDR10", &grab_dda_hdr),
+                        ] {
+                            let filter = format!(
+                                "{grab_src},hwdownload,format=rgbaf16le,\
+                                 libplacebo={placebo_size}format=p010le:colorspace=bt2020nc:\
+                                 color_primaries=bt2020:color_trc=smpte2084:range=tv:\
+                                 dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
+                            );
+                            let mut input_args = dda_args.clone();
+                            input_args.extend(["-filter_complex".into(), filter]);
+                            let mut video_args = video_encode_args(
+                                None,
+                                fps,
+                                hdr_enc,
+                                encoder_quality_args(backend, hdr_codec, cqp, true),
+                            );
+                            video_args.extend([
+                                "-color_primaries".into(),
+                                "bt2020".into(),
+                                "-color_trc".into(),
+                                "smpte2084".into(),
+                                "-colorspace".into(),
+                                "bt2020nc".into(),
+                                "-color_range".into(),
+                                "tv".into(),
+                            ]);
+                            profiles.push(CaptureProfile {
+                                label: format!("{kind_label} (monitor {output_idx}) + {hdr_enc}"),
+                                input_args,
+                                video_inputs: 0,
+                                video_map: "[v]".into(),
+                                video_args,
+                                anchor: AudioAnchor::FfmpegStart,
+                                backend,
+                                codec: hdr_codec,
+                            });
+                        }
                     }
 
                     if config.recording.hdr_auto_tonemap || config.recording.hdr_enabled {
                         let sdr_scale = (80.0 / hdr_info.sdr_white_nits).clamp(0.10, 1.0);
-                        let filter = format!(
-                            "{grab_hdr}:output_fmt=16bit,hwdownload,format=rgbaf16le,\
-                             libplacebo={placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
-                             color_primaries=bt709:color_trc=bt709:range=tv:\
-                             tonemapping=bt.2390:contrast={sdr_scale:.4}:peak_detect=false:\
-                             dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
-                        );
-                        let mut input_args = dda_args.clone();
-                        input_args.extend(["-filter_complex".into(), filter]);
-                        let mut video_args = video_encode_args(
-                            None,
-                            fps,
-                            enc,
-                            encoder_quality_args(backend, codec, cqp, true),
-                        );
-                        video_args.extend([
-                            "-color_primaries".into(),
-                            "bt709".into(),
-                            "-color_trc".into(),
-                            "bt709".into(),
-                            "-colorspace".into(),
-                            "bt709".into(),
-                            "-color_range".into(),
-                            "tv".into(),
-                        ]);
-                        profiles.push(CaptureProfile {
-                            label: format!(
-                                "Windows DXGI HDR->SDR GPU (monitor {output_idx}, {:.0} nits) + {enc}",
-                                hdr_info.sdr_white_nits
-                            ),
-                            input_args,
-                            video_inputs: 0,
-                            video_map: "[v]".into(),
-                            video_args,
-                            anchor: AudioAnchor::FfmpegStart,
-                            backend,
-                            codec,
-                        });
+                        for (kind_label, grab_src) in [
+                            ("Windows WGC HDR->SDR GPU", &grab_wgc_hdr),
+                            ("Windows DXGI HDR->SDR GPU", &grab_dda_hdr),
+                        ] {
+                            let filter = format!(
+                                "{grab_src},hwdownload,format=rgbaf16le,\
+                                 libplacebo={placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
+                                 color_primaries=bt709:color_trc=bt709:range=tv:\
+                                 tonemapping=bt.2390:contrast={sdr_scale:.4}:peak_detect=false:\
+                                 dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
+                            );
+                            let mut input_args = dda_args.clone();
+                            input_args.extend(["-filter_complex".into(), filter]);
+                            let mut video_args = video_encode_args(
+                                None,
+                                fps,
+                                enc,
+                                encoder_quality_args(backend, codec, cqp, true),
+                            );
+                            video_args.extend([
+                                "-color_primaries".into(),
+                                "bt709".into(),
+                                "-color_trc".into(),
+                                "bt709".into(),
+                                "-colorspace".into(),
+                                "bt709".into(),
+                                "-color_range".into(),
+                                "tv".into(),
+                            ]);
+                            profiles.push(CaptureProfile {
+                                label: format!(
+                                    "{kind_label} (monitor {output_idx}, {:.0} nits) + {enc}",
+                                    hdr_info.sdr_white_nits
+                                ),
+                                input_args,
+                                video_inputs: 0,
+                                video_map: "[v]".into(),
+                                video_args,
+                                anchor: AudioAnchor::FfmpegStart,
+                                backend,
+                                codec,
+                            });
+                        }
                     }
                 }
 

@@ -197,6 +197,7 @@ export const LibraryView: React.FC = () => {
     showLibrary,
     openClipInEditor,
     refreshLibrary,
+    removeClipsLocally,
     startDaemon,
     pingDaemon,
     stopCompetingRecorder,
@@ -474,9 +475,11 @@ export const LibraryView: React.FC = () => {
     e.stopPropagation();
     try {
       await api.softDeleteClip(clipId);
+      // Remove from the visible list and selection in the same render frame so cards never flash.
+      removeClipsLocally([clipId]);
       setSelectedIds((prev) => prev.filter((id) => id !== clipId));
       pushToast('info', 'Moved to Recently Deleted.');
-      await refreshLibrary();
+      void refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
     }
@@ -484,20 +487,22 @@ export const LibraryView: React.FC = () => {
 
   const handleBulkDelete = async () => {
     if (selectedIds.length === 0) return;
-    const count = selectedIds.length;
+    const idsToDelete = [...selectedIds];
+    const count = idsToDelete.length;
     try {
-      for (const clipId of selectedIds) {
-        await api.softDeleteClip(clipId);
-      }
+      await Promise.all(idsToDelete.map((clipId) => api.softDeleteClip(clipId)));
+      // Clear selection and remove all deleted cards atomically in one frame (zero flash).
+      removeClipsLocally(idsToDelete);
       setSelectedIds([]);
       setNewCollectionForSelection(null);
       pushToast(
         'info',
         `Moved ${count} ${count === 1 ? 'clip' : 'clips'} to Recently Deleted.`,
       );
-      await refreshLibrary();
+      void refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
+      void refreshLibrary();
     }
   };
 

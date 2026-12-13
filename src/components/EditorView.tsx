@@ -1085,67 +1085,69 @@ export const EditorView: React.FC = () => {
   return (
     <div className="view-content editor-view-shell">
       <div className="editor-header">
-        <div className="editor-header-left">
-          <button
-            type="button"
-            className="button button-quiet"
-            onClick={() => setActiveView('library')}
-          >
-            <ArrowLeft size={14} /> Clips
-          </button>
-          <div className="editor-title-block">
-            <div className="row" style={{ gap: 8, minWidth: 0 }}>
-              <h2 className="editor-title">{clip.game_name}</h2>
-              <span className="badge tabular">
-                {clip.height}p · {Math.round(clip.fps)} fps
-              </span>
-              {clip.is_hdr && <span className="badge badge-info">HDR</span>}
-            </div>
-            <div className="editor-file-row">
-              <span className="editor-filename mono muted" title={clip.file_path}>
-                {fileBasename(clip.file_path)}
-              </span>
-              {api.isTauriRuntime() && (
-                <button
-                  type="button"
-                  className="button button-quiet timeline-mini-btn"
-                  title="Show clip in folder"
-                  onClick={() => void handleRevealFile()}
-                >
-                  <FolderOpen size={12} /> Open Location
-                </button>
-              )}
-            </div>
+        <div className="editor-header-top">
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="button button-quiet"
+              onClick={() => setActiveView('library')}
+            >
+              <ArrowLeft size={14} /> Clips
+            </button>
+            <span className="badge tabular">
+              {clip.height}p · {Math.round(clip.fps)} fps
+            </span>
+            {clip.is_hdr && <span className="badge badge-info">HDR</span>}
+          </div>
+          <div className="editor-header-actions">
+            <button
+              type="button"
+              className="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleGrabFrame()}
+            >
+              <Camera size={14} /> Save Frame
+            </button>
+            <button type="button" className="button" onClick={() => void handleSetCoverFrame()}>
+              <ImageIcon size={14} /> Thumbnail
+            </button>
+            <button
+              type="button"
+              className="button"
+              disabled={busyAction !== null}
+              onClick={() => setConfirmReplace(true)}
+            >
+              <Scissors size={14} /> Trim File
+            </button>
+            <button
+              type="button"
+              className="button button-primary"
+              disabled={busyAction !== null}
+              onClick={() => void handleSaveNonDestructive()}
+            >
+              <Save size={14} /> Save Edits
+            </button>
           </div>
         </div>
-        <div className="editor-header-actions">
-          <button
-            type="button"
-            className="button"
-            disabled={busyAction !== null}
-            onClick={() => void handleGrabFrame()}
-          >
-            <Camera size={14} /> Save Frame
-          </button>
-          <button type="button" className="button" onClick={() => void handleSetCoverFrame()}>
-            <ImageIcon size={14} /> Thumbnail
-          </button>
-          <button
-            type="button"
-            className="button"
-            disabled={busyAction !== null}
-            onClick={() => setConfirmReplace(true)}
-          >
-            <Scissors size={14} /> Trim File
-          </button>
-          <button
-            type="button"
-            className="button button-primary"
-            disabled={busyAction !== null}
-            onClick={() => void handleSaveNonDestructive()}
-          >
-            <Save size={14} /> Save Edits
-          </button>
+        <div className="editor-title-block">
+          <h2 className="editor-title" title={clip.game_name}>
+            {clip.game_name}
+          </h2>
+          <div className="editor-file-row">
+            <span className="editor-filename mono muted" title={clip.file_path}>
+              {fileBasename(clip.file_path)}
+            </span>
+            {api.isTauriRuntime() && (
+              <button
+                type="button"
+                className="button button-quiet timeline-mini-btn editor-open-loc-btn"
+                title="Show clip in folder"
+                onClick={() => void handleRevealFile()}
+              >
+                <FolderOpen size={12} /> Open Location
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1309,9 +1311,15 @@ export const EditorView: React.FC = () => {
             {inspectorTab === 'audio' && (
               <>
                 <div className="row-between">
-                  <strong>Audio Tracks</strong>
+                  <div>
+                    <strong>Export Audio Mix</strong>
+                    <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                      Controls how loud each sound source is in your exported video.
+                    </div>
+                  </div>
                   <label
                     className="row muted"
+                    title="Balances quiet and loud audio to standard sharing volume (-14 LUFS)"
                     style={{ gap: 6, cursor: tracks.length > 0 ? 'pointer' : 'not-allowed' }}
                   >
                     <input
@@ -1335,118 +1343,161 @@ export const EditorView: React.FC = () => {
                   </div>
                 )}
 
-                {edit.tracks.map((trk) => {
-                  const meta = tracks.find((t) => t.index === trk.track_index);
-                  const trackLabel = meta?.label ?? `Track ${trk.track_index + 1}`;
-                  return (
-                    <div
-                      key={trk.track_index}
-                      className="panel"
-                      style={{ padding: 10, background: '#1c1c1c' }}
-                    >
-                      <div className="row-between" style={{ marginBottom: 6 }}>
-                        <span style={{ fontWeight: 500 }}>{trackLabel}</span>
-                        <div className="row" style={{ gap: 6 }}>
-                          <span className="muted tabular">{Math.round(trk.volume * 100)}%</span>
+                {(() => {
+                  // Recordings store Track 1 (`mix`) only for basic players and separate Game + Mic
+                  // on Tracks 2 & 3 for clean mixing; hide the muted compatibility mix track when
+                  // separate source tracks exist so users only see the sliders that actually matter.
+                  const hasSeparateSources = tracks.some((t) => t.role !== 'mix');
+                  const visibleTracks = edit.tracks.filter((trk) => {
+                    const meta = tracks.find((t) => t.index === trk.track_index);
+                    if (meta?.role === 'mix' && hasSeparateSources && trk.muted) {
+                      return false;
+                    }
+                    return true;
+                  });
+                  const trackHint = (role: ClipTrackMeta['role'] | undefined): string => {
+                    switch (role) {
+                      case 'game':
+                        return 'Game, Discord, and desktop audio';
+                      case 'mic':
+                        return 'Your microphone voice recording';
+                      case 'voice':
+                        return 'Voice chat audio';
+                      case 'music':
+                        return 'Background music audio';
+                      case 'mix':
+                        return 'Combined audio track';
+                      default:
+                        return 'Recorded audio track';
+                    }
+                  };
+                  return visibleTracks.map((trk) => {
+                    const meta = tracks.find((t) => t.index === trk.track_index);
+                    const trackLabel = meta?.label ?? `Track ${trk.track_index + 1}`;
+                    return (
+                      <div
+                        key={trk.track_index}
+                        className="panel"
+                        style={{ padding: 11, background: '#1c1c1c' }}
+                      >
+                        <div className="row-between" style={{ marginBottom: 8 }}>
+                          <div>
+                            <div style={{ fontWeight: 500 }}>{trackLabel}</div>
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              {trackHint(meta?.role)}
+                            </div>
+                          </div>
+                          <div className="row" style={{ gap: 6 }}>
+                            <span className="badge tabular">
+                              {trk.muted ? 'Muted' : `${Math.round(trk.volume * 100)}%`}
+                            </span>
+                            <button
+                              type="button"
+                              className={`button timeline-mini-btn ${trk.muted ? 'button-danger' : 'button-quiet'}`}
+                              onClick={() => updateTrack(trk.track_index, { muted: !trk.muted })}
+                              aria-label={`Mute ${trackLabel}`}
+                              aria-pressed={trk.muted}
+                            >
+                              {trk.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                              {trk.muted ? 'Muted' : 'Mute'}
+                            </button>
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label={`${trackLabel} volume`}
+                          min={0}
+                          max={2}
+                          step={0.05}
+                          disabled={trk.muted}
+                          value={trk.volume}
+                          style={{ width: '100%' }}
+                          onChange={(e) =>
+                            updateTrack(trk.track_index, { volume: Number(e.target.value) })
+                          }
+                        />
+                        <div className="row-between muted" style={{ marginTop: 8, fontSize: 11 }}>
+                          <label
+                            className="row"
+                            style={{ gap: 5 }}
+                            title="Shift this track earlier (negative) or later (positive) if audio is out of sync"
+                          >
+                            Sync offset (ms):
+                            <input
+                              type="number"
+                              step={1}
+                              min={-5000}
+                              max={5000}
+                              className="text-input"
+                              style={{ width: 68, minHeight: 24, padding: '2px 6px', fontSize: 11 }}
+                              value={syncDrafts[trk.track_index] ?? String(trk.sync_offset_ms)}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setSyncDrafts((prev) => ({ ...prev, [trk.track_index]: raw }));
+                                if (/^-?\d+$/.test(raw.trim())) {
+                                  const clamped = Math.max(-5000, Math.min(5000, Math.trunc(Number(raw))));
+                                  updateTrack(trk.track_index, { sync_offset_ms: clamped });
+                                }
+                              }}
+                              onBlur={(e) => {
+                                const raw = e.target.value.trim();
+                                const n = Math.trunc(Number(raw));
+                                const clamped =
+                                  raw === '' || !Number.isFinite(n)
+                                    ? 0
+                                    : Math.max(-5000, Math.min(5000, n));
+                                updateTrack(trk.track_index, { sync_offset_ms: clamped });
+                                setSyncDrafts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[trk.track_index];
+                                  return next;
+                                });
+                              }}
+                            />
+                          </label>
                           <button
                             type="button"
-                            className="icon-button"
-                            onClick={() => updateTrack(trk.track_index, { muted: !trk.muted })}
-                            aria-label={`Mute ${trackLabel}`}
-                            aria-pressed={trk.muted}
+                            className="button button-quiet"
+                            style={{ minHeight: 24, padding: '2px 8px', fontSize: 11 }}
+                            title="Silence 1.5 seconds of this track starting at the current playhead"
+                            onClick={() =>
+                              updateTrack(trk.track_index, {
+                                spot_mutes: [
+                                  ...trk.spot_mutes,
+                                  { start_ms: currentMs, end_ms: currentMs + 1500 },
+                                ],
+                              })
+                            }
                           >
-                            {trk.muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                            Bleep 1.5s Here
                           </button>
                         </div>
+                        {trk.spot_mutes.length > 0 && (
+                          <div className="row-wrap" style={{ marginTop: 6, gap: 4 }}>
+                            {trk.spot_mutes.map((sm, smIdx) => (
+                              <span key={`${sm.start_ms}-${smIdx}`} className="badge tabular">
+                                Muted {formatMs(sm.start_ms)}–{formatMs(sm.end_ms)}
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  style={{ width: 14, height: 14 }}
+                                  aria-label={`Remove spot-mute ${smIdx + 1}`}
+                                  onClick={() =>
+                                    updateTrack(trk.track_index, {
+                                      spot_mutes: trk.spot_mutes.filter((_, idx) => idx !== smIdx),
+                                    })
+                                  }
+                                >
+                                  <X size={9} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      <input
-                        type="range"
-                        aria-label={`${trackLabel} volume`}
-                        min={0}
-                        max={2}
-                        step={0.05}
-                        value={trk.volume}
-                        style={{ width: '100%' }}
-                        onChange={(e) =>
-                          updateTrack(trk.track_index, { volume: Number(e.target.value) })
-                        }
-                      />
-                      <div className="row-between muted" style={{ marginTop: 6, fontSize: 11 }}>
-                        <label className="row" style={{ gap: 4 }}>
-                          Delay (ms):
-                          <input
-                            type="number"
-                            step={1}
-                            min={-5000}
-                            max={5000}
-                            className="text-input"
-                            style={{ width: 72, minHeight: 24, padding: '2px 6px', fontSize: 11 }}
-                            value={syncDrafts[trk.track_index] ?? String(trk.sync_offset_ms)}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              setSyncDrafts((prev) => ({ ...prev, [trk.track_index]: raw }));
-                              if (/^-?\d+$/.test(raw.trim())) {
-                                const clamped = Math.max(-5000, Math.min(5000, Math.trunc(Number(raw))));
-                                updateTrack(trk.track_index, { sync_offset_ms: clamped });
-                              }
-                            }}
-                            onBlur={(e) => {
-                              const raw = e.target.value.trim();
-                              const n = Math.trunc(Number(raw));
-                              const clamped =
-                                raw === '' || !Number.isFinite(n)
-                                  ? 0
-                                  : Math.max(-5000, Math.min(5000, n));
-                              updateTrack(trk.track_index, { sync_offset_ms: clamped });
-                              setSyncDrafts((prev) => {
-                                const next = { ...prev };
-                                delete next[trk.track_index];
-                                return next;
-                              });
-                            }}
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          className="button button-quiet"
-                          style={{ minHeight: 24, padding: '2px 8px', fontSize: 11 }}
-                          onClick={() =>
-                            updateTrack(trk.track_index, {
-                              spot_mutes: [
-                                ...trk.spot_mutes,
-                                { start_ms: currentMs, end_ms: currentMs + 1500 },
-                              ],
-                            })
-                          }
-                        >
-                          Mute 1.5s Here
-                        </button>
-                      </div>
-                      {trk.spot_mutes.length > 0 && (
-                        <div className="row-wrap" style={{ marginTop: 6, gap: 4 }}>
-                          {trk.spot_mutes.map((sm, smIdx) => (
-                            <span key={`${sm.start_ms}-${smIdx}`} className="badge tabular">
-                              Mute {formatMs(sm.start_ms)}–{formatMs(sm.end_ms)}
-                              <button
-                                type="button"
-                                className="icon-button"
-                                style={{ width: 14, height: 14 }}
-                                aria-label={`Remove spot-mute ${smIdx + 1}`}
-                                onClick={() =>
-                                  updateTrack(trk.track_index, {
-                                    spot_mutes: trk.spot_mutes.filter((_, idx) => idx !== smIdx),
-                                  })
-                                }
-                              >
-                                <X size={9} />
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                    );
+                  });
+                })()}
 
                 <label className="toggle-row" style={{ marginBottom: 0 }}>
                   <div>

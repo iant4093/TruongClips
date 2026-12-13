@@ -57,6 +57,7 @@ interface StudioState {
   dismissToast: (id: number) => void;
   hydrate: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
+  removeClipsLocally: (clipIds: string[]) => void;
   refreshWhisperModels: () => Promise<void>;
   refreshDaemon: () => Promise<void>;
   startDaemon: () => Promise<void>;
@@ -242,6 +243,21 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (results[4].status === 'fulfilled') patch.storage = results[4].value;
     if (results[5].status === 'fulfilled') patch.exportJobs = results[5].value;
     set(patch);
+  },
+
+  removeClipsLocally: (clipIds) => {
+    if (clipIds.length === 0) return;
+    const idSet = new Set(clipIds);
+    const nowSecs = Math.floor(Date.now() / 1000);
+    set((s) => {
+      const removed = s.clips
+        .filter((c) => idSet.has(c.id))
+        .map((c) => ({ ...c, deleted_at: nowSecs }));
+      return {
+        clips: s.clips.filter((c) => !idSet.has(c.id)),
+        trashedClips: removed.length > 0 ? [...removed, ...s.trashedClips] : s.trashedClips,
+      };
+    });
   },
 
   refreshWhisperModels: async () => {

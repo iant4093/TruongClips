@@ -291,32 +291,29 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
 }
 .editor-header {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 10px;
   margin-bottom: 14px;
 }
-.editor-header-left {
+.editor-header-top {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  min-width: 0;
-  flex: 1 1 260px;
+  flex-wrap: wrap;
 }
 .editor-title-block {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
-  flex: 1;
 }
 .editor-title {
   margin: 0;
   font-size: 19px;
   font-weight: 600;
   letter-spacing: -0.4px;
-  line-height: 1.2;
+  line-height: 1.25;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -324,13 +321,17 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
 .editor-file-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 .editor-filename {
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.editor-open-loc-btn {
+  flex-shrink: 0;
   white-space: nowrap;
 }
 .editor-header-actions {
