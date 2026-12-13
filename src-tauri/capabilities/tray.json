@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tray",
+  "description": "Capabilities of the TruongClips menu bar / tray mini view",
+  "windows": ["tray-popover"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "allow-get-daemon-status",
+    "allow-trigger-save-replay",
+    "allow-toggle-recording",
+    "allow-set-replay-enabled",
+    "allow-show-main-window-cmd",
+    "allow-quit-app-cmd"
+  ]
+}

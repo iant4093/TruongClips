@@ -75,6 +75,8 @@ fn main() {
         "generate_captions",
         "discord_copy_path",
         "copy_file_to_clipboard",
+        "show_main_window_cmd",
+        "quit_app_cmd",
     ]);
 
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app_manifest))
