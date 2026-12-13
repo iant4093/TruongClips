@@ -2,6 +2,9 @@ fn main() {
     let app_manifest = tauri_build::AppManifest::new().commands(&[
         "check_update_feed",
         "install_native_update",
+        "get_auto_update",
+        "set_auto_update",
+        "set_auto_update_busy",
         "get_app_info",
         "start_daemon",
         "get_daemon_status",

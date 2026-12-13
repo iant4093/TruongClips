@@ -409,6 +409,22 @@ impl AppState {
             key: model_id.to_string(),
         })
     }
+    /// What an automatic update must not cut short in this window's process, or `None`.
+    pub fn busy_reason(&self) -> Option<String> {
+        let busy =
+            |set: &Mutex<HashSet<String>>| set.lock().map(|s| !s.is_empty()).unwrap_or(false);
+        if busy(&self.active_clip_ops) {
+            return Some("A clip is being exported or edited".into());
+        }
+        if busy(&self.active_model_downloads) {
+            return Some("A speech model is downloading".into());
+        }
+        if self.active_bg_ops.lock().map(|c| *c > 0).unwrap_or(false) {
+            return Some("An import is running".into());
+        }
+        None
+    }
+
     pub fn try_lock_bg_op(&self) -> Result<BgOpGuard, String> {
         let mut count = self
             .active_bg_ops

@@ -3,6 +3,12 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
 import { Download, ExternalLink, RefreshCw } from 'lucide-react';
+import {
+  AUTO_UPDATE_LABEL,
+  autoUpdateDescription,
+  describeAutoUpdate,
+  useAutoUpdate,
+} from '../lib/autoUpdate';
 import { isTauriRuntime } from '../lib/tauri';
 
 /** The update the background check found, so Settings opens with its Install button ready. */
@@ -52,6 +58,8 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
   const [installing, setInstalling] = useState(false);
   const [status, setStatus] = useState<UpdateFeedStatus | null>(backgroundUpdate);
   const [progress, setProgress] = useState<UpdateProgressPayload | null>(null);
+  const autoUpdate = useAutoUpdate(onError);
+  const autoUpdateLine = describeAutoUpdate(autoUpdate.status);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -146,6 +154,29 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
             </button>
           </div>
         </div>
+
+        {isTauriRuntime() && (
+          <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+            <label className="toggle-row" style={{ marginBottom: 0 }}>
+              <div>
+                <div>{AUTO_UPDATE_LABEL}</div>
+                <div className="toggle-description">{autoUpdateDescription(appName)}</div>
+              </div>
+              <input
+                type="checkbox"
+                className="toggle-switch"
+                disabled={!autoUpdate.status}
+                checked={autoUpdate.status?.enabled ?? false}
+                onChange={(e) => void autoUpdate.setEnabled(e.target.checked)}
+              />
+            </label>
+            {autoUpdateLine && (
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }} role="status">
+                {autoUpdateLine}
+              </div>
+            )}
+          </div>
+        )}
 
         {status && (
           <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
