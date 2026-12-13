@@ -192,7 +192,7 @@ pub fn active_displays() -> Vec<ActiveDisplay> {
                     // macOS even when rotated 90°/270°; align with logical orientation so portrait
                     // monitors report true portrait pixel dimensions (`height > width`).
                     let logical_is_portrait = logical_h > logical_w;
-                    if (rotated_portrait && pw > ph) || (logical_is_portrait && pw > ph) {
+                    if (logical_is_portrait || rotated_portrait) && pw > ph {
                         std::mem::swap(&mut pw, &mut ph);
                     }
                     width = pw;
