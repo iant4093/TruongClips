@@ -47,7 +47,7 @@ struct WatcherProbeResult {
     volume: Option<VolumeInfo>,
     /// The drive that holds the replay cache, when it is not the one clips are saved to.
     cache_volume: Option<VolumeInfo>,
-    slow_poll: Option<(bool, Vec<CompetingRecorderSummary>)>,
+    slow_poll: Option<(bool, Vec<CompetingRecorderSummary>, Vec<MonitorInfo>)>,
 }
 
 struct JobGuard(Arc<AtomicUsize>);
@@ -366,6 +366,10 @@ impl DaemonState {
                     }
                 }
             }
+        } else {
+            // No focused window (e.g. desktop click / post-UAC / screen unlock) is not a
+            // blacklisted password manager; clear any prior sensitive-window pause.
+            self.sensitive_paused = false;
         }
 
         // 2. Low-Disk Safety Brake (uses Option<u64> so 0 bytes free stays paused!)
@@ -387,11 +391,30 @@ impl DaemonState {
             self.low_disk_paused = now_low;
         }
 
-        // 3. Slow-poll updates (battery + competing recorders)
-        if let Some((on_batt, recorders)) = probe.slow_poll {
+        // 3. Slow-poll updates (battery + competing recorders + display geometry/HDR/rotation)
+        if let Some((on_batt, recorders, monitors)) = probe.slow_poll {
             self.last_slow_poll = Some(Instant::now());
             self.on_battery_cached = on_batt;
             self.competing_recorders = recorders;
+            if !monitors.is_empty() {
+                if monitors != self.monitors_cached {
+                    self.monitors_cached = monitors;
+                }
+                // Reconfigure capture automatically if monitor geometry changed OR if Windows HDR
+                // / display rotation changed on the active monitor (`reconfigure` is a no-op when
+                // the built profile signatures are identical).
+                let ring_dir = effective_ring_dir(&self.data_dir, &self.config);
+                let cfg = self.config.clone();
+                let gpu = self.gpu.clone();
+                let mons = self.monitors_cached.clone();
+                let preprobed = PreprobedCaptureDevices::default();
+                if let Some(prev) = self
+                    .capture
+                    .reconfigure(ring_dir, &cfg, &gpu, &mons, &preprobed)
+                {
+                    effects.ring_child_to_stop = Some(prev);
+                }
+            }
         }
 
         // 4. Detect crashed full-session recording child so UI/SleepGuard don't stay stuck
@@ -733,7 +756,8 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
                     pid: r.pid,
                 })
                 .collect();
-            Some((on_batt, recorders))
+            let monitors = detector.list_monitors().unwrap_or_default();
+            Some((on_batt, recorders, monitors))
         } else {
             None
         };
@@ -1287,6 +1311,10 @@ async fn dispatch_request(
                     }
                 })
                 .await;
+                let mut guard = state.write().await;
+                if !guard.shutting_down {
+                    let _ = guard.capture.tick();
+                }
             }
             (
                 IpcResponse::Ack {
@@ -1338,6 +1366,12 @@ async fn dispatch_request(
                 }
             })
             .await;
+            if enabled {
+                let mut guard = state.write().await;
+                if !guard.shutting_down {
+                    let _ = guard.capture.tick();
+                }
+            }
             (
                 IpcResponse::Ack {
                     message: if enabled {
@@ -1456,6 +1490,12 @@ async fn dispatch_request(
                 }
             })
             .await;
+            {
+                let mut guard = state.write().await;
+                if !guard.shutting_down {
+                    let _ = guard.capture.tick();
+                }
+            }
             (
                 IpcResponse::Ack {
                     message: "Recording the screen you picked.".into(),
@@ -2740,6 +2780,9 @@ pub async fn run_ipc_server(
                 }
             }
         }
+        // Release the listening Named Pipe instance BEFORE draining shutdown teardown so a fast
+        // app restart or post-update daemon isn't blocked by a half-dead listening handle.
+        drop(server_opt);
         finalize_daemon_shutdown(&state, &shutdown_tx, hk_task, watcher_task).await;
         if let Some(err) = fatal_err {
             return Err(err);
@@ -2890,8 +2933,11 @@ pub async fn run_ipc_server(
                 }
             }
         }
-        finalize_daemon_shutdown(&state, &shutdown_tx, hk_task, watcher_task).await;
+        // Drop the listener & unlink socket before draining teardown so a replacement daemon won't
+        // connect to a dead socket during shutdown.
+        drop(listener);
         let _ = std::fs::remove_file(&sock_path);
+        finalize_daemon_shutdown(&state, &shutdown_tx, hk_task, watcher_task).await;
         drop(lock_file);
         Ok(())
     }

@@ -589,6 +589,154 @@ pub fn choose_export_encoder(
     (EncoderBackend::X264, VideoCodec::H264)
 }
 
+/// Strips control characters and FFmpeg/ASS filter metacharacters from a font family name so it
+/// can be interpolated safely into `subtitles=...:force_style='FontName=...'`.
+pub fn sanitize_font_family_for_ass(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\'' | '"' | ':' | ',' | ';' | '\\' | '[' | ']' | '=' | '{' | '}'
+                )
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() > 80 {
+        trimmed.chars().take(80).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Validates TrueType (`.ttf`) or OpenType (`.otf`) SFNT magic bytes and extracts the font's
+/// family name (`nameID == 1`, falling back to `nameID == 16`) from the `name` table.
+pub fn parse_sfnt_font_family(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let sfnt = &bytes[0..4];
+    let valid_magic = sfnt == [0x00, 0x01, 0x00, 0x00] || sfnt == b"OTTO" || sfnt == b"true";
+    if !valid_magic {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let mut name_table: Option<(usize, usize)> = None;
+    for i in 0..num_tables {
+        let rec_off = 12usize.checked_add(i.checked_mul(16)?)?;
+        if rec_off.checked_add(16)? > bytes.len() {
+            break;
+        }
+        if &bytes[rec_off..rec_off + 4] == b"name" {
+            let offset = u32::from_be_bytes([
+                bytes[rec_off + 8],
+                bytes[rec_off + 9],
+                bytes[rec_off + 10],
+                bytes[rec_off + 11],
+            ]) as usize;
+            let length = u32::from_be_bytes([
+                bytes[rec_off + 12],
+                bytes[rec_off + 13],
+                bytes[rec_off + 14],
+                bytes[rec_off + 15],
+            ]) as usize;
+            if offset.checked_add(length)? <= bytes.len() && length >= 6 {
+                name_table = Some((offset, length));
+            }
+            break;
+        }
+    }
+    let (tbl_off, tbl_len) = name_table?;
+    let tbl = &bytes[tbl_off..tbl_off + tbl_len];
+    let count = u16::from_be_bytes([tbl[2], tbl[3]]) as usize;
+    let string_offset = u16::from_be_bytes([tbl[4], tbl[5]]) as usize;
+    if string_offset > tbl.len() {
+        return None;
+    }
+
+    let mut best: Option<(u8, String)> = None;
+    for i in 0..count {
+        let off = 6usize.checked_add(i.checked_mul(12)?)?;
+        if off.checked_add(12)? > tbl.len() {
+            break;
+        }
+        let platform_id = u16::from_be_bytes([tbl[off], tbl[off + 1]]);
+        let encoding_id = u16::from_be_bytes([tbl[off + 2], tbl[off + 3]]);
+        let name_id = u16::from_be_bytes([tbl[off + 6], tbl[off + 7]]);
+        if name_id != 1 && name_id != 16 {
+            continue;
+        }
+        let str_len = u16::from_be_bytes([tbl[off + 8], tbl[off + 9]]) as usize;
+        let str_rel = u16::from_be_bytes([tbl[off + 10], tbl[off + 11]]) as usize;
+        let s_start = string_offset.checked_add(str_rel)?;
+        let s_end = s_start.checked_add(str_len)?;
+        if s_end > tbl.len() || str_len == 0 {
+            continue;
+        }
+        let slice = &tbl[s_start..s_end];
+        let decoded = match (platform_id, encoding_id) {
+            (3, _) | (0, _) => {
+                if !slice.len().is_multiple_of(2) {
+                    continue;
+                }
+                let units: Vec<u16> = slice
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            }
+            (1, 0) => slice.iter().map(|&b| char::from(b)).collect(),
+            _ => continue,
+        };
+        let clean = sanitize_font_family_for_ass(&decoded);
+        if clean.is_empty() {
+            continue;
+        }
+        // Prefer `nameID == 1` (Font Family) + Windows/Unicode UTF-16 over Mac Roman or Typographic.
+        let score: u8 = (if name_id == 1 { 4 } else { 2 }) + if platform_id == 3 { 2 } else { 1 };
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, clean));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// Validates a `custom:<filename>` caption font ID against `fonts_dir` and returns its safe
+/// internal font family name and full file path.
+pub fn resolve_custom_caption_font(fonts_dir: &Path, font_id: &str) -> Option<(String, PathBuf)> {
+    let fname = font_id.strip_prefix("custom:")?;
+    if fname.is_empty()
+        || fname.len() > 160
+        || fname.contains('/')
+        || fname.contains('\\')
+        || fname.contains("..")
+        || fname.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let path = fonts_dir.join(fname);
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"));
+    if !ext_ok {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 25 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let family = parse_sfnt_font_family(&bytes).or_else(|| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_font_family_for_ass)
+            .filter(|s| !s.is_empty())
+    })?;
+    Some((family, path))
+}
+
 /// Maps a user-selected caption font preset ID to a safe, allowlisted FFmpeg/libass `force_style`
 /// string using cross-platform fonts present on both Windows and macOS.
 fn caption_force_style(font_id: Option<&str>) -> &'static str {
@@ -732,6 +880,39 @@ pub fn build_export_plan(
     supported_codecs: &[VideoCodec],
     strip_metadata: bool,
     captions_srt_path: Option<&Path>,
+    preview_3s_only: bool,
+) -> ExportPlan {
+    build_export_plan_with_fonts(
+        input_path,
+        output_path,
+        clip_duration_ms,
+        input_audio_tracks,
+        edit,
+        preset,
+        available_backends,
+        supported_codecs,
+        strip_metadata,
+        captions_srt_path,
+        None,
+        preview_3s_only,
+    )
+}
+
+/// Same as [`build_export_plan`], with an optional `fonts_dir` containing user-imported `.ttf`/`.otf`
+/// caption fonts so FFmpeg's `subtitles` filter can burn in custom fonts via `fontsdir`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_export_plan_with_fonts(
+    input_path: &Path,
+    output_path: &Path,
+    clip_duration_ms: i64,
+    input_audio_tracks: usize,
+    edit: &ClipEditPayload,
+    preset: ExportPreset,
+    available_backends: &[EncoderBackend],
+    supported_codecs: &[VideoCodec],
+    strip_metadata: bool,
+    captions_srt_path: Option<&Path>,
+    fonts_dir: Option<&Path>,
     preview_3s_only: bool,
 ) -> ExportPlan {
     let mut args: Vec<String> = vec![
@@ -1026,10 +1207,19 @@ pub fn build_export_plan(
     if edit.burn_captions {
         if let Some(srt) = captions_srt_path {
             let escaped = escape_ffmpeg_filter_path(srt);
-            let style = caption_force_style(edit.caption_font.as_deref());
-            vfilters.push(format!(
-                "subtitles=filename='{escaped}':force_style='{style}'"
-            ));
+            if let Some((custom_family, fdir)) = edit.caption_font.as_deref().and_then(|id| {
+                fonts_dir.and_then(|d| resolve_custom_caption_font(d, id).map(|(fam, _)| (fam, d)))
+            }) {
+                let escaped_dir = escape_ffmpeg_filter_path(fdir);
+                vfilters.push(format!(
+                    "subtitles=filename='{escaped}':fontsdir='{escaped_dir}':force_style='FontName={custom_family},FontSize=20,Bold=0,Outline=1.8,Shadow=0.8,MarginV=22'"
+                ));
+            } else {
+                let style = caption_force_style(edit.caption_font.as_deref());
+                vfilters.push(format!(
+                    "subtitles=filename='{escaped}':force_style='{style}'"
+                ));
+            }
         }
     }
 
@@ -3824,5 +4014,37 @@ mod tests {
 
         // Unknown / untrusted font IDs always fall back to safe allowlisted Arial.
         assert!(caption_force_style(Some("evil';drop")).contains("FontName=Arial"));
+        assert_eq!(
+            sanitize_font_family_for_ass("My'Font:Name;1"),
+            "MyFontName1"
+        );
+
+        // Minimal synthetic TrueType SFNT with a single `name` table containing "Bangers".
+        let name_utf16: Vec<u8> = "Bangers"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let mut name_tbl = Vec::new();
+        name_tbl.extend_from_slice(&0u16.to_be_bytes()); // format
+        name_tbl.extend_from_slice(&1u16.to_be_bytes()); // count
+        name_tbl.extend_from_slice(&18u16.to_be_bytes()); // stringOffset (6 + 12)
+        name_tbl.extend_from_slice(&3u16.to_be_bytes()); // platformID Windows
+        name_tbl.extend_from_slice(&1u16.to_be_bytes()); // encodingID Unicode BMP
+        name_tbl.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID en-US
+        name_tbl.extend_from_slice(&1u16.to_be_bytes()); // nameID Font Family
+        name_tbl.extend_from_slice(&(name_utf16.len() as u16).to_be_bytes());
+        name_tbl.extend_from_slice(&0u16.to_be_bytes()); // offset
+        name_tbl.extend_from_slice(&name_utf16);
+
+        let mut sfnt = Vec::new();
+        sfnt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]); // TrueType magic
+        sfnt.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        sfnt.extend_from_slice(&[0u8; 6]); // searchRange/entrySelector/rangeShift
+        sfnt.extend_from_slice(b"name");
+        sfnt.extend_from_slice(&0u32.to_be_bytes()); // checksum
+        sfnt.extend_from_slice(&28u32.to_be_bytes()); // offset (12 + 16)
+        sfnt.extend_from_slice(&(name_tbl.len() as u32).to_be_bytes());
+        sfnt.extend_from_slice(&name_tbl);
+        assert_eq!(parse_sfnt_font_family(&sfnt).as_deref(), Some("Bangers"));
     }
 }

@@ -166,6 +166,7 @@ pub struct RingStats {
 /// still-flushing newest `.mkv` segment.
 pub struct DetachedRingChild {
     child: Option<Child>,
+    feed_stop: Option<Arc<AtomicBool>>,
     stopping_counter: Arc<AtomicUsize>,
 }
 
@@ -174,6 +175,9 @@ impl DetachedRingChild {
         if let Some(mut child) = self.child.take() {
             graceful_stop_ffmpeg(&mut child);
         }
+        if let Some(stop) = self.feed_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -181,6 +185,9 @@ impl Drop for DetachedRingChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             graceful_stop_ffmpeg(&mut child);
+        }
+        if let Some(stop) = self.feed_stop.take() {
+            stop.store(true, Ordering::Relaxed);
         }
         self.stopping_counter.fetch_sub(1, Ordering::Release);
     }
@@ -204,6 +211,10 @@ pub struct LiveCaptureSupervisor {
     feed_stop: Option<Arc<AtomicBool>>,
     stopping_ring_children: Arc<AtomicUsize>,
     started_at: Option<Instant>,
+    last_segment_progress_at: Option<Instant>,
+    last_seen_seg_count: usize,
+    last_seen_seg_bytes: u64,
+    produced_finalized_segment: bool,
     profiles: Vec<CaptureProfile>,
     active_profile_idx: usize,
     failed_profiles: HashMap<String, Instant>,
@@ -237,6 +248,10 @@ impl LiveCaptureSupervisor {
             feed_stop: None,
             stopping_ring_children: Arc::new(AtomicUsize::new(0)),
             started_at: None,
+            last_segment_progress_at: None,
+            last_seen_seg_count: 0,
+            last_seen_seg_bytes: 0,
+            produced_finalized_segment: false,
             profiles,
             active_profile_idx: 0,
             failed_profiles: HashMap::new(),
@@ -259,13 +274,24 @@ impl LiveCaptureSupervisor {
     /// Increments `stopping_ring_children` until the returned `DetachedRingChild` is stopped/dropped.
     pub fn take_ring_child(&mut self) -> Option<DetachedRingChild> {
         self.started_at = None;
-        self.child.take().map(|child| {
+        self.last_segment_progress_at = None;
+        self.last_seen_seg_count = 0;
+        self.last_seen_seg_bytes = 0;
+        self.produced_finalized_segment = false;
+        let feed_stop = self.feed_stop.take();
+        if let Some(child) = self.child.take() {
             self.stopping_ring_children.fetch_add(1, Ordering::AcqRel);
-            DetachedRingChild {
+            Some(DetachedRingChild {
                 child: Some(child),
+                feed_stop,
                 stopping_counter: Arc::clone(&self.stopping_ring_children),
+            })
+        } else {
+            if let Some(stop) = feed_stop {
+                stop.store(true, Ordering::Relaxed);
             }
-        })
+            None
+        }
     }
 
     /// Checks whether an active full-session `ffmpeg` process exited unexpectedly on its own.
@@ -326,6 +352,10 @@ impl LiveCaptureSupervisor {
                 .zip(&self.profiles)
                 .all(|(a, b)| a.signature(audio_kbps) == b.signature(self.audio_kbps));
         if same_stream {
+            if self.child.is_none() || self.active_profile_idx > 0 {
+                self.failed_profiles.clear();
+                self.next_retry_at = None;
+            }
             return None;
         }
         let prev = self.take_ring_child();
@@ -340,6 +370,7 @@ impl LiveCaptureSupervisor {
         self.audio_kbps = audio_kbps;
         self.profiles = profiles;
         self.active_profile_idx = 0;
+        self.failed_profiles.clear();
         self.consecutive_failures = 0;
         self.next_retry_at = None;
         prev
@@ -354,9 +385,32 @@ impl LiveCaptureSupervisor {
             self.take_ring_child()
         } else {
             self.active_profile_idx = 0;
+            self.failed_profiles.clear();
             self.consecutive_failures = 0;
             self.next_retry_at = None;
             None
+        }
+    }
+
+    fn record_profile_failure(&mut self, reason: &str) {
+        if let Some(p) = self.active_profile() {
+            warn!("Marking capture profile '{}' failed ({reason})", p.label);
+            self.failed_profiles.insert(p.label.clone(), Instant::now());
+        }
+        if self.active_profile_idx + 1 < self.profiles.len() {
+            self.active_profile_idx += 1;
+            info!(
+                "Falling back to capture profile: {}",
+                self.profiles[self.active_profile_idx].label
+            );
+        } else {
+            // Every method failed: retry them all after a bounded backoff.
+            self.active_profile_idx = 0;
+            self.failed_profiles.clear();
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
+            self.next_retry_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
+            warn!("All capture profiles failed ({reason}); retrying in {backoff_secs}s");
         }
     }
 
@@ -364,6 +418,11 @@ impl LiveCaptureSupervisor {
         self.prune_old_segments();
 
         if self.paused || capture_disabled_by_env() {
+            return None;
+        }
+
+        // Never spawn a new FFmpeg while an old detached worker is still releasing DXGI/NVENC/audio.
+        if self.stopping_ring_children.load(Ordering::Acquire) > 0 && self.child.is_none() {
             return None;
         }
 
@@ -375,49 +434,75 @@ impl LiveCaptureSupervisor {
                         .started_at
                         .map(|t| t.elapsed())
                         .unwrap_or(Duration::ZERO);
+                    let produced = self.produced_finalized_segment;
                     warn!(
-                        "Capture worker exited ({status}) after {:.1}s on profile '{}'",
+                        "Capture worker exited ({status}) after {:.1}s (produced_segment={produced}) on profile '{}'",
                         ran_for.as_secs_f32(),
                         self.active_profile()
                             .map_or("unknown", |p| p.label.as_str())
                     );
                     self.child = None;
                     self.started_at = None;
+                    self.last_segment_progress_at = None;
+                    self.last_seen_seg_count = 0;
+                    self.last_seen_seg_bytes = 0;
+                    self.produced_finalized_segment = false;
                     if let Some(stop) = self.feed_stop.take() {
                         stop.store(true, Ordering::Relaxed);
                     }
 
-                    if ran_for < Duration::from_secs(6) {
-                        if let Some(p) = self.active_profile() {
-                            self.failed_profiles.insert(p.label.clone(), Instant::now());
-                        }
-                        if self.active_profile_idx + 1 < self.profiles.len() {
-                            self.active_profile_idx += 1;
-                            info!(
-                                "Falling back to capture profile: {}",
-                                self.profiles[self.active_profile_idx].label
-                            );
-                        } else {
-                            // Every method failed: retry them all after a backoff.
-                            self.active_profile_idx = 0;
-                            self.failed_profiles.clear();
-                            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                            let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
-                            self.next_retry_at =
-                                Some(Instant::now() + Duration::from_secs(backoff_secs));
-                            warn!(
-                                "All capture profiles exited quickly; retrying in {backoff_secs}s"
-                            );
-                        }
+                    if ran_for < Duration::from_secs(6) || !produced {
+                        self.record_profile_failure("exited before producing segments");
                     } else {
                         self.consecutive_failures = 0;
                         self.next_retry_at = None;
                     }
                 }
                 Ok(None) => {
-                    if self
-                        .started_at
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+                    // Stall watchdog: ensure the active FFmpeg process is actually writing and
+                    // rotating segments rather than silently hung on D3D11/WGC/AVFoundation/audio.
+                    let gen_segs = list_ring_segments(&self.ring_dir, &[self.generation]);
+                    let seg_count = gen_segs.len();
+                    let seg_bytes: u64 = gen_segs.iter().map(|s| s.bytes).sum();
+                    if seg_count >= 2 && gen_segs[..seg_count - 1].iter().any(|s| s.bytes > 1024) {
+                        self.produced_finalized_segment = true;
+                    }
+                    if seg_count != self.last_seen_seg_count || seg_bytes > self.last_seen_seg_bytes
+                    {
+                        self.last_seen_seg_count = seg_count;
+                        self.last_seen_seg_bytes = seg_bytes;
+                        self.last_segment_progress_at = Some(Instant::now());
+                    }
+
+                    let startup_stall = !self.produced_finalized_segment
+                        && self.started_at.is_some_and(|t| {
+                            t.elapsed()
+                                >= Duration::from_secs(u64::from(self.segment_secs * 3).max(10))
+                        });
+                    let runtime_stall = self.produced_finalized_segment
+                        && self
+                            .last_segment_progress_at
+                            .or(self.started_at)
+                            .is_some_and(|t| {
+                                t.elapsed()
+                                    >= Duration::from_secs(u64::from(self.segment_secs * 5).max(16))
+                            });
+
+                    if startup_stall || runtime_stall {
+                        let reason = if startup_stall {
+                            "startup stall (no finalized segments)"
+                        } else {
+                            "runtime stall (segments stopped advancing)"
+                        };
+                        orphaned_child = self.take_ring_child();
+                        self.record_profile_failure(reason);
+                        return orphaned_child;
+                    }
+
+                    if self.produced_finalized_segment
+                        && self
+                            .started_at
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
                     {
                         self.consecutive_failures = 0;
                     }
@@ -447,6 +532,9 @@ impl LiveCaptureSupervisor {
         let Some(ffmpeg) = locate_binary("ffmpeg") else {
             return;
         };
+        if self.profiles.is_empty() {
+            return;
+        }
         // Skip methods that recently failed to start (unless all of them did).
         self.failed_profiles
             .retain(|_, at| at.elapsed() < FAILED_PROFILE_RETRY);
@@ -454,30 +542,18 @@ impl LiveCaptureSupervisor {
             .find(|&i| !self.failed_profiles.contains_key(&self.profiles[i].label))
         {
             self.active_profile_idx = idx;
+        } else {
+            self.failed_profiles.clear();
+            self.active_profile_idx = 0;
         }
         let Some(profile) = self.profiles.get(self.active_profile_idx) else {
             return;
         };
 
-        // Keep earlier segments only if this run produces the exact same stream layout, so a
-        // saved clip can join them with stream copy.
         let sig = profile.signature(self.audio_kbps);
-        if self.last_spawn_sig.as_deref() == Some(sig.as_str()) {
-            if self.generation > 0 {
-                self.kept_gens.push(self.generation);
-            }
-        } else {
-            self.kept_gens.clear();
-        }
-        self.last_spawn_sig = Some(sig);
-
-        // Always advance generation on every worker spawn (including pause/resume and watchdog
-        // restarts) so new `seg_g<gen>_000000.mkv` files never collide with or mis-sort against
-        // older segments in `ring_dir`. Run with `current_dir(&self.ring_dir)` and a relative
-        // segment pattern so `%` characters inside `ring_dir` never break FFmpeg's segment muxer.
-        self.generation = self.generation.saturating_add(1);
-        let pattern = format!("seg_g{:06}_%06d.mkv", self.generation);
-        let list_name = format!("segments_g{:06}.csv", self.generation);
+        let next_gen = self.generation.saturating_add(1);
+        let pattern = format!("seg_g{:06}_%06d.mkv", next_gen);
+        let list_name = format!("segments_g{:06}.csv", next_gen);
 
         let feeds = match AudioFeeds::start(profile.anchor) {
             Ok(f) => f,
@@ -505,15 +581,32 @@ impl LiveCaptureSupervisor {
 
         match cmd.spawn() {
             Ok(child) => {
+                // Keep earlier segments only if this run produces the exact same stream layout, so
+                // a saved clip can join them with stream copy; commit only after spawn succeeds.
+                if self.last_spawn_sig.as_deref() == Some(sig.as_str()) {
+                    if self.generation > 0 {
+                        self.kept_gens.push(self.generation);
+                    }
+                } else {
+                    self.kept_gens.clear();
+                }
+                self.last_spawn_sig = Some(sig);
+                self.generation = next_gen;
+
                 info!(
                     "Started live ring-buffer capture (PID {}, gen {}) using '{}'",
                     child.id(),
                     self.generation,
                     profile.label
                 );
+                let now = Instant::now();
                 self.child = Some(child);
                 self.feed_stop = Some(feeds.stop_handle());
-                self.started_at = Some(Instant::now());
+                self.started_at = Some(now);
+                self.last_segment_progress_at = Some(now);
+                self.last_seen_seg_count = 0;
+                self.last_seen_seg_bytes = 0;
+                self.produced_finalized_segment = false;
             }
             Err(err) => {
                 feeds.stop();
@@ -529,7 +622,14 @@ impl LiveCaptureSupervisor {
         if let Some(mut child) = self.child.take() {
             graceful_stop_ffmpeg(&mut child);
         }
+        if let Some(stop) = self.feed_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
         self.started_at = None;
+        self.last_segment_progress_at = None;
+        self.last_seen_seg_count = 0;
+        self.last_seen_seg_bytes = 0;
+        self.produced_finalized_segment = false;
     }
 
     /// Generations whose segments belong to the buffer, oldest first.
@@ -540,8 +640,15 @@ impl LiveCaptureSupervisor {
     }
 
     pub fn ring_stats(&self) -> RingStats {
-        let segs = list_ring_segments(&self.ring_dir, &self.live_generations());
+        let mut segs = list_ring_segments(&self.ring_dir, &self.live_generations());
         let total_bytes: u64 = segs.iter().map(|s| s.bytes).sum();
+        // While FFmpeg is actively capturing, the newest segment is still open/unfinalized.
+        // Exclude it (and <=1 KiB header-only files) from ready segment count and buffered duration
+        // so the UI and replay trigger don't report a half-initialized buffer as saveable.
+        if self.child.is_some() && !segs.is_empty() {
+            segs.pop();
+        }
+        segs.retain(|s| s.bytes > 1024);
         let segments: Vec<PathBuf> = segs.into_iter().map(|s| s.path).collect();
         let count = segments.len();
         let buffered_secs =
@@ -1864,7 +1971,12 @@ fn build_capture_profiles(
                         codec,
                     });
                 } else {
-                    if matches!(backend, EncoderBackend::Nvenc | EncoderBackend::Amf) {
+                    // Only attempt zero-copy D3D11 -> NVENC/AMF on primary adapter 0; on multi-GPU
+                    // laptops/desktops where `adapter_idx > 0`, D3D11 textures live on the other
+                    // adapter and fail to import into the discrete GPU encoder.
+                    if adapter_idx == 0
+                        && matches!(backend, EncoderBackend::Nvenc | EncoderBackend::Amf)
+                    {
                         let mut filter = grab.clone();
                         if let Some((w, h)) = scaled_dims {
                             filter.push_str(&format!(

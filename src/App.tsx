@@ -116,11 +116,14 @@ export const App: React.FC = () => {
   }, [refreshDaemon]);
 
   // Non-overlapping chained daemon polling (1s while visible so voice/hotkey clips pop into
-  // the Clips grid immediately; paused whenever the window is hidden)
+  // the Clips grid immediately; paused whenever the window is hidden) + bounded auto-recovery if
+  // the headless daemon exited or failed to come up after an update.
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
     let timerId = 0;
+    let offlinePolls = 0;
+    let autoRecoverAttempts = 0;
     const intervalMs = 1000;
 
     const scheduleNext = () => {
@@ -130,9 +133,25 @@ export const App: React.FC = () => {
           scheduleNext();
           return;
         }
-        void refreshDaemon().finally(() => {
-          if (!cancelled) scheduleNext();
-        });
+        void refreshDaemon()
+          .then(() => {
+            if (cancelled) return;
+            if (useStudioStore.getState().daemonConnected) {
+              offlinePolls = 0;
+              autoRecoverAttempts = 0;
+            } else {
+              offlinePolls += 1;
+              const backoffPolls = 4 * Math.pow(2, autoRecoverAttempts);
+              if (autoRecoverAttempts < 3 && offlinePolls >= backoffPolls) {
+                offlinePolls = 0;
+                autoRecoverAttempts += 1;
+                void useStudioStore.getState().startDaemon();
+              }
+            }
+          })
+          .finally(() => {
+            if (!cancelled) scheduleNext();
+          });
       }, intervalMs);
     };
     scheduleNext();
@@ -409,7 +428,7 @@ export const App: React.FC = () => {
         </header>
 
         <div className="workspace-body">
-          <main className="content-viewport">
+          <main className={`content-viewport ${activeView === 'editor' ? 'is-editor-viewport' : ''}`}>
             {activeView === 'library' && <LibraryView />}
             {activeView === 'editor' && <EditorView />}
             {activeView === 'live' && <LiveBufferView />}

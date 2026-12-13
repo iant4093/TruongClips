@@ -224,7 +224,14 @@ export interface DuckingSettings {
   attenuation_db: number;
 }
 
-export type CaptionFontId = 'sans' | 'impact' | 'rounded' | 'serif' | 'mono' | 'playful';
+export type BuiltinCaptionFontId = 'sans' | 'impact' | 'rounded' | 'serif' | 'mono' | 'playful';
+export type CaptionFontId = BuiltinCaptionFontId | `custom:${string}`;
+
+export interface CustomCaptionFont {
+  id: `custom:${string}`;
+  family: string;
+  file_path: string;
+}
 
 export interface ClipEditPayload {
   trim_start_ms: number;

@@ -13,6 +13,7 @@ import type {
   ClipRecord,
   CollectionRecord,
   CompetingRecorderSummary,
+  CustomCaptionFont,
   DaemonConnectionResult,
   ExportJobRecord,
   ExportPreset,
@@ -252,6 +253,12 @@ export const saveTranscript = (clipId: string, segments: CaptionSegment[]) =>
   invoke<TranscriptRecord>('save_transcript', { clipId, segments });
 export const generateCaptions = (clipId: string, trackIndex: number, modelId: string) =>
   invoke<CaptionSegment[]>('generate_captions', { clipId, trackIndex, modelId });
+export const listCustomCaptionFonts = () =>
+  isTauriRuntime() ? invoke<CustomCaptionFont[]>('list_custom_caption_fonts') : Promise.resolve([]);
+export const importCaptionFont = (sourcePath: string) =>
+  invoke<CustomCaptionFont>('import_caption_font', { sourcePath });
+export const deleteCustomCaptionFont = (fontId: string) =>
+  invoke<void>('delete_custom_caption_font', { fontId });
 export const discordCopyPath = (gameName: string) =>
   invoke<string>('discord_copy_path', { gameName });
 export const copyFileToClipboard = (path: string) =>

@@ -385,15 +385,33 @@ pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> 
     if state.is_quiescing_or_shutting_down() {
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
+    let expected_version =
+        option_env!("TRUONGCLIPS_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
     let ping = IpcRequest::Ping {
-        client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
-            .unwrap_or(env!("CARGO_PKG_VERSION"))
-            .into(),
+        client_version: expected_version.into(),
     };
-    if let Ok(IpcResponse::Pong { .. }) =
-        ipc_client::send_request(state.ipc_endpoint(), &ping).await
+    if let Ok(IpcResponse::Pong {
+        protocol_version,
+        daemon_version,
+        pid,
+    }) = ipc_client::send_request(state.ipc_endpoint(), &ping).await
     {
-        return Ok("The recorder is already running.".to_string());
+        if protocol_version == truongclips_core::IPC_PROTOCOL_VERSION
+            && daemon_version == expected_version
+        {
+            return Ok("The recorder is already running.".to_string());
+        }
+        // Stale daemon version still running after update — replace it cleanly.
+        let _ = ipc_client::send_request_with_timeout(
+            state.ipc_endpoint(),
+            &IpcRequest::Shutdown,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::updater::wait_for_process_exit_pub(pid, std::time::Duration::from_secs(6))
+        })
+        .await;
     }
     if state.is_quiescing_or_shutting_down() {
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
@@ -403,19 +421,30 @@ pub async fn start_daemon(state: State<'_, AppState>) -> Result<String, String> 
     let msg = tokio::task::spawn_blocking(move || spawn_daemon_if_offline(&ep))
         .await
         .map_err(|e| e.to_string())??;
-    // Wait up to 2s under `daemon_start_lock` until IPC is reachable so callers and
-    // `install_native_update` can immediately discover the spawned daemon PID via `Ping`.
-    for _ in 0..20 {
+    // Wait up to 5s wall clock under `daemon_start_lock` until IPC is reachable.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
         if state.is_shutting_down() {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if ipc_client::send_request(state.ipc_endpoint(), &ping)
-            .await
-            .is_ok()
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if ipc_client::send_request_with_timeout(
+            state.ipc_endpoint(),
+            &ping,
+            std::time::Duration::from_millis(400),
+        )
+        .await
+        .is_ok()
         {
+            ready = true;
             break;
         }
+    }
+    if !ready && !state.is_shutting_down() {
+        return Err(
+            "The recorder started slowly and did not respond yet. Try again in a moment.".into(),
+        );
     }
     Ok(msg)
 }
@@ -819,11 +848,12 @@ pub async fn update_config(
                 .config_lock()
                 .lock()
                 .map_err(|_| "Config mutex poisoned".to_string())?;
-            // Privacy mode and the capture target are changed outside Settings (hotkey, live
-            // view) and saved by the daemon; keep those values instead of the form's copy.
+            // Privacy mode, replay enabled toggle, and capture target can be changed outside
+            // Settings (hotkey, tray, live view) and saved by the daemon; preserve those values.
             if let Ok(current) = AppConfig::load_or_default(st.config_path()) {
                 cfg_to_save.audio.privacy_mode_active = current.audio.privacy_mode_active;
                 cfg_to_save.recording.capture_target = current.recording.capture_target;
+                cfg_to_save.buffer.enabled = current.buffer.enabled;
             }
             cfg_to_save
                 .save_atomic(st.config_path())
@@ -2251,6 +2281,146 @@ pub fn list_export_jobs(state: State<'_, AppState>) -> Result<Vec<ExportJobRecor
     db.list_export_jobs().map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CustomCaptionFont {
+    pub id: String,
+    pub family: String,
+    pub file_path: String,
+}
+
+#[tauri::command]
+pub fn list_custom_caption_fonts(
+    state: State<'_, AppState>,
+) -> Result<Vec<CustomCaptionFont>, String> {
+    let fonts_dir = state.data_dir().join("fonts");
+    let Ok(entries) = fs::read_dir(&fonts_dir) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let id = format!("custom:{fname}");
+        if let Some((family, valid_path)) =
+            truongclips_media::resolve_custom_caption_font(&fonts_dir, &id)
+        {
+            out.push(CustomCaptionFont {
+                id,
+                family,
+                file_path: valid_path.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.family.to_lowercase().cmp(&b.family.to_lowercase()));
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn import_caption_font(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<CustomCaptionFont, String> {
+    const MAX_FONT_BYTES: u64 = 25 * 1024 * 1024;
+    let fonts_dir = state.data_dir().join("fonts");
+    let imported = tokio::task::spawn_blocking(move || -> Result<CustomCaptionFont, String> {
+        let src = PathBuf::from(source_path.trim());
+        if !src.is_absolute()
+            || src
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || truongclips_core::config::is_unc_or_network_path(&src)
+            || truongclips_core::config::has_windows_verbatim_or_device_prefix(&src)
+            || truongclips_core::config::has_unsafe_windows_component(&src)
+        {
+            return Err("Font file must be a local .ttf or .otf file.".into());
+        }
+        verify_no_symlink_ancestors(&src)?;
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "ttf" && ext != "otf" {
+            return Err(
+                "Only TrueType (.ttf) and OpenType (.otf) font files are supported.".into(),
+            );
+        }
+        let meta =
+            fs::symlink_metadata(&src).map_err(|e| format!("Could not read font file: {e}"))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err("Selected path is not a regular font file.".into());
+        }
+        if meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
+            return Err("Font file must be smaller than 25 MB.".into());
+        }
+        let bytes = fs::read(&src).map_err(|e| format!("Failed to read font file: {e}"))?;
+        let family = truongclips_media::parse_sfnt_font_family(&bytes).ok_or_else(|| {
+            "File is not a valid TrueType (.ttf) or OpenType (.otf) font.".to_string()
+        })?;
+
+        fs::create_dir_all(&fonts_dir)
+            .map_err(|e| format!("Failed to create fonts folder: {e}"))?;
+        verify_no_symlink_ancestors(&fonts_dir)?;
+
+        let raw_stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom_font");
+        let safe_stem: String = raw_stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed_stem = safe_stem.trim().trim_end_matches('.');
+        let base_stem = if trimmed_stem.is_empty() {
+            "custom_font"
+        } else {
+            trimmed_stem
+        };
+        let safe_fname = format!("{}.{ext}", base_stem.chars().take(100).collect::<String>());
+        let dest = fonts_dir.join(&safe_fname);
+        let tmp = fonts_dir.join(format!(".{safe_fname}.{}.tmp", std::process::id()));
+        fs::write(&tmp, &bytes).map_err(|e| format!("Failed to store font file: {e}"))?;
+        if let Err(err) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed to install font file: {err}"));
+        }
+
+        Ok(CustomCaptionFont {
+            id: format!("custom:{safe_fname}"),
+            family,
+            file_path: dest.to_string_lossy().into_owned(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if let Ok(canon) = fs::canonicalize(&imported.file_path) {
+        let _ = app.asset_protocol_scope().allow_file(&canon);
+    }
+    Ok(imported)
+}
+
+#[tauri::command]
+pub fn delete_custom_caption_font(
+    state: State<'_, AppState>,
+    font_id: String,
+) -> Result<(), String> {
+    let fonts_dir = state.data_dir().join("fonts");
+    let (_, path) = truongclips_media::resolve_custom_caption_font(&fonts_dir, &font_id)
+        .ok_or_else(|| "Custom font not found.".to_string())?;
+    fs::remove_file(&path).map_err(|e| format!("Failed to remove font: {e}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn enqueue_and_run_export(
     app: AppHandle,
@@ -2505,7 +2675,8 @@ pub async fn enqueue_and_run_export(
     tmp_os.push(format!(".{}.{}.tmp.{out_ext}", std::process::id(), seq));
     let tmp_out_path = PathBuf::from(tmp_os);
 
-    let plan = truongclips_media::build_export_plan(
+    let fonts_dir = state.data_dir().join("fonts");
+    let plan = truongclips_media::build_export_plan_with_fonts(
         &input_path,
         &tmp_out_path,
         clip.duration_ms,
@@ -2516,6 +2687,7 @@ pub async fn enqueue_and_run_export(
         &caps.supported_codecs,
         cfg.export.strip_metadata_on_share,
         srt_temp_path.as_deref(),
+        Some(&fonts_dir),
         false,
     );
 
@@ -2553,7 +2725,7 @@ pub async fn enqueue_and_run_export(
             run_export_plan_with_x264_fallback(
                 &plan,
                 || {
-                    truongclips_media::build_export_plan(
+                    truongclips_media::build_export_plan_with_fonts(
                         &input_path,
                         &tmp_out_path,
                         clip_dur_for_export,
@@ -2564,6 +2736,7 @@ pub async fn enqueue_and_run_export(
                         &[truongclips_core::VideoCodec::H264],
                         strip_meta,
                         srt_guard.0.as_deref(),
+                        Some(&fonts_dir),
                         false,
                     )
                 },

@@ -9,7 +9,7 @@ import {
   savePreviewMuted,
   savePreviewVolume,
 } from '../lib/playerPrefs';
-import type { CaptionFontId, CaptionSegment } from '../types/ipc';
+import type { CaptionFontId, CaptionSegment, CustomCaptionFont } from '../types/ipc';
 
 function formatClock(totalSecs: number): string {
   if (!Number.isFinite(totalSecs) || totalSecs < 0) return '0:00';
@@ -30,6 +30,8 @@ interface VideoPlayerProps extends VideoProps {
   captions?: CaptionSegment[];
   /** Selected caption font style applied to live captions (normal + fullscreen). */
   captionFont?: CaptionFontId;
+  /** Imported custom `.ttf`/`.otf` caption fonts available for live preview. */
+  customCaptionFonts?: CustomCaptionFont[];
   /** Hides the floating player scrub/control overlay while inline (e.g. inside the NLE Editor), showing controls only when fullscreen. */
   hideInlineControls?: boolean;
   /** Controlled captions visibility when the host renders its own CC toggle. */
@@ -56,6 +58,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   overlay,
   captions,
   captionFont,
+  customCaptionFonts,
   hideInlineControls = false,
   showCaptions: controlledShowCaptions,
   onToggleCaptions,
@@ -100,11 +103,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const idleTimer = useRef(0);
   const [frameReady, setFrameReady] = useState(false);
 
-  // Reset reveal gate whenever the video source changes so WebView2 never flashes an uninitialized
-  // DirectComposition swapchain frame before the first decoded video frame is ready to paint.
+  // Reset reveal gate and clear any previous clip's caption DOM text whenever `src` changes so
+  // the first playback frame can never flash a stale caption from a prior clip or seek position.
   useEffect(() => {
     const v = innerRef.current;
     setFrameReady(Boolean(v && v.readyState >= 2));
+    if (captionRef.current) {
+      captionRef.current.textContent = '';
+      captionRef.current.style.display = 'none';
+    }
   }, [videoProps.src]);
 
   const setRefs = useCallback(
@@ -131,12 +138,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         captionRef.current.style.display = 'none';
       } else {
         const ms = Math.round(v.currentTime * 1000);
+        // Use half-open [start_ms, end_ms) so adjacent cues sharing a boundary millisecond never
+        // briefly stack/flash two captions on the transition frame.
         const activeText = segs
-          .filter((s) => ms >= s.start_ms && ms <= s.end_ms)
+          .filter((s) => ms >= s.start_ms && (ms < s.end_ms || (s.end_ms <= s.start_ms && ms === s.start_ms)))
           .map((s) => s.text.trim())
           .filter(Boolean)
           .join('\n');
-        captionRef.current.textContent = activeText;
+        if (captionRef.current.textContent !== activeText) {
+          captionRef.current.textContent = activeText;
+        }
         captionRef.current.style.display = activeText ? 'block' : 'none';
       }
     }
@@ -403,9 +414,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         aria-live="off"
         style={{
           display: 'none',
-          fontFamily: getCaptionFontOption(captionFont).fontFamily,
-          fontWeight: getCaptionFontOption(captionFont).fontWeight,
-          letterSpacing: getCaptionFontOption(captionFont).letterSpacing,
+          fontFamily: getCaptionFontOption(captionFont, customCaptionFonts).fontFamily,
+          fontWeight: getCaptionFontOption(captionFont, customCaptionFonts).fontWeight,
+          letterSpacing: getCaptionFontOption(captionFont, customCaptionFonts).letterSpacing,
         }}
       />
       {showOverlayControls && (

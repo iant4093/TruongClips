@@ -92,9 +92,11 @@ pub fn run() {
                 .unwrap_or_else(|_| state.data_dir().to_path_buf());
             let previews_dir = state.data_dir().join("previews");
             let snapshots_dir = state.data_dir().join("live_snapshots");
+            let fonts_dir = state.data_dir().join("fonts");
             let _ = std::fs::create_dir_all(&previews_dir);
             let _ = std::fs::create_dir_all(&snapshots_dir);
-            for sub in [&previews_dir, &snapshots_dir] {
+            let _ = std::fs::create_dir_all(&fonts_dir);
+            for sub in [&previews_dir, &snapshots_dir, &fonts_dir] {
                 if state::has_no_symlink_ancestors(sub)
                     && std::fs::symlink_metadata(sub)
                         .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
@@ -178,12 +180,41 @@ pub fn run() {
                     return;
                 }
                 let endpoint = st.ipc_endpoint().to_string();
+                let expected_version =
+                    option_env!("TRUONGCLIPS_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
                 let ping = truongclips_core::IpcRequest::Ping {
-                    client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
-                        .unwrap_or(env!("CARGO_PKG_VERSION"))
-                        .into(),
+                    client_version: expected_version.into(),
                 };
-                if ipc_client::send_request(&endpoint, &ping).await.is_err() {
+                let mut need_spawn = true;
+                if let Ok(truongclips_core::IpcResponse::Pong {
+                    protocol_version,
+                    daemon_version,
+                    pid,
+                }) = ipc_client::send_request(&endpoint, &ping).await
+                {
+                    if protocol_version == truongclips_core::IPC_PROTOCOL_VERSION
+                        && daemon_version == expected_version
+                    {
+                        need_spawn = false;
+                    } else {
+                        // A stale daemon from a prior version survived an update; stop it cleanly
+                        // before launching the newly installed bundled daemon.
+                        let _ = ipc_client::send_request_with_timeout(
+                            &endpoint,
+                            &truongclips_core::IpcRequest::Shutdown,
+                            std::time::Duration::from_secs(5),
+                        )
+                        .await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            updater::wait_for_process_exit_pub(
+                                pid,
+                                std::time::Duration::from_secs(6),
+                            )
+                        })
+                        .await;
+                    }
+                }
+                if need_spawn {
                     // Re-check after awaiting ping so an update quiesce cannot race with spawn.
                     if st.is_quiescing_or_shutting_down() {
                         return;
@@ -194,15 +225,23 @@ pub fn run() {
                             .await
                             .is_ok_and(|r| r.is_ok());
                     if spawned {
-                        // Hold `daemon_start_lock` until IPC comes up (bounded 2s) so neither an
-                        // immediate `start_daemon` nor `install_native_update` (which waits on
-                        // `daemon_start_lock` and needs `Ping` to discover the new PID) can miss it.
-                        for _ in 0..20 {
+                        // Hold `daemon_start_lock` until IPC comes up (bounded by 5s wall clock)
+                        // so neither `start_daemon` nor `install_update` can miss the new PID.
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while std::time::Instant::now() < deadline {
                             if st.is_shutting_down() {
                                 break;
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            if ipc_client::send_request(&endpoint, &ping).await.is_ok() {
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                            if ipc_client::send_request_with_timeout(
+                                &endpoint,
+                                &ping,
+                                std::time::Duration::from_millis(400),
+                            )
+                            .await
+                            .is_ok()
+                            {
                                 break;
                             }
                         }
@@ -410,6 +449,9 @@ pub fn run() {
             commands::list_audio_devices,
             commands::detect_competing_recorders,
             commands::stop_competing_recorder,
+            commands::list_custom_caption_fonts,
+            commands::import_caption_font,
+            commands::delete_custom_caption_font,
             commands::create_live_snapshot,
             commands::get_mac_permissions,
             commands::dismiss_post_update_marker,
@@ -502,15 +544,20 @@ async fn clips_busy_reason(app: tauri::AppHandle) -> Option<String> {
     )
     .await;
     match status {
-        Ok(truongclips_core::IpcResponse::Status(status)) => match status.state {
-            truongclips_core::RecorderState::RecordingSession => {
-                Some("A recording is in progress".into())
+        Ok(truongclips_core::IpcResponse::Status(status)) => {
+            if status.saving_replay {
+                return Some("A replay clip is being saved".into());
             }
-            truongclips_core::RecorderState::Buffering if status.active_game.is_some() => {
-                Some("A game is being recorded".into())
+            match status.state {
+                truongclips_core::RecorderState::RecordingSession => {
+                    Some("A recording is in progress".into())
+                }
+                truongclips_core::RecorderState::Buffering if status.active_game.is_some() => {
+                    Some("A game is being recorded".into())
+                }
+                _ => None,
             }
-            _ => None,
-        },
+        }
         // The recorder isn't running, so there is nothing to interrupt.
         _ => None,
     }

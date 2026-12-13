@@ -1195,7 +1195,18 @@ impl AppDetector for WinAppDetector {
                 GetDiskFreeSpaceExW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
             };
 
-            let wide_path: Vec<u16> = path
+            let mut existing = path.to_path_buf();
+            while !existing.exists() {
+                if !existing.pop() {
+                    break;
+                }
+            }
+            let target_path = if existing.as_os_str().is_empty() {
+                path
+            } else {
+                existing.as_path()
+            };
+            let wide_path: Vec<u16> = target_path
                 .as_os_str()
                 .encode_wide()
                 .chain(std::iter::once(0))

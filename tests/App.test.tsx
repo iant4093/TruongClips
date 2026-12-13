@@ -181,6 +181,7 @@ describe('TruongClips Studio Shell', () => {
       expect(screen.getByText('Zoom')).toBeInTheDocument();
     });
     expect(screen.getByLabelText('Caption font')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Import Font/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Export Clip/i })).toBeInTheDocument();
     fireEvent.click(screen.getByText('Zoom'));
     expect(screen.getByText(/Zoom Level/i)).toBeInTheDocument();

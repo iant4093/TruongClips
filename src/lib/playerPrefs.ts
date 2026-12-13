@@ -1,11 +1,18 @@
-import type { CaptionFontId } from '../types/ipc';
+import type { BuiltinCaptionFontId, CaptionFontId, CustomCaptionFont } from '../types/ipc';
 
 const VOLUME_KEY = 'truongclips:previewVolume';
 const MUTED_KEY = 'truongclips:previewMuted';
 const CAPTION_FONT_KEY = 'truongclips:captionFont';
 
 export interface CaptionFontOption {
-  id: CaptionFontId;
+  id: BuiltinCaptionFontId;
+  label: string;
+  fontFamily: string;
+  fontWeight: number;
+  letterSpacing?: string;
+}
+
+export interface ResolvedCaptionFontStyle {
   label: string;
   fontFamily: string;
   fontWeight: number;
@@ -52,11 +59,53 @@ export const CAPTION_FONTS: readonly CaptionFontOption[] = [
   },
 ];
 
-export function isValidCaptionFont(value: unknown): value is CaptionFontId {
-  return typeof value === 'string' && CAPTION_FONTS.some((f) => f.id === value);
+const loadedCustomFonts = new Set<string>();
+
+export function customFontCssFamily(fontId: string): string {
+  const safe = fontId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `TruongClipsCustom_${safe}`;
 }
 
-export function getCaptionFontOption(fontId?: string | null): CaptionFontOption {
+/** Registers a user-imported `.ttf`/`.otf` font with the browser's FontFaceSet so live captions render immediately. */
+export async function ensureCustomCaptionFontLoaded(
+  font: CustomCaptionFont,
+  assetUrl: string,
+): Promise<void> {
+  if (typeof FontFace === 'undefined' || typeof document === 'undefined' || !document.fonts) {
+    return;
+  }
+  if (loadedCustomFonts.has(font.id)) return;
+  try {
+    const cssName = customFontCssFamily(font.id);
+    const face = new FontFace(cssName, `url("${assetUrl.replace(/"/g, '%22')}")`);
+    const loaded = await face.load();
+    document.fonts.add(loaded);
+    loadedCustomFonts.add(font.id);
+  } catch {
+    // fallback font family will still render safely
+  }
+}
+
+export function isValidCaptionFont(value: unknown): value is CaptionFontId {
+  if (typeof value !== 'string') return false;
+  if (CAPTION_FONTS.some((f) => f.id === value)) return true;
+  return value.startsWith('custom:') && value.length > 7 && value.length <= 180;
+}
+
+export function getCaptionFontOption(
+  fontId?: string | null,
+  customFonts?: readonly CustomCaptionFont[],
+): ResolvedCaptionFontStyle {
+  if (fontId && fontId.startsWith('custom:')) {
+    const hit = customFonts?.find((f) => f.id === fontId);
+    if (hit) {
+      return {
+        label: hit.family,
+        fontFamily: `'${customFontCssFamily(hit.id)}', '${hit.family.replace(/'/g, '')}', sans-serif`,
+        fontWeight: 400,
+      };
+    }
+  }
   return CAPTION_FONTS.find((f) => f.id === fontId) ?? CAPTION_FONTS[0];
 }
 

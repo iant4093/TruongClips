@@ -17,6 +17,7 @@ import {
   Sparkles,
   Subtitles,
   Trash2,
+  Upload,
   Volume2,
   VolumeX,
   X,
@@ -26,6 +27,7 @@ import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/th
 import { useMultiTrackAudioPreview } from '../lib/audioPreview';
 import {
   CAPTION_FONTS,
+  ensureCustomCaptionFontLoaded,
   getCaptionFontOption,
   isValidCaptionFont,
   loadCaptionFont,
@@ -48,6 +50,7 @@ import type {
   ClipEditPayload,
   ClipTrackMeta,
   CropPreset,
+  CustomCaptionFont,
   ExportPreset,
   TimeRangeMs,
   TrackEditSettings,
@@ -268,6 +271,7 @@ export const EditorView: React.FC = () => {
   const [bookmarks, setBookmarks] = useState<BookmarkRecord[]>([]);
   const [bookmarkNote, setBookmarkNote] = useState('');
   const [captions, setCaptions] = useState<CaptionSegment[]>([]);
+  const [customFonts, setCustomFonts] = useState<CustomCaptionFont[]>([]);
   const [selectedWhisperModel, setSelectedWhisperModel] = useState(
     config?.ai.whisper_model ?? 'small.en',
   );
@@ -319,6 +323,60 @@ export const EditorView: React.FC = () => {
       setSelectedWhisperModel(config.ai.whisper_model);
     }
   }, [config?.ai.whisper_model]);
+
+  // Load user-imported `.ttf`/`.otf` caption fonts and register them with FontFaceSet for live preview.
+  useEffect(() => {
+    if (!api.isTauriRuntime()) return;
+    let cancelled = false;
+    void api
+      .listCustomCaptionFonts()
+      .then((fonts) => {
+        if (cancelled) return;
+        setCustomFonts(fonts);
+        for (const font of fonts) {
+          void ensureCustomCaptionFontLoaded(font, api.toAssetUrl(font.file_path));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleImportCaptionFont = async () => {
+    if (!api.isTauriRuntime() || busyAction !== null) return;
+    try {
+      const picked = await api.pickOpenFile('Import caption font (.ttf or .otf)', [
+        { name: 'Font Files', extensions: ['ttf', 'otf'] },
+      ]);
+      if (!picked) return;
+      const imported = await api.importCaptionFont(picked);
+      await ensureCustomCaptionFontLoaded(imported, api.toAssetUrl(imported.file_path));
+      setCustomFonts((prev) =>
+        [...prev.filter((f) => f.id !== imported.id), imported].sort((a, b) =>
+          a.family.localeCompare(b.family),
+        ),
+      );
+      saveCaptionFont(imported.id);
+      setEdit((prev) => ({ ...prev, caption_font: imported.id }));
+      pushToast('success', `Imported font "${imported.family}".`);
+    } catch (err) {
+      pushToast('error', `Couldn't import font: ${String(err)}`);
+    }
+  };
+
+  const handleDeleteCustomFont = async (fontId: CaptionFontId) => {
+    if (!api.isTauriRuntime() || !fontId.startsWith('custom:')) return;
+    try {
+      await api.deleteCustomCaptionFont(fontId);
+      setCustomFonts((prev) => prev.filter((f) => f.id !== fontId));
+      saveCaptionFont('sans');
+      setEdit((prev) => ({ ...prev, caption_font: 'sans' }));
+      pushToast('info', 'Removed imported font.');
+    } catch (err) {
+      pushToast('error', `Couldn't remove font: ${String(err)}`);
+    }
+  };
 
   // StrictMode-safe Whisper download progress listener
   useEffect(() => {
@@ -1313,14 +1371,13 @@ export const EditorView: React.FC = () => {
 
   const isVerticalClip = clip.height > clip.width && clip.width > 0;
   const displayResP = isVerticalClip ? clip.width : clip.height;
+  const clipAspect = clip.width > 0 && clip.height > 0 ? clip.width / clip.height : 16 / 9;
   const stageStyle: React.CSSProperties = {
     position: 'relative',
     background: 'var(--surface-stage)',
-    width: '100%',
-    maxWidth: 'min(100%, calc(58vh * 16 / 9))',
-    aspectRatio: '16 / 9',
-    maxHeight: isVerticalClip ? '62vh' : '58vh',
-    margin: '0 auto',
+    width: `min(100%, calc(100cqh * ${clipAspect.toFixed(6)}))`,
+    height: `min(100%, calc(100cqw / ${clipAspect.toFixed(6)}))`,
+    aspectRatio: clipAspect.toFixed(6),
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -1375,11 +1432,13 @@ export const EditorView: React.FC = () => {
           <div
             style={{
               position: 'absolute',
+              zIndex: 2,
               left: `${(left * 100).toFixed(2)}%`,
               top: `${(top * 100).toFixed(2)}%`,
               width: `${(w * 100).toFixed(2)}%`,
               height: `${(h * 100).toFixed(2)}%`,
               border: '2px dashed #ededed',
+              boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.38)',
               pointerEvents: 'none',
             }}
           />
@@ -1389,6 +1448,7 @@ export const EditorView: React.FC = () => {
         <div
           style={{
             position: 'absolute',
+            zIndex: 2,
             top: 0,
             bottom: 0,
             width: '31.6%',
@@ -1399,6 +1459,7 @@ export const EditorView: React.FC = () => {
                   ? '68.4%'
                   : '34.2%',
             border: '2px dashed #ededed',
+            boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.38)',
             pointerEvents: 'none',
           }}
         />
@@ -1479,10 +1540,17 @@ export const EditorView: React.FC = () => {
     lossless_smart_cut: 'MP4 · Frame-accurate trim.',
   };
 
+  const activeFontId = (edit.caption_font ?? 'sans') as CaptionFontId;
+  const activeCustomFont = customFonts.find((f) => f.id === activeFontId) ?? null;
+  const fontDropdownOptions: Array<readonly [CaptionFontId, string]> = [
+    ...CAPTION_FONTS.map((f) => [f.id as CaptionFontId, f.label] as const),
+    ...customFonts.map((f) => [f.id as CaptionFontId, `${f.family} (Imported)`] as const),
+  ];
+
   return (
-    <div className="view-content editor-view-shell">
-      <div className="editor-header">
-        <div className="editor-header-top">
+    <div className="editor-studio-shell">
+      <div className="editor-topbar">
+        <div className="editor-topbar-left">
           <button
             type="button"
             className="button button-quiet"
@@ -1490,205 +1558,208 @@ export const EditorView: React.FC = () => {
           >
             <ArrowLeft size={14} /> Clips
           </button>
-          <div className="editor-header-actions">
-            <button
-              type="button"
-              className="button"
-              disabled={busyAction !== null}
-              onClick={() => void handleGrabFrame()}
-            >
-              <Camera size={14} /> Save Frame
-            </button>
-            <button type="button" className="button" onClick={() => void handleSetCoverFrame()}>
-              <ImageIcon size={14} /> Thumbnail
-            </button>
-            <button
-              type="button"
-              className="button"
-              disabled={busyAction !== null}
-              onClick={() => setConfirmReplace(true)}
-            >
-              <Scissors size={14} /> Trim File
-            </button>
-            {saveStatus === 'error' ? (
-              <button
-                type="button"
-                className="button button-danger"
-                onClick={() => void handleRetrySave()}
-              >
-                <RotateCcw size={13} /> Retry Save
-              </button>
-            ) : (
-              <span
-                className={`editor-autosave-pill ${saveStatus === 'saving' ? 'is-saving' : ''}`}
-                role="status"
-                aria-live="polite"
-                title="Trim, audio mix, crop, and caption edits save automatically"
-              >
-                {saveStatus === 'saving' ? (
-                  'Saving…'
-                ) : (
-                  <>
-                    <Check size={12} /> Saved
-                  </>
-                )}
+          <div className="editor-topbar-meta">
+            <div className="editor-title-row">
+              <h2 className="editor-title" title={clip.game_name}>
+                {clip.game_name}
+              </h2>
+              <span className="badge tabular">
+                {displayResP}p · {Math.round(clip.fps)} fps
               </span>
-            )}
+              {isVerticalClip && <span className="badge">Vertical</span>}
+              {clip.is_hdr && <span className="badge badge-info">HDR</span>}
+            </div>
+            <div className="editor-file-row">
+              <span className="editor-filename mono muted" title={clip.file_path}>
+                {fileBasename(clip.file_path)}
+              </span>
+              {api.isTauriRuntime() && (
+                <button
+                  type="button"
+                  className="button button-quiet timeline-mini-btn editor-open-loc-btn"
+                  title="Show clip in folder"
+                  onClick={() => void handleRevealFile()}
+                >
+                  <FolderOpen size={12} /> Open Location
+                </button>
+              )}
+            </div>
           </div>
         </div>
-        <div className="editor-title-block">
-          <div className="editor-title-row">
-            <h2 className="editor-title" title={clip.game_name}>
-              {clip.game_name}
-            </h2>
-            <span className="badge tabular">
-              {displayResP}p · {Math.round(clip.fps)} fps
-            </span>
-            {isVerticalClip && <span className="badge">Vertical</span>}
-            {clip.is_hdr && <span className="badge badge-info">HDR</span>}
-          </div>
-          <div className="editor-file-row">
-            <span className="editor-filename mono muted" title={clip.file_path}>
-              {fileBasename(clip.file_path)}
-            </span>
-            {api.isTauriRuntime() && (
-              <button
-                type="button"
-                className="button button-quiet timeline-mini-btn editor-open-loc-btn"
-                title="Show clip in folder"
-                onClick={() => void handleRevealFile()}
-              >
-                <FolderOpen size={12} /> Open Location
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Unified NLE Video Monitor + Editor Timeline Deck */}
-      <div className="card editor-stage-card" style={{ marginBottom: 14 }}>
-        <div className="editor-stage-wrap">
-          {!videoSuspended ? (
-            <VideoPlayer
-              key={videoMountKey}
-              videoRef={videoRef}
-              fullscreenControlRef={fullscreenControlRef}
-              hideInlineControls
-              showCaptions={showCaptions}
-              onToggleCaptions={() => setShowCaptions((v) => !v)}
-              externalMuted={playerMuted}
-              externalVolume={playerVolume}
-              onExternalToggleMute={handleMasterToggleMute}
-              onExternalChangeVolume={handleMasterChangeVolume}
-              src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
-              poster={clipThumb ? api.toAssetUrl(clipThumb) : undefined}
-              preload="auto"
-              captions={captions}
-              captionFont={edit.caption_font ?? 'sans'}
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
-              onLoadedData={() => setPlaybackError(null)}
-              onCanPlay={() => setPlaybackError(null)}
-              onLoadedMetadata={(e) => {
-                const dur = e.currentTarget.duration;
-                if (Number.isFinite(dur) && dur > 0) {
-                  setMediaDurationMs(Math.round(dur * 1000));
-                }
-                if (pendingResumeSecRef.current !== null) {
-                  const resume = pendingResumeSecRef.current;
-                  pendingResumeSecRef.current = null;
-                  if (Number.isFinite(dur) && dur > 0 && resume > 0 && resume < dur) {
-                    e.currentTarget.currentTime = resume;
-                  }
-                }
-              }}
-              onTimeUpdate={handleTimeUpdate}
-              onEnded={() => {
-                setIsPlaying(false);
-                handleEnded();
-              }}
-              onError={(e) => {
-                const code = e.currentTarget.error?.code;
-                // Ignore harmless browser aborts during rapid seeks or remounts
-                if (code === 1) return;
-                // Auto-recover once from transient WebView2 range/decode hiccups (e.g. under CPU load)
-                if ((code === 2 || code === 3) && autoRetryCountRef.current < 1) {
-                  autoRetryCountRef.current += 1;
-                  pendingResumeSecRef.current = e.currentTarget.currentTime || currentMs / 1000;
-                  setMediaVersion((v) => v + 1);
-                  return;
-                }
-                setPlaybackError(
-                  code === 4
-                    ? clip.codec.toLowerCase() === 'hevc'
-                      ? "This clip is H.265, which can't play here. Export still works, and new clips use H.264."
-                      : `${clip.codec.toUpperCase()} can't play here. Export still works.`
-                    : code === 3
-                      ? "The video player hit a decoding snag. Click Retry Playback to reload it."
-                      : "Can't open this file. It may have been moved or deleted.",
-                );
-              }}
-              stageStyle={{ ...stageStyle, borderRadius: 7 }}
-              overlay={stageOverlays}
-            />
+        <div className="editor-header-actions">
+          <button
+            type="button"
+            className="button"
+            disabled={busyAction !== null}
+            onClick={() => void handleGrabFrame()}
+          >
+            <Camera size={14} /> Save Frame
+          </button>
+          <button type="button" className="button" onClick={() => void handleSetCoverFrame()}>
+            <ImageIcon size={14} /> Thumbnail
+          </button>
+          <button
+            type="button"
+            className="button"
+            disabled={busyAction !== null}
+            onClick={() => setConfirmReplace(true)}
+          >
+            <Scissors size={14} /> Trim File
+          </button>
+          {saveStatus === 'error' ? (
+            <button
+              type="button"
+              className="button button-danger"
+              onClick={() => void handleRetrySave()}
+            >
+              <RotateCcw size={13} /> Retry Save
+            </button>
           ) : (
-            <div style={{ ...stageStyle, borderRadius: 7 }}>{stageOverlays}</div>
+            <span
+              className={`editor-autosave-pill ${saveStatus === 'saving' ? 'is-saving' : ''}`}
+              role="status"
+              aria-live="polite"
+              title="Trim, audio mix, crop, and caption edits save automatically"
+            >
+              {saveStatus === 'saving' ? (
+                'Saving…'
+              ) : (
+                <>
+                  <Check size={12} /> Saved
+                </>
+              )}
+            </span>
           )}
         </div>
-
-        <div className="card-body">
-          <TimelineEditor
-            durationMs={maxDurationMs}
-            currentMs={currentMs}
-            trimStartMs={trimStart}
-            trimEndMs={trimEnd}
-            trimEndUnbounded={trimEndUnbounded}
-            middleCuts={edit.middle_cuts}
-            bookmarks={bookmarks}
-            waveform={waveform}
-            abLoop={abLoop}
-            isPlaying={isPlaying}
-            muted={playerMuted}
-            volume={playerVolume}
-            hasCaptions={captions.length > 0}
-            showCaptions={showCaptions}
-            onTogglePlay={() => {
-              const v = videoRef.current;
-              if (!v) return;
-              if (v.paused) void v.play().catch(() => {});
-              else v.pause();
-            }}
-            onStepSeconds={(deltaSec) => seekTo(currentMs + deltaSec * 1000)}
-            onToggleMute={handleMasterToggleMute}
-            onChangeVolume={handleMasterChangeVolume}
-            onToggleCaptions={() => setShowCaptions((v) => !v)}
-            onToggleFullscreen={() => fullscreenControlRef.current?.()}
-            onToggleAbLoop={() => setAbLoop((v) => !v)}
-            onSeek={seekTo}
-            onChangeTrimStart={(val) =>
-              setEdit((prev) => ({ ...prev, trim_start_ms: val }))
-            }
-            onChangeTrimEnd={(val) =>
-              setEdit((prev) => ({ ...prev, trim_end_ms: val }))
-            }
-            onResetTrim={() =>
-              setEdit((prev) => ({
-                ...prev,
-                trim_start_ms: 0,
-                trim_end_ms: knownDurationMs > 0 ? knownDurationMs : null,
-                middle_cuts: [],
-              }))
-            }
-            onAddCut={handleAddMiddleCutRange}
-            onUpdateCut={handleUpdateMiddleCut}
-            onRemoveCut={handleRemoveMiddleCut}
-          />
-        </div>
       </div>
 
-      {/* All Editing Tools Visible Together (No Tab Switching, Stable Scrollbar) */}
-      <div className="editor-tools-grid">
-        <div className="editor-tools-col">
+      {/* Viewport-Locked Studio Split: Always-Visible Video + Timeline on Left, Scrollable Tools + Export on Right */}
+      <div className="editor-studio-split">
+        <div className="editor-preview-pane">
+          <div className="card editor-monitor-card">
+            <div className="editor-monitor-stage-wrap">
+              {!videoSuspended ? (
+                <VideoPlayer
+                  key={videoMountKey}
+                  videoRef={videoRef}
+                  fullscreenControlRef={fullscreenControlRef}
+                  hideInlineControls
+                  showCaptions={showCaptions}
+                  onToggleCaptions={() => setShowCaptions((v) => !v)}
+                  externalMuted={playerMuted}
+                  externalVolume={playerVolume}
+                  onExternalToggleMute={handleMasterToggleMute}
+                  onExternalChangeVolume={handleMasterChangeVolume}
+                  src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
+                  poster={clipThumb ? api.toAssetUrl(clipThumb) : undefined}
+                  preload="auto"
+                  captions={captions}
+                  captionFont={activeFontId}
+                  customCaptionFonts={customFonts}
+                  onPlay={() => setIsPlaying(true)}
+                  onPause={() => setIsPlaying(false)}
+                  onLoadedData={() => setPlaybackError(null)}
+                  onCanPlay={() => setPlaybackError(null)}
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (Number.isFinite(dur) && dur > 0) {
+                      setMediaDurationMs(Math.round(dur * 1000));
+                    }
+                    if (pendingResumeSecRef.current !== null) {
+                      const resume = pendingResumeSecRef.current;
+                      pendingResumeSecRef.current = null;
+                      if (Number.isFinite(dur) && dur > 0 && resume > 0 && resume < dur) {
+                        e.currentTarget.currentTime = resume;
+                      }
+                    }
+                  }}
+                  onTimeUpdate={handleTimeUpdate}
+                  onEnded={() => {
+                    setIsPlaying(false);
+                    handleEnded();
+                  }}
+                  onError={(e) => {
+                    const code = e.currentTarget.error?.code;
+                    if (code === 1) return;
+                    if ((code === 2 || code === 3) && autoRetryCountRef.current < 1) {
+                      autoRetryCountRef.current += 1;
+                      pendingResumeSecRef.current = e.currentTarget.currentTime || currentMs / 1000;
+                      setMediaVersion((v) => v + 1);
+                      return;
+                    }
+                    setPlaybackError(
+                      code === 4
+                        ? clip.codec.toLowerCase() === 'hevc'
+                          ? "This clip is H.265, which can't play here. Export still works, and new clips use H.264."
+                          : `${clip.codec.toUpperCase()} can't play here. Export still works.`
+                        : code === 3
+                          ? "The video player hit a decoding snag. Click Retry Playback to reload it."
+                          : "Can't open this file. It may have been moved or deleted.",
+                    );
+                  }}
+                  stageStyle={{ ...stageStyle, borderRadius: 6 }}
+                  overlay={stageOverlays}
+                />
+              ) : (
+                <div style={{ ...stageStyle, borderRadius: 6 }}>{stageOverlays}</div>
+              )}
+            </div>
+          </div>
+
+          <div className="card editor-timeline-card">
+            <div className="card-body" style={{ padding: '10px 14px' }}>
+              <TimelineEditor
+                durationMs={maxDurationMs}
+                currentMs={currentMs}
+                trimStartMs={trimStart}
+                trimEndMs={trimEnd}
+                trimEndUnbounded={trimEndUnbounded}
+                middleCuts={edit.middle_cuts}
+                bookmarks={bookmarks}
+                waveform={waveform}
+                abLoop={abLoop}
+                isPlaying={isPlaying}
+                muted={playerMuted}
+                volume={playerVolume}
+                hasCaptions={captions.length > 0}
+                showCaptions={showCaptions}
+                onTogglePlay={() => {
+                  const v = videoRef.current;
+                  if (!v) return;
+                  if (v.paused) void v.play().catch(() => {});
+                  else v.pause();
+                }}
+                onStepSeconds={(deltaSec) => seekTo(currentMs + deltaSec * 1000)}
+                onToggleMute={handleMasterToggleMute}
+                onChangeVolume={handleMasterChangeVolume}
+                onToggleCaptions={() => setShowCaptions((v) => !v)}
+                onToggleFullscreen={() => fullscreenControlRef.current?.()}
+                onToggleAbLoop={() => setAbLoop((v) => !v)}
+                onSeek={seekTo}
+                onChangeTrimStart={(val) =>
+                  setEdit((prev) => ({ ...prev, trim_start_ms: val }))
+                }
+                onChangeTrimEnd={(val) =>
+                  setEdit((prev) => ({ ...prev, trim_end_ms: val }))
+                }
+                onResetTrim={() =>
+                  setEdit((prev) => ({
+                    ...prev,
+                    trim_start_ms: 0,
+                    trim_end_ms: knownDurationMs > 0 ? knownDurationMs : null,
+                    middle_cuts: [],
+                  }))
+                }
+                onAddCut={handleAddMiddleCutRange}
+                onUpdateCut={handleUpdateMiddleCut}
+                onRemoveCut={handleRemoveMiddleCut}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Independently Scrollable Inspector Pane: Edit While Watching Preview Live */}
+        <div className="editor-inspector-pane">
           {/* Audio Mix Card */}
           <div className="card">
             <div className="editor-card-header">
@@ -2015,9 +2086,6 @@ export const EditorView: React.FC = () => {
               </div>
             </div>
           </div>
-        </div>
-
-        <div className="editor-tools-col">
           {/* Captions Card */}
           <div className="card">
             <div className="editor-card-header">
@@ -2028,18 +2096,38 @@ export const EditorView: React.FC = () => {
                   <span className="editor-tab-count">{captions.length}</span>
                 )}
               </div>
-              <div className="row" style={{ gap: 6 }}>
-                <span className="muted" style={{ fontSize: 11.5 }}>Font</span>
+              <div className="row" style={{ gap: 5 }}>
                 <Dropdown
                   label="Caption font"
                   className="dropdown-compact"
-                  value={(edit.caption_font ?? 'sans') as CaptionFontId}
-                  options={CAPTION_FONTS.map((f) => [f.id, f.label] as const)}
+                  value={activeFontId}
+                  options={fontDropdownOptions}
                   onChange={(fontId) => {
                     saveCaptionFont(fontId);
                     setEdit((prev) => ({ ...prev, caption_font: fontId }));
                   }}
                 />
+                {activeCustomFont && api.isTauriRuntime() && (
+                  <button
+                    type="button"
+                    className="icon-button"
+                    style={{ width: 26, height: 26 }}
+                    title={`Remove imported font "${activeCustomFont.family}"`}
+                    aria-label="Remove imported font"
+                    onClick={() => void handleDeleteCustomFont(activeCustomFont.id)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="button timeline-mini-btn"
+                  disabled={!api.isTauriRuntime() || busyAction !== null}
+                  title="Import a .ttf or .otf font file for captions"
+                  onClick={() => void handleImportCaptionFont()}
+                >
+                  <Upload size={11} /> Import Font
+                </button>
               </div>
             </div>
             <div className="card-body stack-md">
@@ -2284,11 +2372,8 @@ export const EditorView: React.FC = () => {
               )}
             </div>
           </div>
-        </div>
-      </div>
-
-      {/* Full-Width Export Card at the Bottom */}
-      <div className="card editor-export-bottom">
+      {/* Export Card at the Bottom of the Inspector */}
+      <div className="card editor-export-card">
         <div className="editor-card-header">
           <div className="row" style={{ gap: 7 }}>
             <Download size={14} />
@@ -2300,125 +2385,123 @@ export const EditorView: React.FC = () => {
             </span>
           )}
         </div>
-        <div className="card-body editor-export-bottom-grid">
-          <div className="stack-md">
-            <div className="export-preset-section">
-              <div className="export-preset-group-label">Video</div>
-              <div className="export-preset-grid is-video-row">
-                {(
-                  [
-                    ['original_quality', 'Full Quality', 'MP4'],
-                    ['discord10_mb', 'Discord 10 MB', 'Free'],
-                    ['discord25_mb', 'Discord 25 MB', 'Nitro Basic'],
-                    ['discord50_mb', 'Discord 50 MB', 'Nitro'],
-                  ] as Array<[ExportPreset, string, string]>
-                ).map(([id, label, sub]) => (
+        <div className="card-body stack-md">
+          <div className="export-preset-section">
+            <div className="export-preset-group-label">Video</div>
+            <div className="export-preset-grid is-video">
+              {(
+                [
+                  ['original_quality', 'Full Quality', 'MP4'],
+                  ['discord10_mb', 'Discord 10 MB', 'Free'],
+                  ['discord25_mb', 'Discord 25 MB', 'Nitro Basic'],
+                  ['discord50_mb', 'Discord 50 MB', 'Nitro'],
+                ] as Array<[ExportPreset, string, string]>
+              ).map(([id, label, sub]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`export-preset-btn ${exportPreset === id ? 'is-selected' : ''}`}
+                  aria-pressed={exportPreset === id}
+                  onClick={() => setExportPreset(id)}
+                >
+                  <span className="export-preset-title">{label}</span>
+                  <span className="export-preset-sub">{sub}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="export-preset-section">
+            <div className="export-preset-group-label">Loop &amp; Audio Only</div>
+            <div className="export-preset-grid is-compact">
+              {(
+                [
+                  ['gif', 'GIF'],
+                  ['animated_webp', 'WebP'],
+                  ['audio_mp3', 'MP3'],
+                  ['audio_wav', 'WAV'],
+                ] as Array<[ExportPreset, string]>
+              ).map(([id, label]) => {
+                const audioOnly = id === 'audio_mp3' || id === 'audio_wav';
+                const presetDisabled = audioOnly && tracks.length === 0;
+                return (
                   <button
                     key={id}
                     type="button"
-                    className={`export-preset-btn ${exportPreset === id ? 'is-selected' : ''}`}
+                    className={`export-preset-btn is-compact ${exportPreset === id ? 'is-selected' : ''}`}
+                    disabled={presetDisabled}
+                    title={presetDisabled ? 'Needs sound' : undefined}
                     aria-pressed={exportPreset === id}
                     onClick={() => setExportPreset(id)}
                   >
                     <span className="export-preset-title">{label}</span>
-                    <span className="export-preset-sub">{sub}</span>
                   </button>
-                ))}
-              </div>
+                );
+              })}
             </div>
-
-            <div className="export-preset-section">
-              <div className="export-preset-group-label">Loop &amp; Audio Only</div>
-              <div className="export-preset-grid is-compact">
-                {(
-                  [
-                    ['gif', 'GIF'],
-                    ['animated_webp', 'WebP'],
-                    ['audio_mp3', 'MP3'],
-                    ['audio_wav', 'WAV'],
-                  ] as Array<[ExportPreset, string]>
-                ).map(([id, label]) => {
-                  const audioOnly = id === 'audio_mp3' || id === 'audio_wav';
-                  const presetDisabled = audioOnly && tracks.length === 0;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`export-preset-btn is-compact ${exportPreset === id ? 'is-selected' : ''}`}
-                      disabled={presetDisabled}
-                      title={presetDisabled ? 'Needs sound' : undefined}
-                      aria-pressed={exportPreset === id}
-                      onClick={() => setExportPreset(id)}
-                    >
-                      <span className="export-preset-title">{label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="export-preset-note muted">{exportPresetSummary[exportPreset]}</div>
           </div>
 
-          <div className="editor-export-actions-col">
-            <div className="stack-md">
-              {(clip.is_hdr || edit.hdr_to_sdr) && (
-                <label className="toggle-row" style={{ marginBottom: 0 }}>
-                  <div>
-                    <div>Convert HDR to standard color</div>
-                    <div className="toggle-description">
-                      Looks right on Discord and phones
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    className="toggle-switch"
-                    checked={edit.hdr_to_sdr}
-                    onChange={(e) => setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))}
-                  />
-                </label>
-              )}
+          <div className="export-preset-note muted">{exportPresetSummary[exportPreset]}</div>
 
-              <label className="toggle-row" style={{ marginBottom: 0 }}>
-                <div>
-                  <div>Burn captions into export</div>
-                  <div className="toggle-description">
-                    {captions.length > 0
-                      ? `Draws captions onto the video using ${getCaptionFontOption(edit.caption_font).label}`
-                      : 'Generate captions first'}
-                  </div>
+          <div className="export-options-divider" />
+
+          {(clip.is_hdr || edit.hdr_to_sdr) && (
+            <label className="toggle-row" style={{ marginBottom: 0 }}>
+              <div>
+                <div>Convert HDR to standard color</div>
+                <div className="toggle-description">
+                  Looks right on Discord and phones
                 </div>
-                <input
-                  type="checkbox"
-                  className="toggle-switch"
-                  checked={edit.burn_captions}
-                  onChange={(e) =>
-                    setEdit((prev) => ({ ...prev, burn_captions: e.target.checked }))
-                  }
-                />
-              </label>
-            </div>
+              </div>
+              <input
+                type="checkbox"
+                className="toggle-switch"
+                checked={edit.hdr_to_sdr}
+                onChange={(e) => setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))}
+              />
+            </label>
+          )}
 
-            <div className="stack" style={{ gap: 8 }}>
-              <button
-                type="button"
-                className="button button-primary"
-                disabled={busyAction !== null}
-                onClick={() => void handleExport()}
-              >
-                <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
-              </button>
-              <button
-                type="button"
-                className="button"
-                disabled={busyAction !== null || !api.isTauriRuntime()}
-                title="Makes a Discord-size copy and puts it on your clipboard"
-                onClick={() => void handleCopyForDiscord()}
-              >
-                <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
-              </button>
+          <label className="toggle-row" style={{ marginBottom: 0 }}>
+            <div>
+              <div>Burn captions into export</div>
+              <div className="toggle-description">
+                {captions.length > 0
+                  ? `Draws captions onto the video using ${getCaptionFontOption(activeFontId, customFonts).label}`
+                  : 'Generate captions first'}
+              </div>
             </div>
+            <input
+              type="checkbox"
+              className="toggle-switch"
+              checked={edit.burn_captions}
+              onChange={(e) =>
+                setEdit((prev) => ({ ...prev, burn_captions: e.target.checked }))
+              }
+            />
+          </label>
+
+          <div className="stack" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="button button-primary"
+              disabled={busyAction !== null}
+              onClick={() => void handleExport()}
+            >
+              <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
+            </button>
+            <button
+              type="button"
+              className="button"
+              disabled={busyAction !== null || !api.isTauriRuntime()}
+              title="Makes a Discord-size copy and puts it on your clipboard"
+              onClick={() => void handleCopyForDiscord()}
+            >
+              <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
+            </button>
           </div>
+        </div>
+      </div>
         </div>
       </div>
 

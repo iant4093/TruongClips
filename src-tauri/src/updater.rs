@@ -68,6 +68,10 @@ impl Drop for UpdateLockGuard {
     }
 }
 
+pub(crate) fn wait_for_process_exit_pub(pid: u32, timeout: Duration) -> bool {
+    wait_for_process_exit(pid, timeout)
+}
+
 fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
     if pid == 0 {
         return true;
@@ -318,6 +322,39 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Str
         _ => None,
     };
 
+    async fn respawn_daemon_and_wait(endpoint: &str, state: &AppState) {
+        let ep_restart = endpoint.to_string();
+        let spawned = tokio::task::spawn_blocking(move || {
+            crate::commands::spawn_daemon_if_offline(&ep_restart)
+        })
+        .await
+        .is_ok_and(|r| r.is_ok());
+        if spawned {
+            let ping = truongclips_core::IpcRequest::Ping {
+                client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .into(),
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if state.is_shutting_down() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if crate::ipc_client::send_request_with_timeout(
+                    endpoint,
+                    &ping,
+                    Duration::from_millis(400),
+                )
+                .await
+                .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
     if let Some(pid) = daemon_pid {
         let quiesce_res = crate::ipc_client::send_request_with_timeout(
             &endpoint,
@@ -325,28 +362,44 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Str
             Duration::from_secs(25),
         )
         .await;
-        if let Err(err) = quiesce_res {
-            // Even if the IPC reply timed out while finalizing, wait briefly on PID exit before failing.
-            let exited = tokio::task::spawn_blocking(move || {
-                wait_for_process_exit(pid, Duration::from_secs(10))
-            })
-            .await
-            .unwrap_or(false);
-            if !exited {
-                return Err(format!(
-                    "The recorder didn't stop in time ({err}). Stop any recording and try again."
-                ));
+        match quiesce_res {
+            Ok(truongclips_core::IpcResponse::Error { message, .. }) => {
+                // Daemon refused/timed out quiesce (e.g. a clip save didn't finish). Wait briefly
+                // in case it exited anyway, and respawn if it did so capture isn't left dead.
+                let exited = tokio::task::spawn_blocking(move || {
+                    wait_for_process_exit(pid, Duration::from_secs(3))
+                })
+                .await
+                .unwrap_or(false);
+                if exited {
+                    respawn_daemon_and_wait(&endpoint, &state).await;
+                }
+                return Err(message);
             }
-        } else {
-            let exited = tokio::task::spawn_blocking(move || {
-                wait_for_process_exit(pid, Duration::from_secs(10))
-            })
-            .await
-            .unwrap_or(false);
-            if !exited {
-                return Err(
-                    "The recorder is still running. Stop any recording and try again.".into(),
-                );
+            Err(err) => {
+                // Even if the IPC reply timed out while finalizing, wait briefly on PID exit before failing.
+                let exited = tokio::task::spawn_blocking(move || {
+                    wait_for_process_exit(pid, Duration::from_secs(10))
+                })
+                .await
+                .unwrap_or(false);
+                if !exited {
+                    return Err(format!(
+                        "The recorder didn't stop in time ({err}). Stop any recording and try again."
+                    ));
+                }
+            }
+            Ok(_) => {
+                let exited = tokio::task::spawn_blocking(move || {
+                    wait_for_process_exit(pid, Duration::from_secs(10))
+                })
+                .await
+                .unwrap_or(false);
+                if !exited {
+                    return Err(
+                        "The recorder is still running. Stop any recording and try again.".into(),
+                    );
+                }
             }
         }
     }
@@ -368,34 +421,6 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Str
                 .status();
         })
         .await;
-    }
-
-    async fn respawn_daemon_and_wait(endpoint: &str, state: &AppState) {
-        let ep_restart = endpoint.to_string();
-        let spawned = tokio::task::spawn_blocking(move || {
-            crate::commands::spawn_daemon_if_offline(&ep_restart)
-        })
-        .await
-        .is_ok_and(|r| r.is_ok());
-        if spawned {
-            let ping = truongclips_core::IpcRequest::Ping {
-                client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
-                    .unwrap_or(env!("CARGO_PKG_VERSION"))
-                    .into(),
-            };
-            for _ in 0..20 {
-                if state.is_shutting_down() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if crate::ipc_client::send_request(endpoint, &ping)
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-            }
-        }
     }
 
     let cancel_app = app.clone();
