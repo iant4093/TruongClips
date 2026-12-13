@@ -38,31 +38,56 @@ import type {
 
 type InspectorTab = 'audio' | 'captions' | 'crop' | 'bookmarks';
 
-function friendlyWhisperLabel(m: Pick<WhisperModelSpec, 'id' | 'label' | 'size_mb' | 'installed'>): string {
+function friendlyWhisperTitle(m: Pick<WhisperModelSpec, 'id' | 'label' | 'installed'>): string {
   const friendly: Record<string, string> = {
-    'tiny.en': 'Fastest · English',
-    base: 'Fast · Any language',
-    'small.en': 'Balanced · English',
-    'large-v3-turbo-q5_0': 'Most accurate · Any language',
+    'tiny.en': 'Fastest',
+    base: 'Fast',
+    'small.en': 'Balanced',
+    'large-v3-turbo-q5_0': 'Most accurate',
   };
   const name = friendly[m.id] ?? m.label;
-  const size = m.size_mb ? ` (${m.size_mb} MB)` : '';
-  return m.installed ? `${name}${size} ✓` : `${name}${size}`;
+  return m.installed ? `${name} ✓` : name;
 }
 
-function whisperModelHint(id: string): string {
-  switch (id) {
-    case 'tiny.en':
-      return 'Quickest option for clear English speech. Uses very little space.';
-    case 'base':
-      return 'Fast option that also understands non-English languages.';
-    case 'small.en':
-      return 'Good everyday balance of speed and accuracy for English clips.';
-    case 'large-v3-turbo-q5_0':
-      return 'Best accuracy for noisy games, fast speech, or other languages.';
-    default:
-      return 'Runs completely offline on this computer.';
-  }
+function whisperModelDetails(
+  id: string,
+  spec?: Pick<WhisperModelSpec, 'size_mb' | 'installed' | 'multilingual'>,
+): { title: string; meta: string; description: string } {
+  const map: Record<string, { title: string; lang: string; description: string }> = {
+    'tiny.en': {
+      title: 'Fastest',
+      lang: 'English only',
+      description: 'Quickest option for clear English speech. Uses very little disk space.',
+    },
+    base: {
+      title: 'Fast',
+      lang: 'Any language',
+      description: 'Fast transcription that also understands non-English languages.',
+    },
+    'small.en': {
+      title: 'Balanced',
+      lang: 'English only',
+      description: 'Good everyday balance of speed and accuracy for English clips.',
+    },
+    'large-v3-turbo-q5_0': {
+      title: 'Most accurate',
+      lang: 'Any language',
+      description: 'Best accuracy for noisy games, fast speech, or other languages.',
+    },
+  };
+  const info = map[id] ?? {
+    title: id,
+    lang: spec?.multilingual ? 'Any language' : 'English',
+    description: 'Runs completely offline on this computer.',
+  };
+  const parts = [info.lang];
+  if (spec?.size_mb) parts.push(`${spec.size_mb} MB`);
+  if (spec) parts.push(spec.installed ? 'Downloaded' : 'Download required');
+  return {
+    title: info.title,
+    meta: parts.join(' · '),
+    description: info.description,
+  };
 }
 
 function fileBasename(filePath: string): string {
@@ -457,7 +482,7 @@ export const EditorView: React.FC = () => {
     if (!api.isTauriRuntime()) return;
 
     void api
-      .extractWaveform(clipFilePath, 0, 120)
+      .extractWaveform(clipFilePath, 0, 480)
       .then((peaks) => {
         if (!cancelled) setWaveform(peaks);
       })
@@ -1418,8 +1443,8 @@ export const EditorView: React.FC = () => {
                       value={selectedWhisperModel}
                       options={(whisperModels.length > 0
                         ? whisperModels
-                        : [{ id: 'small.en', label: 'Balanced · English', size_mb: 466, installed: false }]
-                      ).map((m) => [m.id, friendlyWhisperLabel(m)] as const)}
+                        : [{ id: 'small.en', label: 'Balanced', size_mb: 466, installed: false }]
+                      ).map((m) => [m.id, friendlyWhisperTitle(m)] as const)}
                       onChange={handleSelectWhisperModel}
                     />
                     {!selectedModelSpec?.installed && (
@@ -1446,9 +1471,22 @@ export const EditorView: React.FC = () => {
                       {busyAction === 'whisper' ? 'Transcribing…' : 'Generate'}
                     </button>
                   </div>
-                  <div className="muted" style={{ fontSize: 12 }}>
-                    {whisperModelHint(selectedWhisperModel)} Your choice is remembered automatically.
-                  </div>
+                  {(() => {
+                    const details = whisperModelDetails(selectedWhisperModel, selectedModelSpec);
+                    return (
+                      <div className="caption-model-detail">
+                        <div className="row-wrap" style={{ gap: 6 }}>
+                          <strong style={{ fontSize: 12 }}>{details.title}</strong>
+                          <span className="muted" style={{ fontSize: 11 }}>
+                            {details.meta}
+                          </span>
+                        </div>
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {details.description} Your choice is remembered automatically.
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {tracks.length === 0 && (

@@ -243,6 +243,13 @@ pub fn run() {
                 MenuItem::with_id(app, "tray_open", "Open TruongClips", true, None::<&str>)?;
             let save_item =
                 MenuItem::with_id(app, "tray_save_replay", "Save Replay", true, None::<&str>)?;
+            let toggle_replay_item = MenuItem::with_id(
+                app,
+                "tray_toggle_replay",
+                "Toggle Instant Replay",
+                true,
+                None::<&str>,
+            )?;
             let toggle_rec_item = MenuItem::with_id(
                 app,
                 "tray_toggle_recording",
@@ -255,7 +262,14 @@ pub fn run() {
                 MenuItem::with_id(app, "tray_quit", "Quit TruongClips", true, None::<&str>)?;
             let tray_menu = Menu::with_items(
                 app,
-                &[&open_item, &save_item, &toggle_rec_item, &sep, &quit_item],
+                &[
+                    &open_item,
+                    &save_item,
+                    &toggle_replay_item,
+                    &toggle_rec_item,
+                    &sep,
+                    &quit_item,
+                ],
             )?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
@@ -291,6 +305,31 @@ pub fn run() {
                                 let _ = ipc_client::send_request(
                                     st.ipc_endpoint(),
                                     &truongclips_core::IpcRequest::TriggerSaveReplay { tag: None },
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                    "tray_toggle_replay" => {
+                        let ah = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = ah.try_state::<AppState>() {
+                                let next_enabled = match ipc_client::send_request(
+                                    st.ipc_endpoint(),
+                                    &truongclips_core::IpcRequest::GetStatus,
+                                )
+                                .await
+                                {
+                                    Ok(truongclips_core::IpcResponse::Status(s)) => {
+                                        !s.replay_enabled
+                                    }
+                                    _ => true,
+                                };
+                                let _ = ipc_client::send_request(
+                                    st.ipc_endpoint(),
+                                    &truongclips_core::IpcRequest::SetReplayEnabled {
+                                        enabled: next_enabled,
+                                    },
                                 )
                                 .await;
                             }
@@ -346,6 +385,7 @@ pub fn run() {
             commands::ping_daemon,
             commands::trigger_save_replay,
             commands::toggle_recording,
+            commands::set_replay_enabled,
             commands::set_privacy_mode,
             commands::drop_bookmark_live,
             commands::set_capture_target,

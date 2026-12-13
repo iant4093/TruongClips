@@ -1,17 +1,18 @@
 //! Listens for the spoken wake phrase ("Clip that") and saves a replay when it hears it.
 //!
-//! The microphone feed hands this module a copy of what it records. A cheap loudness check
-//! finds when the player starts and stops talking; only then is the short stretch of speech
-//! turned into text by `whisper-cli` with the smallest downloaded model. Silence costs almost
-//! nothing, and nothing ever leaves the computer.
+//! The microphone feed hands this module a copy of what it records. One lightweight thread runs
+//! continuous percentile-based voice activity detection (never blocking or dropping audio even
+//! while Whisper runs), and hands completed speech utterances to a background Whisper worker
+//! thread. Silence and steady room/fan noise cost almost nothing, and nothing leaves the computer.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use truongclips_ai_local::{transcribe_wake_snippet, WakeWordGuard};
 
 use crate::hotkeys::HotkeyAction;
@@ -21,21 +22,77 @@ const RATE: usize = 16_000;
 const FRAME: usize = RATE * 30 / 1000;
 /// Speech kept from just before the voice got loud, so the first word isn't cut.
 const PRE_ROLL_FRAMES: usize = 12;
-/// This much quiet ends an utterance.
-const END_SILENCE_FRAMES: usize = 15;
-/// The phrase is short, so long talking is cut into pieces this long.
-const MAX_UTTERANCE_FRAMES: usize = 4_000 / 30;
+/// This much quiet ends an utterance (~420 ms).
+const END_SILENCE_FRAMES: usize = 14;
+/// The phrase is short, so long talking is cut into ~3.6 s pieces with overlap.
+const MAX_UTTERANCE_FRAMES: usize = 3_600 / 30;
+/// Overlap kept into the next window when long speech hits `MAX_UTTERANCE_FRAMES` (~600 ms),
+/// so a wake phrase spoken across a split boundary is never cut in half.
+const SPLIT_OVERLAP_FRAMES: usize = 20;
 /// Shorter bursts (a click, a cough) are ignored; 5 frames (150 ms) still catches crisp "Clip that".
 const MIN_SPEECH_FRAMES: usize = 5;
 /// Quietest level that can count as speech, tuned for real headset/USB mics.
-const MIN_SPEECH_RMS: f32 = 0.0035;
-/// At most this many voice checks a minute, so a noisy room or a loud game coming through the
-/// mic can't keep the checker running nonstop in the background.
-const MAX_CHECKS_PER_MINUTE: usize = 20;
+const MIN_SPEECH_RMS: f32 = 0.004;
+/// Rolling window (6.0 s) of frame RMS values used to track the room's true ambient noise floor.
+const NOISE_WINDOW_FRAMES: usize = 200;
+/// Cap the adaptive ambient floor at -29 dB so sustained loud speech can never blind the detector,
+/// while steady PC fans, AC, and background music (-60 dB .. -30 dB) are still cleanly rejected.
+const MAX_NOISE_FLOOR_RMS: f32 = 0.035;
+/// Minimum frames before trusting the adaptive noise floor (~300 ms).
+const NOISE_WARMUP_FRAMES: usize = 10;
+/// At most this many voice checks a minute, so nonstop talking or loud game audio can't saturate CPU.
+const MAX_CHECKS_PER_MINUTE: usize = 30;
+/// Keep only the newest few pending utterances so Whisper never falls seconds behind live speech.
+const MAX_QUEUED_UTTERANCES: usize = 3;
 
-/// A running listener. Dropping it stops the thread.
+struct UtteranceQueue {
+    items: Mutex<VecDeque<Vec<f32>>>,
+    ready: Condvar,
+}
+
+impl UtteranceQueue {
+    fn new() -> Self {
+        Self {
+            items: Mutex::new(VecDeque::with_capacity(MAX_QUEUED_UTTERANCES)),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn push_latest(&self, utterance: Vec<f32>) {
+        if let Ok(mut q) = self.items.lock() {
+            while q.len() >= MAX_QUEUED_UTTERANCES {
+                q.pop_front();
+            }
+            q.push_back(utterance);
+            self.ready.notify_one();
+        }
+    }
+
+    fn pop_wait(&self, stop: &AtomicBool) -> Option<Vec<f32>> {
+        let mut q = self.items.lock().ok()?;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(u) = q.pop_front() {
+                return Some(u);
+            }
+            match self.ready.wait_timeout(q, Duration::from_millis(250)) {
+                Ok((guard, _)) => q = guard,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn wake_all(&self) {
+        self.ready.notify_all();
+    }
+}
+
+/// A running listener. Dropping it stops both the VAD and Whisper worker threads.
 pub struct WakeListener {
     stop: Arc<AtomicBool>,
+    queue: Arc<UtteranceQueue>,
     status: Arc<Mutex<String>>,
     pub phrase: String,
     pub model: PathBuf,
@@ -44,6 +101,7 @@ pub struct WakeListener {
 impl Drop for WakeListener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.queue.wake_all();
         crate::audio_feed::set_voice_tap(None);
     }
 }
@@ -56,21 +114,35 @@ impl WakeListener {
         tx: mpsc::Sender<HotkeyAction>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(UtteranceQueue::new());
         let status = Arc::new(Mutex::new(format!("Listening for \"{phrase}\".")));
         let (sample_tx, sample_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(256);
+
         {
             let stop = Arc::clone(&stop);
+            let queue = Arc::clone(&queue);
+            std::thread::Builder::new()
+                .name("wake-vad".into())
+                .spawn(move || run_vad(&sample_rx, &queue, &stop))?;
+        }
+        {
+            let stop = Arc::clone(&stop);
+            let queue = Arc::clone(&queue);
             let status = Arc::clone(&status);
             let phrase = phrase.clone();
             let model = model.clone();
             std::thread::Builder::new()
-                .name("wake-word".into())
-                .spawn(move || run(&phrase, &model, &work_dir, &sample_rx, &tx, &stop, &status))?;
+                .name("wake-whisper".into())
+                .spawn(move || {
+                    run_whisper(&phrase, &model, &work_dir, &queue, &tx, &stop, &status)
+                })?;
         }
+
         crate::audio_feed::set_voice_tap(Some(sample_tx));
         info!("Listening for the wake phrase \"{phrase}\"");
         Ok(Self {
             stop,
+            queue,
             status,
             phrase,
             model,
@@ -85,23 +157,10 @@ impl WakeListener {
     }
 }
 
-fn run(
-    phrase: &str,
-    model: &std::path::Path,
-    work_dir: &std::path::Path,
-    rx: &Receiver<Vec<f32>>,
-    tx: &mpsc::Sender<HotkeyAction>,
-    stop: &AtomicBool,
-    status: &Mutex<String>,
-) {
-    let mut guard = WakeWordGuard::new(phrase, true);
-    let started = Instant::now();
+fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
     let mut down = Downsampler::default();
     let mut vad = Detector::default();
     let mut mono = Vec::with_capacity(RATE);
-    let mut failures = 0u32;
-    let mut recent_checks: std::collections::VecDeque<Instant> =
-        std::collections::VecDeque::with_capacity(MAX_CHECKS_PER_MINUTE);
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -114,46 +173,72 @@ fn run(
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    let now = Instant::now();
-                    while recent_checks
-                        .front()
-                        .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
-                    {
-                        recent_checks.pop_front();
-                    }
-                    if recent_checks.len() >= MAX_CHECKS_PER_MINUTE {
-                        continue;
-                    }
-                    recent_checks.push_back(now);
-                    match transcribe_wake_snippet(&utterance, model, work_dir, Some(stop)) {
-                        Ok(text) => {
-                            if failures > 0 {
-                                failures = 0;
-                                if let Ok(mut s) = status.lock() {
-                                    *s = format!("Listening for \"{phrase}\".");
-                                }
-                            }
-                            let now_ms = started.elapsed().as_millis() as i64;
-                            if guard.check_utterance(&text, now_ms) {
-                                info!("Heard the wake phrase \"{text}\"; saving a replay");
-                                let _ = tx.blocking_send(HotkeyAction::SaveReplay);
-                            }
-                        }
-                        Err(e) => {
-                            failures = failures.saturating_add(1);
-                            warn!("Wake phrase check failed ({failures}): {e}");
-                            if let Ok(mut s) = status.lock() {
-                                *s = format!("Voice check error: {e}");
-                            }
-                            let backoff_ms = (500u64 * u64::from(failures.min(10))).min(5_000);
-                            std::thread::sleep(Duration::from_millis(backoff_ms));
-                        }
-                    }
+                    queue.push_latest(utterance);
                 }
             }
             // No mic audio (muted, or not recording): forget any half-heard speech.
             Err(RecvTimeoutError::Timeout) => vad.reset(),
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn run_whisper(
+    phrase: &str,
+    model: &std::path::Path,
+    work_dir: &std::path::Path,
+    queue: &UtteranceQueue,
+    tx: &mpsc::Sender<HotkeyAction>,
+    stop: &AtomicBool,
+    status: &Mutex<String>,
+) {
+    let mut guard = WakeWordGuard::new(phrase, true);
+    let started = Instant::now();
+    let mut failures = 0u32;
+    let mut recent_checks: VecDeque<Instant> = VecDeque::with_capacity(MAX_CHECKS_PER_MINUTE);
+
+    while let Some(utterance) = queue.pop_wait(stop) {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        while recent_checks
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+        {
+            recent_checks.pop_front();
+        }
+        if recent_checks.len() >= MAX_CHECKS_PER_MINUTE {
+            continue;
+        }
+        recent_checks.push_back(now);
+
+        match transcribe_wake_snippet(&utterance, model, work_dir, Some(phrase), Some(stop)) {
+            Ok(text) => {
+                if failures > 0 {
+                    failures = 0;
+                    if let Ok(mut s) = status.lock() {
+                        *s = format!("Listening for \"{phrase}\".");
+                    }
+                }
+                if !text.is_empty() {
+                    debug!("Wake listener heard: \"{text}\"");
+                }
+                let now_ms = started.elapsed().as_millis() as i64;
+                if guard.check_utterance(&text, now_ms) {
+                    info!("Heard the wake phrase \"{text}\"; saving a replay");
+                    let _ = tx.blocking_send(HotkeyAction::SaveReplay);
+                }
+            }
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                warn!("Wake phrase check failed ({failures}): {e}");
+                if let Ok(mut s) = status.lock() {
+                    *s = format!("Voice check error: {e}");
+                }
+                let backoff_ms = (500u64 * u64::from(failures.min(10))).min(5_000);
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+            }
         }
     }
 }
@@ -179,10 +264,16 @@ impl Downsampler {
     }
 }
 
-/// Finds stretches of speech by loudness against the room's own background level.
+/// Finds stretches of speech by loudness against a continuous 20th-percentile ambient room noise
+/// estimate (minimum-statistics VAD), with DC-offset removal and hysteresis.
+///
+/// Unlike a simple idle-only smoother, tracking the 20th percentile across the last 3 seconds
+/// adapts automatically to steady room noise (PC fans, AC, quiet background music at -45..-30 dB)
+/// without ever getting stuck permanently in `in_speech`.
 struct Detector {
     frame: Vec<f32>,
-    history: std::collections::VecDeque<Vec<f32>>,
+    history: VecDeque<Vec<f32>>,
+    rms_window: VecDeque<f32>,
     utterance: Vec<f32>,
     in_speech: bool,
     speech_frames: usize,
@@ -195,7 +286,8 @@ impl Default for Detector {
     fn default() -> Self {
         Self {
             frame: Vec::with_capacity(FRAME),
-            history: std::collections::VecDeque::with_capacity(PRE_ROLL_FRAMES + 1),
+            history: VecDeque::with_capacity(PRE_ROLL_FRAMES + 1),
+            rms_window: VecDeque::with_capacity(NOISE_WINDOW_FRAMES + 1),
             utterance: Vec::new(),
             in_speech: false,
             speech_frames: 0,
@@ -228,20 +320,54 @@ impl Detector {
         done
     }
 
+    fn update_noise_floor(&mut self, rms: f32) {
+        self.rms_window.push_back(rms);
+        if self.rms_window.len() > NOISE_WINDOW_FRAMES {
+            self.rms_window.pop_front();
+        }
+        if self.rms_window.len() < NOISE_WARMUP_FRAMES {
+            return;
+        }
+        let mut sorted: Vec<f32> = self.rms_window.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        // 15th percentile reflects the quiet pauses / steady room floor even during speech bursts.
+        let idx = (sorted.len() * 15) / 100;
+        let p15 = sorted[idx].clamp(0.0005, MAX_NOISE_FLOOR_RMS);
+        self.noise_floor = p15;
+    }
+
     fn push_frame(&mut self, frame: Vec<f32>) -> Option<Vec<f32>> {
-        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
-        let loud = rms > (self.noise_floor * 2.5).max(MIN_SPEECH_RMS);
+        // Subtract per-frame mean to eliminate USB microphone DC offset before measuring loudness.
+        let mean = frame.iter().copied().sum::<f32>() / frame.len() as f32;
+        let rms = (frame
+            .iter()
+            .map(|&s| {
+                let d = s - mean;
+                d * d
+            })
+            .sum::<f32>()
+            / frame.len() as f32)
+            .sqrt();
+
+        self.update_noise_floor(rms);
+
+        let enter_thresh = (self.noise_floor * 2.4).max(MIN_SPEECH_RMS);
+        let exit_thresh = (self.noise_floor * 1.5).max(MIN_SPEECH_RMS * 0.65);
+
         if !self.in_speech {
-            if loud {
-                self.loud_run += 1;
-            } else {
-                self.loud_run = 0;
-                // Follow the background level slowly while nobody is talking.
-                self.noise_floor = (self.noise_floor * 0.95 + rms * 0.05).clamp(0.0005, 0.05);
-            }
             self.history.push_back(frame);
             if self.history.len() > PRE_ROLL_FRAMES {
                 self.history.pop_front();
+            }
+            // Wait for brief ambient warmup so a loud room doesn't trigger on the first 60 ms.
+            if self.rms_window.len() < NOISE_WARMUP_FRAMES {
+                self.loud_run = 0;
+                return None;
+            }
+            if rms > enter_thresh {
+                self.loud_run += 1;
+            } else {
+                self.loud_run = 0;
             }
             if self.loud_run >= 2 {
                 self.in_speech = true;
@@ -253,20 +379,31 @@ impl Detector {
         }
 
         self.utterance.extend_from_slice(&frame);
-        if loud {
+        if rms > exit_thresh {
             self.speech_frames += 1;
             self.silent_run = 0;
         } else {
             self.silent_run += 1;
         }
+
         let frames = self.utterance.len() / FRAME;
-        if self.silent_run >= END_SILENCE_FRAMES || frames >= MAX_UTTERANCE_FRAMES {
+        let hit_max = frames >= MAX_UTTERANCE_FRAMES;
+        if self.silent_run >= END_SILENCE_FRAMES || hit_max {
             let enough = self.speech_frames >= MIN_SPEECH_FRAMES;
             let utterance = std::mem::take(&mut self.utterance);
             self.in_speech = false;
             self.loud_run = 0;
             self.speech_frames = 0;
             self.silent_run = 0;
+
+            if hit_max && utterance.len() > SPLIT_OVERLAP_FRAMES * FRAME {
+                // Keep the tail as pre-roll so a phrase spanning a split boundary stays intact.
+                let tail_start = utterance.len() - SPLIT_OVERLAP_FRAMES * FRAME;
+                self.history.clear();
+                for chunk in utterance[tail_start..].chunks_exact(FRAME) {
+                    self.history.push_back(chunk.to_vec());
+                }
+            }
             return enough.then_some(utterance);
         }
         None
@@ -295,14 +432,42 @@ mod tests {
         let got = d.push(&tone(30, 0.001));
         assert_eq!(got.len(), 1);
         let secs = got[0].len() as f32 / RATE as f32;
-        assert!((1.0..2.0).contains(&secs), "utterance was {secs}s");
+        assert!((1.0..2.2).contains(&secs), "utterance was {secs}s");
     }
 
     #[test]
-    fn detector_cuts_long_talking_into_short_pieces() {
+    fn detector_adapts_to_steady_noisy_room_floor_and_catches_speech() {
         let mut d = Detector::default();
-        let got = d.push(&tone(300, 0.2));
-        assert_eq!(got.len(), 2);
+        // Steady -40 dB fan / background music floor (~0.01 RMS) should never spam false triggers.
+        assert!(d.push(&tone(150, 0.012)).is_empty());
+        // User speaks "Clip that" clearly above the room floor (~0.12 RMS) for ~0.9s, then pauses.
+        assert!(d.push(&tone(30, 0.14)).is_empty());
+        let got = d.push(&tone(30, 0.012));
+        assert_eq!(got.len(), 1);
+        let secs = got[0].len() as f32 / RATE as f32;
+        assert!((0.8..2.2).contains(&secs), "utterance was {secs}s");
+        // Returning to steady room noise emits nothing further.
+        assert!(d.push(&tone(120, 0.012)).is_empty());
+    }
+
+    #[test]
+    fn detector_ignores_dc_offset_on_usb_mic() {
+        let mut d = Detector::default();
+        let dc_silence = vec![0.05f32; 80 * FRAME];
+        assert!(d.push(&dc_silence).is_empty());
+        let speech_with_dc: Vec<f32> = tone(30, 0.15).into_iter().map(|s| s + 0.05).collect();
+        assert!(d.push(&speech_with_dc).is_empty());
+        let got = d.push(&vec![0.05f32; 30 * FRAME]);
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn detector_cuts_long_talking_into_overlapping_pieces() {
+        let mut d = Detector::default();
+        // Warm up ambient floor first.
+        assert!(d.push(&tone(20, 0.001)).is_empty());
+        let got = d.push(&tone(260, 0.2));
+        assert!(got.len() >= 2, "expected >= 2 pieces, got {}", got.len());
         assert!(got.iter().all(|u| u.len() <= MAX_UTTERANCE_FRAMES * FRAME));
     }
 

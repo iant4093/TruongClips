@@ -26,7 +26,7 @@ import {
   isWindowsPlatform,
   WindowsCaptionButtons,
 } from './components/WindowControls';
-import { formatSeconds } from './lib/format';
+import { displayHotkey, formatSeconds } from './lib/format';
 import * as api from './lib/tauri';
 import { isTauriRuntime } from './lib/tauri';
 import { useStudioStore, type StudioView } from './store/useStudioStore';
@@ -350,7 +350,13 @@ export const App: React.FC = () => {
             </div>
             <div className="resource-row">
               <span>Replay</span>
-              <span>{daemonStatus ? `Last ${formatSeconds(daemonStatus.buffer.target_secs)}` : '—'}</span>
+              <span>
+                {!daemonStatus
+                  ? '—'
+                  : daemonStatus.replay_enabled === false
+                    ? 'Off'
+                    : `Last ${formatSeconds(daemonStatus.buffer.target_secs)}`}
+              </span>
             </div>
           </button>
           {navButton(SETTINGS_NAV)}
@@ -380,11 +386,13 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
-              disabled={!daemonConnected}
+              disabled={!daemonConnected || daemonStatus?.replay_enabled === false}
               title={
-                config?.hotkeys.save_replay
-                  ? `Save the last ${formatSeconds(config.buffer.duration_secs)} (${config.hotkeys.save_replay})`
-                  : undefined
+                daemonStatus?.replay_enabled === false
+                  ? 'Turn Instant Replay on in the Recorder tab first'
+                  : config?.hotkeys.save_replay
+                    ? `Save the last ${formatSeconds(config.buffer.duration_secs)} (${displayHotkey(config.hotkeys.save_replay, !isWin)})`
+                    : undefined
               }
               onClick={() => void triggerSaveReplay()}
             >

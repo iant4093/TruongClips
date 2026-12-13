@@ -619,6 +619,7 @@ impl LiveCaptureSupervisor {
             max_duration_secs: self.max_duration_secs,
             is_capturing: self.child.is_some()
                 || self.stopping_ring_children.load(Ordering::Acquire) > 0,
+            active_codec: self.active_profile().map(|p| p.codec),
         }
     }
 
@@ -675,6 +676,8 @@ pub struct RemuxSnapshot {
     pub segment_secs: u32,
     pub max_duration_secs: u32,
     pub is_capturing: bool,
+    /// Known video codec of the active ring segments so remux can skip spawning `ffprobe`.
+    pub active_codec: Option<VideoCodec>,
 }
 
 /// Parses `seg_g<gen>_<seq>.mkv`.
@@ -751,7 +754,7 @@ pub fn stage_remux_segments_off_lock(
         if wait_for_current_segment {
             let deadline = Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
             while Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(25));
                 let now = list();
                 // FFmpeg opens the next segment only after closing the current one.
                 if let Some(pos) = in_progress
@@ -889,6 +892,16 @@ pub fn remux_staged_segments_to_mp4(
     dest_mp4: &Path,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
+    remux_staged_segments_to_mp4_with_codec(stage_dir, segments, dest_mp4, None, cancel)
+}
+
+pub fn remux_staged_segments_to_mp4_with_codec(
+    stage_dir: &Path,
+    segments: &[PathBuf],
+    dest_mp4: &Path,
+    active_codec: Option<VideoCodec>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<usize, String> {
     let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
     if segments.is_empty() {
         return Err("Nothing recorded yet. Try again in a few seconds.".into());
@@ -931,12 +944,22 @@ pub fn remux_staged_segments_to_mp4(
         "-avoid_negative_ts".into(),
         "make_zero".into(),
     ];
-    args.extend(truongclips_media::hevc_mp4_tag_args(&segments[0], cancel));
-    args.extend([
-        "-movflags".into(),
-        "+faststart".into(),
-        tmp_mp4.to_string_lossy().into_owned(),
-    ]);
+    match active_codec {
+        Some(VideoCodec::Hevc) => {
+            args.push("-tag:v".into());
+            args.push("hvc1".into());
+        }
+        Some(_) => {
+            // Known H.264/AV1 ring segments need no `hvc1` tag; skip spawning `ffprobe`.
+        }
+        None => {
+            args.extend(truongclips_media::hevc_mp4_tag_args(&segments[0], cancel));
+        }
+    }
+    // Single-pass MP4 write (no `+faststart` second-pass full-file copy) cuts local Save Replay
+    // disk I/O in half; local range-based players seek trailing `moov` atoms instantly, and share
+    // exports apply `+faststart` when encoding for upload.
+    args.push(tmp_mp4.to_string_lossy().into_owned());
 
     truongclips_media::run_ffmpeg_cancellable(&args, Duration::from_secs(30 * 60), cancel)
         .map_err(|e| e.to_string())?;
@@ -1761,6 +1784,7 @@ mod tests {
             segment_secs: 2,
             max_duration_secs: 60,
             is_capturing: true,
+            active_codec: None,
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         assert_eq!(staged.len(), 2);
@@ -1832,6 +1856,7 @@ mod tests {
             segment_secs: 2,
             max_duration_secs: 60,
             is_capturing: false,
+            active_codec: Some(VideoCodec::H264),
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         let out = dir.join("clip.mp4");

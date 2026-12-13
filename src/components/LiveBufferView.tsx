@@ -6,6 +6,7 @@ import {
   MicOff,
   Monitor,
   Play,
+  Power,
 } from 'lucide-react';
 import { formatSeconds, formatUptime } from '../lib/format';
 import * as api from '../lib/tauri';
@@ -42,10 +43,12 @@ export const LiveBufferView: React.FC = () => {
     pingDaemon,
     startDaemon,
     toggleRecording,
+    toggleReplayEnabled,
     togglePrivacyMode,
     refreshDaemon,
     pushToast,
   } = useStudioStore();
+  const replayEnabled = daemonStatus?.replay_enabled ?? true;
 
   const [liveBookmarkNote, setLiveBookmarkNote] = useState('');
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
@@ -114,7 +117,9 @@ export const LiveBufferView: React.FC = () => {
         <div>
           <h2>Recorder</h2>
           <div className="view-subtitle">
-            Keeps the last {formatSeconds(daemonStatus?.buffer.target_secs ?? 120)} ready to save
+            {replayEnabled
+              ? `Keeps the last ${formatSeconds(daemonStatus?.buffer.target_secs ?? 120)} ready to save`
+              : 'Instant Replay is off — turn it on when you want to clip moments'}
           </div>
         </div>
         <div className="view-actions">
@@ -133,10 +138,21 @@ export const LiveBufferView: React.FC = () => {
             </>
           )}
           {daemonConnected && (
-            <button type="button" className="button" onClick={() => void toggleRecording()}>
-              <CircleDot size={14} />
-              {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Record Session'}
-            </button>
+            <>
+              <button
+                type="button"
+                className={`button ${replayEnabled ? 'button-primary' : ''}`}
+                aria-pressed={replayEnabled}
+                onClick={() => void toggleReplayEnabled()}
+              >
+                <Power size={14} />
+                {replayEnabled ? 'Instant Replay: On' : 'Instant Replay: Off'}
+              </button>
+              <button type="button" className="button" onClick={() => void toggleRecording()}>
+                <CircleDot size={14} />
+                {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Record Session'}
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -174,16 +190,32 @@ export const LiveBufferView: React.FC = () => {
         </div>
         <div className="card">
           <div className="card-body stack">
-            <span className="muted">Replay</span>
+            <div className="row-between">
+              <span className="muted">Instant Replay</span>
+              <input
+                type="checkbox"
+                className="toggle-switch"
+                aria-label="Toggle Instant Replay"
+                disabled={!daemonConnected}
+                checked={daemonConnected && replayEnabled}
+                onChange={() => void toggleReplayEnabled()}
+              />
+            </div>
             <strong className="tabular">
-              {daemonStatus
-                ? `${Math.min(daemonStatus.buffer.buffered_secs, daemonStatus.buffer.target_secs).toFixed(0)}s of ${daemonStatus.buffer.target_secs}s`
-                : '—'}
+              {!daemonStatus
+                ? '—'
+                : !replayEnabled
+                  ? 'Off'
+                  : `${Math.min(daemonStatus.buffer.buffered_secs, daemonStatus.buffer.target_secs).toFixed(0)}s of ${daemonStatus.buffer.target_secs}s`}
             </strong>
             <span className="muted">
-              {daemonStatus && daemonStatus.buffer.buffered_secs < daemonStatus.buffer.target_secs
-                ? 'Filling up'
-                : 'Full'}
+              {!daemonStatus
+                ? 'Recorder offline'
+                : !replayEnabled
+                  ? 'Not capturing in the background'
+                  : daemonStatus.buffer.buffered_secs < daemonStatus.buffer.target_secs
+                    ? 'Filling up'
+                    : 'Ready to save'}
             </span>
           </div>
         </div>

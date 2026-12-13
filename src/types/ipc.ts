@@ -104,6 +104,7 @@ export interface DaemonStatus {
   /** Clips the daemon has saved to the library since it started (absent on older daemons). */
   clips_saved?: number;
   voice_trigger?: string | null;
+  replay_enabled?: boolean;
 }
 
 export interface LiveBufferInfo {
@@ -325,6 +326,7 @@ export interface AppConfig {
     capture_target: CaptureTarget;
   };
   buffer: {
+    enabled?: boolean;
     mode: BufferMode;
     duration_secs: number;
     ram_cap_mb: number;

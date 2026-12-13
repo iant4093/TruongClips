@@ -98,6 +98,8 @@ export const startDaemon = () => invoke<string>('start_daemon');
 export const triggerSaveReplay = (tag?: string) =>
   invoke<string>('trigger_save_replay', { tag: tag ?? null });
 export const toggleRecording = () => invoke<string>('toggle_recording');
+export const setReplayEnabled = (enabled: boolean) =>
+  invoke<string>('set_replay_enabled', { enabled });
 export const setPrivacyMode = (enabled: boolean) =>
   invoke<string>('set_privacy_mode', { enabled });
 export const dropBookmarkLive = (note: string) =>

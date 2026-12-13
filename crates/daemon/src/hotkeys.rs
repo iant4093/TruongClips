@@ -295,6 +295,23 @@ pub fn spawn_global_hotkeys(
                                 "PAGEUP" => (0x21, false),
                                 "PAGEDOWN" => (0x22, false),
                                 "SPACE" => (0x20, false),
+                                "TAB" => (0x09, false),
+                                "BACKSPACE" => (0x08, false),
+                                "ARROWLEFT" => (0x25, false),
+                                "ARROWUP" => (0x26, false),
+                                "ARROWRIGHT" => (0x27, false),
+                                "ARROWDOWN" => (0x28, false),
+                                "EQUAL" | "=" => (0xBB, false),
+                                "MINUS" | "-" => (0xBD, false),
+                                "BRACKETLEFT" | "[" => (0xDB, false),
+                                "BRACKETRIGHT" | "]" => (0xDD, false),
+                                "BACKSLASH" | "\\" => (0xDC, false),
+                                "SEMICOLON" | ";" => (0xBA, false),
+                                "QUOTE" | "'" => (0xDE, false),
+                                "COMMA" | "," => (0xBC, false),
+                                "PERIOD" | "." => (0xBE, false),
+                                "SLASH" | "/" => (0xBF, false),
+                                "BACKQUOTE" | "GRAVE" | "`" => (0xC0, false),
                                 "NUMPAD0" => (0x60, false),
                                 "NUMPAD1" => (0x61, false),
                                 "NUMPAD2" => (0x62, false),
@@ -431,10 +448,23 @@ fn mac_keycode(key: &str) -> Option<(u16, bool)> {
     ];
     if key.len() == 1 {
         let b = key.as_bytes()[0];
-        return LETTERS
-            .iter()
-            .find(|(c, _)| *c == b)
-            .map(|&(_, code)| (code, false));
+        if let Some(&(_, code)) = LETTERS.iter().find(|(c, _)| *c == b) {
+            return Some((code, false));
+        }
+        return match b {
+            b'=' => Some((24, false)),
+            b'-' => Some((27, false)),
+            b'[' => Some((33, false)),
+            b']' => Some((30, false)),
+            b'\\' => Some((42, false)),
+            b';' => Some((41, false)),
+            b'\'' => Some((39, false)),
+            b',' => Some((43, false)),
+            b'.' => Some((47, false)),
+            b'/' => Some((44, false)),
+            b'`' => Some((50, false)),
+            _ => None,
+        };
     }
     let code = match key {
         "F1" => 122,
@@ -458,6 +488,23 @@ fn mac_keycode(key: &str) -> Option<(u16, bool)> {
         "F19" => 80,
         "F20" => 90,
         "SPACE" => 49,
+        "TAB" => 48,
+        "BACKSPACE" => 51,
+        "ARROWLEFT" => 123,
+        "ARROWRIGHT" => 124,
+        "ARROWDOWN" => 125,
+        "ARROWUP" => 126,
+        "EQUAL" => 24,
+        "MINUS" => 27,
+        "BRACKETLEFT" => 33,
+        "BRACKETRIGHT" => 30,
+        "BACKSLASH" => 42,
+        "SEMICOLON" => 41,
+        "QUOTE" => 39,
+        "COMMA" => 43,
+        "PERIOD" => 47,
+        "SLASH" => 44,
+        "BACKQUOTE" | "GRAVE" => 50,
         "INSERT" | "HELP" => 114,
         "DELETE" => 117,
         "HOME" => 115,
@@ -781,5 +828,18 @@ mod tests {
         assert_eq!(split_combo("Alt+F9+F8"), None);
         assert_eq!(split_combo("Ctrl++A"), None);
         assert_eq!(mac_keycode("F25"), None);
+    }
+
+    #[test]
+    fn parses_symbol_and_navigation_hotkeys() {
+        assert_eq!(split_combo("Alt+Equal"), Some((1, "EQUAL".into())));
+        assert_eq!(mac_keycode("EQUAL"), Some((24, false)));
+        assert_eq!(mac_keycode("="), Some((24, false)));
+        assert_eq!(mac_keycode("MINUS"), Some((27, false)));
+        assert_eq!(mac_keycode("-"), Some((27, false)));
+        assert_eq!(mac_keycode("BRACKETLEFT"), Some((33, false)));
+        assert_eq!(mac_keycode("SLASH"), Some((44, false)));
+        assert_eq!(mac_keycode("ARROWUP"), Some((126, false)));
+        assert_eq!(mac_keycode("TAB"), Some((48, false)));
     }
 }

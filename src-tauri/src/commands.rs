@@ -519,6 +519,24 @@ pub async fn toggle_recording(state: State<'_, AppState>) -> Result<String, Stri
 }
 
 #[tauri::command]
+pub async fn set_replay_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<String, String> {
+    match ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::SetReplayEnabled { enabled },
+        std::time::Duration::from_secs(10),
+    )
+    .await?
+    {
+        IpcResponse::Ack { message } => Ok(message),
+        IpcResponse::Error { message, .. } => Err(message),
+        other => Err(format!("Unexpected IPC response: {other:?}")),
+    }
+}
+
+#[tauri::command]
 pub async fn set_privacy_mode(state: State<'_, AppState>, enabled: bool) -> Result<String, String> {
     match ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),

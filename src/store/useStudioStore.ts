@@ -63,6 +63,7 @@ interface StudioState {
   pingDaemon: () => Promise<void>;
   triggerSaveReplay: () => Promise<void>;
   toggleRecording: () => Promise<void>;
+  toggleReplayEnabled: () => Promise<void>;
   togglePrivacyMode: () => Promise<void>;
   stopCompetingRecorder: (pid: number) => Promise<void>;
   saveConfig: (next: AppConfig, options?: { silent?: boolean }) => Promise<void>;
@@ -319,6 +320,21 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const msg = await api.toggleRecording();
       get().pushToast('info', msg);
       await Promise.all([get().refreshDaemon(), get().refreshLibrary()]);
+    } catch (err) {
+      get().pushToast('error', String(err));
+    }
+  },
+
+  toggleReplayEnabled: async () => {
+    const current = get().daemonStatus?.replay_enabled ?? get().config?.buffer.enabled ?? true;
+    const next = !current;
+    try {
+      const msg = await api.setReplayEnabled(next);
+      get().pushToast('info', msg);
+      set((s) => ({
+        config: s.config ? { ...s.config, buffer: { ...s.config.buffer, enabled: next } } : s.config,
+      }));
+      await get().refreshDaemon();
     } catch (err) {
       get().pushToast('error', String(err));
     }

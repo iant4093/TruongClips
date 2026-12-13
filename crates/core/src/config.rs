@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 3;
+pub const CONFIG_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -68,6 +68,9 @@ impl Default for RecordingConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BufferConfig {
+    /// Whether background Instant Replay buffering is turned on.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub mode: BufferMode,
     pub duration_secs: u32,
     pub ram_cap_mb: u32,
@@ -85,10 +88,11 @@ pub struct BufferConfig {
 impl Default for BufferConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             mode: BufferMode::CrashSafeDisk,
             duration_secs: 120,
             ram_cap_mb: 2048,
-            disk_segment_secs: 5,
+            disk_segment_secs: 2,
             low_disk_threshold_gb: 5,
             post_exit_grace_secs: 150,
             cache_dir: None,
@@ -432,11 +436,22 @@ fn parse_and_normalize_hotkey(label: &str, binding: &str) -> Result<String, Conf
                     | "MEDIAPLAYPAUSE" => (key_tok.to_string(), true),
                     "PRINTSCREEN" | "SNAPSHOT" => ("PRINTSCREEN".to_string(), true),
                     "INSERT" | "DELETE" | "HOME" | "END" | "PAGEUP" | "PAGEDOWN" | "SPACE"
-                    | "NUMPAD0" | "NUMPAD1" | "NUMPAD2" | "NUMPAD3" | "NUMPAD4" | "NUMPAD5"
-                    | "NUMPAD6" | "NUMPAD7" | "NUMPAD8" | "NUMPAD9" | "NUMPADMULTIPLY"
-                    | "NUMPADADD" | "NUMPADSUBTRACT" | "NUMPADDECIMAL" | "NUMPADDIVIDE" => {
-                        (key_tok.to_string(), false)
-                    }
+                    | "TAB" | "BACKSPACE" | "ARROWLEFT" | "ARROWUP" | "ARROWRIGHT"
+                    | "ARROWDOWN" | "NUMPAD0" | "NUMPAD1" | "NUMPAD2" | "NUMPAD3" | "NUMPAD4"
+                    | "NUMPAD5" | "NUMPAD6" | "NUMPAD7" | "NUMPAD8" | "NUMPAD9"
+                    | "NUMPADMULTIPLY" | "NUMPADADD" | "NUMPADSUBTRACT" | "NUMPADDECIMAL"
+                    | "NUMPADDIVIDE" => (key_tok.to_string(), false),
+                    "EQUAL" | "=" => ("EQUAL".to_string(), false),
+                    "MINUS" | "-" => ("MINUS".to_string(), false),
+                    "BRACKETLEFT" | "[" => ("BRACKETLEFT".to_string(), false),
+                    "BRACKETRIGHT" | "]" => ("BRACKETRIGHT".to_string(), false),
+                    "BACKSLASH" | "\\" => ("BACKSLASH".to_string(), false),
+                    "SEMICOLON" | ";" => ("SEMICOLON".to_string(), false),
+                    "QUOTE" | "'" => ("QUOTE".to_string(), false),
+                    "COMMA" | "," => ("COMMA".to_string(), false),
+                    "PERIOD" | "." => ("PERIOD".to_string(), false),
+                    "SLASH" | "/" => ("SLASH".to_string(), false),
+                    "BACKQUOTE" | "GRAVE" | "`" => ("BACKQUOTE".to_string(), false),
                     s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
                         (s.to_string(), false)
                     }
@@ -708,6 +723,13 @@ impl AppConfig {
             self.recording.hdr_auto_tonemap = false;
             self.schema_version = 3;
         }
+        if self.schema_version == 3 {
+            // Shorter 2-second ring segments cut worst-case Save Replay rollover wait from 5s to 2s.
+            if self.buffer.disk_segment_secs == 5 {
+                self.buffer.disk_segment_secs = 2;
+            }
+            self.schema_version = 4;
+        }
     }
 
     /// Writes configuration durably and atomically (unique temp file + `sync_all` + atomic replace).
@@ -924,5 +946,46 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn config_accepts_symbol_and_navigation_hotkeys_like_alt_equal() {
+        let mut cfg = AppConfig::default();
+        cfg.hotkeys.save_replay = "Alt+Equal".into();
+        cfg.hotkeys.toggle_recording = "Alt+-".into();
+        cfg.hotkeys.drop_bookmark = "Ctrl+BracketLeft".into();
+        cfg.hotkeys.toggle_privacy_mode = "Alt+ArrowUp".into();
+        cfg.validate()
+            .expect("symbol and arrow hotkeys should validate");
+
+        // Alias `=` normalizes identically to `Equal`, so duplicates are caught.
+        cfg.hotkeys.toggle_recording = "Alt+=".into();
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+
+        // Unmodified symbol keys are still rejected.
+        cfg.hotkeys.toggle_recording = "Equal".into();
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn schema_v3_migrates_default_disk_segment_secs_to_2s() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        let mut old = AppConfig {
+            schema_version: 3,
+            ..AppConfig::default()
+        };
+        old.buffer.disk_segment_secs = 5;
+        fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        let loaded = AppConfig::load_or_default(&path).expect("load");
+        assert_eq!(loaded.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(loaded.buffer.disk_segment_secs, 2);
+        assert!(loaded.buffer.enabled);
+
+        // Custom segment duration stays untouched.
+        old.buffer.disk_segment_secs = 4;
+        fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        let loaded = AppConfig::load_or_default(&path).expect("load");
+        assert_eq!(loaded.buffer.disk_segment_secs, 4);
     }
 }

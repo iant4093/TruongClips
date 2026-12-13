@@ -1,5 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Repeat, RotateCcw, Scissors, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Repeat, RotateCcw, Scissors, X, ZoomIn, ZoomOut } from 'lucide-react';
 import type { BookmarkRecord, TimeRangeMs } from '../types/ipc';
 
 interface TimelineEditorProps {
@@ -29,6 +29,8 @@ type DragMode =
   | { kind: 'cut_start'; index: number }
   | { kind: 'cut_end'; index: number };
 
+const ZOOM_LEVELS = [1, 2, 4, 8] as const;
+
 function formatTimecode(ms: number): string {
   const s = Math.max(0, ms / 1000);
   const mins = Math.floor(s / 60);
@@ -36,10 +38,14 @@ function formatTimecode(ms: number): string {
   return `${mins}:${rem}`;
 }
 
-function formatRulerTick(ms: number): string {
-  const totalSec = Math.max(0, Math.round(ms / 1000));
+function formatRulerTick(ms: number, subSecond: boolean): string {
+  const totalSec = Math.max(0, ms / 1000);
   const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
+  if (subSecond) {
+    const rem = (totalSec % 60).toFixed(1).padStart(4, '0');
+    return `${mins}:${rem}`;
+  }
+  const secs = Math.round(totalSec) % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
@@ -95,12 +101,49 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   onUpdateCut,
   onRemoveCut,
 }) => {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [drag, setDrag] = useState<DragMode | null>(null);
   const [pendingCutStart, setPendingCutStart] = useState<number | null>(null);
+  const [zoom, setZoom] = useState<number>(1);
+  const [hoverMs, setHoverMs] = useState<number | null>(null);
+  const [canvasWidth, setCanvasWidth] = useState<number>(600);
 
   const safeDur = Math.max(1000, durationMs);
   const toPct = (ms: number) => `${Math.min(100, Math.max(0, (ms / safeDur) * 100)).toFixed(3)}%`;
+
+  // Track inner timeline pixel width so the HiDPI waveform canvas stays razor-sharp at any zoom.
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const sync = () => {
+      const w = el.clientWidth;
+      if (w > 0) setCanvasWidth(w);
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [zoom]);
+
+  const applyZoom = (nextZoom: number, anchorRatio?: number) => {
+    const clamped = Math.max(1, Math.min(8, nextZoom));
+    const scroller = scrollRef.current;
+    const ratio = anchorRatio ?? currentMs / safeDur;
+    setZoom(clamped);
+    if (scroller && clamped > 1) {
+      window.requestAnimationFrame(() => {
+        const inner = trackRef.current;
+        if (!inner) return;
+        const targetX = ratio * inner.clientWidth - scroller.clientWidth * 0.5;
+        scroller.scrollLeft = Math.max(0, targetX);
+      });
+    } else if (scroller) {
+      scroller.scrollLeft = 0;
+    }
+  };
 
   const clientXToMs = (clientX: number): number => {
     const el = trackRef.current;
@@ -108,7 +151,8 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return 0;
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    return Math.round((ratio * safeDur) / 50) * 50;
+    const snapMs = zoom >= 4 ? 20 : 50;
+    return Math.round((ratio * safeDur) / snapMs) * snapMs;
   };
 
   const applyDrag = (mode: DragMode, ms: number) => {
@@ -146,8 +190,10 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
+    const ms = clientXToMs(e.clientX);
+    setHoverMs(ms);
     if (!drag) return;
-    applyDrag(drag, clientXToMs(e.clientX));
+    applyDrag(drag, ms);
   };
 
   const endDrag = (e: React.PointerEvent) => {
@@ -160,40 +206,136 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     setDrag(null);
   };
 
-  // Visually normalize waveform peaks so quieter mic/desktop clips still show readable speech bumps.
-  const normalizedBars = useMemo(() => {
-    const raw = waveform.length > 0 ? waveform : Array.from({ length: 120 }, () => 0);
-    const peak = raw.reduce((m, v) => (v > m ? v : m), 0);
-    const scale = peak > 0.015 ? 1 / peak : 1;
-    return raw.map((v) => {
-      const boosted = Math.min(1, v * scale);
-      return peak > 0.015 ? Math.max(8, Math.round(boosted * 92)) : 12;
+  // Visually normalize waveform peaks with gentle perceptual lift so quiet voices stay detailed.
+  const normalizedPeaks = useMemo(() => {
+    if (waveform.length === 0) return [];
+    const peak = waveform.reduce((m, v) => (v > m ? v : m), 0);
+    if (peak <= 0.005) return waveform.map(() => 0.06);
+    const inv = 1 / peak;
+    return waveform.map((v) => {
+      const linear = Math.min(1, Math.max(0, v * inv));
+      // Mild square-root compression exposes quiet dialogue without flattening loud hits.
+      return Math.max(0.05, Math.pow(linear, 0.78));
     });
   }, [waveform]);
 
   const ticks = useMemo(() => {
-    const totalSecs = safeDur / 1000;
+    const visibleSecs = safeDur / 1000 / zoom;
     const stepSec =
-      totalSecs <= 15
-        ? 2
-        : totalSecs <= 45
-          ? 5
-          : totalSecs <= 120
-            ? 15
-            : totalSecs <= 300
-              ? 30
-              : totalSecs <= 900
-                ? 60
-                : 120;
+      visibleSecs <= 4
+        ? 0.5
+        : visibleSecs <= 10
+          ? 1
+          : visibleSecs <= 24
+            ? 2
+            : visibleSecs <= 60
+              ? 5
+              : visibleSecs <= 150
+                ? 15
+                : visibleSecs <= 360
+                  ? 30
+                  : visibleSecs <= 900
+                    ? 60
+                    : 120;
+    const totalSecs = safeDur / 1000;
     const out: number[] = [];
-    for (let s = 0; s <= totalSecs; s += stepSec) {
-      out.push(s * 1000);
+    for (let s = 0; s <= totalSecs + 0.001; s += stepSec) {
+      out.push(Math.min(safeDur, Math.round(s * 1000)));
     }
     if (out.length === 0 || safeDur - out[out.length - 1] > stepSec * 400) {
       out.push(safeDur);
     }
-    return out;
-  }, [safeDur]);
+    return { values: out, subSecond: stepSec < 1 };
+  }, [safeDur, zoom]);
+
+  // Draw crisp HiDPI vertical audio waveform bars onto the canvas.
+  useEffect(() => {
+    const canvas = waveCanvasRef.current;
+    if (!canvas) return;
+    let ctx: CanvasRenderingContext2D | null = null;
+    try {
+      ctx = canvas.getContext('2d');
+    } catch {
+      ctx = null;
+    }
+    if (!ctx) return;
+
+    const cssW = Math.max(120, canvasWidth);
+    const cssH = 74;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    // Subtle vertical grid lines aligned with ruler ticks
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
+    ctx.lineWidth = 1;
+    for (const t of ticks.values) {
+      const x = Math.round((t / safeDur) * cssW) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, cssH);
+      ctx.stroke();
+    }
+
+    // Center zero-axis line
+    const midY = cssH / 2;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
+    ctx.beginPath();
+    ctx.moveTo(0, midY + 0.5);
+    ctx.lineTo(cssW, midY + 0.5);
+    ctx.stroke();
+
+    if (normalizedPeaks.length === 0) return;
+
+    // Fine 2px pitch (1.25px bar + 0.75px gap) for dense, detailed audio scrubbing
+    const pitch = 2.5;
+    const barW = 1.5;
+    const barCount = Math.max(40, Math.floor(cssW / pitch));
+    const maxHalfH = midY - 7;
+
+    const keptGrad = ctx.createLinearGradient(0, 6, 0, cssH - 6);
+    keptGrad.addColorStop(0, '#adc3eb');
+    keptGrad.addColorStop(0.5, '#7f98c7');
+    keptGrad.addColorStop(1, '#adc3eb');
+
+    for (let i = 0; i < barCount; i++) {
+      const startRatio = i / barCount;
+      const endRatio = (i + 1) / barCount;
+      const midRatio = (startRatio + endRatio) * 0.5;
+      const barMs = midRatio * safeDur;
+
+      // Sample max peak across the slice covered by this pixel column
+      const pStart = Math.floor(startRatio * normalizedPeaks.length);
+      const pEnd = Math.max(pStart + 1, Math.ceil(endRatio * normalizedPeaks.length));
+      let amp = 0;
+      for (let k = pStart; k < Math.min(pEnd, normalizedPeaks.length); k++) {
+        if (normalizedPeaks[k] > amp) amp = normalizedPeaks[k];
+      }
+
+      const inTrim = barMs >= trimStartMs && barMs <= trimEndMs;
+      const inCut = middleCuts.some((c) => barMs >= c.start_ms && barMs <= c.end_ms);
+
+      const halfH = Math.max(1.5, amp * maxHalfH);
+      const x = i * pitch + 0.5;
+
+      if (inCut) {
+        ctx.fillStyle = 'rgba(214, 92, 92, 0.45)';
+      } else if (inTrim) {
+        ctx.fillStyle = keptGrad;
+      } else {
+        ctx.fillStyle = '#3a3e47';
+      }
+
+      ctx.fillRect(x, midY - halfH, barW, halfH * 2);
+    }
+  }, [canvasWidth, normalizedPeaks, safeDur, trimStartMs, trimEndMs, middleCuts, ticks]);
 
   const keptDurationMs = computeKeptDurationMs(trimStartMs, trimEndMs, middleCuts);
   const isTrimmed = trimStartMs > 0 || (!trimEndUnbounded && trimEndMs < safeDur);
@@ -222,9 +364,27 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     }
   };
 
+  const handleWheelZoom = (e: React.WheelEvent) => {
+    if (!e.ctrlKey && !e.altKey) return;
+    e.preventDefault();
+    const curIdx = ZOOM_LEVELS.indexOf(zoom as (typeof ZOOM_LEVELS)[number]);
+    const nextIdx =
+      e.deltaY < 0
+        ? Math.min(ZOOM_LEVELS.length - 1, (curIdx < 0 ? 0 : curIdx) + 1)
+        : Math.max(0, (curIdx < 0 ? 0 : curIdx) - 1);
+    const ratio = hoverMs !== null ? hoverMs / safeDur : currentMs / safeDur;
+    applyZoom(ZOOM_LEVELS[nextIdx], ratio);
+  };
+
+  const stepZoom = (delta: -1 | 1) => {
+    const curIdx = ZOOM_LEVELS.indexOf(zoom as (typeof ZOOM_LEVELS)[number]);
+    const nextIdx = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, (curIdx < 0 ? 0 : curIdx) + delta));
+    applyZoom(ZOOM_LEVELS[nextIdx]);
+  };
+
   return (
     <div className="timeline-editor">
-      {/* Transport & Trim Toolbar */}
+      {/* Transport, Trim & Zoom Toolbar */}
       <div className="timeline-toolbar">
         <div className="row-wrap" style={{ gap: 6 }}>
           <span className="badge tabular" title="Playhead position">
@@ -272,6 +432,36 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           )}
         </div>
         <div className="row-wrap" style={{ gap: 6 }}>
+          <div className="timeline-zoom-group" role="group" aria-label="Timeline zoom">
+            <button
+              type="button"
+              className="button button-quiet timeline-mini-btn"
+              disabled={zoom <= ZOOM_LEVELS[0]}
+              title="Zoom out timeline"
+              aria-label="Zoom out timeline"
+              onClick={() => stepZoom(-1)}
+            >
+              <ZoomOut size={12} />
+            </button>
+            <button
+              type="button"
+              className="button button-quiet timeline-mini-btn tabular"
+              title="Click to reset zoom (or Ctrl+scroll over waveform)"
+              onClick={() => applyZoom(1)}
+            >
+              {zoom}×
+            </button>
+            <button
+              type="button"
+              className="button button-quiet timeline-mini-btn"
+              disabled={zoom >= ZOOM_LEVELS[ZOOM_LEVELS.length - 1]}
+              title="Zoom in timeline for finer audio scrubbing"
+              aria-label="Zoom in timeline"
+              onClick={() => stepZoom(1)}
+            >
+              <ZoomIn size={12} />
+            </button>
+          </div>
           <button
             type="button"
             className={`button timeline-mini-btn ${abLoop ? 'button-primary' : ''}`}
@@ -317,223 +507,241 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         </div>
       </div>
 
-      {/* Interactive Ruler + Waveform + Handles */}
+      {/* Padded Scrollable Container so Trim Handles Never Touch or Clip Card Edges */}
       <div
-        ref={trackRef}
-        className={`timeline-canvas ${drag ? 'is-dragging' : ''}`}
-        onPointerMove={onPointerMove}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
+        ref={scrollRef}
+        className="timeline-shell"
+        onWheel={handleWheelZoom}
       >
-        {/* Time Ruler */}
         <div
-          className="timeline-ruler"
-          onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
+          className="timeline-viewport"
+          style={{ width: `${zoom * 100}%` }}
         >
-          {ticks.map((t) => (
-            <div
-              key={t}
-              className="timeline-tick"
-              style={{ left: toPct(t) }}
-            >
-              <span className="timeline-tick-line" />
-              <span className="timeline-tick-label tabular">{formatRulerTick(t)}</span>
-            </div>
-          ))}
-          {bookmarks.map((bm) => (
-            <button
-              key={bm.id}
-              type="button"
-              className="timeline-bookmark-pin"
-              style={{ left: toPct(bm.timestamp_ms) }}
-              title={`${formatTimecode(bm.timestamp_ms)} · ${bm.note}`}
-              aria-label={`Jump to bookmark ${bm.note}`}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onSeek(bm.timestamp_ms);
-              }}
-            />
-          ))}
-        </div>
-
-        {/* Waveform & Selection Track */}
-        <div
-          className="timeline-track"
-          onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
-        >
-          {/* Waveform Bars */}
-          <div className="timeline-waveform" aria-hidden="true">
-            {normalizedBars.map((heightPct, idx) => {
-              const barMs = ((idx + 0.5) / normalizedBars.length) * safeDur;
-              const inTrim = barMs >= trimStartMs && barMs <= trimEndMs;
-              const inCut = middleCuts.some((c) => barMs >= c.start_ms && barMs <= c.end_ms);
-              return (
-                <div
-                  key={idx}
-                  className={`timeline-wave-bar ${inTrim && !inCut ? 'is-kept' : 'is-dim'}`}
-                  style={{ height: `${heightPct}%` }}
-                />
-              );
-            })}
-          </div>
-
-          {/* Shaded Trimmed-Out Regions */}
-          {trimStartMs > 0 && (
-            <div
-              className="timeline-shade"
-              style={{ left: 0, width: toPct(trimStartMs) }}
-            />
-          )}
-          {trimEndMs < safeDur && (
-            <div
-              className="timeline-shade"
-              style={{ left: toPct(trimEndMs), right: 0 }}
-            />
-          )}
-
-          {/* Active Kept Window Border */}
           <div
-            className="timeline-selection-frame"
-            style={{
-              left: toPct(trimStartMs),
-              width: toPct(Math.max(0, trimEndMs - trimStartMs)),
-            }}
-          />
-
-          {/* Live Pending Cut Preview */}
-          {pendingCutStart !== null && (
+            ref={trackRef}
+            className={`timeline-canvas ${drag ? 'is-dragging' : ''}`}
+            onPointerMove={onPointerMove}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+            onPointerLeave={() => setHoverMs(null)}
+          >
+            {/* Time Ruler */}
             <div
-              className="timeline-cut-preview"
-              style={{
-                left: toPct(Math.min(pendingCutStart, currentMs)),
-                width: toPct(Math.max(50, Math.abs(currentMs - pendingCutStart))),
-              }}
-            />
-          )}
-
-          {/* Middle Cut Blocks (resizable + removable directly on timeline) */}
-          {middleCuts.map((cut, idx) => (
-            <div
-              key={`${cut.start_ms}-${cut.end_ms}-${idx}`}
-              className="timeline-cut-block"
-              style={{
-                left: toPct(cut.start_ms),
-                width: toPct(Math.max(0, cut.end_ms - cut.start_ms)),
-              }}
-              title={`Cut ${formatTimecode(cut.start_ms)} – ${formatTimecode(cut.end_ms)}`}
-              onPointerDown={(e) => e.stopPropagation()}
+              className="timeline-ruler"
+              onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
             >
-              <div
-                className="timeline-cut-edge is-left"
-                role="slider"
-                aria-label={`Adjust cut ${idx + 1} start`}
-                aria-valuemin={trimStartMs}
-                aria-valuemax={cut.end_ms}
-                aria-valuenow={cut.start_ms}
-                onPointerDown={(e) => startDrag(e, { kind: 'cut_start', index: idx })}
+              {ticks.values.map((t) => (
+                <div
+                  key={t}
+                  className="timeline-tick"
+                  style={{ left: toPct(t) }}
+                >
+                  <span className="timeline-tick-line" />
+                  <span className="timeline-tick-label tabular">
+                    {formatRulerTick(t, ticks.subSecond)}
+                  </span>
+                </div>
+              ))}
+              {bookmarks.map((bm) => (
+                <button
+                  key={bm.id}
+                  type="button"
+                  className="timeline-bookmark-pin"
+                  style={{ left: toPct(bm.timestamp_ms) }}
+                  title={`${formatTimecode(bm.timestamp_ms)} · ${bm.note}`}
+                  aria-label={`Jump to bookmark ${bm.note}`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSeek(bm.timestamp_ms);
+                  }}
+                />
+              ))}
+            </div>
+
+            {/* Waveform & Selection Track */}
+            <div
+              className="timeline-track"
+              onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
+            >
+              {/* HiDPI Audio Waveform Canvas */}
+              <canvas
+                ref={waveCanvasRef}
+                className="timeline-wave-canvas"
+                aria-hidden="true"
               />
-              <button
-                type="button"
-                className="timeline-cut-remove"
-                aria-label={`Remove cut ${idx + 1}`}
-                title="Remove cut"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRemoveCut(idx);
+
+              {/* Shaded Trimmed-Out Regions */}
+              {trimStartMs > 0 && (
+                <div
+                  className="timeline-shade"
+                  style={{ left: 0, width: toPct(trimStartMs) }}
+                />
+              )}
+              {trimEndMs < safeDur && (
+                <div
+                  className="timeline-shade"
+                  style={{ left: toPct(trimEndMs), right: 0 }}
+                />
+              )}
+
+              {/* Active Kept Window Border */}
+              <div
+                className="timeline-selection-frame"
+                style={{
+                  left: toPct(trimStartMs),
+                  width: toPct(Math.max(0, trimEndMs - trimStartMs)),
+                }}
+              />
+
+              {/* Live Pending Cut Preview */}
+              {pendingCutStart !== null && (
+                <div
+                  className="timeline-cut-preview"
+                  style={{
+                    left: toPct(Math.min(pendingCutStart, currentMs)),
+                    width: toPct(Math.max(50, Math.abs(currentMs - pendingCutStart))),
+                  }}
+                />
+              )}
+
+              {/* Middle Cut Blocks (resizable + removable directly on timeline) */}
+              {middleCuts.map((cut, idx) => (
+                <div
+                  key={`${cut.start_ms}-${cut.end_ms}-${idx}`}
+                  className="timeline-cut-block"
+                  style={{
+                    left: toPct(cut.start_ms),
+                    width: toPct(Math.max(0, cut.end_ms - cut.start_ms)),
+                  }}
+                  title={`Cut ${formatTimecode(cut.start_ms)} – ${formatTimecode(cut.end_ms)}`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <div
+                    className="timeline-cut-edge is-left"
+                    role="slider"
+                    aria-label={`Adjust cut ${idx + 1} start`}
+                    aria-valuemin={trimStartMs}
+                    aria-valuemax={cut.end_ms}
+                    aria-valuenow={cut.start_ms}
+                    onPointerDown={(e) => startDrag(e, { kind: 'cut_start', index: idx })}
+                  />
+                  <button
+                    type="button"
+                    className="timeline-cut-remove"
+                    aria-label={`Remove cut ${idx + 1}`}
+                    title="Remove cut"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveCut(idx);
+                    }}
+                  >
+                    <X size={10} />
+                  </button>
+                  <div
+                    className="timeline-cut-edge is-right"
+                    role="slider"
+                    aria-label={`Adjust cut ${idx + 1} end`}
+                    aria-valuemin={cut.start_ms}
+                    aria-valuemax={trimEndMs}
+                    aria-valuenow={cut.end_ms}
+                    onPointerDown={(e) => startDrag(e, { kind: 'cut_end', index: idx })}
+                  />
+                </div>
+              ))}
+
+              {/* Hover Scrub Hairline + Live Timecode */}
+              {hoverMs !== null && !drag && (
+                <div
+                  className="timeline-hover-line"
+                  style={{ left: toPct(hoverMs) }}
+                  aria-hidden="true"
+                >
+                  <span className="timeline-hover-tip tabular">{formatTimecode(hoverMs)}</span>
+                </div>
+              )}
+
+              {/* Left Trim Handle (In) */}
+              <div
+                className={`timeline-trim-handle is-start ${drag?.kind === 'trim_start' ? 'is-active' : ''}`}
+                style={{ left: toPct(trimStartMs) }}
+                role="slider"
+                tabIndex={0}
+                aria-label="Trim start"
+                aria-valuemin={0}
+                aria-valuemax={Math.max(0, trimEndMs - 250)}
+                aria-valuenow={trimStartMs}
+                title={`Trim start (${formatTimecode(trimStartMs)}) — drag to adjust`}
+                onPointerDown={(e) => startDrag(e, { kind: 'trim_start' })}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    const v = Math.max(0, trimStartMs - 250);
+                    onChangeTrimStart(v);
+                    onSeek(v);
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    const v = Math.min(Math.max(0, trimEndMs - 250), trimStartMs + 250);
+                    onChangeTrimStart(v);
+                    onSeek(v);
+                  }
                 }}
               >
-                <X size={10} />
-              </button>
+                <span className="timeline-handle-grip" />
+                {drag?.kind === 'trim_start' && (
+                  <span className="timeline-drag-tip tabular">{formatTimecode(trimStartMs)}</span>
+                )}
+              </div>
+
+              {/* Right Trim Handle (Out) */}
               <div
-                className="timeline-cut-edge is-right"
+                className={`timeline-trim-handle is-end ${drag?.kind === 'trim_end' ? 'is-active' : ''}`}
+                style={{ left: toPct(trimEndMs) }}
                 role="slider"
-                aria-label={`Adjust cut ${idx + 1} end`}
-                aria-valuemin={cut.start_ms}
-                aria-valuemax={trimEndMs}
-                aria-valuenow={cut.end_ms}
-                onPointerDown={(e) => startDrag(e, { kind: 'cut_end', index: idx })}
-              />
+                tabIndex={0}
+                aria-label="Trim end"
+                aria-valuemin={Math.min(safeDur, trimStartMs + 250)}
+                aria-valuemax={safeDur}
+                aria-valuenow={trimEndMs}
+                title={`Trim end (${trimEndUnbounded ? 'End' : formatTimecode(trimEndMs)}) — drag to adjust`}
+                onPointerDown={(e) => startDrag(e, { kind: 'trim_end' })}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    const v = Math.max(Math.min(safeDur, trimStartMs + 250), trimEndMs - 250);
+                    onChangeTrimEnd(v);
+                    onSeek(v);
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    const v = Math.min(safeDur, trimEndMs + 250);
+                    onChangeTrimEnd(v);
+                    onSeek(v);
+                  }
+                }}
+              >
+                <span className="timeline-handle-grip" />
+                {drag?.kind === 'trim_end' && (
+                  <span className="timeline-drag-tip tabular">{formatTimecode(trimEndMs)}</span>
+                )}
+              </div>
+
+              {/* Playhead Needle */}
+              <div
+                className="timeline-playhead"
+                style={{ left: toPct(currentMs) }}
+                onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
+              >
+                <span className="timeline-playhead-head" />
+              </div>
             </div>
-          ))}
-
-          {/* Left Trim Handle (In) */}
-          <div
-            className={`timeline-trim-handle is-start ${drag?.kind === 'trim_start' ? 'is-active' : ''}`}
-            style={{ left: toPct(trimStartMs) }}
-            role="slider"
-            tabIndex={0}
-            aria-label="Trim start"
-            aria-valuemin={0}
-            aria-valuemax={Math.max(0, trimEndMs - 250)}
-            aria-valuenow={trimStartMs}
-            title={`Trim start (${formatTimecode(trimStartMs)}) — drag to adjust`}
-            onPointerDown={(e) => startDrag(e, { kind: 'trim_start' })}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowLeft') {
-                e.preventDefault();
-                const v = Math.max(0, trimStartMs - 250);
-                onChangeTrimStart(v);
-                onSeek(v);
-              } else if (e.key === 'ArrowRight') {
-                e.preventDefault();
-                const v = Math.min(Math.max(0, trimEndMs - 250), trimStartMs + 250);
-                onChangeTrimStart(v);
-                onSeek(v);
-              }
-            }}
-          >
-            <span className="timeline-handle-grip" />
-            {drag?.kind === 'trim_start' && (
-              <span className="timeline-drag-tip tabular">{formatTimecode(trimStartMs)}</span>
-            )}
-          </div>
-
-          {/* Right Trim Handle (Out) */}
-          <div
-            className={`timeline-trim-handle is-end ${drag?.kind === 'trim_end' ? 'is-active' : ''}`}
-            style={{ left: toPct(trimEndMs) }}
-            role="slider"
-            tabIndex={0}
-            aria-label="Trim end"
-            aria-valuemin={Math.min(safeDur, trimStartMs + 250)}
-            aria-valuemax={safeDur}
-            aria-valuenow={trimEndMs}
-            title={`Trim end (${trimEndUnbounded ? 'End' : formatTimecode(trimEndMs)}) — drag to adjust`}
-            onPointerDown={(e) => startDrag(e, { kind: 'trim_end' })}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowLeft') {
-                e.preventDefault();
-                const v = Math.max(Math.min(safeDur, trimStartMs + 250), trimEndMs - 250);
-                onChangeTrimEnd(v);
-                onSeek(v);
-              } else if (e.key === 'ArrowRight') {
-                e.preventDefault();
-                const v = Math.min(safeDur, trimEndMs + 250);
-                onChangeTrimEnd(v);
-                onSeek(v);
-              }
-            }}
-          >
-            <span className="timeline-handle-grip" />
-            {drag?.kind === 'trim_end' && (
-              <span className="timeline-drag-tip tabular">{formatTimecode(trimEndMs)}</span>
-            )}
-          </div>
-
-          {/* Playhead Needle */}
-          <div
-            className="timeline-playhead"
-            style={{ left: toPct(currentMs) }}
-            onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
-          >
-            <span className="timeline-playhead-head" />
           </div>
         </div>
       </div>
 
       <div className="row-between muted" style={{ fontSize: 11 }}>
-        <span>Drag the white handles to trim · Click anywhere to seek · Space play · J/L skip · I/O set in/out</span>
+        <span>
+          Drag handles to trim · Click waveform to scrub · Ctrl+scroll to zoom · Space play · J/L skip · I/O set in/out
+        </span>
         {middleCuts.length > 0 && (
           <span className="tabular">
             {middleCuts.length} {middleCuts.length === 1 ? 'cut' : 'cuts'} removed

@@ -8,6 +8,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Error)]
 pub enum IpcError {
     #[error("IPC I/O error: {0}")]
@@ -113,6 +117,9 @@ pub struct DaemonStatus {
     /// `None` when it's off.
     #[serde(default)]
     pub voice_trigger: Option<String>,
+    /// Whether background Instant Replay buffering is currently enabled by the user.
+    #[serde(default = "default_true")]
+    pub replay_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,6 +138,7 @@ pub enum IpcRequest {
     ReloadConfig,
     TriggerSaveReplay { tag: Option<String> },
     ToggleRecording,
+    SetReplayEnabled { enabled: bool },
     SetPrivacyMode { enabled: bool },
     DropBookmark { note: String, source: String },
     SetCaptureTarget { target: CaptureTarget },

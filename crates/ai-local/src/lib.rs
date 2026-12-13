@@ -847,15 +847,29 @@ pub fn wake_word_model(models_dir: &Path) -> Option<PathBuf> {
         })
 }
 
-/// Normalizes a short 16 kHz wake-word speech snippet (boosting quiet mics up to 20x toward 0.85
-/// peak) and pads 250 ms of silence on both ends so `whisper-cli` never clips the first or last syllable.
+/// Normalizes a short 16 kHz wake-word speech snippet (removing DC bias, boosting quiet mics up
+/// to 20x toward 0.85 peak) and pads 250 ms of silence on both ends so `whisper-cli` never clips
+/// the first or last syllable.
 fn prepare_wake_audio(samples_16k: &[f32]) -> Vec<f32> {
     const PAD_SAMPLES: usize = 16_000 / 4; // 250 ms at 16 kHz
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for &s in samples_16k {
+        if s.is_finite() {
+            sum += f64::from(s);
+            count += 1;
+        }
+    }
+    let mean = if count > 0 {
+        (sum / count as f64) as f32
+    } else {
+        0.0
+    };
     let peak = samples_16k
         .iter()
         .copied()
         .filter(|s| s.is_finite())
-        .map(f32::abs)
+        .map(|s| (s - mean).abs())
         .fold(0.0f32, f32::max);
     let gain = if peak > 1e-4 {
         (0.85 / peak).clamp(1.0, 20.0)
@@ -866,7 +880,7 @@ fn prepare_wake_audio(samples_16k: &[f32]) -> Vec<f32> {
     out.resize(PAD_SAMPLES, 0.0);
     for &s in samples_16k {
         let v = if s.is_finite() {
-            (s * gain).clamp(-1.0, 1.0)
+            ((s - mean) * gain).clamp(-1.0, 1.0)
         } else {
             0.0
         };
@@ -877,11 +891,13 @@ fn prepare_wake_audio(samples_16k: &[f32]) -> Vec<f32> {
 }
 
 /// Turns a few seconds of 16 kHz mono speech into text, tuned for speed and reliability on short
-/// wake phrases. Runs `whisper-cli` with greedy decoding and normalized, silence-padded audio.
+/// wake phrases. Runs `whisper-cli` with greedy decoding, non-speech suppression, optional phrase
+/// prompt biasing, and DC-corrected, normalized, silence-padded audio.
 pub fn transcribe_wake_snippet(
     samples_16k: &[f32],
     model_path: &Path,
     work_dir: &Path,
+    prompt_phrase: Option<&str>,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, AiError> {
     let whisper_bin = locate_binary("whisper-cli").ok_or(AiError::RuntimeNotFound)?;
@@ -896,7 +912,11 @@ pub fn transcribe_wake_snippet(
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.contains(".en."));
     let lang = if is_en_only { "en" } else { "auto" };
-    let args: Vec<OsString> = vec![
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2)
+        .to_string();
+    let mut args: Vec<OsString> = vec![
         "-m".into(),
         model_path.as_os_str().to_os_string(),
         "-f".into(),
@@ -904,14 +924,19 @@ pub fn transcribe_wake_snippet(
         "-l".into(),
         lang.into(),
         "-t".into(),
-        "2".into(),
+        threads.into(),
         "-bs".into(),
         "1".into(),
         "-bo".into(),
         "1".into(),
         "-nt".into(),
         "-np".into(),
+        "-sns".into(),
     ];
+    if let Some(phrase) = prompt_phrase.map(str::trim).filter(|p| !p.is_empty()) {
+        args.push("--prompt".into());
+        args.push(format!("{phrase}.").into());
+    }
     let (status, stdout, stderr) = run_binary_cancellable_background(
         &whisper_bin,
         &args,

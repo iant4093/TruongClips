@@ -11,6 +11,7 @@ fn main() {
         "ping_daemon",
         "trigger_save_replay",
         "toggle_recording",
+        "set_replay_enabled",
         "set_privacy_mode",
         "drop_bookmark_live",
         "set_capture_target",

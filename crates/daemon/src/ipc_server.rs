@@ -1,5 +1,5 @@
 use crate::capture_engine::{
-    finalize_session_recording, probe_capture_devices, remux_staged_segments_to_mp4,
+    finalize_session_recording, probe_capture_devices, remux_staged_segments_to_mp4_with_codec,
     salvage_session_mkv, spawn_session_recording_off_lock, stage_remux_segments_off_lock,
     stop_child_blocking, CaptureProfile, DetachedRingChild, LiveCaptureSupervisor,
     PreprobedCaptureDevices,
@@ -118,6 +118,7 @@ pub struct DaemonState {
     config: AppConfig,
     recorder_state: RecorderState,
     shutting_down: bool,
+    replay_enabled: bool,
     sensitive_paused: bool,
     low_disk_paused: bool,
     session_finalizing: Arc<AtomicUsize>,
@@ -181,10 +182,14 @@ impl DaemonState {
         let gpu = probe_platform_gpu();
         let monitors_cached = platform_detector().list_monitors().unwrap_or_default();
         let privacy_mode = config.audio.privacy_mode_active;
+        let replay_enabled = config.buffer.enabled;
         crate::audio_feed::set_mic_muted(privacy_mode);
         let capture_target = config.recording.capture_target.clone();
         let ring_dir = effective_ring_dir(&data_dir, &config);
-        let capture = LiveCaptureSupervisor::new(ring_dir, &config, &gpu, &monitors_cached);
+        let mut capture = LiveCaptureSupervisor::new(ring_dir, &config, &gpu, &monitors_cached);
+        if !replay_enabled {
+            let _ = capture.set_paused(true);
+        }
         let cfr_pacer = CfrPacer::new(config.recording.fps);
 
         Self {
@@ -192,8 +197,13 @@ impl DaemonState {
             data_dir,
             config_path,
             config,
-            recorder_state: RecorderState::Buffering,
+            recorder_state: if replay_enabled {
+                RecorderState::Buffering
+            } else {
+                RecorderState::Idle
+            },
             shutting_down: false,
+            replay_enabled,
             sensitive_paused: false,
             low_disk_paused: false,
             session_finalizing: Arc::new(AtomicUsize::new(0)),
@@ -373,7 +383,11 @@ impl DaemonState {
         if self.recorder_state == RecorderState::RecordingSession {
             if let Some(salvage) = self.capture.poll_session_exited() {
                 warn!("Full-session recording worker exited unexpectedly; recovering state.");
-                self.recorder_state = RecorderState::Buffering;
+                self.recorder_state = if self.replay_enabled {
+                    RecorderState::Buffering
+                } else {
+                    RecorderState::Idle
+                };
                 effects.sleep_guard_to_drop = self.sleep_guard.take();
                 self.play_chime(ChimeKind::Warning);
                 effects.bookmarks = self.pending_bookmarks.drain(..).collect();
@@ -384,7 +398,7 @@ impl DaemonState {
         }
 
         // 5. Sync pause state cleanly (detaching any child to stop off-lock)
-        let should_pause = self.sensitive_paused || self.low_disk_paused;
+        let should_pause = !self.replay_enabled || self.sensitive_paused || self.low_disk_paused;
         effects.ring_child_to_stop = self.capture.set_paused(should_pause);
 
         if self.low_disk_paused {
@@ -400,13 +414,19 @@ impl DaemonState {
                 }
             }
             self.recorder_state = RecorderState::PausedLowDisk;
+        } else if !self.replay_enabled {
+            if self.recorder_state != RecorderState::RecordingSession {
+                self.recorder_state = RecorderState::Idle;
+            }
         } else if self.sensitive_paused {
             if self.recorder_state != RecorderState::RecordingSession {
                 self.recorder_state = RecorderState::PausedSensitiveWindow;
             }
         } else if matches!(
             self.recorder_state,
-            RecorderState::PausedSensitiveWindow | RecorderState::PausedLowDisk
+            RecorderState::Idle
+                | RecorderState::PausedSensitiveWindow
+                | RecorderState::PausedLowDisk
         ) {
             self.recorder_state = RecorderState::Buffering;
         }
@@ -482,8 +502,17 @@ impl DaemonState {
             voice_trigger: self
                 .wake_listener
                 .as_ref()
-                .map(|w| w.status_note())
+                .map(|w| {
+                    if self.privacy_mode {
+                        format!("Mic is muted — unmute to listen for \"{}\".", w.phrase)
+                    } else if !self.replay_enabled {
+                        format!("Turn Instant Replay on to listen for \"{}\".", w.phrase)
+                    } else {
+                        w.status_note()
+                    }
+                })
                 .or_else(|| self.voice_trigger_note.clone()),
+            replay_enabled: self.replay_enabled,
         }
     }
 }
@@ -988,7 +1017,7 @@ async fn dispatch_request(
                     false,
                 );
             };
-            let (prev_child, _stop_job) = {
+            let (prev_child, paused_child, _stop_job) = {
                 let mut guard = state.write().await;
                 if guard.shutting_down {
                     return (
@@ -1000,6 +1029,7 @@ async fn dispatch_request(
                     );
                 }
                 guard.privacy_mode = cfg.audio.privacy_mode_active;
+                guard.replay_enabled = cfg.buffer.enabled;
                 crate::audio_feed::set_mic_muted(guard.privacy_mode);
                 guard.capture_target = cfg.recording.capture_target.clone();
                 guard.cfr_pacer = CfrPacer::new(cfg.recording.fps);
@@ -1014,19 +1044,84 @@ async fn dispatch_request(
                     guard
                         .capture
                         .reconfigure(ring_dir, &cfg, &gpu, &mons_cached, &preprobed);
+                let should_pause =
+                    !guard.replay_enabled || guard.sensitive_paused || guard.low_disk_paused;
+                let paused_child = guard.capture.set_paused(should_pause);
+                if !guard.replay_enabled && guard.recorder_state != RecorderState::RecordingSession
+                {
+                    guard.recorder_state = RecorderState::Idle;
+                } else if guard.replay_enabled && guard.recorder_state == RecorderState::Idle {
+                    guard.recorder_state = RecorderState::Buffering;
+                }
                 guard.config = cfg;
                 guard.apply_wake_word();
-                let job = prev
-                    .as_ref()
-                    .map(|_| JobGuard::acquire(&guard.in_flight_jobs));
-                (prev, job)
+                let job = (prev.is_some() || paused_child.is_some())
+                    .then(|| JobGuard::acquire(&guard.in_flight_jobs));
+                (prev, paused_child, job)
             };
-            if let Some(child) = prev_child {
-                let _ = tokio::task::spawn_blocking(move || child.stop_blocking()).await;
+            if prev_child.is_some() || paused_child.is_some() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(child) = prev_child {
+                        child.stop_blocking();
+                    }
+                    if let Some(child) = paused_child {
+                        child.stop_blocking();
+                    }
+                })
+                .await;
             }
             (
                 IpcResponse::Ack {
                     message: "Configuration reloaded.".into(),
+                },
+                false,
+            )
+        }
+        IpcRequest::SetReplayEnabled { enabled } => {
+            let (detached_child, _stop_job, config_path) = {
+                let mut guard = state.write().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
+                        },
+                        false,
+                    );
+                }
+                guard.replay_enabled = enabled;
+                guard.config.buffer.enabled = enabled;
+                let should_pause = !enabled || guard.sensitive_paused || guard.low_disk_paused;
+                let detached = guard.capture.set_paused(should_pause);
+                if !enabled {
+                    if guard.recorder_state != RecorderState::RecordingSession {
+                        guard.recorder_state = RecorderState::Idle;
+                    }
+                } else if !guard.low_disk_paused
+                    && !guard.sensitive_paused
+                    && guard.recorder_state != RecorderState::RecordingSession
+                {
+                    guard.recorder_state = RecorderState::Buffering;
+                }
+                let job = detached
+                    .as_ref()
+                    .map(|_| JobGuard::acquire(&guard.in_flight_jobs));
+                (detached, job, guard.config_path.clone())
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                persist_config_change(&config_path, |c| c.buffer.enabled = enabled);
+                if let Some(child) = detached_child {
+                    child.stop_blocking();
+                }
+            })
+            .await;
+            (
+                IpcResponse::Ack {
+                    message: if enabled {
+                        "Instant Replay turned on.".into()
+                    } else {
+                        "Instant Replay turned off.".into()
+                    },
                 },
                 false,
             )
@@ -1197,6 +1292,15 @@ async fn dispatch_request(
                         false,
                     );
                 }
+                if !guard.replay_enabled && guard.capture.ring_stats().segment_count == 0 {
+                    return (
+                        IpcResponse::Error {
+                            code: "replay_disabled".into(),
+                            message: "Instant Replay is turned off. Turn it on in the Recorder tab to capture clips.".into(),
+                        },
+                        false,
+                    );
+                }
                 // Acquire `JobGuard` while still holding the read lock so `QuiesceForUpdate`
                 // cannot observe `in_flight_jobs == 0` between the shutdown check and job start.
                 (
@@ -1206,6 +1310,7 @@ async fn dispatch_request(
                 )
             };
 
+            let active_codec = snap.active_codec;
             // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
             let staged_res =
                 tokio::task::spawn_blocking(move || stage_remux_segments_off_lock(&snap, true))
@@ -1279,10 +1384,11 @@ async fn dispatch_request(
             let res = tokio::task::spawn_blocking(move || {
                 let dest_reservation = reserve_unique_dest_path(raw_dest, &reserved);
                 let dest = dest_reservation.path.clone();
-                let count = remux_staged_segments_to_mp4(
+                let count = remux_staged_segments_to_mp4_with_codec(
                     &stage_dir,
                     &segments,
                     &dest,
+                    active_codec,
                     Some(&cancel_remux),
                 )?;
                 index_saved_clip_detached(
@@ -1390,10 +1496,11 @@ async fn dispatch_request(
                     seq
                 ));
                 let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-                let count = remux_staged_segments_to_mp4(
+                let count = remux_staged_segments_to_mp4_with_codec(
                     &stage_dir,
                     &segments,
                     &tmp_path,
+                    snap.active_codec,
                     Some(&cancel_snapshots),
                 )?;
                 if std::fs::rename(&tmp_path, &snap_path).is_err() {
@@ -1498,7 +1605,11 @@ async fn dispatch_request(
                         );
                     }
                     if guard.recorder_state == RecorderState::RecordingSession {
-                        guard.recorder_state = RecorderState::Buffering;
+                        guard.recorder_state = if guard.replay_enabled {
+                            RecorderState::Buffering
+                        } else {
+                            RecorderState::Idle
+                        };
                         let job_guard = JobGuard::acquire(&guard.in_flight_jobs);
                         let fin_guard = AtomicFlagGuard::acquire(&guard.session_finalizing);
                         let handle = guard.capture.take_session_recording();

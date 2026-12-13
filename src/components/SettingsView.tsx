@@ -168,6 +168,23 @@ function keyboardEventToHotkey(
       'PageUp',
       'PageDown',
       'Space',
+      'Tab',
+      'Backspace',
+      'ArrowLeft',
+      'ArrowUp',
+      'ArrowRight',
+      'ArrowDown',
+      'Equal',
+      'Minus',
+      'BracketLeft',
+      'BracketRight',
+      'Backslash',
+      'Semicolon',
+      'Quote',
+      'Comma',
+      'Period',
+      'Slash',
+      'Backquote',
     ].includes(code)
   ) {
     primaryKey = code;

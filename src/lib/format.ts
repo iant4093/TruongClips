@@ -19,7 +19,34 @@ export function formatUptime(secs: number): string {
   return `${Math.max(0, Math.floor(secs))}s`;
 }
 
-/** Shows a saved hotkey the way the keyboard labels it (Option on a Mac). */
+const KEY_DISPLAY_LABELS: Record<string, string> = {
+  Equal: '=',
+  Minus: '-',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Backquote: '`',
+  Grave: '`',
+  ArrowLeft: '←',
+  ArrowUp: '↑',
+  ArrowRight: '→',
+  ArrowDown: '↓',
+};
+
+/** Shows a saved hotkey the way the keyboard labels it (Option on a Mac, `=` for Equal). */
 export function displayHotkey(raw: string, isMac: boolean): string {
-  return isMac ? raw.replace(/\bAlt\b/g, 'Option').replace(/\bMeta\b|\bCmd\b/g, 'Command') : raw;
+  return raw
+    .split('+')
+    .map((part) => {
+      const tok = part.trim();
+      if (isMac && tok === 'Alt') return 'Option';
+      if (isMac && (tok === 'Meta' || tok === 'Cmd')) return 'Command';
+      return KEY_DISPLAY_LABELS[tok] ?? tok;
+    })
+    .join('+');
 }
