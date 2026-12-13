@@ -737,6 +737,16 @@ pub fn stage_remux_segments_off_lock(
     snap: &RemuxSnapshot,
     wait_for_current_segment: bool,
 ) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
+    stage_remux_segments_off_lock_limited(snap, wait_for_current_segment, None)
+}
+
+/// Same as [`stage_remux_segments_off_lock`], with an optional `max_tail_secs` cap so quick
+/// live previews only stage and remux the most recent slice of the buffer.
+pub fn stage_remux_segments_off_lock_limited(
+    snap: &RemuxSnapshot,
+    wait_for_current_segment: bool,
+    max_tail_secs: Option<u32>,
+) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
     let list = || -> Vec<PathBuf> {
         list_ring_segments(&snap.ring_dir, &snap.generations)
             .into_iter()
@@ -774,6 +784,13 @@ pub fn stage_remux_segments_off_lock(
                 return Err("Still starting up. Try again in a few seconds.".into());
             }
             segments.pop();
+        }
+    }
+    if let Some(limit_secs) = max_tail_secs {
+        let max_segs = (limit_secs.div_ceil(snap.segment_secs.max(1))).max(2) as usize;
+        if segments.len() > max_segs {
+            let drop_count = segments.len() - max_segs;
+            segments.drain(..drop_count);
         }
     }
     let buffered_secs =
@@ -902,6 +919,29 @@ pub fn remux_staged_segments_to_mp4_with_codec(
     active_codec: Option<VideoCodec>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
+    remux_staged_segments_internal(stage_dir, segments, dest_mp4, active_codec, false, cancel)
+}
+
+/// Fast preview remux: copies only the video stream and the primary mixed audio track (`0:a:0?`)
+/// with minimal demux probing so quick Live Preview loads in ~300-500 ms.
+pub fn remux_preview_segments_to_mp4(
+    stage_dir: &Path,
+    segments: &[PathBuf],
+    dest_mp4: &Path,
+    active_codec: Option<VideoCodec>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<usize, String> {
+    remux_staged_segments_internal(stage_dir, segments, dest_mp4, active_codec, true, cancel)
+}
+
+fn remux_staged_segments_internal(
+    stage_dir: &Path,
+    segments: &[PathBuf],
+    dest_mp4: &Path,
+    active_codec: Option<VideoCodec>,
+    mix_audio_only: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<usize, String> {
     let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
     if segments.is_empty() {
         return Err("Nothing recorded yet. Try again in a few seconds.".into());
@@ -929,6 +969,10 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         "-y".into(),
         "-v".into(),
         "error".into(),
+        "-probesize".into(),
+        "32768".into(),
+        "-analyzeduration".into(),
+        "0".into(),
         "-f".into(),
         "concat".into(),
         "-safe".into(),
@@ -938,7 +982,11 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         "-map".into(),
         "0:v?".into(),
         "-map".into(),
-        "0:a?".into(),
+        if mix_audio_only {
+            "0:a:0?".into()
+        } else {
+            "0:a?".into()
+        },
         "-c".into(),
         "copy".into(),
         "-avoid_negative_ts".into(),

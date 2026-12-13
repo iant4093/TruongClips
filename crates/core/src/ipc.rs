@@ -120,6 +120,9 @@ pub struct DaemonStatus {
     /// Whether background Instant Replay buffering is currently enabled by the user.
     #[serde(default = "default_true")]
     pub replay_enabled: bool,
+    /// True while the daemon is actively staging/remuxing a triggered Save Replay clip.
+    #[serde(default)]
+    pub saving_replay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

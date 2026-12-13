@@ -115,12 +115,13 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(retryTimer);
   }, [refreshDaemon]);
 
-  // Non-overlapping chained daemon polling (faster on Live Buffer view, paused when hidden)
+  // Non-overlapping chained daemon polling (1s while visible so voice/hotkey clips pop into
+  // the Clips grid immediately; paused whenever the window is hidden)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
     let timerId = 0;
-    const intervalMs = activeView === 'live' ? 2000 : 6000;
+    const intervalMs = 1000;
 
     const scheduleNext = () => {
       timerId = window.setTimeout(() => {
@@ -140,7 +141,7 @@ export const App: React.FC = () => {
       cancelled = true;
       window.clearTimeout(timerId);
     };
-  }, [activeView, refreshDaemon]);
+  }, [refreshDaemon]);
 
   // Pick up clips saved while the window was in the background (throttled)
   useEffect(() => {
@@ -382,6 +383,11 @@ export const App: React.FC = () => {
               >
                 Recorder off
               </button>
+            )}
+            {daemonStatus?.saving_replay && (
+              <span className="badge badge-info" role="status" aria-live="polite">
+                Saving replay…
+              </span>
             )}
             <button
               type="button"

@@ -105,6 +105,7 @@ export interface DaemonStatus {
   clips_saved?: number;
   voice_trigger?: string | null;
   replay_enabled?: boolean;
+  saving_replay?: boolean;
 }
 
 export interface LiveBufferInfo {

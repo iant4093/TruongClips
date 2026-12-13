@@ -52,6 +52,7 @@ export const LiveBufferView: React.FC = () => {
 
   const [liveBookmarkNote, setLiveBookmarkNote] = useState('');
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
+  const [snapshotSecs, setSnapshotSecs] = useState<number>(0);
   const [snapshotNonce, setSnapshotNonce] = useState('');
   const [creatingSnapshot, setCreatingSnapshot] = useState(false);
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
@@ -81,23 +82,21 @@ export const LiveBufferView: React.FC = () => {
     setCreatingSnapshot(true);
     try {
       // Release any open WebView2 file handle on live_buffer_latest.mp4 before daemon overwrites it
-      if (snapshotUrl || videoRef.current) {
+      if (snapshotUrl && videoRef.current) {
         const v = videoRef.current;
-        if (v) {
-          v.pause();
-          v.removeAttribute('src');
-          v.load();
-        }
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
         setSnapshotUrl(null);
-        await new Promise((resolve) => window.setTimeout(resolve, 60));
+        await new Promise((resolve) => window.setTimeout(resolve, 40));
       }
       const info = await api.createLiveSnapshot();
       if (info.available && info.snapshot_path) {
         nextSnapshotNonce += 1;
         const nextNonce = `${Date.now()}-${nextSnapshotNonce}`;
         setSnapshotNonce(nextNonce);
+        setSnapshotSecs(Math.round(info.buffered_secs));
         setSnapshotUrl(`${api.toAssetUrl(info.snapshot_path)}?v=${nextNonce}`);
-        pushToast('success', `Showing the last ${info.buffered_secs.toFixed(0)}s.`);
       } else {
         pushToast(
           'info',
@@ -235,11 +234,15 @@ export const LiveBufferView: React.FC = () => {
       {snapshotUrl && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-body stack">
-            <strong>Preview (not saved)</strong>
+            <strong>
+              Preview (last {snapshotSecs > 0 ? `${snapshotSecs}s` : '20s'}, not saved)
+            </strong>
             <VideoPlayer
               videoRef={videoRef}
               key={snapshotNonce}
               src={snapshotUrl}
+              autoPlay
+              preload="auto"
               stageStyle={{
                 position: 'relative',
                 width: '100%',

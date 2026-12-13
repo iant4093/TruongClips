@@ -78,6 +78,8 @@ const toastTimers = new Map<number, number>();
 let daemonReqSeq = 0;
 let libraryReqSeq = 0;
 let configReqSeq = 0;
+let lastCompetingCheckAt = 0;
+let uiTriggerSavesInFlight = 0;
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeView: 'library',
@@ -254,9 +256,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   refreshDaemon: async () => {
     const seq = ++daemonReqSeq;
     try {
+      const now = Date.now();
+      const shouldCheckCompeting = now - lastCompetingCheckAt >= 15_000;
+      if (shouldCheckCompeting) lastCompetingCheckAt = now;
       const [daemon, competingRecorders] = await Promise.all([
         api.getDaemonStatus(),
-        api.detectCompetingRecorders().catch(() => get().competingRecorders),
+        shouldCheckCompeting
+          ? api.detectCompetingRecorders().catch(() => get().competingRecorders)
+          : Promise.resolve(get().competingRecorders),
       ]);
       if (seq !== daemonReqSeq) return;
       const prevSaved = get().daemonStatus?.clips_saved;
@@ -267,8 +274,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         daemonError: daemon.error,
         competingRecorders,
       });
-      // A hotkey save by the daemon bumps clips_saved; pull the new clip into the library.
-      if (prevSaved !== undefined && nextSaved !== undefined && nextSaved !== prevSaved) {
+      // A voice ("Clip that") or hotkey save bumps clips_saved; pull the new clip into Clips right away.
+      if (prevSaved !== undefined && nextSaved !== undefined && nextSaved > prevSaved) {
+        if (uiTriggerSavesInFlight === 0) {
+          const added = nextSaved - prevSaved;
+          get().pushToast(
+            'success',
+            added === 1 ? 'Replay saved!' : `${added} replays saved!`,
+          );
+        }
         void get().refreshLibrary();
       }
     } catch (err) {
@@ -306,12 +320,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   triggerSaveReplay: async () => {
+    uiTriggerSavesInFlight += 1;
     try {
       const msg = await api.triggerSaveReplay();
       get().pushToast('success', msg);
       await Promise.all([get().refreshDaemon(), get().refreshLibrary()]);
     } catch (err) {
       get().pushToast('error', String(err));
+    } finally {
+      uiTriggerSavesInFlight = Math.max(0, uiTriggerSavesInFlight - 1);
     }
   },
 

@@ -1,8 +1,8 @@
 use crate::capture_engine::{
-    finalize_session_recording, probe_capture_devices, remux_staged_segments_to_mp4_with_codec,
-    salvage_session_mkv, spawn_session_recording_off_lock, stage_remux_segments_off_lock,
-    stop_child_blocking, CaptureProfile, DetachedRingChild, LiveCaptureSupervisor,
-    PreprobedCaptureDevices,
+    finalize_session_recording, probe_capture_devices, remux_preview_segments_to_mp4,
+    remux_staged_segments_to_mp4_with_codec, salvage_session_mkv, spawn_session_recording_off_lock,
+    stage_remux_segments_off_lock, stage_remux_segments_off_lock_limited, stop_child_blocking,
+    CaptureProfile, DetachedRingChild, LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
@@ -152,6 +152,21 @@ pub struct DaemonState {
 
 /// Clips added to the library since the daemon started.
 static CLIPS_SAVED: AtomicU64 = AtomicU64::new(0);
+/// Number of Save Replay operations currently being staged/remuxed.
+static SAVING_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct SavingInFlightGuard;
+impl SavingInFlightGuard {
+    fn acquire() -> Self {
+        SAVING_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for SavingInFlightGuard {
+    fn drop(&mut self) {
+        SAVING_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Saves a setting the daemon changes itself (privacy mode, capture target) so it survives a
 /// restart. Best effort: a failure only means the old value returns after restart.
@@ -513,6 +528,7 @@ impl DaemonState {
                 })
                 .or_else(|| self.voice_trigger_note.clone()),
             replay_enabled: self.replay_enabled,
+            saving_replay: SAVING_IN_FLIGHT.load(Ordering::Acquire) > 0,
         }
     }
 }
@@ -1302,7 +1318,9 @@ async fn dispatch_request(
                         false,
                     );
                 }
-                if !guard.replay_enabled && guard.capture.ring_stats().segment_count == 0 {
+                let stats = guard.capture.ring_stats();
+                if !guard.replay_enabled && stats.segment_count == 0 {
+                    guard.play_chime(ChimeKind::Warning);
                     return (
                         IpcResponse::Error {
                             code: "replay_disabled".into(),
@@ -1311,6 +1329,19 @@ async fn dispatch_request(
                         false,
                     );
                 }
+                if stats.segment_count == 0 {
+                    guard.play_chime(ChimeKind::Warning);
+                    return (
+                        IpcResponse::Error {
+                            code: "save_replay_failed".into(),
+                            message: "Nothing recorded yet. Try again in a few seconds.".into(),
+                        },
+                        false,
+                    );
+                }
+                // Confirm capture immediately with audio feedback so the user knows the moment was
+                // caught right away while the MP4 remux & indexing finish in the background.
+                guard.play_chime(ChimeKind::ReplaySaved);
                 // Acquire `JobGuard` while still holding the read lock so `QuiesceForUpdate`
                 // cannot observe `in_flight_jobs == 0` between the shutdown check and job start.
                 (
@@ -1319,6 +1350,7 @@ async fn dispatch_request(
                     Arc::clone(&guard.cancel_remux),
                 )
             };
+            let _saving_guard = SavingInFlightGuard::acquire();
 
             let active_codec = snap.active_codec;
             // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
@@ -1418,21 +1450,18 @@ async fn dispatch_request(
             .await;
 
             match res {
-                Ok(Ok((dest, _))) => {
-                    state.read().await.play_chime(ChimeKind::ReplaySaved);
-                    (
-                        IpcResponse::Ack {
-                            message: format!(
-                                "Replay saved: {}",
-                                dest.file_name().map_or_else(
-                                    || dest.display().to_string(),
-                                    |n| n.to_string_lossy().into_owned()
-                                )
-                            ),
-                        },
-                        false,
-                    )
-                }
+                Ok(Ok((dest, _))) => (
+                    IpcResponse::Ack {
+                        message: format!(
+                            "Replay saved: {}",
+                            dest.file_name().map_or_else(
+                                || dest.display().to_string(),
+                                |n| n.to_string_lossy().into_owned()
+                            )
+                        ),
+                    },
+                    false,
+                ),
                 Ok(Err(err)) => {
                     // Restore drained bookmarks if remux failed so user doesn't lose them.
                     {
@@ -1495,8 +1524,10 @@ async fn dispatch_request(
                 )
             };
             let res = tokio::task::spawn_blocking(move || {
+                // Quick preview only needs the most recent ~20 seconds and the primary mixed audio
+                // track so users can check if a moment is worth clipping in ~0.4-0.5s.
                 let (stage_dir, segments, buffered_secs) =
-                    stage_remux_segments_off_lock(&snap, false)?;
+                    stage_remux_segments_off_lock_limited(&snap, false, Some(20))?;
                 let _ = std::fs::create_dir_all(&snap_dir);
                 let snap_path = snap_dir.join("live_buffer_latest.mp4");
                 let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1506,7 +1537,7 @@ async fn dispatch_request(
                     seq
                 ));
                 let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-                let count = remux_staged_segments_to_mp4_with_codec(
+                let count = remux_preview_segments_to_mp4(
                     &stage_dir,
                     &segments,
                     &tmp_path,
