@@ -33,6 +33,7 @@ pub struct AppInfo {
     pub ffmpeg_available: bool,
     pub ffprobe_available: bool,
     pub whisper_available: bool,
+    pub parakeet_available: bool,
     pub default_cache_dir: String,
 }
 
@@ -69,6 +70,7 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
         ffmpeg_available: truongclips_media::locate_binary("ffmpeg").is_some(),
         ffprobe_available: truongclips_media::locate_binary("ffprobe").is_some(),
         whisper_available: truongclips_media::locate_binary("whisper-cli").is_some(),
+        parakeet_available: truongclips_media::locate_binary("sherpa-onnx-offline").is_some(),
         default_cache_dir: state
             .data_dir()
             .join("ring_segments")

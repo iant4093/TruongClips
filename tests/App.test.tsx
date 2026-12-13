@@ -80,6 +80,13 @@ describe('TruongClips Studio Shell', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: /Captions/i }));
     expect(screen.getByRole('button', { name: /Generate/i })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Caption engine' })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Caption accuracy tier' })).toBeInTheDocument();
+
+    // Switching Caption engine to NVIDIA Parakeet updates the tier details to Parakeet TDT
+    fireEvent.click(screen.getByRole('combobox', { name: 'Caption engine' }));
+    fireEvent.click(screen.getByRole('option', { name: 'NVIDIA Parakeet' }));
+    expect(screen.getByText('NVIDIA Parakeet · Balanced')).toBeInTheDocument();
   });
 
   it('switches to Settings and displays HDR, tray, cache, editable hotkeys, backup buttons, and updates card', async () => {

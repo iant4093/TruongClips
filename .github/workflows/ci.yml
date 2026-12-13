@@ -80,9 +80,16 @@ jobs:
       - run: npm ci
       - run: npm run build
 
-      - name: Stage bundled FFmpeg & FFprobe sidecars
+      - name: Stage bundled FFmpeg, FFprobe & Parakeet (sherpa-onnx) sidecars
         shell: bash
         run: node scripts/fetch-sidecars.mjs
+
+      - name: Install Vulkan SDK (Windows GPU captions)
+        if: runner.os == 'Windows'
+        uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
+        with:
+          vulkan-sdk-version: '1.4.304.0'
+          architecture: 'x64'
 
       - name: Build bundled whisper-cli (offline captions)
         shell: bash

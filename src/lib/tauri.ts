@@ -76,6 +76,7 @@ export async function getAppInfo(): Promise<AppInfo> {
       ffmpeg_available: false,
       ffprobe_available: false,
       whisper_available: false,
+      parakeet_available: false,
     };
   }
   return invoke<AppInfo>('get_app_info');

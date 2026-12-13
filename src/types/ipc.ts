@@ -134,6 +134,7 @@ export interface AppInfo {
   ffmpeg_available: boolean;
   ffprobe_available: boolean;
   whisper_available?: boolean;
+  parakeet_available?: boolean;
   default_cache_dir?: string;
 }
 
@@ -304,8 +305,11 @@ export interface ExportJobRecord {
   updated_at: number;
 }
 
+export type CaptionEngine = 'whisper' | 'parakeet';
+
 export interface WhisperModelSpec {
   id: string;
+  engine?: CaptionEngine;
   label: string;
   size_mb: number;
   filename: string;

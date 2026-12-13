@@ -36,6 +36,7 @@ import { useStudioStore } from '../store/useStudioStore';
 import type {
   AudioPreviewStem,
   BookmarkRecord,
+  CaptionEngine,
   CaptionSegment,
   ClipEditPayload,
   ClipTrackMeta,
@@ -48,12 +49,31 @@ import type {
 
 type InspectorTab = 'audio' | 'captions' | 'crop' | 'bookmarks';
 
+function engineForModelId(id: string): CaptionEngine {
+  return id.startsWith('parakeet-') ? 'parakeet' : 'whisper';
+}
+
+const FALLBACK_CAPTION_MODELS: Array<
+  Pick<WhisperModelSpec, 'id' | 'engine' | 'label' | 'size_mb' | 'multilingual' | 'installed'>
+> = [
+  { id: 'tiny.en', engine: 'whisper', label: 'Fastest', size_mb: 75, multilingual: false, installed: false },
+  { id: 'base', engine: 'whisper', label: 'Fast', size_mb: 142, multilingual: true, installed: false },
+  { id: 'small.en', engine: 'whisper', label: 'Balanced', size_mb: 466, multilingual: false, installed: false },
+  { id: 'large-v3-turbo-q5_0', engine: 'whisper', label: 'Most accurate', size_mb: 547, multilingual: true, installed: false },
+  { id: 'parakeet-tdt-110m-en', engine: 'parakeet', label: 'Fast', size_mb: 103, multilingual: false, installed: false },
+  { id: 'parakeet-tdt-0.6b-v2', engine: 'parakeet', label: 'Balanced', size_mb: 460, multilingual: false, installed: false },
+  { id: 'parakeet-tdt-0.6b-v3', engine: 'parakeet', label: 'Most accurate', size_mb: 465, multilingual: true, installed: false },
+];
+
 function friendlyWhisperTitle(m: Pick<WhisperModelSpec, 'id' | 'label' | 'installed'>): string {
   const friendly: Record<string, string> = {
     'tiny.en': 'Fastest',
     base: 'Fast',
     'small.en': 'Balanced',
     'large-v3-turbo-q5_0': 'Most accurate',
+    'parakeet-tdt-110m-en': 'Fast',
+    'parakeet-tdt-0.6b-v2': 'Balanced',
+    'parakeet-tdt-0.6b-v3': 'Most accurate',
   };
   const name = friendly[m.id] ?? m.label;
   return m.installed ? `${name} ✓` : name;
@@ -65,24 +85,39 @@ function whisperModelDetails(
 ): { title: string; meta: string; description: string } {
   const map: Record<string, { title: string; lang: string; description: string }> = {
     'tiny.en': {
-      title: 'Fastest',
+      title: 'Whisper · Fastest',
       lang: 'English only',
-      description: 'Quickest option for clear English speech. Uses very little disk space.',
+      description: 'Quickest Whisper option for clear English speech. Uses very little disk space.',
     },
     base: {
-      title: 'Fast',
+      title: 'Whisper · Fast',
       lang: 'Any language',
-      description: 'Fast transcription that also understands non-English languages.',
+      description: 'Fast GPU-accelerated Whisper model that also understands non-English languages.',
     },
     'small.en': {
-      title: 'Balanced',
+      title: 'Whisper · Balanced',
       lang: 'English only',
-      description: 'Good everyday balance of speed and accuracy for English clips.',
+      description: 'Solid everyday balance of speed and accuracy for English clips (GPU-accelerated).',
     },
     'large-v3-turbo-q5_0': {
-      title: 'Most accurate',
+      title: 'Whisper · Most accurate',
       lang: 'Any language',
-      description: 'Best accuracy for noisy games, fast speech, or other languages.',
+      description: 'Highest-accuracy Whisper model for noisy games, fast speech, or other languages (GPU-accelerated).',
+    },
+    'parakeet-tdt-110m-en': {
+      title: 'NVIDIA Parakeet · Fast',
+      lang: 'English only',
+      description: 'Ultra-fast lightweight NVIDIA Parakeet 110M model with tight native word-level timing.',
+    },
+    'parakeet-tdt-0.6b-v2': {
+      title: 'NVIDIA Parakeet · Balanced',
+      lang: 'English only',
+      description: 'NVIDIA Parakeet TDT 0.6B v2 — top open-source English accuracy with punctuation and crisp timestamps.',
+    },
+    'parakeet-tdt-0.6b-v3': {
+      title: 'NVIDIA Parakeet · Most accurate',
+      lang: '25 languages',
+      description: 'NVIDIA Parakeet TDT 0.6B v3 — top accuracy across 25 languages with fast native timing.',
     },
   };
   const info = map[id] ?? {
@@ -1005,6 +1040,26 @@ export const EditorView: React.FC = () => {
     }
   };
 
+  const allCaptionModels = whisperModels.length > 0 ? whisperModels : FALLBACK_CAPTION_MODELS;
+  const selectedEngine: CaptionEngine = engineForModelId(selectedWhisperModel);
+  const engineModels = allCaptionModels.filter(
+    (m) => (m.engine ?? engineForModelId(m.id)) === selectedEngine,
+  );
+  const handleSelectCaptionEngine = (nextEngine: CaptionEngine) => {
+    if (nextEngine === selectedEngine) return;
+    const candidates = allCaptionModels.filter(
+      (m) => (m.engine ?? engineForModelId(m.id)) === nextEngine,
+    );
+    const preferredDefault =
+      nextEngine === 'parakeet' ? 'parakeet-tdt-0.6b-v2' : 'small.en';
+    const nextModel =
+      candidates.find((m) => m.installed)?.id ??
+      candidates.find((m) => m.id === preferredDefault)?.id ??
+      candidates[0]?.id ??
+      preferredDefault;
+    handleSelectWhisperModel(nextModel);
+  };
+
   const handleRevealFile = async () => {
     if (!api.isTauriRuntime()) return;
     try {
@@ -1312,7 +1367,12 @@ export const EditorView: React.FC = () => {
     </>
   );
 
-  const selectedModelSpec = whisperModels.find((m) => m.id === selectedWhisperModel);
+  const selectedModelSpec = allCaptionModels.find((m) => m.id === selectedWhisperModel);
+  const selectedEngineUnavailable =
+    appInfo !== null &&
+    (selectedEngine === 'parakeet'
+      ? appInfo.parakeet_available === false
+      : appInfo.whisper_available === false);
   const keptDurationMs = useMemo(() => {
     if (trimEnd <= trimStart) return 0;
     const clamped = edit.middle_cuts
@@ -1909,14 +1969,22 @@ export const EditorView: React.FC = () => {
                       />
                     )}
                     <Dropdown
-                      label="Caption accuracy"
+                      label="Caption engine"
                       className="dropdown-compact"
-                      disabled={busyAction === 'whisper-dl'}
+                      disabled={busyAction === 'whisper-dl' || busyAction === 'whisper'}
+                      value={selectedEngine}
+                      options={[
+                        ['whisper', 'Whisper'] as const,
+                        ['parakeet', 'NVIDIA Parakeet'] as const,
+                      ]}
+                      onChange={handleSelectCaptionEngine}
+                    />
+                    <Dropdown
+                      label="Caption accuracy tier"
+                      className="dropdown-compact"
+                      disabled={busyAction === 'whisper-dl' || busyAction === 'whisper'}
                       value={selectedWhisperModel}
-                      options={(whisperModels.length > 0
-                        ? whisperModels
-                        : [{ id: 'small.en', label: 'Balanced', size_mb: 466, installed: false }]
-                      ).map((m) => [m.id, friendlyWhisperTitle(m)] as const)}
+                      options={engineModels.map((m) => [m.id, friendlyWhisperTitle(m)] as const)}
                       onChange={handleSelectWhisperModel}
                     />
                     {!selectedModelSpec?.installed && (
@@ -2003,9 +2071,11 @@ export const EditorView: React.FC = () => {
                   </div>
                 )}
 
-                {appInfo && appInfo.whisper_available === false && (
+                {selectedEngineUnavailable && (
                   <div className="muted" style={{ fontSize: 11 }}>
-                    Captions aren&apos;t available. Reinstall TruongClips to fix this.
+                    {selectedEngine === 'parakeet'
+                      ? "NVIDIA Parakeet runtime isn't available. Reinstall TruongClips or switch to Whisper."
+                      : "Whisper runtime isn't available. Reinstall TruongClips to fix this."}
                   </div>
                 )}
 

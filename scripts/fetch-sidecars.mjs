@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // scripts/fetch-sidecars.mjs
-// Downloads, cryptographically verifies (SHA-256), and stages FFmpeg & FFprobe binaries
-// into src-tauri/resources/bin/ so TruongClips works with zero Homebrew/Winget setup
-// on Windows x64 and macOS Apple Silicon.
+// Downloads, cryptographically verifies (SHA-256), and stages FFmpeg, FFprobe, and
+// sherpa-onnx-offline (NVIDIA Parakeet ONNX runtime) binaries into src-tauri/resources/bin/
+// so TruongClips works with zero Homebrew/Winget setup on Windows x64 and macOS Apple Silicon.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -35,24 +35,53 @@ const allowUnverified = process.argv.includes('--allow-unverified');
 
 const ffmpegDest = join(targetDir, `ffmpeg${ext}`);
 const ffprobeDest = join(targetDir, `ffprobe${ext}`);
+const sherpaDest = join(targetDir, `sherpa-onnx-offline${ext}`);
+const sherpaLibs = isWin
+  ? ['onnxruntime.dll', 'onnxruntime_providers_shared.dll']
+  : isMac
+    ? ['libonnxruntime.dylib']
+    : [];
 
 mkdirSync(targetDir, { recursive: true });
 
-if (existsSync(ffmpegDest) && existsSync(ffprobeDest) && !process.argv.includes('--force')) {
-  const ffSize = statSync(ffmpegDest).size;
-  const fpSize = statSync(ffprobeDest).size;
-  if (ffSize > 1024 * 1024 && fpSize > 1024 * 1024) {
-    try {
-      execFileSync(ffmpegDest, ['-version'], { stdio: 'ignore' });
-      execFileSync(ffprobeDest, ['-version'], { stdio: 'ignore' });
-      console.log(`[sidecars] Already staged & verified: ${ffmpegDest} & ${ffprobeDest}`);
-      process.exit(0);
-    } catch {
-      console.log('[sidecars] Cached binary failed health check; re-downloading...');
-    }
-  } else {
-    console.log('[sidecars] Cached binary looks truncated/empty; re-downloading...');
+function ffmpegAlreadyStaged() {
+  if (process.argv.includes('--force')) return false;
+  if (!existsSync(ffmpegDest) || !existsSync(ffprobeDest)) return false;
+  if (statSync(ffmpegDest).size <= 1024 * 1024 || statSync(ffprobeDest).size <= 1024 * 1024) {
+    return false;
   }
+  try {
+    execFileSync(ffmpegDest, ['-version'], { stdio: 'ignore' });
+    execFileSync(ffprobeDest, ['-version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sherpaAlreadyStaged() {
+  if (process.argv.includes('--force')) return false;
+  if (!existsSync(sherpaDest) || statSync(sherpaDest).size <= 512 * 1024) return false;
+  for (const lib of sherpaLibs) {
+    const p = join(targetDir, lib);
+    if (!existsSync(p) || statSync(p).size <= 16 * 1024) return false;
+  }
+  try {
+    execFileSync(sherpaDest, ['--help'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const needFfmpeg = !ffmpegAlreadyStaged();
+const needSherpa = !sherpaAlreadyStaged();
+
+if (!needFfmpeg && !needSherpa) {
+  console.log(
+    `[sidecars] Already staged & verified: ${ffmpegDest}, ${ffprobeDest} & ${sherpaDest}`,
+  );
+  process.exit(0);
 }
 
 const cacheDir = mkdtempSync(join(tmpdir(), 'truongclips-sidecars-'));
@@ -322,11 +351,161 @@ async function stageMacOs() {
   console.log(`[sidecars] Verified: ${fpVer}`);
 }
 
+function extractSafeTarBz2Members(archivePath, wantedMap, outDir) {
+  // Inspect archive listing first via `tar -tvjf` to reject symlinks, hardlinks, and path
+  // traversal, then extract ONLY the exact matched regular entries via `tar -xjf` into outDir.
+  const listing = execFileSync('tar', ['-tvjf', archivePath], {
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  }).split(/\r?\n/);
+
+  const matched = new Map();
+  for (const line of listing) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const mode = trimmed[0];
+    // Extract path token after the timestamp field (supports both GNU tar and BSD tar formats).
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 6) continue;
+    // Entry name is everything after the 8th column in BSD/GNU verbose tar (`mode links owner group size mon day time name`),
+    // or 6th column in ISO-date GNU tar (`mode owner/group size yyyy-mm-dd hh:mm name`).
+    const isoIdx = parts.findIndex((p) => /^\d{4}-\d{2}-\d{2}$/.test(p));
+    const nameStartCol = isoIdx >= 0 ? isoIdx + 2 : 8;
+    if (parts.length <= nameStartCol) continue;
+    const rawName = parts.slice(nameStartCol).join(' ');
+    const cleanName = rawName.split(' -> ')[0].replace(/^\.\//, '');
+    if (
+      cleanName.startsWith('/') ||
+      cleanName.includes('\\') ||
+      cleanName.split('/').includes('..')
+    ) {
+      throw new Error(`Unsafe tar entry path in ${archivePath}: ${cleanName}`);
+    }
+    if (mode !== '-') continue;
+    for (const [key, predicate] of Object.entries(wantedMap)) {
+      if (predicate(cleanName)) {
+        matched.set(key, cleanName);
+      }
+    }
+  }
+
+  for (const key of Object.keys(wantedMap)) {
+    if (!matched.has(key)) {
+      throw new Error(`Could not locate required entry '${key}' inside ${archivePath}`);
+    }
+  }
+
+  const extractTmp = join(outDir, 'raw');
+  mkdirSync(extractTmp, { recursive: true });
+  execFileSync('tar', ['-xjf', archivePath, '-C', extractTmp, ...matched.values()], {
+    stdio: 'inherit',
+  });
+
+  const outPaths = {};
+  const canonRoot = realpathSync(extractTmp);
+  const rootPrefix = canonRoot.endsWith(sep) ? canonRoot : `${canonRoot}${sep}`;
+  for (const [key, entryName] of matched.entries()) {
+    const full = join(extractTmp, ...entryName.split('/'));
+    const canon = realpathSync(full);
+    if (!canon.startsWith(rootPrefix) || !statSync(canon).isFile()) {
+      throw new Error(`Blocked unsafe extracted file for '${key}': ${canon}`);
+    }
+    const flatDest = join(outDir, key);
+    copyFileSync(canon, flatDest);
+    outPaths[key] = flatDest;
+  }
+  return outPaths;
+}
+
+async function stageSherpaWindows() {
+  if (process.arch !== 'x64') {
+    throw new Error(`Unsupported Windows architecture '${process.arch}' for sherpa-onnx.`);
+  }
+  const PINNED_URL =
+    'https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release-no-tts.tar.bz2';
+  const PINNED_SHA = '4b0a94f7b5c606b1b64a19a831c2127559e4b3d34e195465ebc7be73d9ed4783';
+
+  const archivePath = join(cacheDir, 'sherpa-win64.tar.bz2');
+  const stageDir = join(cacheDir, 'sherpa-win-stage');
+  mkdirSync(stageDir, { recursive: true });
+
+  await downloadFile(PINNED_URL, archivePath, PINNED_SHA);
+
+  console.log('[sidecars] Extracting Windows sherpa-onnx-offline (NVIDIA Parakeet runtime)...');
+  const staged = extractSafeTarBz2Members(
+    archivePath,
+    {
+      'sherpa-onnx-offline.exe': (p) => p.endsWith('/bin/sherpa-onnx-offline.exe'),
+      'onnxruntime.dll': (p) => p.endsWith('/bin/onnxruntime.dll'),
+      'onnxruntime_providers_shared.dll': (p) =>
+        p.endsWith('/bin/onnxruntime_providers_shared.dll'),
+    },
+    stageDir,
+  );
+
+  // Verify the executable loads its adjacent ONNX Runtime DLLs before committing.
+  execFileSync(staged['sherpa-onnx-offline.exe'], ['--help'], { stdio: 'ignore' });
+
+  commitVerifiedBinary(staged['onnxruntime.dll'], join(targetDir, 'onnxruntime.dll'));
+  commitVerifiedBinary(
+    staged['onnxruntime_providers_shared.dll'],
+    join(targetDir, 'onnxruntime_providers_shared.dll'),
+  );
+  commitVerifiedBinary(staged['sherpa-onnx-offline.exe'], sherpaDest);
+  console.log(`[sidecars] Staged & verified Windows sherpa-onnx-offline into ${targetDir}`);
+}
+
+async function stageSherpaMacOs() {
+  if (process.arch !== 'arm64') {
+    throw new Error(`Unsupported macOS architecture '${process.arch}' for sherpa-onnx.`);
+  }
+  const PINNED_URL =
+    'https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-osx-arm64-shared-no-tts.tar.bz2';
+  const PINNED_SHA = '91b96512c4fa1960f8a9ed5360a6c8dda53a4b5015d0590244f14086a234557a';
+
+  const archivePath = join(cacheDir, 'sherpa-mac-arm64.tar.bz2');
+  const stageDir = join(cacheDir, 'sherpa-mac-stage');
+  mkdirSync(stageDir, { recursive: true });
+
+  await downloadFile(PINNED_URL, archivePath, PINNED_SHA);
+
+  console.log('[sidecars] Extracting macOS arm64 sherpa-onnx-offline (NVIDIA Parakeet runtime)...');
+  const staged = extractSafeTarBz2Members(
+    archivePath,
+    {
+      'sherpa-onnx-offline': (p) => p.endsWith('/bin/sherpa-onnx-offline'),
+      'libonnxruntime.dylib': (p) => p.endsWith('/lib/libonnxruntime.dylib'),
+    },
+    stageDir,
+  );
+
+  const binStaged = staged['sherpa-onnx-offline'];
+  const dylibStaged = staged['libonnxruntime.dylib'];
+  chmodSync(binStaged, 0o755);
+  chmodSync(dylibStaged, 0o755);
+  try {
+    execFileSync('xattr', ['-cr', binStaged, dylibStaged], { stdio: 'inherit' });
+  } catch (err) {
+    console.warn(`[sidecars] Warning: xattr -cr skipped: ${err.message}`);
+  }
+  execFileSync('codesign', ['--force', '--sign', '-', dylibStaged], { stdio: 'inherit' });
+  execFileSync('codesign', ['--force', '--sign', '-', binStaged], { stdio: 'inherit' });
+
+  // Verify the signed binary loads adjacent libonnxruntime.dylib via @loader_path before committing.
+  execFileSync(binStaged, ['--help'], { stdio: 'ignore' });
+
+  commitVerifiedBinary(dylibStaged, join(targetDir, 'libonnxruntime.dylib'));
+  commitVerifiedBinary(binStaged, sherpaDest);
+  console.log(`[sidecars] Staged & ad-hoc signed macOS arm64 sherpa-onnx-offline into ${targetDir}`);
+}
+
 try {
   if (isWin) {
-    await stageWindows();
+    if (needFfmpeg) await stageWindows();
+    if (needSherpa) await stageSherpaWindows();
   } else if (isMac) {
-    await stageMacOs();
+    if (needFfmpeg) await stageMacOs();
+    if (needSherpa) await stageSherpaMacOs();
   } else {
     console.log(
       `[sidecars] Skipping automatic download on unsupported platform: ${process.platform}`,

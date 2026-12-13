@@ -4,7 +4,7 @@
 // src-tauri/resources/bin/ so offline captions work without any extra install.
 // whisper.cpp publishes no ready-made macOS command-line binary, so both platforms build from
 // source: a single static executable (no DLLs, no OpenMP runtime, static MSVC runtime on Windows),
-// AVX2 on Windows x64 so it runs on any gaming PC from the last decade, Metal on Apple Silicon.
+// AVX2 + Vulkan GPU (when Vulkan SDK is installed) on Windows x64, Metal GPU on Apple Silicon.
 
 import { execFileSync } from 'node:child_process';
 import {
@@ -32,10 +32,12 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const targetDir = join(root, 'src-tauri', 'resources', 'bin');
 const isWin = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
+const useVulkan = isWin && Boolean(process.env.VULKAN_SDK);
 const exeName = isWin ? 'whisper-cli.exe' : 'whisper-cli';
 const dest = join(targetDir, exeName);
 // Kept outside resources/bin so it is not bundled into the app.
 const marker = join(root, 'target', 'whisper-cli-version');
+const markerValue = `${WHISPER_COMMIT}${useVulkan ? '+vulkan' : ''}`;
 
 if (!isWin && !isMac) {
   console.log(`[whisper] Skipping on unsupported platform: ${process.platform}`);
@@ -46,10 +48,10 @@ mkdirSync(targetDir, { recursive: true });
 if (
   existsSync(dest) &&
   existsSync(marker) &&
-  readFileSync(marker, 'utf8').trim() === WHISPER_COMMIT &&
+  readFileSync(marker, 'utf8').trim() === markerValue &&
   !process.argv.includes('--force')
 ) {
-  console.log(`[whisper] Already staged: ${dest} (${WHISPER_TAG})`);
+  console.log(`[whisper] Already staged: ${dest} (${WHISPER_TAG}${useVulkan ? ', Vulkan GPU' : ''})`);
   process.exit(0);
 }
 
@@ -107,10 +109,18 @@ try {
         '-DGGML_AVX2=ON',
         '-DGGML_FMA=ON',
         '-DGGML_F16C=ON',
+        ...(useVulkan
+          ? ['-DGGML_VULKAN=ON', '-DCMAKE_C_FLAGS=/FS', '-DCMAKE_CXX_FLAGS=/FS']
+          : []),
         '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
         '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
       ]
     : ['-DGGML_METAL=ON', '-DGGML_METAL_EMBED_LIBRARY=ON', '-DCMAKE_OSX_ARCHITECTURES=arm64'];
+  if (isWin) {
+    console.log(
+      `[whisper] Windows build backend: ${useVulkan ? `Vulkan GPU (${process.env.VULKAN_SDK}) + AVX2 CPU fallback` : 'AVX2 CPU'}`,
+    );
+  }
   run('cmake', ['-S', src, '-B', build, ...common, ...platformFlags]);
   run('cmake', [
     '--build',
@@ -137,8 +147,8 @@ try {
   if (!isWin) chmodSync(tmpDest, 0o755);
   renameSync(tmpDest, dest);
   mkdirSync(dirname(marker), { recursive: true });
-  writeFileSync(marker, `${WHISPER_COMMIT}\n`);
-  console.log(`[whisper] Staged ${dest} (${WHISPER_TAG})`);
+  writeFileSync(marker, `${markerValue}\n`);
+  console.log(`[whisper] Staged ${dest} (${WHISPER_TAG}${useVulkan ? ', Vulkan GPU' : ''})`);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

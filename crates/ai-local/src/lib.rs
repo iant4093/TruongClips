@@ -41,9 +41,19 @@ pub enum AiError {
     ExecutionFailed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionEngine {
+    #[default]
+    Whisper,
+    Parakeet,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhisperModelSpec {
     pub id: String,
+    #[serde(default)]
+    pub engine: CaptionEngine,
     pub label: String,
     pub size_mb: u32,
     pub filename: String,
@@ -65,6 +75,15 @@ fn expected_model_sha256(model_id: &str) -> Option<&'static str> {
         "large-v3-turbo-q5_0" => {
             Some("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2")
         }
+        "parakeet-tdt-110m-en" => {
+            Some("f628312e9fdf8686374cb01a69425c41732529d540860311f16f37cbc32cfe9b")
+        }
+        "parakeet-tdt-0.6b-v2" => {
+            Some("6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714")
+        }
+        "parakeet-tdt-0.6b-v3" => {
+            Some("1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9")
+        }
         _ => None,
     }
 }
@@ -79,21 +98,47 @@ fn has_valid_ggml_magic(prefix: &[u8]) -> bool {
     )
 }
 
+fn has_valid_bzip2_magic(prefix: &[u8]) -> bool {
+    prefix.len() >= 3 && &prefix[..3] == b"BZh"
+}
+
+const PARAKEET_REQUIRED_FILES: [(&str, u64); 4] = [
+    ("encoder.int8.onnx", 20 * 1024 * 1024),
+    ("decoder.int8.onnx", 100 * 1024),
+    ("joiner.int8.onnx", 50 * 1024),
+    ("tokens.txt", 100),
+];
+
 fn is_valid_installed_model(path: &Path, spec: &WhisperModelSpec) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.is_file()
-        || meta.file_type().is_symlink()
-        || meta.len() < min_expected_model_bytes(spec.size_mb)
-    {
+    if meta.file_type().is_symlink() {
         return false;
     }
-    let Ok(mut f) = fs::File::open(path) else {
-        return false;
-    };
-    let mut prefix = [0u8; 4];
-    f.read_exact(&mut prefix).is_ok() && has_valid_ggml_magic(&prefix)
+    match spec.engine {
+        CaptionEngine::Whisper => {
+            if !meta.is_file() || meta.len() < min_expected_model_bytes(spec.size_mb) {
+                return false;
+            }
+            let Ok(mut f) = fs::File::open(path) else {
+                return false;
+            };
+            let mut prefix = [0u8; 4];
+            f.read_exact(&mut prefix).is_ok() && has_valid_ggml_magic(&prefix)
+        }
+        CaptionEngine::Parakeet => {
+            if !meta.is_dir() {
+                return false;
+            }
+            PARAKEET_REQUIRED_FILES.iter().all(|(name, min_len)| {
+                let p = path.join(name);
+                fs::symlink_metadata(&p).is_ok_and(|m| {
+                    m.is_file() && !m.file_type().is_symlink() && m.len() >= *min_len
+                })
+            })
+        }
+    }
 }
 
 fn verify_safe_dir(dir: &Path) -> Result<(), AiError> {
@@ -170,6 +215,7 @@ pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSp
     let mut list = vec![
         WhisperModelSpec {
             id: "tiny.en".into(),
+            engine: CaptionEngine::Whisper,
             label: "Tiny (English, fastest)".into(),
             size_mb: 75,
             filename: "ggml-tiny.en.bin".into(),
@@ -180,7 +226,8 @@ pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSp
         },
         WhisperModelSpec {
             id: "base".into(),
-            label: "Base (Multilingual, balanced)".into(),
+            engine: CaptionEngine::Whisper,
+            label: "Base (Multilingual, fast)".into(),
             size_mb: 142,
             filename: "ggml-base.bin".into(),
             download_url:
@@ -190,7 +237,8 @@ pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSp
         },
         WhisperModelSpec {
             id: "small.en".into(),
-            label: "Small (English, recommended)".into(),
+            engine: CaptionEngine::Whisper,
+            label: "Small (English, balanced)".into(),
             size_mb: 466,
             filename: "ggml-small.en.bin".into(),
             download_url:
@@ -201,10 +249,41 @@ pub fn available_whisper_models(models_dir: Option<&Path>) -> Vec<WhisperModelSp
         },
         WhisperModelSpec {
             id: "large-v3-turbo-q5_0".into(),
+            engine: CaptionEngine::Whisper,
             label: "Large v3 Turbo Q5 (Multilingual, highest accuracy)".into(),
             size_mb: 547,
             filename: "ggml-large-v3-turbo-q5_0.bin".into(),
             download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin".into(),
+            multilingual: true,
+            installed: false,
+        },
+        WhisperModelSpec {
+            id: "parakeet-tdt-110m-en".into(),
+            engine: CaptionEngine::Parakeet,
+            label: "Parakeet TDT 110M (English, fastest)".into(),
+            size_mb: 103,
+            filename: "parakeet-tdt-110m-en".into(),
+            download_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8.tar.bz2".into(),
+            multilingual: false,
+            installed: false,
+        },
+        WhisperModelSpec {
+            id: "parakeet-tdt-0.6b-v2".into(),
+            engine: CaptionEngine::Parakeet,
+            label: "Parakeet TDT 0.6B v2 (English, balanced)".into(),
+            size_mb: 460,
+            filename: "parakeet-tdt-0.6b-v2".into(),
+            download_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2".into(),
+            multilingual: false,
+            installed: false,
+        },
+        WhisperModelSpec {
+            id: "parakeet-tdt-0.6b-v3".into(),
+            engine: CaptionEngine::Parakeet,
+            label: "Parakeet TDT 0.6B v3 (25 languages, highest accuracy)".into(),
+            size_mb: 465,
+            filename: "parakeet-tdt-0.6b-v3".into(),
+            download_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2".into(),
             multilingual: true,
             installed: false,
         },
@@ -291,13 +370,21 @@ where
         }
     }
     if is_valid_installed_model(&dest, &spec) {
-        let dest_for_hash = dest.clone();
-        let existing_sha = tokio::task::spawn_blocking(move || sha256_regular_file(&dest_for_hash))
-            .await
-            .ok()
-            .and_then(Result::ok);
-        if existing_sha.as_deref() == Some(expected_sha) {
-            return Ok(dest);
+        match spec.engine {
+            CaptionEngine::Whisper => {
+                let dest_for_hash = dest.clone();
+                let existing_sha =
+                    tokio::task::spawn_blocking(move || sha256_regular_file(&dest_for_hash))
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
+                if existing_sha.as_deref() == Some(expected_sha) {
+                    return Ok(dest);
+                }
+            }
+            CaptionEngine::Parakeet => {
+                return Ok(dest);
+            }
         }
     }
 
@@ -317,19 +404,21 @@ where
         .read_timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
-                return attempt.error("Too many redirects while downloading Whisper model");
+                return attempt.error("Too many redirects while downloading captions model");
             }
             let host = attempt.url().host_str().unwrap_or("").to_ascii_lowercase();
             let allowed = host == "huggingface.co"
                 || host.ends_with(".huggingface.co")
                 || host == "hf.co"
                 || host.ends_with(".hf.co")
+                || host == "github.com"
+                || host.ends_with(".githubusercontent.com")
                 || host.ends_with(".cloudfront.net")
                 || (host.contains(".s3.") && host.ends_with(".amazonaws.com"));
             if allowed && attempt.url().scheme() == "https" {
                 attempt.follow()
             } else {
-                attempt.error("Blocked redirect to untrusted host during Whisper download")
+                attempt.error("Blocked redirect to untrusted host during model download")
             }
         }))
         .build()
@@ -365,6 +454,11 @@ where
     let mut header_buf = Vec::with_capacity(4);
     let mut hasher = Sha256::new();
 
+    let magic_ok = |buf: &[u8]| match spec.engine {
+        CaptionEngine::Whisper => has_valid_ggml_magic(buf),
+        CaptionEngine::Parakeet => has_valid_bzip2_magic(buf),
+    };
+
     while let Some(chunk) = race_cancel(stream.next(), cancel).await? {
         if is_canceled() {
             return Err(AiError::DownloadFailed("Download canceled".into()));
@@ -379,10 +473,15 @@ where
         if header_buf.len() < 4 {
             let need = 4 - header_buf.len();
             header_buf.extend_from_slice(&bytes[..bytes.len().min(need)]);
-            if header_buf.len() == 4 && !has_valid_ggml_magic(&header_buf) {
-                return Err(AiError::DownloadFailed(
-                    "Downloaded file does not have a valid GGML Whisper model header.".into(),
-                ));
+            if header_buf.len() == 4 && !magic_ok(&header_buf) {
+                return Err(AiError::DownloadFailed(match spec.engine {
+                    CaptionEngine::Whisper => {
+                        "Downloaded file does not have a valid GGML Whisper model header.".into()
+                    }
+                    CaptionEngine::Parakeet => {
+                        "Downloaded file is not a valid Parakeet .tar.bz2 model archive.".into()
+                    }
+                }));
             }
         }
         hasher.update(&bytes);
@@ -402,7 +501,7 @@ where
     file.sync_all().await?;
     drop(file);
 
-    if downloaded < min_bytes || !has_valid_ggml_magic(&header_buf) {
+    if downloaded < min_bytes || !magic_ok(&header_buf) {
         return Err(AiError::DownloadFailed(format!(
             "Incomplete or invalid model download ({downloaded} bytes)."
         )));
@@ -433,6 +532,47 @@ where
     }
 
     on_progress(downloaded, total);
+
+    if spec.engine == CaptionEngine::Parakeet {
+        let archive_for_extract = part_path.clone();
+        let stage_dir = models_dir.join(format!(
+            "{}.{}.{}.stage",
+            spec.filename,
+            std::process::id(),
+            seq
+        ));
+        let stage_for_extract = stage_dir.clone();
+        let dest_for_swap = dest.clone();
+        let spec_for_check = spec.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), AiError> {
+            extract_parakeet_archive(&archive_for_extract, &stage_for_extract)?;
+            if !is_valid_installed_model(&stage_for_extract, &spec_for_check) {
+                let _ = fs::remove_dir_all(&stage_for_extract);
+                return Err(AiError::DownloadFailed(
+                    "Extracted Parakeet model is missing required ONNX files.".into(),
+                ));
+            }
+            if dest_for_swap.exists() {
+                if fs::symlink_metadata(&dest_for_swap).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let _ = fs::remove_dir_all(&stage_for_extract);
+                    return Err(AiError::DownloadFailed(
+                        "Refusing to overwrite symlinked Parakeet directory.".into(),
+                    ));
+                }
+                let _ = fs::remove_dir_all(&dest_for_swap);
+            }
+            if let Err(err) = fs::rename(&stage_for_extract, &dest_for_swap) {
+                let _ = fs::remove_dir_all(&stage_for_extract);
+                return Err(AiError::Io(err));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| AiError::DownloadFailed(e.to_string()))??;
+        // Let `part_guard` clean up the downloaded .tar.bz2 archive automatically.
+        return Ok(dest);
+    }
+
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 0..6u32 {
         match tokio::fs::rename(&part_path, &dest).await {
@@ -449,6 +589,46 @@ where
     Err(AiError::Io(last_err.unwrap_or_else(|| {
         std::io::Error::other("Failed to finalize downloaded Whisper model")
     })))
+}
+
+/// Safely extracts ONLY the 4 required regular Parakeet ONNX files (`encoder.int8.onnx`,
+/// `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt`) from a verified `.tar.bz2` archive,
+/// rejecting symlinks, path traversal, and oversized files.
+fn extract_parakeet_archive(archive_path: &Path, stage_dir: &Path) -> Result<(), AiError> {
+    const MAX_SINGLE_FILE_BYTES: u64 = 1_500 * 1024 * 1024;
+    fs::create_dir_all(stage_dir)?;
+    let file = fs::File::open(archive_path)?;
+    let decoder = bzip2::read::BzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+
+    for entry_res in archive.entries()? {
+        let entry = entry_res?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let size = entry.header().size()?;
+        if size > MAX_SINGLE_FILE_BYTES {
+            return Err(AiError::DownloadFailed(
+                "Parakeet archive contains an unexpectedly large file.".into(),
+            ));
+        }
+        let path = entry.path()?;
+        let Some(leaf) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !PARAKEET_REQUIRED_FILES.iter().any(|(req, _)| *req == leaf) {
+            continue;
+        }
+        let out_path = stage_dir.join(leaf);
+        let mut out_file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_path)?;
+        std::io::copy(&mut entry.take(MAX_SINGLE_FILE_BYTES + 1), &mut out_file)?;
+        out_file.sync_all()?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,8 +695,12 @@ where
     if !is_valid_installed_model(&model_path, &spec) {
         return Err(AiError::ModelNotDownloaded(model_id.to_string()));
     }
-    // Strictly locate `whisper-cli` (whisper.cpp); do not fall back to OpenAI's Python `whisper` CLI.
-    let whisper_bin = locate_binary("whisper-cli").ok_or(AiError::RuntimeNotFound)?;
+    let runtime_bin = match spec.engine {
+        CaptionEngine::Whisper => locate_binary("whisper-cli").ok_or(AiError::RuntimeNotFound)?,
+        CaptionEngine::Parakeet => {
+            locate_binary("sherpa-onnx-offline").ok_or(AiError::RuntimeNotFound)?
+        }
+    };
 
     let progress_cb = Arc::new(Mutex::new(on_progress));
     let emit = |stage: &str, pct: u8, detail: String| {
@@ -561,27 +745,44 @@ where
     emit("analyzing", 14, "Detecting speech…".into());
 
     // Analyze 16 kHz mono PCM samples to locate active speech clusters and build an RMS envelope.
-    // Skipping long silent stretches both speeds up large models and prevents `large-v3-turbo` from
-    // stretching a single timestamp from 00:00 across leading silence.
     let wav_bytes = fs::read(&wav_path)?;
     let samples = read_pcm16_wav_samples(&wav_bytes);
     let total_ms = ((samples.len() as i64) * 1_000) / 16_000;
     let rms_frames = compute_frame_rms(&samples);
     let speech_analysis = detect_speech_clusters(&rms_frames, total_ms);
 
-    let clusters: Vec<(i64, i64)> = match speech_analysis.clusters {
-        SpeechClusters::Silent => {
-            emit("done", 100, "No speech detected.".into());
-            return Ok(Vec::new());
-        }
-        SpeechClusters::Regions(regions) => regions,
-        SpeechClusters::FullTrack => vec![(0, total_ms.max(1))],
-    };
+    if matches!(speech_analysis.clusters, SpeechClusters::Silent) {
+        emit("done", 100, "No speech detected.".into());
+        return Ok(Vec::new());
+    }
 
     let threads = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(2, 8))
         .unwrap_or(4)
         .to_string();
+
+    if spec.engine == CaptionEngine::Parakeet {
+        let segments = transcribe_parakeet_chunks(
+            &runtime_bin,
+            &model_path,
+            &wav_path,
+            &samples,
+            total_ms,
+            &run_dir,
+            &threads,
+            cancel,
+            &emit,
+        )?;
+        emit("saving", 97, "Saving captions…".into());
+        return Ok(segments);
+    }
+
+    let clusters: Vec<(i64, i64)> = match speech_analysis.clusters {
+        SpeechClusters::Silent => unreachable!(),
+        SpeechClusters::Regions(regions) => regions,
+        SpeechClusters::FullTrack => vec![(0, total_ms.max(1))],
+    };
+
     let lang = if spec.multilingual { "auto" } else { "en" };
 
     let total_clusters = clusters.len().max(1);
@@ -628,48 +829,72 @@ where
         let whisper_timeout =
             Duration::from_secs((cluster_audio_secs.saturating_mul(4) + 5 * 60).max(15 * 60));
 
-        let whisper_args: Vec<OsString> = vec![
-            OsString::from("-m"),
-            model_path.as_os_str().to_os_string(),
-            OsString::from("-f"),
-            input_wav.as_os_str().to_os_string(),
-            OsString::from("-l"),
-            OsString::from(lang),
-            OsString::from("-t"),
-            OsString::from(&threads),
-            OsString::from("-sns"),
-            OsString::from("-ml"),
-            OsString::from("60"),
-            OsString::from("-sow"),
-            OsString::from("-pp"),
-            OsString::from("-osrt"),
-            OsString::from("-of"),
-            out_prefix.as_os_str().to_os_string(),
-        ];
+        let build_whisper_args = |disable_gpu: bool| -> Vec<OsString> {
+            let mut args: Vec<OsString> = vec![
+                OsString::from("-m"),
+                model_path.as_os_str().to_os_string(),
+                OsString::from("-f"),
+                input_wav.as_os_str().to_os_string(),
+                OsString::from("-l"),
+                OsString::from(lang),
+                OsString::from("-t"),
+                OsString::from(&threads),
+                OsString::from("-sns"),
+                OsString::from("-ml"),
+                OsString::from("60"),
+                OsString::from("-sow"),
+                OsString::from("-pp"),
+                OsString::from("-osrt"),
+                OsString::from("-of"),
+                out_prefix.as_os_str().to_os_string(),
+            ];
+            if disable_gpu {
+                args.push(OsString::from("-ng"));
+            }
+            args
+        };
 
-        let cb_for_stderr = Arc::clone(&progress_cb);
-        let span = next_pct.saturating_sub(base_pct);
-        let label_for_stderr = chunk_label.clone();
-        let (status, stdout, stderr) = run_binary_cancellable_background_with_stderr_lines(
-            &whisper_bin,
-            &whisper_args,
-            whisper_timeout,
-            cancel,
-            64 * 1024,
-            64 * 1024,
-            move |line| {
-                if let Some(local_pct) = parse_whisper_progress_line(line) {
-                    let mapped = base_pct + ((u16::from(local_pct) * u16::from(span)) / 100) as u8;
-                    if let Ok(mut cb) = cb_for_stderr.lock() {
-                        cb(TranscriptionProgress {
-                            stage: "transcribing".into(),
-                            progress_pct: mapped.min(95),
-                            detail: label_for_stderr.clone(),
-                        });
+        let run_whisper = |disable_gpu: bool| {
+            let args = build_whisper_args(disable_gpu);
+            let cb_for_stderr = Arc::clone(&progress_cb);
+            let span = next_pct.saturating_sub(base_pct);
+            let label_for_stderr = if disable_gpu {
+                format!("{chunk_label} (CPU fallback)")
+            } else {
+                chunk_label.clone()
+            };
+            run_binary_cancellable_background_with_stderr_lines(
+                &runtime_bin,
+                &args,
+                whisper_timeout,
+                cancel,
+                64 * 1024,
+                64 * 1024,
+                move |line| {
+                    if let Some(local_pct) = parse_whisper_progress_line(line) {
+                        let mapped =
+                            base_pct + ((u16::from(local_pct) * u16::from(span)) / 100) as u8;
+                        if let Ok(mut cb) = cb_for_stderr.lock() {
+                            cb(TranscriptionProgress {
+                                stage: "transcribing".into(),
+                                progress_pct: mapped.min(95),
+                                detail: label_for_stderr.clone(),
+                            });
+                        }
                     }
-                }
-            },
-        )?;
+                },
+            )
+        };
+
+        // Run GPU-accelerated `whisper-cli` (Vulkan on Windows, Metal on macOS) and automatically
+        // fall back to CPU (`-ng`) if a GPU driver or VRAM limit causes a failure.
+        let (mut status, mut stdout, mut stderr) = run_whisper(false)?;
+        if !status.success() && !cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let (fb_status, fb_stdout, fb_stderr) = run_whisper(true)?;
+            status = fb_status;
+            stdout = fb_stdout;
+            stderr = fb_stderr;
+        }
 
         if !status.success() {
             let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
@@ -989,6 +1214,316 @@ fn parse_whisper_progress_line(line: &str) -> Option<u8> {
     let num_str = after.strip_suffix('%').unwrap_or(after).trim();
     let pct: u16 = num_str.parse().ok()?;
     Some(pct.min(100) as u8)
+}
+
+#[derive(Debug, Deserialize)]
+struct ParakeetJsonOutput {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    tokens: Vec<String>,
+    #[serde(default)]
+    timestamps: Vec<f64>,
+    #[serde(default)]
+    durations: Vec<f64>,
+}
+
+/// Runs bundled `sherpa-onnx-offline` with an installed NVIDIA Parakeet TDT ONNX model.
+/// Processes normal clips (<= 75 s) in a single pass and chunks longer clips into <= 75 s
+/// windows passed in one invocation so the ONNX model only loads once.
+#[allow(clippy::too_many_arguments)]
+fn transcribe_parakeet_chunks<E>(
+    sherpa_bin: &Path,
+    model_dir: &Path,
+    full_wav_path: &Path,
+    samples: &[i16],
+    total_ms: i64,
+    run_dir: &Path,
+    threads: &str,
+    cancel: Option<&AtomicBool>,
+    emit: &E,
+) -> Result<Vec<CaptionSegment>, AiError>
+where
+    E: Fn(&str, u8, String),
+{
+    const MAX_CHUNK_MS: i64 = 75_000;
+    let mut chunk_specs: Vec<(PathBuf, i64, i64)> = Vec::new();
+    if total_ms <= MAX_CHUNK_MS || samples.is_empty() {
+        chunk_specs.push((full_wav_path.to_path_buf(), 0, total_ms.max(1)));
+    } else {
+        let mut offset_ms = 0i64;
+        let mut idx = 0usize;
+        while offset_ms < total_ms {
+            let end_ms = (offset_ms + MAX_CHUNK_MS).min(total_ms);
+            let s_idx = ((offset_ms as usize) * 16).min(samples.len());
+            let e_idx = ((end_ms as usize) * 16).min(samples.len());
+            if e_idx > s_idx {
+                let chunk_wav = run_dir.join(format!("parakeet_chunk_{idx}.wav"));
+                fs::write(
+                    &chunk_wav,
+                    pcm16_i16_wav_bytes(&samples[s_idx..e_idx], 16_000),
+                )?;
+                chunk_specs.push((chunk_wav, offset_ms, end_ms));
+                idx += 1;
+            }
+            offset_ms = end_ms;
+        }
+    }
+
+    emit(
+        "transcribing",
+        28,
+        "Transcribing with NVIDIA Parakeet…".into(),
+    );
+
+    let mut enc_arg = OsString::from("--encoder=");
+    enc_arg.push(model_dir.join("encoder.int8.onnx").as_os_str());
+    let mut dec_arg = OsString::from("--decoder=");
+    dec_arg.push(model_dir.join("decoder.int8.onnx").as_os_str());
+    let mut join_arg = OsString::from("--joiner=");
+    join_arg.push(model_dir.join("joiner.int8.onnx").as_os_str());
+    let mut tok_arg = OsString::from("--tokens=");
+    tok_arg.push(model_dir.join("tokens.txt").as_os_str());
+
+    let mut args: Vec<OsString> = vec![
+        enc_arg,
+        dec_arg,
+        join_arg,
+        tok_arg,
+        OsString::from("--model-type=nemo_transducer"),
+        OsString::from("--decoding-method=greedy_search"),
+        OsString::from("--provider=cpu"),
+        OsString::from(format!("--num-threads={threads}")),
+    ];
+    for (wav, _, _) in &chunk_specs {
+        args.push(wav.as_os_str().to_os_string());
+    }
+
+    let audio_secs = (total_ms.max(0) / 1_000) as u64;
+    let timeout = Duration::from_secs((audio_secs.saturating_mul(2) + 5 * 60).max(10 * 60));
+
+    let (status, stdout, stderr) = run_binary_cancellable_background(
+        sherpa_bin,
+        &args,
+        timeout,
+        cancel,
+        4 * 1024 * 1024,
+        128 * 1024,
+    )?;
+
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
+        let stdout_str = String::from_utf8_lossy(&stdout).trim().to_string();
+        let detail = if !stderr_str.is_empty() {
+            stderr_str
+        } else if !stdout_str.is_empty() {
+            stdout_str
+        } else {
+            format!(
+                "sherpa-onnx-offline exited with status {}",
+                status
+                    .code()
+                    .map_or_else(|| "terminated by signal".to_string(), |c| c.to_string())
+            )
+        };
+        return Err(AiError::ExecutionFailed(detail));
+    }
+
+    emit("transcribing", 92, "Formatting captions…".into());
+
+    let stdout_str = String::from_utf8_lossy(&stdout);
+    let parsed_outputs = parse_parakeet_stdout_results(&stdout_str);
+    let mut all_segments = Vec::new();
+    for (idx, parsed) in parsed_outputs.into_iter().enumerate() {
+        let (chunk_start_ms, chunk_end_ms) = chunk_specs
+            .get(idx)
+            .map_or((0, total_ms.max(1)), |(_, s, e)| (*s, *e));
+        let mut segs = group_parakeet_tokens_to_captions(&parsed, chunk_start_ms, chunk_end_ms);
+        all_segments.append(&mut segs);
+    }
+
+    all_segments.sort_by_key(|s| (s.start_ms, s.end_ms));
+    for (idx, seg) in all_segments.iter_mut().enumerate() {
+        seg.id = (idx + 1) as u32;
+    }
+    Ok(all_segments)
+}
+
+fn parse_parakeet_stdout_results(stdout: &str) -> Vec<ParakeetJsonOutput> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            if let Ok(parsed) = serde_json::from_str::<ParakeetJsonOutput>(trimmed) {
+                out.push(parsed);
+            }
+        }
+    }
+    out
+}
+
+/// Converts Parakeet's SentencePiece/BPE tokens and native per-token timestamps/durations into
+/// clean, natural 1–2 line subtitle cues aligned tightly to actual speech.
+fn group_parakeet_tokens_to_captions(
+    result: &ParakeetJsonOutput,
+    offset_ms: i64,
+    max_end_ms: i64,
+) -> Vec<CaptionSegment> {
+    const MAX_CUE_CHARS: usize = 54;
+    const MAX_CUE_MS: i64 = 4_500;
+    const PAUSE_SPLIT_MS: i64 = 750;
+    const SENTENCE_PAUSE_MS: i64 = 250;
+
+    if result.tokens.is_empty() || result.timestamps.is_empty() {
+        let trimmed = result.text.trim();
+        if trimmed.is_empty() || is_non_speech_artifact(trimmed) {
+            return Vec::new();
+        }
+        return vec![CaptionSegment {
+            id: 1,
+            start_ms: offset_ms.max(0),
+            end_ms: max_end_ms.max(offset_ms + 500),
+            text: trimmed.to_string(),
+        }];
+    }
+
+    struct WordSpan {
+        text: String,
+        start_ms: i64,
+        end_ms: i64,
+    }
+
+    let n = result.tokens.len().min(result.timestamps.len());
+    let mut words: Vec<WordSpan> = Vec::new();
+
+    for i in 0..n {
+        let raw_tok = result.tokens[i].replace('\u{2581}', " ");
+        if raw_tok.is_empty() {
+            continue;
+        }
+        let start_s = result.timestamps[i];
+        if !start_s.is_finite() || start_s < 0.0 {
+            continue;
+        }
+        let dur_s = result
+            .durations
+            .get(i)
+            .copied()
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.08);
+        let tok_start = offset_ms.saturating_add((start_s * 1_000.0).round() as i64);
+        let tok_end = offset_ms
+            .saturating_add(((start_s + dur_s) * 1_000.0).round() as i64)
+            .max(tok_start + 40);
+
+        let starts_new_word = raw_tok.starts_with(char::is_whitespace) || words.is_empty();
+        let piece = raw_tok.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let is_attached_punct = piece.len() == 1
+            && matches!(
+                piece.as_bytes()[0],
+                b'.' | b',' | b'!' | b'?' | b';' | b':' | b'\'' | b')' | b']'
+            );
+
+        if starts_new_word && !is_attached_punct {
+            words.push(WordSpan {
+                text: piece.to_string(),
+                start_ms: tok_start,
+                end_ms: tok_end,
+            });
+        } else if let Some(last) = words.last_mut() {
+            last.text.push_str(piece);
+            last.end_ms = last.end_ms.max(tok_end);
+        } else {
+            words.push(WordSpan {
+                text: piece.to_string(),
+                start_ms: tok_start,
+                end_ms: tok_end,
+            });
+        }
+    }
+
+    if words.is_empty() {
+        return Vec::new();
+    }
+
+    let mut cues: Vec<CaptionSegment> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_start = 0i64;
+    let mut cur_end = 0i64;
+    let mut cur_words = 0usize;
+
+    let flush_cue = |cues: &mut Vec<CaptionSegment>,
+                     text: &mut String,
+                     start: i64,
+                     end: i64,
+                     count: &mut usize| {
+        let clean = text.trim().to_string();
+        text.clear();
+        *count = 0;
+        if clean.is_empty() || is_non_speech_artifact(&clean) {
+            return;
+        }
+        let clamped_start = start.max(0);
+        let clamped_end = end
+            .min(max_end_ms.max(clamped_start + 200))
+            .max(clamped_start + 200);
+        cues.push(CaptionSegment {
+            id: (cues.len() + 1) as u32,
+            start_ms: clamped_start,
+            end_ms: clamped_end,
+            text: clean,
+        });
+    };
+
+    for (idx, w) in words.iter().enumerate() {
+        if cur_words == 0 {
+            cur_text.push_str(&w.text);
+            cur_start = w.start_ms;
+            cur_end = w.end_ms;
+            cur_words = 1;
+        } else {
+            let gap = w.start_ms - cur_end;
+            let projected_len = cur_text.len() + 1 + w.text.len();
+            let projected_dur = w.end_ms - cur_start;
+            let prev_ended_sentence = cur_text.ends_with(['.', '!', '?']);
+            let should_split = gap >= PAUSE_SPLIT_MS
+                || projected_len > MAX_CUE_CHARS
+                || projected_dur > MAX_CUE_MS
+                || (prev_ended_sentence && (cur_words >= 3 || gap >= SENTENCE_PAUSE_MS));
+            if should_split {
+                flush_cue(
+                    &mut cues,
+                    &mut cur_text,
+                    cur_start,
+                    cur_end.saturating_add(120).min(w.start_ms),
+                    &mut cur_words,
+                );
+                cur_text.push_str(&w.text);
+                cur_start = w.start_ms;
+                cur_end = w.end_ms;
+                cur_words = 1;
+            } else {
+                cur_text.push(' ');
+                cur_text.push_str(&w.text);
+                cur_end = cur_end.max(w.end_ms);
+                cur_words += 1;
+            }
+        }
+        if idx + 1 == words.len() {
+            flush_cue(
+                &mut cues,
+                &mut cur_text,
+                cur_start,
+                cur_end.saturating_add(180),
+                &mut cur_words,
+            );
+        }
+    }
+
+    cues
 }
 
 struct SrtLines<'a> {
@@ -1335,6 +1870,8 @@ pub fn transcribe_wake_snippet(
         "-nt".into(),
         "-np".into(),
         "-sns".into(),
+        // Keep background wake-word listening on CPU so it never competes with fullscreen games for GPU/VRAM.
+        "-ng".into(),
     ];
     if let Some(phrase) = prompt_phrase.map(str::trim).filter(|p| !p.is_empty()) {
         args.push("--prompt".into());
@@ -1560,5 +2097,35 @@ mod tests {
             Some(100)
         );
         assert_eq!(parse_whisper_progress_line("unrelated log line"), None);
+    }
+
+    #[test]
+    fn parakeet_catalog_and_token_timestamp_caption_grouping_work_end_to_end() {
+        let models = available_whisper_models(None);
+        let parakeet_models: Vec<_> = models
+            .iter()
+            .filter(|m| m.engine == CaptionEngine::Parakeet)
+            .collect();
+        assert_eq!(parakeet_models.len(), 3);
+        for m in &parakeet_models {
+            assert!(
+                expected_model_sha256(&m.id).is_some(),
+                "missing pinned SHA-256 for {}",
+                m.id
+            );
+        }
+
+        // Exact stdout JSON captured from live `sherpa-onnx-offline` Parakeet TDT run
+        let raw = r#"{"lang": "", "emotion": "", "event": "", "text": "Test, test, test. Clip that.", "timestamps": [15.84, 16.00, 16.16, 16.24, 16.32, 16.48, 16.64, 16.72, 17.20, 17.36, 17.44, 17.60, 17.84, 17.92], "durations": [0.16, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.16, 0.16, 0.08, 0.08, 0.08, 0.08, 0.08], "tokens":[" T", "est", ",", " t", "est", ",", " t", "est", ".", " C", "l", "ip", " that", "."]}"#;
+        let parsed = parse_parakeet_stdout_results(raw);
+        assert_eq!(parsed.len(), 1);
+        let cues = group_parakeet_tokens_to_captions(&parsed[0], 0, 18_500);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "Test, test, test.");
+        assert_eq!(cues[0].start_ms, 15_840);
+        assert!(cues[0].end_ms <= 17_360);
+        assert_eq!(cues[1].text, "Clip that.");
+        assert_eq!(cues[1].start_ms, 17_360);
+        assert!(cues[1].end_ms >= 18_000);
     }
 }
