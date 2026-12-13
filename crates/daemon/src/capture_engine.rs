@@ -1476,9 +1476,22 @@ fn build_capture_profiles(
                     ]);
                 }
                 let grab = format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1");
+                // FFmpeg's `ddagrab` D3D11 FP16 cursor shader blends monochrome/masked cursors
+                // incorrectly onto `output_fmt=16bit` (`R16G16B16A16_FLOAT`), producing a solid
+                // black 32x32 square. Disable `draw_mouse` on 16-bit HDR grabs until upstream fixes it.
+                let grab_hdr =
+                    format!("ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=0");
                 let scaled_dims = selected_mon
                     .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h));
-                let placebo_size = scaled_dims
+                let hdr_scaled_dims = selected_mon.and_then(|(_, m)| {
+                    fit_within(
+                        m.width,
+                        m.height,
+                        target_w.min(CPU_CONVERT_MAX_W),
+                        target_h.min(CPU_CONVERT_MAX_H),
+                    )
+                });
+                let placebo_size = hdr_scaled_dims
                     .map(|(w, h)| format!("w={w}:h={h}:"))
                     .unwrap_or_default();
 
@@ -1497,9 +1510,10 @@ fn build_capture_profiles(
                         };
                         let hdr_enc = ffmpeg_video_encoder_name(backend, hdr_codec);
                         let filter = format!(
-                            "{grab}:output_fmt=16bit,hwdownload,format=rgbaf16le,\
+                            "{grab_hdr}:output_fmt=16bit,hwdownload,format=rgbaf16le,\
                              libplacebo={placebo_size}format=p010le:colorspace=bt2020nc:\
-                             color_primaries=bt2020:color_trc=smpte2084:range=tv[v]"
+                             color_primaries=bt2020:color_trc=smpte2084:range=tv:\
+                             dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
                         );
                         let mut input_args = dda_args.clone();
                         input_args.extend(["-filter_complex".into(), filter]);
@@ -1534,10 +1548,11 @@ fn build_capture_profiles(
                     if config.recording.hdr_auto_tonemap || config.recording.hdr_enabled {
                         let sdr_scale = (80.0 / hdr_info.sdr_white_nits).clamp(0.10, 1.0);
                         let filter = format!(
-                            "{grab}:output_fmt=16bit,hwdownload,format=rgbaf16le,\
+                            "{grab_hdr}:output_fmt=16bit,hwdownload,format=rgbaf16le,\
                              libplacebo={placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
                              color_primaries=bt709:color_trc=bt709:range=tv:\
-                             tonemapping=bt.2390:contrast={sdr_scale:.4}:peak_detect=false[v]"
+                             tonemapping=bt.2390:contrast={sdr_scale:.4}:peak_detect=false:\
+                             dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
                         );
                         let mut input_args = dda_args.clone();
                         input_args.extend(["-filter_complex".into(), filter]);

@@ -21,6 +21,13 @@ interface VideoPlayerProps extends VideoProps {
   overlay?: React.ReactNode;
   /** Optional caption segments rendered live inside the player stage (normal + fullscreen). */
   captions?: CaptionSegment[];
+  /** Hides the floating player scrub/control overlay while inline (e.g. inside the NLE Editor), showing controls only when fullscreen. */
+  hideInlineControls?: boolean;
+  /** Controlled captions visibility when the host renders its own CC toggle. */
+  showCaptions?: boolean;
+  onToggleCaptions?: () => void;
+  /** Optional ref populated with a callback that toggles fullscreen on this player stage. */
+  fullscreenControlRef?: React.MutableRefObject<(() => void) | null>;
   className?: string;
   stageStyle?: React.CSSProperties;
 }
@@ -34,6 +41,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   videoRef: externalRef,
   overlay,
   captions,
+  hideInlineControls = false,
+  showCaptions: controlledShowCaptions,
+  onToggleCaptions,
+  fullscreenControlRef,
   className,
   stageStyle,
   style,
@@ -55,9 +66,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [volume, setVolume] = useState(1);
   const [fullscreen, setFullscreen] = useState(false);
   const [filled, setFilled] = useState(false);
-  const [showCaptions, setShowCaptions] = useState(true);
+  const [internalShowCaptions, setInternalShowCaptions] = useState(true);
+  const showCaptions = controlledShowCaptions ?? internalShowCaptions;
   const showCaptionsRef = useRef(showCaptions);
   showCaptionsRef.current = showCaptions;
+  const handleToggleCaptions = () => {
+    if (onToggleCaptions) onToggleCaptions();
+    else setInternalShowCaptions((v) => !v);
+  };
   const [idle, setIdle] = useState(false);
   const idleTimer = useRef(0);
 
@@ -239,6 +255,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     [],
   );
 
+  const toggleFullscreenRef = useRef<() => void>(() => {});
+  toggleFullscreenRef.current = toggleFullscreen;
+  useEffect(() => {
+    if (!fullscreenControlRef) return;
+    fullscreenControlRef.current = () => toggleFullscreenRef.current();
+    return () => {
+      fullscreenControlRef.current = null;
+    };
+  }, [fullscreenControlRef]);
+
   const wake = () => {
     setIdle(false);
     window.clearTimeout(idleTimer.current);
@@ -246,16 +272,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
-  const hideControls = idle && !paused;
   const isFull = fullscreen || filled;
+  const showOverlayControls = !hideInlineControls || isFull;
+  const hideControls = showOverlayControls && idle && !paused;
 
   return (
     <div
       ref={stageRef}
-      className={`player-stage ${hideControls ? 'is-idle' : ''} ${filled ? 'is-filled' : ''} ${className ?? ''}`}
+      className={`player-stage ${hideControls ? 'is-idle' : ''} ${!showOverlayControls ? 'is-editor-monitor' : ''} ${filled ? 'is-filled' : ''} ${className ?? ''}`}
       style={stageStyle}
-      onPointerMove={wake}
-      onPointerLeave={() => !paused && setIdle(true)}
+      onPointerMove={showOverlayControls ? wake : undefined}
+      onPointerLeave={showOverlayControls ? () => !paused && setIdle(true) : undefined}
     >
       <video
         {...videoProps}
@@ -299,7 +326,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         aria-live="off"
         style={{ display: 'none' }}
       />
-      <div className="player-controls" onClick={(e) => e.stopPropagation()}>
+      {showOverlayControls && (
+        <div className="player-controls" onClick={(e) => e.stopPropagation()}>
         <div
           className="player-scrub"
           role="slider"
@@ -365,7 +393,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               aria-label={showCaptions ? 'Hide captions' : 'Show captions'}
               aria-pressed={showCaptions}
               title={showCaptions ? 'Hide captions' : 'Show captions'}
-              onClick={() => setShowCaptions((v) => !v)}
+              onClick={handleToggleCaptions}
             >
               <Subtitles size={15} />
             </button>
@@ -382,6 +410,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </button>
         </div>
       </div>
+      )}
     </div>
   );
 };

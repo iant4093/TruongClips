@@ -326,27 +326,49 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   toggleReplayEnabled: async () => {
-    const current = get().daemonStatus?.replay_enabled ?? get().config?.buffer.enabled ?? true;
+    const prevStatus = get().daemonStatus;
+    const prevConfig = get().config;
+    const current = prevStatus?.replay_enabled ?? prevConfig?.buffer.enabled ?? true;
     const next = !current;
+    // Optimistically flip state so the button/switch transitions cleanly in one frame.
+    set({
+      daemonStatus: prevStatus
+        ? {
+            ...prevStatus,
+            replay_enabled: next,
+            state:
+              prevStatus.state === 'recording_session'
+                ? prevStatus.state
+                : next
+                  ? 'buffering'
+                  : 'idle',
+          }
+        : prevStatus,
+      config: prevConfig ? { ...prevConfig, buffer: { ...prevConfig.buffer, enabled: next } } : prevConfig,
+    });
     try {
       const msg = await api.setReplayEnabled(next);
       get().pushToast('info', msg);
-      set((s) => ({
-        config: s.config ? { ...s.config, buffer: { ...s.config.buffer, enabled: next } } : s.config,
-      }));
       await get().refreshDaemon();
     } catch (err) {
+      set({ daemonStatus: prevStatus, config: prevConfig });
       get().pushToast('error', String(err));
     }
   },
 
   togglePrivacyMode: async () => {
-    const current = get().daemonStatus?.privacy_mode_active ?? false;
+    const prevStatus = get().daemonStatus;
+    const current = prevStatus?.privacy_mode_active ?? false;
+    const next = !current;
+    set({
+      daemonStatus: prevStatus ? { ...prevStatus, privacy_mode_active: next } : prevStatus,
+    });
     try {
-      const msg = await api.setPrivacyMode(!current);
+      const msg = await api.setPrivacyMode(next);
       get().pushToast('info', msg);
       await get().refreshDaemon();
     } catch (err) {
+      set({ daemonStatus: prevStatus });
       get().pushToast('error', String(err));
     }
   },

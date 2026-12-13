@@ -111,30 +111,118 @@ pub enum ChimeKind {
     RecordingStarted,
     RecordingStopped,
     BookmarkDropped,
+    ReplayEnabled,
+    ReplayDisabled,
+    MicMuted,
+    MicUnmuted,
     Warning,
 }
 
-/// Synthesizes a subtle, zero-overlay PCM WAV audio chime in memory.
+/// Synthesizes a soft, warm, studio-friendly PCM WAV chime in memory with overlapping harmonic
+/// notes, gentle raised-cosine attack, natural exponential decay, and zero-padded tails so
+/// playback never pops or startles over headphones.
 pub fn synthesize_chime_wav(kind: ChimeKind) -> Vec<u8> {
     let sample_rate = 44_100u32;
-    let notes: &[(f32, f32)] = match kind {
-        ChimeKind::ReplaySaved => &[(587.33, 0.08), (880.0, 0.14)],
-        ChimeKind::RecordingStarted => &[(523.25, 0.09), (659.25, 0.11)],
-        ChimeKind::RecordingStopped => &[(659.25, 0.09), (440.0, 0.12)],
-        ChimeKind::BookmarkDropped => &[(783.99, 0.09)],
-        ChimeKind::Warning => &[(330.0, 0.11), (261.63, 0.15)],
+
+    // Each note is `(start_secs, freq_hz, dur_secs, decay_rate, harmonic_warmth, gain)`.
+    // Peak output is kept around -21 dBFS (~0.09) so chimes stay subtle and friendly.
+    let notes: &[(f32, f32, f32, f32, f32, f32)] = match kind {
+        // Warm, pleasant ascending fifth glassy bell (C5 -> G5)
+        ChimeKind::ReplaySaved => &[
+            (0.00, 523.25, 0.22, 11.0, 0.14, 0.080),
+            (0.075, 783.99, 0.30, 8.5, 0.12, 0.090),
+        ],
+        // Crisp, friendly rising triad pluck (E5 -> G#5 -> B5)
+        ChimeKind::RecordingStarted => &[
+            (0.00, 659.25, 0.14, 15.0, 0.16, 0.075),
+            (0.065, 830.61, 0.15, 14.0, 0.14, 0.080),
+            (0.130, 987.77, 0.22, 10.0, 0.10, 0.085),
+        ],
+        // Calm, soft descending settle (G5 -> E5 -> C5)
+        ChimeKind::RecordingStopped => &[
+            (0.00, 783.99, 0.14, 14.0, 0.12, 0.075),
+            (0.070, 659.25, 0.15, 13.0, 0.12, 0.075),
+            (0.145, 523.25, 0.24, 9.0, 0.14, 0.080),
+        ],
+        // Delicate crystal tick-ping (A5 + soft octave shimmer)
+        ChimeKind::BookmarkDropped => &[
+            (0.00, 880.00, 0.18, 16.0, 0.10, 0.080),
+            (0.015, 1318.51, 0.14, 20.0, 0.04, 0.035),
+        ],
+        // Subtle rising power-on swell (D5 -> A5)
+        ChimeKind::ReplayEnabled => &[
+            (0.00, 587.33, 0.16, 13.0, 0.14, 0.070),
+            (0.070, 880.00, 0.22, 10.0, 0.10, 0.075),
+        ],
+        // Subtle falling power-off pulse (A4 -> D4)
+        ChimeKind::ReplayDisabled => &[
+            (0.00, 440.00, 0.15, 14.0, 0.12, 0.070),
+            (0.075, 293.66, 0.22, 10.5, 0.10, 0.070),
+        ],
+        // Soft muted wooden low double-tap (G4 -> D4)
+        ChimeKind::MicMuted => &[
+            (0.00, 392.00, 0.10, 22.0, 0.08, 0.075),
+            (0.065, 293.66, 0.14, 18.0, 0.06, 0.070),
+        ],
+        // Light, airy unmute chirp (D5 -> G5)
+        ChimeKind::MicUnmuted => &[
+            (0.00, 587.33, 0.11, 20.0, 0.12, 0.070),
+            (0.060, 783.99, 0.17, 14.0, 0.10, 0.080),
+        ],
+        // Mellow, non-jarring low-mid marimba double-tone (E4 -> C4)
+        ChimeKind::Warning => &[
+            (0.00, 329.63, 0.18, 12.0, 0.10, 0.080),
+            (0.110, 261.63, 0.24, 9.5, 0.08, 0.080),
+        ],
     };
 
-    let mut pcm = Vec::<i16>::new();
-    for &(freq, dur_secs) in notes {
-        let n = (sample_rate as f32 * dur_secs) as usize;
-        for i in 0..n {
+    let lead_secs = 0.008f32;
+    let tail_secs = 0.020f32;
+    let total_secs = notes
+        .iter()
+        .map(|&(start, _, dur, _, _, _)| start + dur)
+        .fold(0.0f32, f32::max)
+        + lead_secs
+        + tail_secs;
+    let total_samples = (sample_rate as f32 * total_secs).ceil() as usize;
+    let mut mix = vec![0.0f32; total_samples];
+
+    for &(start, freq, dur, decay, warmth, gain) in notes {
+        let start_idx = ((lead_secs + start) * sample_rate as f32) as usize;
+        let len = (dur * sample_rate as f32) as usize;
+        let attack_secs = 0.007f32;
+        let release_secs = 0.028f32;
+        for i in 0..len {
+            let idx = start_idx + i;
+            if idx >= mix.len() {
+                break;
+            }
             let t = i as f32 / sample_rate as f32;
-            let env = (t / 0.01).min(1.0) * ((dur_secs - t) / 0.025).clamp(0.0, 1.0);
-            let sample = (2.0 * PI * freq * t).sin() * env * 0.22;
-            pcm.push((sample * i16::MAX as f32) as i16);
+            // Smooth raised-cosine attack prevents click transients.
+            let atk = if t < attack_secs {
+                0.5 - 0.5 * (PI * t / attack_secs).cos()
+            } else {
+                1.0
+            };
+            let rel = if dur - t < release_secs {
+                let r = ((dur - t) / release_secs).clamp(0.0, 1.0);
+                0.5 - 0.5 * (PI * r).cos()
+            } else {
+                1.0
+            };
+            let env = atk * rel * (-t * decay).exp();
+            // Fundamental + soft warm 2nd harmonic that decays faster like a real acoustic bell.
+            let fundamental = (2.0 * PI * freq * t).sin();
+            let overtone = (2.0 * PI * (freq * 2.0) * t).sin() * (-t * decay * 1.8).exp();
+            let sample = (fundamental + warmth * overtone) * env * gain;
+            mix[idx] += sample;
         }
     }
+
+    let pcm: Vec<i16> = mix
+        .into_iter()
+        .map(|s| (s.clamp(-0.95, 0.95) * i16::MAX as f32) as i16)
+        .collect();
 
     encode_pcm16_wav(&pcm, sample_rate, 1)
 }
@@ -193,9 +281,40 @@ mod tests {
 
     #[test]
     fn chime_wav_has_valid_riff_header() {
-        let wav = synthesize_chime_wav(ChimeKind::ReplaySaved);
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert!(wav.len() > 44);
+        let all = [
+            ChimeKind::ReplaySaved,
+            ChimeKind::RecordingStarted,
+            ChimeKind::RecordingStopped,
+            ChimeKind::BookmarkDropped,
+            ChimeKind::ReplayEnabled,
+            ChimeKind::ReplayDisabled,
+            ChimeKind::MicMuted,
+            ChimeKind::MicUnmuted,
+            ChimeKind::Warning,
+        ];
+        let mut rendered = Vec::with_capacity(all.len());
+        for kind in all {
+            let wav = synthesize_chime_wav(kind);
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(&wav[8..12], b"WAVE");
+            assert!(wav.len() > 44);
+            // Verify gentle, non-jarring peak amplitude (<= 0.25 full scale).
+            let max_sample = wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_sample > 500 && max_sample < (i16::MAX as u16) / 4,
+                "{kind:?} peak sample out of gentle range: {max_sample}"
+            );
+            rendered.push(wav);
+        }
+        // Every action chime must be distinct.
+        for i in 0..rendered.len() {
+            for j in (i + 1)..rendered.len() {
+                assert_ne!(rendered[i], rendered[j], "chimes {i} and {j} must differ");
+            }
+        }
     }
 }

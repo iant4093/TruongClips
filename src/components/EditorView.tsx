@@ -189,6 +189,11 @@ export const EditorView: React.FC = () => {
   );
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const fullscreenControlRef = useRef<(() => void) | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playerMuted, setPlayerMuted] = useState(false);
+  const [playerVolume, setPlayerVolume] = useState(1);
+  const [showCaptions, setShowCaptions] = useState(true);
   const activeClipIdRef = useRef<string | null>(clipId);
   activeClipIdRef.current = clipId;
   const [currentMs, setCurrentMs] = useState(0);
@@ -1144,38 +1149,53 @@ export const EditorView: React.FC = () => {
         </div>
       </div>
 
-      {/* Video Stage + Traditional NLE Timeline */}
-      <div className="card" style={{ marginBottom: 14 }}>
-        {!videoSuspended ? (
-          <VideoPlayer
-            key={`${clip.id}-${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
-            videoRef={videoRef}
-            src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
-            captions={captions}
-            onLoadedMetadata={(e) => {
-              const dur = e.currentTarget.duration;
-              if (Number.isFinite(dur) && dur > 0) {
-                setMediaDurationMs(Math.round(dur * 1000));
-              }
-            }}
-            onTimeUpdate={handleTimeUpdate}
-            onEnded={handleEnded}
-            onError={(e) => {
-              const code = e.currentTarget.error?.code;
-              setPlaybackError(
-                code === 4
-                  ? clip.codec.toLowerCase() === 'hevc'
-                    ? "This clip is H.265, which can't play here. Export still works, and new clips use H.264."
-                    : `${clip.codec.toUpperCase()} can't play here. Export still works.`
-                  : "Can't open this file. It may have been moved or deleted.",
-              );
-            }}
-            stageStyle={stageStyle}
-            overlay={stageOverlays}
-          />
-        ) : (
-          <div style={stageStyle}>{stageOverlays}</div>
-        )}
+      {/* Unified NLE Video Monitor + Editor Timeline Deck */}
+      <div className="card editor-stage-card" style={{ marginBottom: 14 }}>
+        <div className="editor-stage-wrap">
+          {!videoSuspended ? (
+            <VideoPlayer
+              key={`${clip.id}-${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
+              videoRef={videoRef}
+              fullscreenControlRef={fullscreenControlRef}
+              hideInlineControls
+              showCaptions={showCaptions}
+              onToggleCaptions={() => setShowCaptions((v) => !v)}
+              src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
+              captions={captions}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
+              onVolumeChange={(e) => {
+                setPlayerMuted(e.currentTarget.muted);
+                setPlayerVolume(e.currentTarget.volume);
+              }}
+              onLoadedMetadata={(e) => {
+                const dur = e.currentTarget.duration;
+                if (Number.isFinite(dur) && dur > 0) {
+                  setMediaDurationMs(Math.round(dur * 1000));
+                }
+              }}
+              onTimeUpdate={handleTimeUpdate}
+              onEnded={() => {
+                setIsPlaying(false);
+                handleEnded();
+              }}
+              onError={(e) => {
+                const code = e.currentTarget.error?.code;
+                setPlaybackError(
+                  code === 4
+                    ? clip.codec.toLowerCase() === 'hevc'
+                      ? "This clip is H.265, which can't play here. Export still works, and new clips use H.264."
+                      : `${clip.codec.toUpperCase()} can't play here. Export still works.`
+                    : "Can't open this file. It may have been moved or deleted.",
+                );
+              }}
+              stageStyle={{ ...stageStyle, borderRadius: 7 }}
+              overlay={stageOverlays}
+            />
+          ) : (
+            <div style={{ ...stageStyle, borderRadius: 7 }}>{stageOverlays}</div>
+          )}
+        </div>
 
         <div className="card-body">
           <TimelineEditor
@@ -1188,6 +1208,36 @@ export const EditorView: React.FC = () => {
             bookmarks={bookmarks}
             waveform={waveform}
             abLoop={abLoop}
+            isPlaying={isPlaying}
+            muted={playerMuted}
+            volume={playerVolume}
+            hasCaptions={captions.length > 0}
+            showCaptions={showCaptions}
+            onTogglePlay={() => {
+              const v = videoRef.current;
+              if (!v) return;
+              if (v.paused) void v.play().catch(() => {});
+              else v.pause();
+            }}
+            onStepSeconds={(deltaSec) => seekTo(currentMs + deltaSec * 1000)}
+            onToggleMute={() => {
+              const v = videoRef.current;
+              if (!v) return;
+              v.muted = !v.muted;
+              if (!v.muted && v.volume === 0) v.volume = 0.5;
+              setPlayerMuted(v.muted);
+              setPlayerVolume(v.volume);
+            }}
+            onChangeVolume={(next) => {
+              const v = videoRef.current;
+              if (!v) return;
+              v.volume = next;
+              v.muted = next === 0;
+              setPlayerVolume(next);
+              setPlayerMuted(next === 0);
+            }}
+            onToggleCaptions={() => setShowCaptions((v) => !v)}
+            onToggleFullscreen={() => fullscreenControlRef.current?.()}
             onToggleAbLoop={() => setAbLoop((v) => !v)}
             onSeek={seekTo}
             onChangeTrimStart={(val) =>

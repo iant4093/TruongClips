@@ -1,5 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Repeat, RotateCcw, Scissors, X, ZoomIn, ZoomOut } from 'lucide-react';
+import {
+  Maximize,
+  Pause,
+  Play,
+  Repeat,
+  RotateCcw,
+  Scissors,
+  SkipBack,
+  SkipForward,
+  Subtitles,
+  Volume1,
+  Volume2,
+  VolumeX,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import type { BookmarkRecord, TimeRangeMs } from '../types/ipc';
 
 interface TimelineEditorProps {
@@ -12,6 +28,17 @@ interface TimelineEditorProps {
   bookmarks: BookmarkRecord[];
   waveform: number[];
   abLoop: boolean;
+  isPlaying: boolean;
+  muted: boolean;
+  volume: number;
+  hasCaptions: boolean;
+  showCaptions: boolean;
+  onTogglePlay: () => void;
+  onStepSeconds: (deltaSec: number) => void;
+  onToggleMute: () => void;
+  onChangeVolume: (vol: number) => void;
+  onToggleCaptions: () => void;
+  onToggleFullscreen: () => void;
   onToggleAbLoop: () => void;
   onSeek: (ms: number) => void;
   onChangeTrimStart: (ms: number) => void;
@@ -92,6 +119,17 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   bookmarks,
   waveform,
   abLoop,
+  isPlaying,
+  muted,
+  volume,
+  hasCaptions,
+  showCaptions,
+  onTogglePlay,
+  onStepSeconds,
+  onToggleMute,
+  onChangeVolume,
+  onToggleCaptions,
+  onToggleFullscreen,
   onToggleAbLoop,
   onSeek,
   onChangeTrimStart,
@@ -214,7 +252,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const inv = 1 / peak;
     return waveform.map((v) => {
       const linear = Math.min(1, Math.max(0, v * inv));
-      // Mild square-root compression exposes quiet dialogue without flattening loud hits.
       return Math.max(0.05, Math.pow(linear, 0.78));
     });
   }, [waveform]);
@@ -294,7 +331,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
     if (normalizedPeaks.length === 0) return;
 
-    // Fine 2px pitch (1.25px bar + 0.75px gap) for dense, detailed audio scrubbing
     const pitch = 2.5;
     const barW = 1.5;
     const barCount = Math.max(40, Math.floor(cssW / pitch));
@@ -311,7 +347,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       const midRatio = (startRatio + endRatio) * 0.5;
       const barMs = midRatio * safeDur;
 
-      // Sample max peak across the slice covered by this pixel column
       const pStart = Math.floor(startRatio * normalizedPeaks.length);
       const pEnd = Math.max(pStart + 1, Math.ceil(endRatio * normalizedPeaks.length));
       let amp = 0;
@@ -382,14 +417,129 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     applyZoom(ZOOM_LEVELS[nextIdx]);
   };
 
+  const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
+
   return (
     <div className="timeline-editor">
-      {/* Transport, Trim & Zoom Toolbar */}
+      {/* Row 1: Unified Editor Transport Deck (replaces redundant floating player overlay) */}
+      <div className="editor-transport-deck">
+        <div className="row" style={{ gap: 4 }}>
+          <button
+            type="button"
+            className="button button-primary timeline-play-btn"
+            aria-label={isPlaying ? 'Pause' : 'Play'}
+            title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+            onClick={onTogglePlay}
+          >
+            {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Step back 5 seconds"
+            title="Back 5s (J)"
+            onClick={() => onStepSeconds(-5)}
+          >
+            <SkipBack size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Step forward 5 seconds"
+            title="Forward 5s (L)"
+            onClick={() => onStepSeconds(5)}
+          >
+            <SkipForward size={14} />
+          </button>
+
+          <span className="editor-transport-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={muted ? 'Unmute' : 'Mute'}
+            title={muted ? 'Unmute' : 'Mute'}
+            onClick={onToggleMute}
+          >
+            <VolumeIcon size={14} />
+          </button>
+          <input
+            type="range"
+            className="player-volume"
+            aria-label="Volume"
+            min={0}
+            max={1}
+            step={0.05}
+            value={muted ? 0 : volume}
+            onChange={(e) => onChangeVolume(Number(e.target.value))}
+          />
+
+          <span className="editor-transport-sep" aria-hidden="true" />
+
+          <span className="editor-timecode tabular" title="Playhead / Total duration">
+            <strong>{formatTimecode(currentMs)}</strong>
+            <span className="muted"> / {trimEndUnbounded ? '—' : formatTimecode(safeDur)}</span>
+          </span>
+        </div>
+
+        <div className="row" style={{ gap: 6 }}>
+          {hasCaptions && (
+            <button
+              type="button"
+              className={`icon-button ${showCaptions ? 'is-active' : ''}`}
+              aria-label={showCaptions ? 'Hide captions' : 'Show captions'}
+              aria-pressed={showCaptions}
+              title={showCaptions ? 'Hide captions' : 'Show captions'}
+              onClick={onToggleCaptions}
+            >
+              <Subtitles size={14} />
+            </button>
+          )}
+          <div className="timeline-zoom-group" role="group" aria-label="Timeline zoom">
+            <button
+              type="button"
+              className="button button-quiet timeline-mini-btn"
+              disabled={zoom <= ZOOM_LEVELS[0]}
+              title="Zoom out timeline"
+              aria-label="Zoom out timeline"
+              onClick={() => stepZoom(-1)}
+            >
+              <ZoomOut size={12} />
+            </button>
+            <button
+              type="button"
+              className="button button-quiet timeline-mini-btn tabular"
+              title="Click to reset zoom (or Ctrl+scroll over waveform)"
+              onClick={() => applyZoom(1)}
+            >
+              {zoom}×
+            </button>
+            <button
+              type="button"
+              className="button button-quiet timeline-mini-btn"
+              disabled={zoom >= ZOOM_LEVELS[ZOOM_LEVELS.length - 1]}
+              title="Zoom in timeline for finer audio scrubbing"
+              aria-label="Zoom in timeline"
+              onClick={() => stepZoom(1)}
+            >
+              <ZoomIn size={12} />
+            </button>
+          </div>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Full screen"
+            title="Full screen preview"
+            onClick={onToggleFullscreen}
+          >
+            <Maximize size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Trim & Cut Actions */}
       <div className="timeline-toolbar">
         <div className="row-wrap" style={{ gap: 6 }}>
-          <span className="badge tabular" title="Playhead position">
-            {formatTimecode(currentMs)}
-          </span>
           <span className="badge tabular" title="Kept clip range">
             {formatTimecode(trimStartMs)} – {trimEndUnbounded ? 'End' : formatTimecode(trimEndMs)}
           </span>
@@ -432,36 +582,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           )}
         </div>
         <div className="row-wrap" style={{ gap: 6 }}>
-          <div className="timeline-zoom-group" role="group" aria-label="Timeline zoom">
-            <button
-              type="button"
-              className="button button-quiet timeline-mini-btn"
-              disabled={zoom <= ZOOM_LEVELS[0]}
-              title="Zoom out timeline"
-              aria-label="Zoom out timeline"
-              onClick={() => stepZoom(-1)}
-            >
-              <ZoomOut size={12} />
-            </button>
-            <button
-              type="button"
-              className="button button-quiet timeline-mini-btn tabular"
-              title="Click to reset zoom (or Ctrl+scroll over waveform)"
-              onClick={() => applyZoom(1)}
-            >
-              {zoom}×
-            </button>
-            <button
-              type="button"
-              className="button button-quiet timeline-mini-btn"
-              disabled={zoom >= ZOOM_LEVELS[ZOOM_LEVELS.length - 1]}
-              title="Zoom in timeline for finer audio scrubbing"
-              aria-label="Zoom in timeline"
-              onClick={() => stepZoom(1)}
-            >
-              <ZoomIn size={12} />
-            </button>
-          </div>
           <button
             type="button"
             className={`button timeline-mini-btn ${abLoop ? 'button-primary' : ''}`}
@@ -507,15 +627,15 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         </div>
       </div>
 
-      {/* Padded Scrollable Container so Trim Handles Never Touch or Clip Card Edges */}
+      {/* Row 3: Scrollbar-Free Waveform & Trim Track (horizontal scroll appears ONLY when zoomed > 1x) */}
       <div
         ref={scrollRef}
-        className="timeline-shell"
+        className={`timeline-shell ${zoom > 1 ? 'is-zoomed' : ''}`}
         onWheel={handleWheelZoom}
       >
         <div
           className="timeline-viewport"
-          style={{ width: `${zoom * 100}%` }}
+          style={{ width: zoom > 1 ? `${zoom * 100}%` : '100%' }}
         >
           <div
             ref={trackRef}
@@ -564,14 +684,12 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               className="timeline-track"
               onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
             >
-              {/* HiDPI Audio Waveform Canvas */}
               <canvas
                 ref={waveCanvasRef}
                 className="timeline-wave-canvas"
                 aria-hidden="true"
               />
 
-              {/* Shaded Trimmed-Out Regions */}
               {trimStartMs > 0 && (
                 <div
                   className="timeline-shade"
@@ -585,7 +703,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 />
               )}
 
-              {/* Active Kept Window Border */}
               <div
                 className="timeline-selection-frame"
                 style={{
@@ -594,7 +711,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 }}
               />
 
-              {/* Live Pending Cut Preview */}
               {pendingCutStart !== null && (
                 <div
                   className="timeline-cut-preview"
@@ -605,7 +721,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 />
               )}
 
-              {/* Middle Cut Blocks (resizable + removable directly on timeline) */}
               {middleCuts.map((cut, idx) => (
                 <div
                   key={`${cut.start_ms}-${cut.end_ms}-${idx}`}
@@ -650,17 +765,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 </div>
               ))}
 
-              {/* Hover Scrub Hairline + Live Timecode */}
-              {hoverMs !== null && !drag && (
-                <div
-                  className="timeline-hover-line"
-                  style={{ left: toPct(hoverMs) }}
-                  aria-hidden="true"
-                >
-                  <span className="timeline-hover-tip tabular">{formatTimecode(hoverMs)}</span>
-                </div>
-              )}
-
               {/* Left Trim Handle (In) */}
               <div
                 className={`timeline-trim-handle is-start ${drag?.kind === 'trim_start' ? 'is-active' : ''}`}
@@ -688,9 +792,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 }}
               >
                 <span className="timeline-handle-grip" />
-                {drag?.kind === 'trim_start' && (
-                  <span className="timeline-drag-tip tabular">{formatTimecode(trimStartMs)}</span>
-                )}
               </div>
 
               {/* Right Trim Handle (Out) */}
@@ -720,19 +821,27 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 }}
               >
                 <span className="timeline-handle-grip" />
-                {drag?.kind === 'trim_end' && (
-                  <span className="timeline-drag-tip tabular">{formatTimecode(trimEndMs)}</span>
-                )}
               </div>
+            </div>
 
-              {/* Playhead Needle */}
+            {/* Hover Scrub Hairline (kept inside timeline-canvas bounds so no vertical scroll ever triggers) */}
+            {hoverMs !== null && !drag && (
               <div
-                className="timeline-playhead"
-                style={{ left: toPct(currentMs) }}
-                onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
+                className="timeline-hover-line"
+                style={{ left: toPct(hoverMs) }}
+                aria-hidden="true"
               >
-                <span className="timeline-playhead-head" />
+                <span className="timeline-hover-tip tabular">{formatTimecode(hoverMs)}</span>
               </div>
+            )}
+
+            {/* Playhead Needle (spans full ruler + track inside timeline-canvas bounds) */}
+            <div
+              className="timeline-playhead"
+              style={{ left: toPct(currentMs) }}
+              onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
+            >
+              <span className="timeline-playhead-head" />
             </div>
           </div>
         </div>

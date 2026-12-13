@@ -125,7 +125,7 @@ impl AudioFeeds {
         for port in self.ports {
             args.extend([
                 "-thread_queue_size".into(),
-                "1024".into(),
+                "2048".into(),
                 // Raw PCM needs no probing; this keeps FFmpeg from waiting on it at startup.
                 "-probesize".into(),
                 "32".into(),
@@ -138,7 +138,7 @@ impl AudioFeeds {
                 "-ac".into(),
                 "2".into(),
                 "-i".into(),
-                format!("tcp://127.0.0.1:{port}?recv_buffer_size=8192"),
+                format!("tcp://127.0.0.1:{port}?recv_buffer_size=65536"),
             ]);
         }
         args
@@ -177,8 +177,9 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
     drop(listener);
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    // Small socket buffers keep the audio that is in flight (and so A/V offset) to a few ms.
-    let _ = socket2::SockRef::from(&stream).set_send_buffer_size(8192);
+    // 64 KB socket buffer (~170 ms of 48 kHz stereo f32 PCM) absorbs brief GPU/Vulkan frame
+    // hiccups (such as HDR-to-SDR shader setup) without starving or distorting audio.
+    let _ = socket2::SockRef::from(&stream).set_send_buffer_size(65536);
     let _ = stream.set_write_timeout(Some(Duration::from_millis(20)));
 
     // The device is opened and read on its own thread, so a slow or stuck open (a permission
@@ -208,6 +209,7 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
     let mut sent = 0usize;
     let mut stream_bytes: u64 = 0;
     let mut blocked_since: Option<Instant> = None;
+    let mut did_startup_reanchor = false;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -250,13 +252,15 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
                     sent += n;
                     stream_bytes += n as u64;
                     if let Some(since) = blocked_since.take() {
-                        let restarted = anchor == AudioAnchor::FfmpegStart
+                        let restarted = !did_startup_reanchor
+                            && anchor == AudioAnchor::FfmpegStart
                             && since.duration_since(accepted_at) < Duration::from_secs(3)
                             && since.elapsed() >= Duration::from_millis(50);
                         if restarted {
                             // FFmpeg just started reading after opening its inputs: that moment
                             // is time zero for the ddagrab video, so start the audio clock there
-                            // and drop what queued up while it was opening.
+                            // and drop what queued up while it was opening (once per feed).
+                            did_startup_reanchor = true;
                             anchor_at = Instant::now();
                             produced = 0;
                             drop_unsent(&mut pending, &mut sent, stream_bytes, usize::MAX);
@@ -274,13 +278,10 @@ fn run_feed(listener: TcpListener, source: Source, anchor: AudioAnchor, stop: &A
         }
         let unsent = pending.len() - sent;
         if unsent > MAX_PENDING_BYTES {
-            // FFmpeg stopped reading for seconds; drop the oldest queued audio.
-            drop_unsent(
-                &mut pending,
-                &mut sent,
-                stream_bytes,
-                unsent - MAX_PENDING_BYTES,
-            );
+            // FFmpeg fell seconds behind; drop a single clean chunk down to half capacity instead
+            // of micro-dropping 1-2 ms every 10 ms (which causes metallic/robotic distortion).
+            let target = MAX_PENDING_BYTES / 2;
+            drop_unsent(&mut pending, &mut sent, stream_bytes, unsent - target);
         }
         if sent == pending.len() {
             pending.clear();

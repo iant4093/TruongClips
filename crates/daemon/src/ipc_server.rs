@@ -1106,6 +1106,11 @@ async fn dispatch_request(
                 let job = detached
                     .as_ref()
                     .map(|_| JobGuard::acquire(&guard.in_flight_jobs));
+                guard.play_chime(if enabled {
+                    ChimeKind::ReplayEnabled
+                } else {
+                    ChimeKind::ReplayDisabled
+                });
                 (detached, job, guard.config_path.clone())
             };
             let _ = tokio::task::spawn_blocking(move || {
@@ -1143,6 +1148,11 @@ async fn dispatch_request(
                 guard.privacy_mode = enabled;
                 guard.config.audio.privacy_mode_active = enabled;
                 crate::audio_feed::set_mic_muted(enabled);
+                guard.play_chime(if enabled {
+                    ChimeKind::MicMuted
+                } else {
+                    ChimeKind::MicUnmuted
+                });
                 guard.config_path.clone()
             };
             let _ = tokio::task::spawn_blocking(move || {

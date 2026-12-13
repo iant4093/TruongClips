@@ -40,4 +40,15 @@ describe('VideoPlayer', () => {
     expect(overlay.style.display).toBe('none');
     expect(screen.getByRole('button', { name: 'Show captions' })).toBeTruthy();
   });
+
+  it('hides redundant inline overlay controls in editor monitor mode until fullscreen', () => {
+    const fsRef: { current: (() => void) | null } = { current: null };
+    const { container } = render(
+      <VideoPlayer src="clip.mp4" hideInlineControls fullscreenControlRef={fsRef} />,
+    );
+    const stage = container.querySelector('.player-stage') as HTMLDivElement;
+    Object.defineProperty(stage, 'requestFullscreen', { value: undefined });
+    expect(container.querySelector('.player-controls')).toBeNull();
+    expect(fsRef.current).toBeTypeOf('function');
+  });
 });
