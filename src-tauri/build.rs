@@ -62,6 +62,7 @@ fn main() {
         "delete_bookmark",
         "extract_waveform",
         "grab_frame",
+        "prepare_audio_preview_tracks",
         "replace_original_lossless_trim",
         "list_export_jobs",
         "enqueue_and_run_export",

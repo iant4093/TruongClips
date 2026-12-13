@@ -76,6 +76,7 @@
     "allow-delete-bookmark",
     "allow-extract-waveform",
     "allow-grab-frame",
+    "allow-prepare-audio-preview-tracks",
     "allow-replace-original-lossless-trim",
     "allow-list-export-jobs",
     "allow-enqueue-and-run-export",

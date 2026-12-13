@@ -196,9 +196,10 @@ input[type='number'].text-input { width: 110px; }
 /* Progress Bars, Selectable Cards & Tables */
 .progress-bar { width: 100%; height: 6px; border-radius: 999px; background: #2f2f2f; overflow: hidden; }
 .progress-bar > div { height: 100%; background: #e5e5e5; transition: width 120ms ease-out; }
-.selectable-card { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-card); text-align: left; color: var(--text-primary); transition: border-color .12s, background .12s; }
+.selectable-card { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-card); text-align: left; color: var(--text-primary); transition: border-color .12s, background .12s; cursor: pointer; }
 .selectable-card:hover { border-color: #5a5a5a; background: #292929; }
 .selectable-card.is-selected { border-color: #d6d6d6; background: #2c2c2c; }
+.selectable-card.is-select-mode:hover { border-color: #9e9e9e; }
 
 .data-table-wrap { max-height: 300px; overflow: auto; border: 1px solid var(--border); border-radius: 7px; background: #1c1c1c; }
 .data-table { width: 100%; border-collapse: collapse; font-size: 12px; }

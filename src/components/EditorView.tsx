@@ -631,9 +631,21 @@ export const EditorView: React.FC = () => {
     };
   }, [clipId]);
 
-  // Editor keyboard transport shortcuts (Space, J/K/L, I/O, Left/Right) safely ignored inside inputs/modals
+  // Editor keyboard transport shortcuts (Space, J/K/L, I/O, Left/Right).
+  // Like a dedicated NLE, Spacebar ALWAYS toggles video play/pause even while adjusting audio mix
+  // sliders, mute buttons, or toggle switches — only ignored while typing in a text/number field.
   useEffect(() => {
     if (!clipId) return;
+    const isTextEntryTarget = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      if (el.isContentEditable) return true;
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
+      if (el.tagName === 'INPUT') {
+        const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
+        return !['range', 'checkbox', 'radio', 'button', 'submit', 'reset'].includes(type);
+      }
+      return false;
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (confirmReplace) {
         if (e.key === 'Escape') {
@@ -643,24 +655,40 @@ export const EditorView: React.FC = () => {
         return;
       }
       const target = e.target as HTMLElement | null;
+      if (isTextEntryTarget(target)) {
+        return;
+      }
+      // Allow keyboard navigation inside an actively opened dropdown menu.
       if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.getAttribute('role') === 'combobox' ||
-          target.isContentEditable)
+        target?.getAttribute('role') === 'combobox' &&
+        target.getAttribute('aria-expanded') === 'true'
       ) {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === ' ' && target?.closest('button, a, [role="button"], summary')) {
-        return;
-      }
+
       const v = videoRef.current;
       if (!v) return;
 
-      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+      if (e.key === ' ') {
+        // Prevent Space from activating a focused button, checkbox, toggle, or slider.
+        e.preventDefault();
+        e.stopPropagation();
+        if (v.paused) void v.play().catch(() => {});
+        else v.pause();
+        return;
+      }
+
+      // Let arrow keys continue nudging a focused range slider or timeline handle.
+      const isSliderTarget =
+        (target?.tagName === 'INPUT' &&
+          ((target as HTMLInputElement).type || '').toLowerCase() === 'range') ||
+        target?.getAttribute('role') === 'slider';
+      if (isSliderTarget && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        return;
+      }
+
+      if (e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (v.paused) void v.play().catch(() => {});
         else v.pause();
@@ -695,8 +723,8 @@ export const EditorView: React.FC = () => {
         });
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [clipId, knownDurationMs, maxDurationMs, confirmReplace]);
 
   if (!clip) {

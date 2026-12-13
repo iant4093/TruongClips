@@ -477,6 +477,7 @@ impl LiveCaptureSupervisor {
         // segment pattern so `%` characters inside `ring_dir` never break FFmpeg's segment muxer.
         self.generation = self.generation.saturating_add(1);
         let pattern = format!("seg_g{:06}_%06d.mkv", self.generation);
+        let list_name = format!("segments_g{:06}.csv", self.generation);
 
         let feeds = match AudioFeeds::start(profile.anchor) {
             Ok(f) => f,
@@ -489,7 +490,7 @@ impl LiveCaptureSupervisor {
             }
         };
         let mut args = assemble_capture_args(profile, &feeds, self.audio_kbps);
-        args.extend(segment_output_args(self.segment_secs));
+        args.extend(segment_output_args(self.segment_secs, &list_name));
         args.push(pattern);
 
         let _ = fs::create_dir_all(&self.ring_dir);
@@ -561,15 +562,17 @@ impl LiveCaptureSupervisor {
         if let Ok(entries) = fs::read_dir(&self.ring_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                let Some((seg_gen, _)) = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(parse_segment_name)
-                else {
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if !gens.contains(&seg_gen) {
-                    let _ = fs::remove_file(path);
+                if let Some((seg_gen, _)) = parse_segment_name(fname) {
+                    if !gens.contains(&seg_gen) {
+                        let _ = fs::remove_file(path);
+                    }
+                } else if let Some(csv_gen) = parse_segment_list_name(fname) {
+                    if !gens.contains(&csv_gen) {
+                        let _ = fs::remove_file(path);
+                    }
                 }
             }
         }
@@ -685,6 +688,47 @@ fn parse_segment_name(name: &str) -> Option<(u64, u64)> {
     let rest = name.strip_prefix("seg_g")?.strip_suffix(".mkv")?;
     let (generation, seq) = rest.split_once('_')?;
     Some((generation.parse().ok()?, seq.parse().ok()?))
+}
+
+/// Parses `segments_g<gen>.csv`.
+fn parse_segment_list_name(name: &str) -> Option<u64> {
+    name.strip_prefix("segments_g")?
+        .strip_suffix(".csv")?
+        .parse()
+        .ok()
+}
+
+/// Reads exact per-segment durations (`seg_g<gen>_<seq>.mkv -> secs`) written by FFmpeg's
+/// `-segment_list_type csv` muxer so `concat.txt` can specify exact segment boundaries and
+/// eliminate the 25–58 ms Matroska audio gaps between consecutive ring segments.
+fn read_segment_csv_durations(
+    ring_dir: &Path,
+    generations: &[u64],
+) -> std::collections::HashMap<String, f64> {
+    let mut map = std::collections::HashMap::new();
+    for &gen in generations {
+        let csv_path = ring_dir.join(format!("segments_g{gen:06}.csv"));
+        let Ok(raw) = fs::read_to_string(&csv_path) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let mut cols = line.split(',');
+            let Some(name) = cols.next().map(str::trim) else {
+                continue;
+            };
+            let Some(start) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+                continue;
+            };
+            let Some(end) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+                continue;
+            };
+            let dur = end - start;
+            if dur.is_finite() && (0.2..=60.0).contains(&dur) {
+                map.insert(name.to_string(), dur);
+            }
+        }
+    }
+    map
 }
 
 struct RingSegment {
@@ -811,18 +855,21 @@ pub fn stage_remux_segments_off_lock_limited(
         .join(format!("remux_stage_{}_{}", std::process::id(), seq));
     fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
 
+    let csv_durations = read_segment_csv_durations(&snap.ring_dir, &snap.generations);
     let mut staged = Vec::with_capacity(non_empty.len());
+    let mut duration_lines = String::new();
     for (i, seg) in non_empty.iter().enumerate() {
-        let dst = stage_dir.join(format!("seg_{i:06}.mkv"));
-        match fs::hard_link(seg, &dst) {
-            Ok(()) => staged.push(dst),
+        let dst_name = format!("seg_{i:06}.mkv");
+        let dst = stage_dir.join(&dst_name);
+        let staged_ok = match fs::hard_link(seg, &dst) {
+            Ok(()) => true,
             Err(link_err) if link_err.kind() == std::io::ErrorKind::NotFound => {
                 // Oldest segment was pruned concurrently by the watcher tick; skip cleanly.
-                continue;
+                false
             }
             Err(_) => match fs::copy(seg, &dst) {
-                Ok(_) => staged.push(dst),
-                Err(copy_err) if copy_err.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(_) => true,
+                Err(copy_err) if copy_err.kind() == std::io::ErrorKind::NotFound => false,
                 Err(copy_err) => {
                     let _ = fs::remove_dir_all(&stage_dir);
                     return Err(format!(
@@ -831,11 +878,21 @@ pub fn stage_remux_segments_off_lock_limited(
                     ));
                 }
             },
+        };
+        if staged_ok {
+            let orig_name = seg.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if let Some(&dur) = csv_durations.get(orig_name) {
+                duration_lines.push_str(&format!("{dst_name},{dur:.6}\n"));
+            }
+            staged.push(dst);
         }
     }
     if staged.is_empty() {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err("Couldn't save. Try again.".into());
+    }
+    if !duration_lines.is_empty() {
+        let _ = fs::write(stage_dir.join("segment_durations.csv"), duration_lines);
     }
 
     Ok((stage_dir, staged, buffered_secs))
@@ -857,9 +914,11 @@ fn sweep_ring_dir(ring_dir: &Path) {
                 if name.starts_with("remux_stage_") {
                     let _ = fs::remove_dir_all(p);
                 }
-            } else if parse_segment_name(name).is_some() {
-                // Only ever remove TruongClips-owned rolling segment files (`seg_g<gen>_<seq>.mkv`),
-                // so a user-selected cache directory never loses unrelated files.
+            } else if parse_segment_name(name).is_some() || parse_segment_list_name(name).is_some()
+            {
+                // Only ever remove TruongClips-owned rolling segment files (`seg_g<gen>_<seq>.mkv`
+                // and `segments_g<gen>.csv`), so a user-selected cache directory never loses
+                // unrelated files.
                 let _ = fs::remove_file(p);
             }
         }
@@ -950,15 +1009,38 @@ fn remux_staged_segments_internal(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
+    let mut seg_durations = std::collections::HashMap::<String, f64>::new();
+    if let Ok(raw) = fs::read_to_string(stage_dir.join("segment_durations.csv")) {
+        for line in raw.lines() {
+            if let Some((name, dur_str)) = line.split_once(',') {
+                if let Ok(dur) = dur_str.trim().parse::<f64>() {
+                    if dur.is_finite() && (0.2..=60.0).contains(&dur) {
+                        seg_durations.insert(name.trim().to_string(), dur);
+                    }
+                }
+            }
+        }
+    }
+
     let manifest_path = stage_dir.join("concat.txt");
     let mut content = String::new();
-    for seg in segments {
+    for (idx, seg) in segments.iter().enumerate() {
         let raw = seg.to_string_lossy();
         if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
             return Err("The clips folder name has characters that can't be used.".into());
         }
         let escaped = raw.replace('\\', "/").replace('\'', "'\\''");
         content.push_str(&format!("file '{escaped}'\n"));
+        // Specify exact FFmpeg segment split duration on every segment before the last so the
+        // concat demuxer aligns audio packets seamlessly across boundaries (0 ms gap instead of
+        // Matroska's 25–58 ms overhanging AAC tail inflation).
+        if idx + 1 < segments.len() {
+            if let Some(fname) = seg.file_name().and_then(|n| n.to_str()) {
+                if let Some(&dur) = seg_durations.get(fname) {
+                    content.push_str(&format!("duration {dur:.6}\n"));
+                }
+            }
+        }
     }
     fs::write(&manifest_path, content).map_err(|e| e.to_string())?;
 
@@ -1267,7 +1349,7 @@ fn x264_quality(cqp: u8) -> Vec<String> {
     ]
 }
 
-fn segment_output_args(segment_secs: u32) -> Vec<String> {
+fn segment_output_args(segment_secs: u32, list_name: &str) -> Vec<String> {
     vec![
         "-f".into(),
         "segment".into(),
@@ -1277,6 +1359,12 @@ fn segment_output_args(segment_secs: u32) -> Vec<String> {
         "1".into(),
         "-segment_format".into(),
         "matroska".into(),
+        "-segment_list".into(),
+        list_name.into(),
+        "-segment_list_type".into(),
+        "csv".into(),
+        "-segment_list_size".into(),
+        "2000".into(),
     ]
 }
 
@@ -1570,7 +1658,7 @@ fn build_capture_profiles(
                         ] {
                             let filter = format!(
                                 "{grab_src},hwdownload,format=rgbaf16le,\
-                                 libplacebo={placebo_size}format=p010le:colorspace=bt2020nc:\
+                                 libplacebo=fps={fps}:{placebo_size}format=p010le:colorspace=bt2020nc:\
                                  color_primaries=bt2020:color_trc=smpte2084:range=tv:\
                                  dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
                             );
@@ -1613,7 +1701,7 @@ fn build_capture_profiles(
                         ] {
                             let filter = format!(
                                 "{grab_src},hwdownload,format=rgbaf16le,\
-                                 libplacebo={placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
+                                 libplacebo=fps={fps}:{placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
                                  color_primaries=bt709:color_trc=bt709:range=tv:\
                                  tonemapping=bt.2390:contrast={sdr_scale:.4}:peak_detect=false:\
                                  dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
@@ -1917,7 +2005,7 @@ mod tests {
         for generation in 1..=2u64 {
             let feeds = AudioFeeds::start(profile.anchor).unwrap();
             let mut args = assemble_capture_args(&profile, &feeds, 128);
-            args.extend(segment_output_args(2));
+            args.extend(segment_output_args(2, "segments_g000001.csv"));
             args.push(format!("seg_g{generation:06}_%06d.mkv"));
             let mut child = Command::new(&ffmpeg)
                 .current_dir(&dir)

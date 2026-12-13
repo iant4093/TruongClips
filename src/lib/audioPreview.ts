@@ -61,6 +61,7 @@ export function useMultiTrackAudioPreview({
     let disposed = false;
     let rafId = 0;
     let duckMult = 1.0;
+    let lastDriftCheckMs = 0;
 
     // Mute the video element's baked track-0 mix while separated stems handle live preview playback.
     video.muted = true;
@@ -199,6 +200,11 @@ export function useMultiTrackAudioPreview({
       video.muted = true;
       const vTime = video.currentTime;
       const rate = video.playbackRate || 1;
+      const nowMs = performance.now();
+      const checkDrift = forceSeek || nowMs - lastDriftCheckMs >= 350;
+      if (checkDrift) {
+        lastDriftCheckMs = nowMs;
+      }
       if (shouldPlay && ctx && ctx.state === 'suspended') {
         void ctx.resume().catch(() => {});
       }
@@ -211,7 +217,12 @@ export function useMultiTrackAudioPreview({
         }
         if (target < 0 || (Number.isFinite(dur) && dur > 0 && target >= dur)) {
           if (!node.audio.paused) node.audio.pause();
-          if (target < 0 && node.audio.readyState >= 1 && node.audio.currentTime !== 0) {
+          if (
+            target < 0 &&
+            node.audio.readyState >= 1 &&
+            !node.audio.seeking &&
+            node.audio.currentTime !== 0
+          ) {
             try {
               node.audio.currentTime = 0;
             } catch {
@@ -220,13 +231,15 @@ export function useMultiTrackAudioPreview({
           }
           continue;
         }
-        const drift = Math.abs(node.audio.currentTime - target);
-        const threshold = forceSeek ? 0.005 : 0.07;
-        if (node.audio.readyState >= 1 && drift > threshold) {
-          try {
-            node.audio.currentTime = target;
-          } catch {
-            // ignore seek errors before metadata loads
+        if (checkDrift && node.audio.readyState >= 1 && !node.audio.seeking) {
+          const drift = Math.abs(node.audio.currentTime - target);
+          const threshold = forceSeek ? 0.01 : 0.15;
+          if (drift > threshold) {
+            try {
+              node.audio.currentTime = target;
+            } catch {
+              // ignore seek errors before metadata loads
+            }
           }
         }
         if (shouldPlay) {

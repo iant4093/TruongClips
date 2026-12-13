@@ -272,6 +272,8 @@ export const LibraryView: React.FC = () => {
   const [groupBySession, setGroupBySession] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const inSelectMode = selectedIds.length > 0;
+  const lastSelectedIdRef = useRef<string | null>(null);
   // Cards are drawn a page at a time as you scroll, so a library of thousands stays quick.
   const [renderLimit, setRenderLimit] = useState(CLIPS_PER_PAGE);
   const moreRef = useRef<HTMLDivElement | null>(null);
@@ -396,7 +398,24 @@ export const LibraryView: React.FC = () => {
     }
   };
 
-  const toggleSelectClip = (clipId: string) => {
+  const toggleSelectClip = (clipId: string, shiftKey = false) => {
+    if (shiftKey && lastSelectedIdRef.current) {
+      const ids = filteredClips.map((c) => c.id);
+      const a = ids.indexOf(lastSelectedIdRef.current);
+      const b = ids.indexOf(clipId);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        const range = ids.slice(lo, hi + 1);
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          range.forEach((id) => next.add(id));
+          return Array.from(next);
+        });
+        lastSelectedIdRef.current = clipId;
+        return;
+      }
+    }
+    lastSelectedIdRef.current = clipId;
     setSelectedIds((prev) =>
       prev.includes(clipId) ? prev.filter((id) => id !== clipId) : [...prev, clipId],
     );
@@ -668,9 +687,10 @@ export const LibraryView: React.FC = () => {
       {selectedIds.length >= 1 && (
         <div className="ok-banner row-between">
           <span>
-            {selectedIds.length === 1
-              ? '1 selected'
-              : `${selectedIds.length} selected`}
+            {selectedIds.length === 1 ? '1 selected' : `${selectedIds.length} selected`}
+            <span className="muted" style={{ marginLeft: 8, color: 'inherit', opacity: 0.8 }}>
+              · Click any clip to select more
+            </span>
           </span>
           <div className="row-wrap" style={{ gap: 6 }}>
             {newCollectionForSelection !== null ? (
@@ -863,15 +883,25 @@ export const LibraryView: React.FC = () => {
                 {list.map((clip) => (
                   <div
                     key={clip.id}
-                    className={`selectable-card ${selectedSet.has(clip.id) ? 'is-selected' : ''}`}
+                    className={`selectable-card ${selectedSet.has(clip.id) ? 'is-selected' : ''} ${inSelectMode ? 'is-select-mode' : ''}`}
                     role="button"
                     tabIndex={0}
-                    onClick={() => openClipInEditor(clip.id)}
+                    onClick={(e) => {
+                      if (inSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
+                        toggleSelectClip(clip.id, e.shiftKey);
+                      } else {
+                        openClipInEditor(clip.id);
+                      }
+                    }}
                     onKeyDown={(e) => {
                       if (e.target !== e.currentTarget) return;
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        openClipInEditor(clip.id);
+                        if (inSelectMode) {
+                          toggleSelectClip(clip.id, e.shiftKey);
+                        } else {
+                          openClipInEditor(clip.id);
+                        }
                       }
                     }}
                   >

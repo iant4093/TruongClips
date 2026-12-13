@@ -57,8 +57,10 @@ const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(3);
 const MAX_BEHIND_FRAMES: u64 = RATE as u64 / 10;
 /// Drop audio once the device has delivered this much more than real time.
 const MAX_AHEAD_FRAMES: u64 = RATE as u64 / 5;
-/// Never queue more than this much unsent audio if FFmpeg stops reading.
-const MAX_PENDING_BYTES: usize = RATE as usize * BYTES_PER_FRAME * 5;
+/// Never queue more than this much unsent audio if FFmpeg stops reading (30 s ≈ 11.5 MB,
+/// generous enough that brief static-screen or loading-screen stalls never drop raw PCM frames
+/// and permanently shift audio behind video).
+const MAX_PENDING_BYTES: usize = RATE as usize * BYTES_PER_FRAME * 30;
 
 /// How the video input's timestamps start, which decides how the audio is lined up with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
