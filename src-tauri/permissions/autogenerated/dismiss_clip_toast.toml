@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dismiss-clip-toast"
+description = "Enables the dismiss_clip_toast command without any pre-configured scope."
+commands.allow = ["dismiss_clip_toast"]
+
+[[permission]]
+identifier = "deny-dismiss-clip-toast"
+description = "Denies the dismiss_clip_toast command without any pre-configured scope."
+commands.deny = ["dismiss_clip_toast"]

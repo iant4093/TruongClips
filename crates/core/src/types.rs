@@ -240,6 +240,16 @@ impl Default for DuckingSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionStyle {
+    #[default]
+    Classic,
+    Highlight,
+    Pop,
+    Pill,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClipEditPayload {
     pub trim_start_ms: i64,
@@ -253,6 +263,15 @@ pub struct ClipEditPayload {
     pub burn_captions: bool,
     #[serde(default)]
     pub caption_font: Option<String>,
+    #[serde(default)]
+    pub caption_style: CaptionStyle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptionWord {
+    pub text: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -261,6 +280,8 @@ pub struct CaptionSegment {
     pub start_ms: i64,
     pub end_ms: i64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<CaptionWord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

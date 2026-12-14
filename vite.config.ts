@@ -17,6 +17,7 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, 'index.html'),
         tray: resolve(__dirname, 'tray.html'),
+        toast: resolve(__dirname, 'toast.html'),
       },
     },
   },

@@ -1,0 +1,282 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { Check, Copy, Film, Pencil, Scissors, Star, X } from 'lucide-react';
+import * as api from '../lib/tauri';
+import type { ClipEditPayload, ClipRecord, ClipTrackMeta } from '../types/ipc';
+
+const AUTO_DISMISS_MS = 8500;
+
+function formatDuration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  return `${m}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function defaultExportEdit(clip: ClipRecord): ClipEditPayload {
+  let tracks: ClipTrackMeta[] = [];
+  try {
+    const parsed: unknown = JSON.parse(clip.tracks_json);
+    if (Array.isArray(parsed)) tracks = parsed as ClipTrackMeta[];
+  } catch {
+    tracks = [];
+  }
+  const hasMix = tracks.some((t) => t.role === 'mix') && tracks.length > 1;
+  return {
+    trim_start_ms: 0,
+    trim_end_ms: clip.duration_ms > 0 ? clip.duration_ms : null,
+    middle_cuts: [],
+    tracks: tracks.map((t) => ({
+      track_index: t.index,
+      volume: 1.0,
+      muted: hasMix && t.role === 'mix',
+      sync_offset_ms: 0,
+      fade_in_ms: 0,
+      fade_out_ms: 0,
+      spot_mutes: [],
+    })),
+    crop: { preset: 'none', x: 0, y: 0, width: 1, height: 1, zoom: 1 },
+    auto_normalize_lufs: null,
+    ducking: {
+      enabled: false,
+      trigger_track_index: 0,
+      target_track_index: 0,
+      attenuation_db: -8,
+    },
+    hdr_to_sdr: false,
+    burn_captions: false,
+  };
+}
+
+export const ClipToastApp: React.FC = () => {
+  const [clip, setClip] = useState<ClipRecord | null>(null);
+  const [thumb, setThumb] = useState<string | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [discordState, setDiscordState] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
+  const [progress, setProgress] = useState(100);
+  const remainingRef = useRef(AUTO_DISMISS_MS);
+
+  const loadClip = (next: ClipRecord) => {
+    setClip(next);
+    setThumb(null);
+    setRenaming(false);
+    setRenameDraft(next.title?.trim() || next.game_name);
+    setDiscordState('idle');
+    remainingRef.current = AUTO_DISMISS_MS;
+    setProgress(100);
+    void api
+      .clipThumbnail(next.id)
+      .then((path) => setThumb(path))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    let active = true;
+    void invoke<ClipRecord | null>('get_latest_toast_clip')
+      .then((initial) => {
+        if (active && initial) loadClip(initial);
+      })
+      .catch(() => {});
+    let unlisten: (() => void) | undefined;
+    void listen<ClipRecord>('clip-toast-payload', (ev) => {
+      if (active && ev.payload) loadClip(ev.payload);
+    }).then((fn) => {
+      if (!active) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const dismiss = () => {
+    void invoke('dismiss_clip_toast').catch(() => {});
+  };
+
+  // Auto-dismiss countdown (pauses while hovered, renaming, or exporting for Discord).
+  useEffect(() => {
+    if (!clip) return;
+    const paused = hovered || renaming || discordState === 'copying';
+    if (paused) return;
+    let last = performance.now();
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      remainingRef.current = Math.max(0, remainingRef.current - (now - last));
+      last = now;
+      setProgress((remainingRef.current / AUTO_DISMISS_MS) * 100);
+      if (remainingRef.current <= 0) {
+        window.clearInterval(timer);
+        dismiss();
+      }
+    }, 60);
+    return () => window.clearInterval(timer);
+  }, [clip, hovered, renaming, discordState]);
+
+  const handleOpenEditor = () => {
+    if (!clip) return;
+    void invoke('open_clip_from_toast', { clipId: clip.id }).catch(() => {});
+  };
+
+  const handleStartRename = () => {
+    if (!clip) return;
+    setRenameDraft(clip.title?.trim() || clip.game_name);
+    setRenaming(true);
+    void invoke('focus_clip_toast').catch(() => {});
+  };
+
+  const handleCommitRename = async () => {
+    if (!clip) return;
+    const trimmed = renameDraft.trim();
+    const next = trimmed.length === 0 || trimmed === clip.game_name ? null : trimmed.slice(0, 120);
+    setRenaming(false);
+    try {
+      await api.renameClip(clip.id, next);
+      setClip((prev) => (prev ? { ...prev, title: next } : prev));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleFavorite = async () => {
+    if (!clip) return;
+    try {
+      const nextFav = await api.toggleFavorite(clip.id);
+      setClip((prev) => (prev ? { ...prev, is_favorite: nextFav } : prev));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCopyDiscord = async () => {
+    if (!clip || discordState === 'copying') return;
+    setDiscordState('copying');
+    try {
+      const out = await api.discordCopyPath(clip.game_name);
+      const job = await api.enqueueAndRunExport(
+        clip.id,
+        'discord10_mb',
+        out,
+        defaultExportEdit(clip),
+      );
+      if (job.status !== 'completed') {
+        setDiscordState('error');
+        return;
+      }
+      await api.copyFileToClipboard(job.output_path || out);
+      setDiscordState('copied');
+      remainingRef.current = 3500;
+    } catch {
+      setDiscordState('error');
+    }
+  };
+
+  if (!clip) {
+    return null;
+  }
+
+  const displayTitle = clip.title?.trim() || clip.game_name;
+
+  return (
+    <div
+      className="clip-toast-shell"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+    >
+      <div className="clip-toast-top">
+        <div className="clip-toast-thumb">
+          {thumb ? (
+            <img src={api.toAssetUrl(thumb)} alt="" />
+          ) : (
+            <Film size={16} className="muted" />
+          )}
+          <span className="clip-toast-dur tabular">{formatDuration(clip.duration_ms)}</span>
+        </div>
+        <div className="clip-toast-meta">
+          <div className="clip-toast-eyebrow">Clip Saved</div>
+          {renaming ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCommitRename();
+              }}
+            >
+              <input
+                autoFocus
+                type="text"
+                className="clip-rename-input"
+                maxLength={120}
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onBlur={() => void handleCommitRename()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setRenaming(false);
+                }}
+              />
+            </form>
+          ) : (
+            <div className="clip-toast-title" title={displayTitle}>
+              {displayTitle}
+            </div>
+          )}
+          <div className="clip-toast-sub tabular">
+            {clip.game_name}
+            {clip.height > 0 ? ` · ${clip.height > clip.width ? `${clip.width}p` : `${clip.height}p`}` : ''}
+          </div>
+        </div>
+        <button
+          type="button"
+          className="icon-button"
+          style={{ width: 22, height: 22, flexShrink: 0 }}
+          aria-label="Dismiss"
+          onClick={dismiss}
+        >
+          <X size={13} />
+        </button>
+      </div>
+
+      <div className="clip-toast-actions">
+        <button type="button" className="button button-primary clip-toast-btn" onClick={handleOpenEditor}>
+          <Scissors size={12} /> Edit
+        </button>
+        <button type="button" className="button clip-toast-btn" onClick={handleStartRename}>
+          <Pencil size={12} /> Rename
+        </button>
+        <button
+          type="button"
+          className={`button clip-toast-btn ${clip.is_favorite ? 'is-fav' : ''}`}
+          aria-pressed={clip.is_favorite}
+          onClick={() => void handleToggleFavorite()}
+        >
+          <Star
+            size={12}
+            fill={clip.is_favorite ? '#ffe14d' : 'none'}
+            color={clip.is_favorite ? '#ffe14d' : 'currentColor'}
+          />
+          {clip.is_favorite ? 'Saved' : 'Fav'}
+        </button>
+        <button
+          type="button"
+          className="button clip-toast-btn"
+          disabled={discordState === 'copying'}
+          onClick={() => void handleCopyDiscord()}
+        >
+          {discordState === 'copied' ? <Check size={12} /> : <Copy size={12} />}
+          {discordState === 'copying'
+            ? 'Copying…'
+            : discordState === 'copied'
+              ? 'Copied!'
+              : discordState === 'error'
+                ? 'Failed'
+                : 'Discord'}
+        </button>
+      </div>
+
+      <div className="clip-toast-progress" aria-hidden="true">
+        <div className="clip-toast-progress-fill" style={{ width: `${progress.toFixed(1)}%` }} />
+      </div>
+    </div>
+  );
+};

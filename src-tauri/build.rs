@@ -34,6 +34,9 @@ fn main() {
         "load_portable_config_file",
         "reveal_in_folder",
         "list_clips",
+        "check_missing_clips",
+        "preview_relink_folder",
+        "apply_relink_folder",
         "list_trashed_clips",
         "import_folder",
         "mark_clip_watched",
@@ -49,6 +52,7 @@ fn main() {
         "create_collection",
         "add_clip_to_collection",
         "list_collection_clip_ids",
+        "list_clip_collection_ids",
         "rename_collection",
         "delete_collection",
         "remove_clip_from_collection",
@@ -81,6 +85,10 @@ fn main() {
         "copy_file_to_clipboard",
         "show_main_window_cmd",
         "quit_app_cmd",
+        "get_latest_toast_clip",
+        "dismiss_clip_toast",
+        "focus_clip_toast",
+        "open_clip_from_toast",
     ]);
 
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app_manifest))

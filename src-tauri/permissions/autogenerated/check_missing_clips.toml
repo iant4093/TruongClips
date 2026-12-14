@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-check-missing-clips"
+description = "Enables the check_missing_clips command without any pre-configured scope."
+commands.allow = ["check_missing_clips"]
+
+[[permission]]
+identifier = "deny-check-missing-clips"
+description = "Denies the check_missing_clips command without any pre-configured scope."
+commands.deny = ["check_missing_clips"]

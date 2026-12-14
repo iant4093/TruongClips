@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-clip-from-toast"
+description = "Enables the open_clip_from_toast command without any pre-configured scope."
+commands.allow = ["open_clip_from_toast"]
+
+[[permission]]
+identifier = "deny-open-clip-from-toast"
+description = "Denies the open_clip_from_toast command without any pre-configured scope."
+commands.deny = ["open_clip_from_toast"]

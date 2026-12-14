@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "toast",
+  "description": "Least-privilege capabilities for the TruongClips post-clip quick-edit corner popup",
+  "windows": ["clip-toast"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "allow-get-latest-toast-clip",
+    "allow-dismiss-clip-toast",
+    "allow-focus-clip-toast",
+    "allow-open-clip-from-toast",
+    "allow-clip-thumbnail",
+    "allow-rename-clip",
+    "allow-toggle-favorite",
+    "allow-get-clip-edit",
+    "allow-discord-copy-path",
+    "allow-enqueue-and-run-export",
+    "allow-copy-file-to-clipboard"
+  ]
+}

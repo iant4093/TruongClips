@@ -159,6 +159,31 @@ export interface ImportFolderResult {
   skipped_existing: number;
 }
 
+export interface MissingClipsReport {
+  missing_count: number;
+  missing_clip_ids: string[];
+  sample_paths: string[];
+}
+
+export interface RelinkMatchItem {
+  clip_id: string;
+  label: string;
+  old_path: string;
+  new_path: string;
+}
+
+export interface RelinkPreview {
+  folder_path: string;
+  total_missing: number;
+  matched_count: number;
+  sample_matches: RelinkMatchItem[];
+}
+
+export interface RelinkResult {
+  relinked_count: number;
+  still_missing_count: number;
+}
+
 export interface ClipTrackMeta {
   index: number;
   role: 'game' | 'voice' | 'music' | 'mic' | 'system_other' | 'mix';
@@ -229,6 +254,7 @@ export interface DuckingSettings {
 
 export type BuiltinCaptionFontId = 'sans' | 'impact' | 'rounded' | 'serif' | 'mono' | 'playful';
 export type CaptionFontId = BuiltinCaptionFontId | `custom:${string}`;
+export type CaptionStyle = 'classic' | 'highlight' | 'pop' | 'pill';
 
 export interface CustomCaptionFont {
   id: `custom:${string}`;
@@ -247,6 +273,7 @@ export interface ClipEditPayload {
   hdr_to_sdr: boolean;
   burn_captions: boolean;
   caption_font?: CaptionFontId;
+  caption_style?: CaptionStyle;
 }
 
 export interface ClipEditRecord {
@@ -267,11 +294,18 @@ export interface BookmarkRecord {
   source: string;
 }
 
+export interface CaptionWord {
+  text: string;
+  start_ms: number;
+  end_ms: number;
+}
+
 export interface CaptionSegment {
   id: number;
   start_ms: number;
   end_ms: number;
   text: string;
+  words?: CaptionWord[];
 }
 
 export interface TranscriptRecord {
@@ -299,6 +333,14 @@ export interface LibrarySearchHit {
   source_kind: string;
   snippet: string;
 }
+
+export interface MontageItemInput {
+  clip_id: string;
+  trim_start_ms?: number | null;
+  trim_end_ms?: number | null;
+}
+
+export type MontageTransition = 'cut' | 'crossfade';
 
 export interface StorageBreakdownEntry {
   game_name: string;

@@ -1273,6 +1273,279 @@ pub async fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MissingClipsReport {
+    pub missing_count: usize,
+    pub missing_clip_ids: Vec<String>,
+    pub sample_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelinkMatchItem {
+    pub clip_id: String,
+    pub label: String,
+    pub old_path: String,
+    pub new_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelinkPreview {
+    pub folder_path: String,
+    pub total_missing: usize,
+    pub matched_count: usize,
+    pub sample_matches: Vec<RelinkMatchItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelinkResult {
+    pub relinked_count: usize,
+    pub still_missing_count: usize,
+}
+
+fn validate_relink_folder(folder_path: &str, canon_data: &Path) -> Result<PathBuf, String> {
+    let raw_pb = PathBuf::from(folder_path.trim());
+    if folder_path.trim().is_empty()
+        || folder_path.chars().any(|c| c.is_control())
+        || !raw_pb.is_absolute()
+        || raw_pb
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        || is_unc_or_network_path(&raw_pb)
+        || has_windows_verbatim_or_device_prefix(&raw_pb)
+        || has_unsafe_windows_component(&raw_pb)
+        || is_bare_filesystem_root(&raw_pb)
+    {
+        return Err("Choose a local folder on this computer or external drive.".into());
+    }
+    verify_no_symlink_ancestors(&raw_pb)?;
+    let canonical =
+        fs::canonicalize(&raw_pb).map_err(|_| format!("Folder not found: {folder_path}"))?;
+    if is_unc_or_network_path(&canonical) {
+        return Err("Refusing to relink from a mapped network/UNC folder.".into());
+    }
+    let root = strip_win_verbatim_prefix(&canonical);
+    if !root.is_dir()
+        || is_bare_filesystem_root(&root)
+        || path_is_within_dir(&root, canon_data)
+        || is_sensitive_system_or_cred_dir(&root)
+    {
+        return Err(format!("Cannot relink from this folder: {folder_path}"));
+    }
+    Ok(root)
+}
+
+fn find_missing_clips_sync(clips: Vec<ClipRecord>) -> Vec<ClipRecord> {
+    clips
+        .into_iter()
+        .filter(|clip| {
+            let p = Path::new(&clip.file_path);
+            !fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        })
+        .collect()
+}
+
+fn match_missing_clips_in_folder(
+    missing: &[ClipRecord],
+    root: &Path,
+    canon_data: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<(ClipRecord, PathBuf)> {
+    let video_files = collect_video_files(root, canon_data, Some(cancel));
+    let mut by_name: std::collections::HashMap<String, Vec<(PathBuf, u64)>> =
+        std::collections::HashMap::new();
+    for path in video_files {
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let size = fs::metadata(&path).map_or(0, |m| m.len());
+        by_name
+            .entry(fname.to_ascii_lowercase())
+            .or_default()
+            .push((path, size));
+    }
+
+    let mut used_targets = std::collections::HashSet::new();
+    let mut matched = Vec::new();
+    for clip in missing {
+        let Some(fname) = Path::new(&clip.file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+        else {
+            continue;
+        };
+        let Some(candidates) = by_name.get(&fname.to_ascii_lowercase()) else {
+            continue;
+        };
+        let exact_size = if clip.file_size_bytes > 0 {
+            let want = clip.file_size_bytes as u64;
+            let sized: Vec<&(PathBuf, u64)> = candidates
+                .iter()
+                .filter(|(p, sz)| *sz == want && !used_targets.contains(p))
+                .collect();
+            if sized.len() == 1 {
+                Some(sized[0].0.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let chosen = exact_size.or_else(|| {
+            let unused: Vec<&(PathBuf, u64)> = candidates
+                .iter()
+                .filter(|(p, _)| !used_targets.contains(p))
+                .collect();
+            if unused.len() == 1 {
+                Some(unused[0].0.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(new_pb) = chosen {
+            used_targets.insert(new_pb.clone());
+            matched.push((clip.clone(), new_pb));
+        }
+    }
+    matched
+}
+
+#[tauri::command]
+pub async fn check_missing_clips(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<MissingClipsReport, String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Ok(MissingClipsReport {
+            missing_count: 0,
+            missing_clip_ids: Vec::new(),
+            sample_paths: Vec::new(),
+        });
+    }
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let st = app_clone.state::<AppState>();
+        let clips = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.list_clips(false).map_err(|e| e.to_string())?
+        };
+        let missing = find_missing_clips_sync(clips);
+        let sample_paths = missing
+            .iter()
+            .take(5)
+            .map(|c| c.file_path.clone())
+            .collect();
+        let missing_clip_ids = missing.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        Ok(MissingClipsReport {
+            missing_count: missing_clip_ids.len(),
+            missing_clip_ids,
+            sample_paths,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn preview_relink_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_path: String,
+) -> Result<RelinkPreview, String> {
+    let canon_data = canonical_data_dir(&state);
+    let root = validate_relink_folder(&folder_path, &canon_data)?;
+    let cancel_flag = state.cancel_flag();
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let st = app_clone.state::<AppState>();
+        let clips = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.list_clips(false).map_err(|e| e.to_string())?
+        };
+        let missing = find_missing_clips_sync(clips);
+        let total_missing = missing.len();
+        let matched = match_missing_clips_in_folder(&missing, &root, &canon_data, &cancel_flag);
+        let sample_matches = matched
+            .iter()
+            .take(12)
+            .map(|(clip, new_pb)| RelinkMatchItem {
+                clip_id: clip.id.clone(),
+                label: clip
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(&clip.game_name)
+                    .to_string(),
+                old_path: clip.file_path.clone(),
+                new_path: normalize_clip_path(new_pb),
+            })
+            .collect();
+        Ok(RelinkPreview {
+            folder_path: root.to_string_lossy().into_owned(),
+            total_missing,
+            matched_count: matched.len(),
+            sample_matches,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn apply_relink_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_path: String,
+) -> Result<RelinkResult, String> {
+    let _bg_guard = state.try_lock_bg_op()?;
+    let canon_data = canonical_data_dir(&state);
+    let root = validate_relink_folder(&folder_path, &canon_data)?;
+    let cancel_flag = state.cancel_flag();
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let st = app_clone.state::<AppState>();
+        let clips = {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            db.list_clips(false).map_err(|e| e.to_string())?
+        };
+        let missing = find_missing_clips_sync(clips);
+        let total_missing = missing.len();
+        let matched = match_missing_clips_in_folder(&missing, &root, &canon_data, &cancel_flag);
+        let drive_uuid = platform_detector()
+            .resolve_volume_for_path(&root)
+            .ok()
+            .flatten()
+            .map(|v| v.drive_uuid);
+
+        let mut relinked_count = 0usize;
+        let mut allowed_files: Vec<PathBuf> = Vec::with_capacity(matched.len());
+        {
+            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
+            for (clip, new_pb) in matched {
+                let norm = normalize_clip_path(&new_pb);
+                if db
+                    .update_clip_path(&clip.id, &norm, drive_uuid.as_deref())
+                    .unwrap_or(false)
+                {
+                    relinked_count += 1;
+                    allowed_files.push(new_pb);
+                }
+            }
+        }
+        for path in allowed_files {
+            if let Ok(canon) = fs::canonicalize(&path) {
+                let _ = app_clone.asset_protocol_scope().allow_file(&canon);
+            }
+        }
+        Ok(RelinkResult {
+            relinked_count,
+            still_missing_count: total_missing.saturating_sub(relinked_count),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub fn list_clips(
     state: State<'_, AppState>,
@@ -1549,9 +1822,22 @@ pub fn mark_clip_watched(state: State<'_, AppState>, clip_id: String) -> Result<
 }
 
 #[tauri::command]
-pub fn toggle_favorite(state: State<'_, AppState>, clip_id: String) -> Result<bool, String> {
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    db.toggle_favorite(&clip_id).map_err(|e| e.to_string())
+pub fn toggle_favorite(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<bool, String> {
+    let fav = {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        db.toggle_favorite(&clip_id).map_err(|e| e.to_string())?
+    };
+    if window.label() != "main" {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.emit("clips-updated", ());
+        }
+    }
+    Ok(fav)
 }
 
 #[tauri::command]
@@ -1567,13 +1853,23 @@ pub fn set_cover_frame(
 
 #[tauri::command]
 pub fn rename_clip(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     clip_id: String,
     title: Option<String>,
 ) -> Result<bool, String> {
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    db.rename_clip(&clip_id, title.as_deref())
-        .map_err(|e| e.to_string())
+    let ok = {
+        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+        db.rename_clip(&clip_id, title.as_deref())
+            .map_err(|e| e.to_string())?
+    };
+    if ok && window.label() != "main" {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.emit("clips-updated", ());
+        }
+    }
+    Ok(ok)
 }
 
 #[tauri::command]
@@ -1927,6 +2223,16 @@ pub fn list_collection_clip_ids(
 }
 
 #[tauri::command]
+pub fn list_clip_collection_ids(
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<Vec<String>, String> {
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.list_clip_collection_ids(&clip_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn list_tags(state: State<'_, AppState>) -> Result<Vec<TagRecord>, String> {
     let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
     db.list_tags().map_err(|e| e.to_string())
@@ -2027,6 +2333,7 @@ pub fn save_clip_edit(
             "hdr_to_sdr": edit.hdr_to_sdr,
             "burn_captions": edit.burn_captions,
             "caption_font": edit.caption_font,
+            "caption_style": edit.caption_style,
         }))
         .map_err(|e| e.to_string())?,
         crop_json: serde_json::to_string(&edit.crop).map_err(|e| e.to_string())?,
@@ -2819,11 +3126,11 @@ pub async fn enqueue_and_run_export(
             if let Some(tr) = transcript_opt {
                 if let Ok(segs) = serde_json::from_str::<Vec<CaptionSegment>>(&tr.segments_json) {
                     let trim_start = stage_edit.trim_start_ms.max(0);
-                    let rendered = if stage_clip.duration_ms <= 0
+                    let kept_rel_opt = if stage_clip.duration_ms <= 0
                         && stage_edit.trim_end_ms.is_none()
                         && stage_edit.middle_cuts.is_empty()
                     {
-                        truongclips_media::render_srt_shifted(&segs, trim_start)
+                        None
                     } else {
                         let min_end = trim_start.saturating_add(200);
                         let raw_end = match stage_edit.trim_end_ms {
@@ -2836,21 +3143,61 @@ pub async fn enqueue_and_run_export(
                         };
                         let bounded_cuts =
                             &stage_edit.middle_cuts[..stage_edit.middle_cuts.len().min(64)];
-                        let kept_rel = truongclips_media::compute_kept_intervals_rel(
+                        Some(truongclips_media::compute_kept_intervals_rel(
                             trim_start,
                             raw_end,
                             bounded_cuts,
-                        );
-                        truongclips_media::render_srt_for_intervals(&segs, trim_start, &kept_rel)
+                        ))
                     };
-                    if !rendered.is_empty() {
-                        let p = st.data_dir().join(format!("burn_{}.srt", stage_job_id));
-                        if let Err(err) = fs::write(&p, rendered) {
-                            let msg = err.to_string();
-                            mark_failed(&msg);
-                            return Err(msg);
+                    if stage_edit.caption_style != truongclips_core::CaptionStyle::Classic {
+                        let fonts_dir = st.data_dir().join("fonts");
+                        let (font_name, bold, base_size) = stage_edit
+                            .caption_font
+                            .as_deref()
+                            .and_then(|id| {
+                                truongclips_media::resolve_custom_caption_font(&fonts_dir, id)
+                                    .map(|(fam, _)| (fam, false, 20u32))
+                            })
+                            .unwrap_or_else(|| {
+                                let (fam, b, sz) = truongclips_media::caption_preset_font_info(
+                                    stage_edit.caption_font.as_deref(),
+                                );
+                                (fam.to_string(), b, sz)
+                            });
+                        let rendered = truongclips_media::render_ass_for_intervals(
+                            &segs,
+                            trim_start,
+                            kept_rel_opt.as_deref(),
+                            stage_edit.caption_style,
+                            &font_name,
+                            bold,
+                            base_size,
+                        );
+                        if !rendered.is_empty() {
+                            let p = st.data_dir().join(format!("burn_{}.ass", stage_job_id));
+                            if let Err(err) = fs::write(&p, rendered) {
+                                let msg = err.to_string();
+                                mark_failed(&msg);
+                                return Err(msg);
+                            }
+                            srt_path_opt = Some(p);
                         }
-                        srt_path_opt = Some(p);
+                    } else {
+                        let rendered = match kept_rel_opt.as_deref() {
+                            None => truongclips_media::render_srt_shifted(&segs, trim_start),
+                            Some(kept_rel) => truongclips_media::render_srt_for_intervals(
+                                &segs, trim_start, kept_rel,
+                            ),
+                        };
+                        if !rendered.is_empty() {
+                            let p = st.data_dir().join(format!("burn_{}.srt", stage_job_id));
+                            if let Err(err) = fs::write(&p, rendered) {
+                                let msg = err.to_string();
+                                mark_failed(&msg);
+                                return Err(msg);
+                            }
+                            srt_path_opt = Some(p);
+                        }
                     }
                 }
             }
@@ -3160,24 +3507,55 @@ pub async fn preview_export_sample(
     Ok(final_path.to_string_lossy().into_owned())
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct MontageItemInput {
+    pub clip_id: String,
+    #[serde(default)]
+    pub trim_start_ms: Option<i64>,
+    #[serde(default)]
+    pub trim_end_ms: Option<i64>,
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn stitch_montage(
     app: AppHandle,
     state: State<'_, AppState>,
     clip_ids: Vec<String>,
     output_path: String,
+    items: Option<Vec<MontageItemInput>>,
+    transition: Option<String>,
+    transition_ms: Option<u32>,
+    title: Option<String>,
 ) -> Result<String, String> {
     if state.is_quiescing_or_shutting_down() {
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
-    if clip_ids.is_empty() {
-        return Err("Pick at least one clip.".into());
+    let resolved_items: Vec<MontageItemInput> = match items {
+        Some(list) if !list.is_empty() => list,
+        _ => clip_ids
+            .into_iter()
+            .map(|clip_id| MontageItemInput {
+                clip_id,
+                trim_start_ms: None,
+                trim_end_ms: None,
+            })
+            .collect(),
+    };
+    if resolved_items.len() < 2 {
+        return Err("Pick at least two clips to join.".into());
     }
-    if clip_ids.len() > 64 {
+    if resolved_items.len() > 64 {
         return Err("You can join up to 64 clips.".into());
     }
+    let transition_mode = match transition.as_deref() {
+        Some("crossfade") => truongclips_media::MontageTransition::Crossfade,
+        _ => truongclips_media::MontageTransition::Cut,
+    };
+    let fade_ms = transition_ms.unwrap_or(400).clamp(100, 1500);
     // Acquire per-clip operation locks in deterministic sorted order to prevent delete/replace races.
-    let mut sorted_unique_ids = clip_ids.clone();
+    let mut sorted_unique_ids: Vec<String> =
+        resolved_items.iter().map(|i| i.clip_id.clone()).collect();
     sorted_unique_ids.sort();
     sorted_unique_ids.dedup();
     let mut _clip_guards = Vec::with_capacity(sorted_unique_ids.len());
@@ -3185,18 +3563,18 @@ pub async fn stitch_montage(
         _clip_guards.push(state.try_lock_clip_op(id)?);
     }
     let prep_app = app.clone();
-    let (out_pb, paths) = tokio::task::spawn_blocking(move || {
+    let (out_pb, input_specs) = tokio::task::spawn_blocking(move || {
         let st = prep_app.state::<AppState>();
         let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"], st.data_dir())?;
-        let (raw_paths, existing_out_clip) = {
+        let (raw_entries, existing_out_clip) = {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             let existing = db
                 .find_clip_id_by_path(&normalize_clip_path(&out_pb))
                 .map_err(|e| e.to_string())?;
             let mut out = Vec::new();
-            for id in &clip_ids {
-                if let Some(clip) = db.get_clip(id).map_err(|e| e.to_string())? {
-                    out.push(clip.file_path);
+            for item in &resolved_items {
+                if let Some(clip) = db.get_clip(&item.clip_id).map_err(|e| e.to_string())? {
+                    out.push((clip.file_path, item.trim_start_ms, item.trim_end_ms));
                 }
             }
             (out, existing)
@@ -3204,19 +3582,24 @@ pub async fn stitch_montage(
         if existing_out_clip.is_some() {
             return Err("That name is taken by a clip in your library. Pick another name.".into());
         }
-        let mut paths = Vec::with_capacity(raw_paths.len());
-        for raw in raw_paths {
-            paths.push(validate_media_input_path(&raw)?);
+        let mut specs = Vec::with_capacity(raw_entries.len());
+        for (raw, trim_start_ms, trim_end_ms) in raw_entries {
+            let valid = validate_media_input_path(&raw)?;
+            specs.push(truongclips_media::MontageInputSpec {
+                path: valid,
+                trim_start_ms,
+                trim_end_ms,
+            });
         }
-        if paths
+        if specs
             .iter()
-            .any(|p| normalized_components(p) == normalized_components(&out_pb))
+            .any(|s| normalized_components(&s.path) == normalized_components(&out_pb))
         {
             return Err(
                 "That name is taken by one of the clips you picked. Pick another name.".into(),
             );
         }
-        Ok::<(PathBuf, Vec<PathBuf>), String>((out_pb, paths))
+        Ok::<(PathBuf, Vec<truongclips_media::MontageInputSpec>), String>((out_pb, specs))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -3229,6 +3612,7 @@ pub async fn stitch_montage(
     let tmp_out = PathBuf::from(tmp_os);
     let out_for_task = out_pb.clone();
     let cancel_flag = state.cancel_flag();
+    let caps = state.gpu_caps().clone();
     let (probed, size, drive_uuid) = tokio::task::spawn_blocking(move || {
         struct MontageTempGuard(Option<PathBuf>);
         impl Drop for MontageTempGuard {
@@ -3242,10 +3626,14 @@ pub async fn stitch_montage(
         if let Some(parent) = out_for_task.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Couldn't create the folder: {e}"))?;
         }
-        truongclips_media::stitch_montage_clips_cancellable(
-            &paths,
+        truongclips_media::stitch_montage_with_options_cancellable(
+            &input_specs,
             &tmp_out,
             &work_dir,
+            transition_mode,
+            fade_ms,
+            &caps.available_backends,
+            &caps.supported_codecs,
             Some(&cancel_flag),
         )
         .map_err(|e| e.to_string())?;
@@ -3277,6 +3665,11 @@ pub async fn stitch_montage(
     let _ = app.asset_protocol_scope().allow_file(&out_pb);
 
     let normalized_out = normalize_clip_path(&out_pb);
+    let clean_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().take(120).collect::<String>());
     let new_clip = NewClip {
         file_path: normalized_out.clone(),
         drive_uuid,
@@ -3302,7 +3695,11 @@ pub async fn stitch_montage(
     tokio::task::spawn_blocking(move || {
         let st = db_app.state::<AppState>();
         let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        let _ = db.upsert_clip_by_path(&new_clip);
+        if let Ok(saved) = db.upsert_clip_by_path(&new_clip) {
+            if let Some(ref t) = clean_title {
+                let _ = db.rename_clip(&saved.id, Some(t));
+            }
+        }
         Ok::<(), String>(())
     })
     .await
@@ -3392,11 +3789,32 @@ pub fn save_transcript(
         if total_bytes > MAX_TOTAL_BYTES {
             return Err("Captions are too long to save.".into());
         }
+        let words: Vec<truongclips_core::CaptionWord> = seg
+            .words
+            .into_iter()
+            .take(128)
+            .filter_map(|w| {
+                if w.start_ms < 0 || w.end_ms <= w.start_ms {
+                    return None;
+                }
+                let wt: String = w.text.trim().chars().take(120).collect();
+                if wt.is_empty() {
+                    return None;
+                }
+                Some(truongclips_core::CaptionWord {
+                    text: wt,
+                    start_ms: w.start_ms.clamp(seg.start_ms, seg.end_ms),
+                    end_ms: w.end_ms.clamp(seg.start_ms, seg.end_ms),
+                })
+            })
+            .filter(|w| w.end_ms > w.start_ms)
+            .collect();
         sanitized.push(CaptionSegment {
             id: seg.id,
             start_ms: seg.start_ms,
             end_ms: seg.end_ms,
             text,
+            words,
         });
     }
     let full_text = sanitized

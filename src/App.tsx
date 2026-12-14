@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
 import {
   Download,
@@ -88,6 +89,7 @@ export const App: React.FC = () => {
     hydrate,
     refreshDaemon,
     refreshLibrary,
+    openClipInEditor,
     dismissToast,
     dismissMacPostUpdateModal,
     pushToast,
@@ -188,6 +190,34 @@ export const App: React.FC = () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [refreshLibrary, syncHighlightedNewClips]);
+
+  // React immediately when the corner post-clip toast requests opening a clip or when background
+  // saves finish while the main window is open.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    void listen<string>('open-clip-in-editor', (ev) => {
+      const clipId = ev.payload;
+      if (!active || !clipId) return;
+      void refreshLibrary().then(() => {
+        if (active) openClipInEditor(clipId);
+      });
+    }).then((fn) => {
+      if (!active) fn();
+      else unlisteners.push(fn);
+    });
+    void listen('clips-updated', () => {
+      if (active) void refreshLibrary();
+    }).then((fn) => {
+      if (!active) fn();
+      else unlisteners.push(fn);
+    });
+    return () => {
+      active = false;
+      unlisteners.forEach((u) => u());
+    };
+  }, [refreshLibrary, openClipInEditor]);
 
   // Escape dismisses macOS TCC modal
   useEffect(() => {

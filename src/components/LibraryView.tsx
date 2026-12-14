@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bookmark,
   Film,
   FolderMinus,
   FolderOpen,
@@ -14,18 +15,24 @@ import {
   X,
 } from 'lucide-react';
 import { displayHotkey, formatBytes, formatSeconds } from '../lib/format';
+import {
+  loadSmartFilters,
+  saveSmartFilters,
+  type LibraryDateFilter,
+  type LibraryFormatFilter,
+  type LibraryGroupBy,
+  type LibraryLengthFilter,
+  type LibrarySortBy,
+  type SmartFilterPreset,
+} from '../lib/smartFilters';
 import * as api from '../lib/tauri';
 import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/thumbCache';
 import { useShallow } from 'zustand/react/shallow';
 import { useStudioStore } from '../store/useStudioStore';
-import type { ClipRecord, LibrarySearchHit } from '../types/ipc';
+import type { ClipRecord, LibrarySearchHit, MissingClipsReport } from '../types/ipc';
 import { Dropdown } from './Dropdown';
-
-type LibraryGroupBy = 'none' | 'day' | 'game';
-type LibrarySortBy = 'newest' | 'oldest' | 'longest' | 'shortest' | 'largest' | 'smallest';
-type LibraryDateFilter = 'any' | 'today' | '7d' | '30d';
-type LibraryLengthFilter = 'any' | 'short' | 'medium' | 'long';
-type LibraryFormatFilter = 'any' | 'landscape' | 'vertical' | 'hdr';
+import { RelinkModal } from './RelinkModal';
+import { StitchModal } from './StitchModal';
 
 function formatDuration(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -375,6 +382,8 @@ export const LibraryView: React.FC = () => {
   const [ftsHits, setFtsHits] = useState<LibrarySearchHit[] | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [selectedGame, setSelectedGame] = useState<string>('ALL');
+  const [filterCollectionId, setFilterCollectionId] = useState<string>('ALL');
+  const [filterCollectionClipIds, setFilterCollectionClipIds] = useState<Set<string> | null>(null);
   const [groupBy, setGroupBy] = useState<LibraryGroupBy>('none');
   const [sortBy, setSortBy] = useState<LibrarySortBy>('newest');
   const [dateFilter, setDateFilter] = useState<LibraryDateFilter>('any');
@@ -382,6 +391,8 @@ export const LibraryView: React.FC = () => {
   const [formatFilter, setFormatFilter] = useState<LibraryFormatFilter>('any');
   const [filterFavorites, setFilterFavorites] = useState(false);
   const [filterUnwatched, setFilterUnwatched] = useState(false);
+  const [smartFilters, setSmartFilters] = useState<SmartFilterPreset[]>(() => loadSmartFilters());
+  const [savingSmartFilterName, setSavingSmartFilterName] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const inSelectMode = selectedIds.length > 0;
@@ -389,9 +400,30 @@ export const LibraryView: React.FC = () => {
   // Cards are drawn a page at a time as you scroll, so a library of thousands stays quick.
   const [renderLimit, setRenderLimit] = useState(CLIPS_PER_PAGE);
   const moreRef = useRef<HTMLDivElement | null>(null);
-  const [stitching, setStitching] = useState(false);
+  const [stitchModalOpen, setStitchModalOpen] = useState(false);
+  const [missingReport, setMissingReport] = useState<MissingClipsReport | null>(null);
+  const [missingBannerDismissed, setMissingBannerDismissed] = useState(false);
+  const [relinkModalOpen, setRelinkModalOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   const searchSeqRef = useRef(0);
+
+  // Check for clips whose files moved (e.g. external drive letter changed) in the background.
+  useEffect(() => {
+    if (!api.isTauriRuntime() || clips.length === 0) {
+      setMissingReport(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .checkMissingClips()
+      .then((res) => {
+        if (!cancelled) setMissingReport(res.missing_count > 0 ? res : null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [clips]);
 
   // Debounced, race-free FTS5 library search
   useEffect(() => {
@@ -440,6 +472,32 @@ export const LibraryView: React.FC = () => {
       cancelled = true;
     };
   }, [activeCollectionId, collections]);
+
+  const activeFilterCollectionId =
+    !activeCollection &&
+    filterCollectionId !== 'ALL' &&
+    collections.some((c) => c.id === filterCollectionId)
+      ? filterCollectionId
+      : 'ALL';
+
+  useEffect(() => {
+    if (activeFilterCollectionId === 'ALL' || !api.isTauriRuntime()) {
+      setFilterCollectionClipIds(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listCollectionClipIds(activeFilterCollectionId)
+      .then((ids) => {
+        if (!cancelled) setFilterCollectionClipIds(new Set(ids));
+      })
+      .catch(() => {
+        if (!cancelled) setFilterCollectionClipIds(new Set());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFilterCollectionId, collections]);
 
   const handleAddToCollection = async (target: string) => {
     if (selectedIds.length === 0) return;
@@ -533,24 +591,12 @@ export const LibraryView: React.FC = () => {
     );
   };
 
-  const handleStitchMontage = async () => {
-    if (stitching || selectedIds.length < 2) return;
-    setStitching(true);
-    try {
-      const out = await api.pickSavePath('Save joined video', 'TruongClips_Montage.mp4', [
-        { name: 'Video Clip', extensions: ['mp4', 'mkv', 'mov'] },
-      ]);
-      if (!out) return;
-      await api.stitchMontage(selectedIds, out);
-      setSelectedIds([]);
-      pushToast('success', 'Joined video saved and added to Clips.');
-      await refreshLibrary();
-    } catch (err) {
-      pushToast('error', `Couldn't join the clips: ${String(err)}`);
-    } finally {
-      setStitching(false);
-    }
-  };
+  const selectedClipsOrdered = useMemo(() => {
+    const byId = new Map(clips.map((c) => [c.id, c]));
+    return selectedIds
+      .map((id) => byId.get(id))
+      .filter((c): c is ClipRecord => Boolean(c));
+  }, [clips, selectedIds]);
 
   const saveHint = config
     ? `Press ${displayHotkey(config.hotkeys.save_replay, appInfo?.platform === 'mac_os')} to save the last ${formatSeconds(config.buffer.duration_secs)}`
@@ -574,6 +620,14 @@ export const LibraryView: React.FC = () => {
     const chips: Array<{ id: string; label: string; clear: () => void }> = [];
     if (activeGame !== 'ALL') {
       chips.push({ id: 'game', label: `Game: ${activeGame}`, clear: () => setSelectedGame('ALL') });
+    }
+    if (activeFilterCollectionId !== 'ALL') {
+      const colName = collections.find((c) => c.id === activeFilterCollectionId)?.name ?? 'Collection';
+      chips.push({
+        id: 'collection',
+        label: `Collection: ${colName}`,
+        clear: () => setFilterCollectionId('ALL'),
+      });
     }
     if (groupBy !== 'none') {
       chips.push({
@@ -653,6 +707,8 @@ export const LibraryView: React.FC = () => {
     return chips;
   }, [
     activeGame,
+    activeFilterCollectionId,
+    collections,
     groupBy,
     sortBy,
     dateFilter,
@@ -665,6 +721,7 @@ export const LibraryView: React.FC = () => {
 
   const clearAllFilters = () => {
     setSelectedGame('ALL');
+    setFilterCollectionId('ALL');
     setGroupBy('none');
     setSortBy('newest');
     setDateFilter('any');
@@ -672,6 +729,52 @@ export const LibraryView: React.FC = () => {
     setFormatFilter('any');
     setFilterFavorites(false);
     setFilterUnwatched(false);
+  };
+
+  const applySmartFilter = (preset: SmartFilterPreset) => {
+    setSelectedGame(preset.game);
+    setFilterCollectionId(preset.collectionId);
+    setGroupBy(preset.groupBy);
+    setSortBy(preset.sortBy);
+    setDateFilter(preset.dateFilter);
+    setLengthFilter(preset.lengthFilter);
+    setFormatFilter(preset.formatFilter);
+    setFilterFavorites(preset.favoritesOnly);
+    setFilterUnwatched(preset.unwatchedOnly);
+    setQuery(preset.query);
+  };
+
+  const handleSaveSmartFilter = () => {
+    const clean = (savingSmartFilterName ?? '').trim();
+    if (!clean) {
+      setSavingSmartFilterName(null);
+      return;
+    }
+    const nextPreset: SmartFilterPreset = {
+      id: `sf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: clean.slice(0, 60),
+      game: activeGame,
+      collectionId: activeFilterCollectionId,
+      groupBy,
+      sortBy,
+      dateFilter,
+      lengthFilter,
+      formatFilter,
+      favoritesOnly: filterFavorites,
+      unwatchedOnly: filterUnwatched,
+      query: query.trim(),
+    };
+    const next = [nextPreset, ...smartFilters.filter((p) => p.name.toLowerCase() !== clean.toLowerCase())].slice(0, 20);
+    setSmartFilters(next);
+    saveSmartFilters(next);
+    setSavingSmartFilterName(null);
+    pushToast('success', `Saved filter "${nextPreset.name}".`);
+  };
+
+  const handleDeleteSmartFilter = (id: string) => {
+    const next = smartFilters.filter((p) => p.id !== id);
+    setSmartFilters(next);
+    saveSmartFilters(next);
   };
 
   const filteredClips = useMemo(() => {
@@ -687,6 +790,7 @@ export const LibraryView: React.FC = () => {
       if ((favoritesOnly || filterFavorites) && !clip.is_favorite) return false;
       if (filterUnwatched && clip.watched_at !== null) return false;
       if (activeCollection && !collectionIds?.has(clip.id)) return false;
+      if (activeFilterCollectionId !== 'ALL' && !filterCollectionClipIds?.has(clip.id)) return false;
 
       if (dateFilter === 'today' && clip.created_at < todaySec) return false;
       if (dateFilter === '7d' && clip.created_at < nowSec - 7 * 86400) return false;
@@ -738,6 +842,8 @@ export const LibraryView: React.FC = () => {
     filterUnwatched,
     activeCollection,
     collectionIds,
+    activeFilterCollectionId,
+    filterCollectionClipIds,
     dateFilter,
     lengthFilter,
     formatFilter,
@@ -984,6 +1090,35 @@ export const LibraryView: React.FC = () => {
         </div>
       )}
 
+      {missingReport && missingReport.missing_count > 0 && !missingBannerDismissed && (
+        <div className="warn-banner">
+          <span>
+            <strong>
+              {missingReport.missing_count}{' '}
+              {missingReport.missing_count === 1 ? 'clip' : 'clips'}
+            </strong>{' '}
+            couldn&apos;t be found on disk (moved folder or external drive changed).
+          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => setRelinkModalOpen(true)}
+            >
+              Locate Folder…
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Dismiss missing clips notice"
+              onClick={() => setMissingBannerDismissed(true)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {selectedIds.length >= 1 && (
         <div className="ok-banner row-between">
           <span>
@@ -1048,10 +1183,9 @@ export const LibraryView: React.FC = () => {
               <button
                 type="button"
                 className="button button-primary"
-                disabled={stitching}
-                onClick={() => void handleStitchMontage()}
+                onClick={() => setStitchModalOpen(true)}
               >
-                {stitching ? 'Joining…' : 'Join into One Video'}
+                Join into One Video
               </button>
             )}
             <button
@@ -1225,6 +1359,24 @@ export const LibraryView: React.FC = () => {
                 />
               </div>
 
+              {!activeCollection && collections.length > 0 && (
+                <div className="library-filter-field">
+                  <span>Collection</span>
+                  <Dropdown
+                    label="Filter by collection"
+                    className="dropdown-compact"
+                    value={activeFilterCollectionId}
+                    options={[
+                      ['ALL', 'All Collections'] as const,
+                      ...collections.map(
+                        (c) => [c.id, `${c.name} (${c.clip_count ?? 0})`] as const,
+                      ),
+                    ]}
+                    onChange={setFilterCollectionId}
+                  />
+                </div>
+              )}
+
               <div className="library-filter-field">
                 <span>Format</span>
                 <Dropdown
@@ -1263,17 +1415,83 @@ export const LibraryView: React.FC = () => {
                   Unwatched only
                 </button>
               </div>
-              {activeFilterChips.length > 0 && (
-                <button
-                  type="button"
-                  className="button button-quiet timeline-mini-btn"
-                  onClick={clearAllFilters}
-                >
-                  <RotateCcw size={11} /> Reset filters
-                </button>
-              )}
+              <div className="row-wrap" style={{ gap: 6 }}>
+                {(activeFilterChips.length > 0 || query.trim().length > 0) &&
+                  (savingSmartFilterName !== null ? (
+                    <form
+                      className="row"
+                      style={{ gap: 4 }}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleSaveSmartFilter();
+                      }}
+                    >
+                      <input
+                        autoFocus
+                        type="text"
+                        className="text-input"
+                        style={{ minHeight: 26, width: 150, fontSize: 12, padding: '2px 8px' }}
+                        placeholder="Filter name…"
+                        maxLength={60}
+                        value={savingSmartFilterName}
+                        onChange={(e) => setSavingSmartFilterName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') setSavingSmartFilterName(null);
+                        }}
+                      />
+                      <button type="submit" className="button button-primary timeline-mini-btn">
+                        Save
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button timeline-mini-btn"
+                      onClick={() => setSavingSmartFilterName('')}
+                    >
+                      <Bookmark size={11} /> Save Filter…
+                    </button>
+                  ))}
+                {activeFilterChips.length > 0 && (
+                  <button
+                    type="button"
+                    className="button button-quiet timeline-mini-btn"
+                    onClick={clearAllFilters}
+                  >
+                    <RotateCcw size={11} /> Reset filters
+                  </button>
+                )}
+              </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {smartFilters.length > 0 && (
+        <div className="library-smart-filters" aria-label="Saved smart filters">
+          <span className="muted" style={{ fontSize: 11.5 }}>
+            Saved:
+          </span>
+          {smartFilters.map((preset) => (
+            <span key={preset.id} className="smart-filter-pill">
+              <button
+                type="button"
+                className="smart-filter-apply"
+                onClick={() => applySmartFilter(preset)}
+              >
+                <Bookmark size={11} /> {preset.name}
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                style={{ width: 16, height: 16 }}
+                aria-label={`Delete saved filter ${preset.name}`}
+                onClick={() => handleDeleteSmartFilter(preset.id)}
+              >
+                <X size={10} />
+              </button>
+            </span>
+          ))}
         </div>
       )}
 
@@ -1563,6 +1781,37 @@ export const LibraryView: React.FC = () => {
             </div>
           )}
         </div>
+      )}
+
+      {stitchModalOpen && selectedClipsOrdered.length >= 2 && (
+        <StitchModal
+          clips={selectedClipsOrdered}
+          onClose={() => setStitchModalOpen(false)}
+          onSuccess={(msg) => {
+            setSelectedIds([]);
+            pushToast('success', msg);
+            void refreshLibrary();
+          }}
+          onError={(msg) => pushToast('error', msg)}
+        />
+      )}
+
+      {relinkModalOpen && (
+        <RelinkModal
+          initialReport={missingReport}
+          onClose={() => setRelinkModalOpen(false)}
+          onRelinked={(relinked, stillMissing) => {
+            pushToast(
+              'success',
+              stillMissing > 0
+                ? `Relinked ${relinked} ${relinked === 1 ? 'clip' : 'clips'} (${stillMissing} still missing).`
+                : `Relinked ${relinked} ${relinked === 1 ? 'clip' : 'clips'}.`,
+            );
+            setMissingBannerDismissed(false);
+            void refreshLibrary();
+          }}
+          onError={(msg) => pushToast('error', msg)}
+        />
       )}
     </div>
   );

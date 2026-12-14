@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use truongclips_core::{
-    AudioCodec, AudioTrackRole, CaptionSegment, ClipEditPayload, ClipTrackMeta, CropPreset,
-    EncoderBackend, ExportPreset, TimeRangeMs, VideoCodec, MIX_TRACK_NAME,
+    AudioCodec, AudioTrackRole, CaptionSegment, CaptionStyle, CaptionWord, ClipEditPayload,
+    ClipTrackMeta, CropPreset, EncoderBackend, ExportPreset, TimeRangeMs, VideoCodec,
+    MIX_TRACK_NAME,
 };
 
 #[cfg(target_os = "windows")]
@@ -784,6 +785,18 @@ pub fn resolve_custom_caption_font(fonts_dir: &Path, font_id: &str) -> Option<(S
     Some((family, canon_file))
 }
 
+/// Returns `(font_family, bold, base_font_size)` for a built-in caption font preset ID.
+pub fn caption_preset_font_info(font_id: Option<&str>) -> (&'static str, bool, u32) {
+    match font_id.unwrap_or("sans") {
+        "impact" => ("Impact", false, 22),
+        "rounded" => ("Trebuchet MS", true, 20),
+        "serif" => ("Georgia", true, 20),
+        "mono" => ("Courier New", true, 19),
+        "playful" => ("Comic Sans MS", true, 20),
+        _ => ("Arial", true, 20),
+    }
+}
+
 /// Maps a user-selected caption font preset ID to a safe, allowlisted FFmpeg/libass `force_style`
 /// string using cross-platform fonts present on both Windows and macOS.
 fn caption_force_style(font_id: Option<&str>) -> &'static str {
@@ -1252,11 +1265,25 @@ pub fn build_export_plan_with_fonts(
     }
 
     if edit.burn_captions {
-        if let Some(srt) = captions_srt_path {
-            let escaped = escape_ffmpeg_filter_path(srt);
-            if let Some((custom_family, fdir)) = edit.caption_font.as_deref().and_then(|id| {
+        if let Some(sub_path) = captions_srt_path {
+            let escaped = escape_ffmpeg_filter_path(sub_path);
+            let is_ass = sub_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ass"));
+            let custom_font = edit.caption_font.as_deref().and_then(|id| {
                 fonts_dir.and_then(|d| resolve_custom_caption_font(d, id).map(|(fam, _)| (fam, d)))
-            }) {
+            });
+            if is_ass {
+                if let Some((_, fdir)) = custom_font {
+                    let escaped_dir = escape_ffmpeg_filter_path(fdir);
+                    vfilters.push(format!(
+                        "subtitles=filename='{escaped}':fontsdir='{escaped_dir}'"
+                    ));
+                } else {
+                    vfilters.push(format!("subtitles=filename='{escaped}'"));
+                }
+            } else if let Some((custom_family, fdir)) = custom_font {
                 let escaped_dir = escape_ffmpeg_filter_path(fdir);
                 vfilters.push(format!(
                     "subtitles=filename='{escaped}':fontsdir='{escaped_dir}':force_style='FontName={custom_family},FontSize=20,Bold=0,Outline=1.8,Shadow=0.8,MarginV=22'"
@@ -2963,6 +2990,20 @@ fn clips_stream_copy_compatible(probes: &[Option<(ProbedClipInfo, StitchStreamSi
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MontageTransition {
+    #[default]
+    Cut,
+    Crossfade,
+}
+
+#[derive(Debug, Clone)]
+pub struct MontageInputSpec {
+    pub path: PathBuf,
+    pub trim_start_ms: Option<i64>,
+    pub trim_end_ms: Option<i64>,
+}
+
 /// Builds FFmpeg args to stitch multiple clips into a single seamless montage `.mp4`/`.mkv`/`.mov`.
 pub fn stitch_montage_clips(
     input_paths: &[PathBuf],
@@ -2980,19 +3021,53 @@ pub fn stitch_montage_clips_cancellable(
     work_dir: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), MediaError> {
+    let specs: Vec<MontageInputSpec> = input_paths
+        .iter()
+        .map(|p| MontageInputSpec {
+            path: p.clone(),
+            trim_start_ms: None,
+            trim_end_ms: None,
+        })
+        .collect();
+    stitch_montage_with_options_cancellable(
+        &specs,
+        output_path,
+        work_dir,
+        MontageTransition::Cut,
+        0,
+        &[EncoderBackend::X264],
+        &[VideoCodec::H264],
+        cancel,
+    )
+}
+
+/// Stitches ordered clips with optional per-clip light trims and Cut / Crossfade transitions,
+/// using fast lossless stream-copy when untrimmed & stream-compatible, or GPU-accelerated
+/// (with CPU fallback) normalized concat / xfade otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn stitch_montage_with_options_cancellable(
+    specs: &[MontageInputSpec],
+    output_path: &Path,
+    work_dir: &Path,
+    transition: MontageTransition,
+    transition_ms: u32,
+    available_backends: &[EncoderBackend],
+    supported_codecs: &[VideoCodec],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MediaError> {
     if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(MediaError::CommandFailed {
             status: -1,
             stderr: "Montage stitch cancelled".into(),
         });
     }
-    if input_paths.len() < 2 {
+    if specs.len() < 2 {
         return Err(MediaError::InvalidInput(
             "Select at least 2 clips to stitch a montage.".into(),
         ));
     }
-    for p in input_paths {
-        let s = p.to_string_lossy();
+    for spec in specs {
+        let s = spec.path.to_string_lossy();
         if s.contains('\n') || s.contains('\r') || s.contains('\0') {
             return Err(MediaError::InvalidInput(
                 "Clip path contains unsupported control characters.".into(),
@@ -3006,15 +3081,15 @@ pub fn stitch_montage_clips_cancellable(
     }
 
     let mut probes: Vec<Option<(ProbedClipInfo, StitchStreamSig)>> =
-        Vec::with_capacity(input_paths.len());
-    for p in input_paths {
+        Vec::with_capacity(specs.len());
+    for spec in specs {
         if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
             return Err(MediaError::CommandFailed {
                 status: -1,
                 stderr: "Montage stitch cancelled".into(),
             });
         }
-        probes.push(probe_clip_with_sig_cancellable(p, cancel).ok());
+        probes.push(probe_clip_with_sig_cancellable(&spec.path, cancel).ok());
     }
     if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(MediaError::CommandFailed {
@@ -3022,15 +3097,35 @@ pub fn stitch_montage_clips_cancellable(
             stderr: "Montage stitch cancelled".into(),
         });
     }
-    let total_ms: i64 = probes
-        .iter()
-        .flatten()
-        .map(|(info, _)| info.duration_ms.max(0))
-        .sum();
+
+    // Resolve each clip's effective trim window `(start_ms, duration_ms)`.
+    let mut has_any_trim = false;
+    let mut resolved_windows: Vec<(i64, i64)> = Vec::with_capacity(specs.len());
+    for (spec, probe) in specs.iter().zip(probes.iter()) {
+        let full_ms = probe
+            .as_ref()
+            .map(|(i, _)| i.duration_ms.max(200))
+            .unwrap_or(5_000);
+        let raw_start = spec.trim_start_ms.unwrap_or(0).max(0);
+        let start_ms = raw_start.min(full_ms.saturating_sub(200).max(0));
+        let end_ms = match spec.trim_end_ms {
+            Some(e) if e > start_ms => e.min(full_ms).max(start_ms + 200),
+            _ => full_ms,
+        };
+        let dur_ms = (end_ms - start_ms).max(200);
+        if start_ms > 0 || end_ms < full_ms {
+            has_any_trim = true;
+        }
+        resolved_windows.push((start_ms, dur_ms));
+    }
+
+    let total_ms: i64 = resolved_windows.iter().map(|(_, d)| *d).sum();
     let montage_timeout = encode_timeout_for(total_ms);
-    // Clips with separate game and mic tracks are re-encoded so the montage gets one mixed track
-    // that every player plays.
-    let can_stream_copy = clips_stream_copy_compatible(&probes)
+
+    // Fast lossless stream-copy path when no trims, no transitions, single/no audio track, and matching streams.
+    let can_stream_copy = transition == MontageTransition::Cut
+        && !has_any_trim
+        && clips_stream_copy_compatible(&probes)
         && probes
             .iter()
             .all(|p| p.as_ref().is_some_and(|(i, _)| i.tracks.len() <= 1));
@@ -3039,8 +3134,9 @@ pub fn stitch_montage_clips_cancellable(
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let manifest = work_dir.join(format!("montage_concat_{}_{}.txt", std::process::id(), seq));
         let mut lines = String::new();
-        for p in input_paths {
-            let escaped = p
+        for spec in specs {
+            let escaped = spec
+                .path
                 .to_string_lossy()
                 .replace('\\', "/")
                 .replace('\'', "'\\''");
@@ -3081,95 +3177,171 @@ pub fn stitch_montage_clips_cancellable(
         }
     }
 
-    // Normalized filter_complex concat handles heterogeneous resolutions, FPS, codecs, and mixed
-    // video-only + audio clips by synthesizing silence for video-only inputs when any clip has audio.
-    let mut fc_args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
+    // Auto-orient output canvas: vertical 1080x1920 when the first clip is vertical, else 1920x1080.
+    let is_vertical = probes
+        .first()
+        .and_then(|p| p.as_ref())
+        .is_some_and(|(info, _)| info.height > info.width && info.width > 0);
+    let (canvas_w, canvas_h) = if is_vertical {
+        (1080, 1920)
+    } else {
+        (1920, 1080)
+    };
+
     let any_has_audio = probes
         .iter()
         .any(|p| p.as_ref().is_some_and(|(i, _)| !i.tracks.is_empty()));
 
-    for p in input_paths {
-        fc_args.extend(["-i".into(), p.to_string_lossy().into_owned()]);
-    }
+    let build_fc_args = |backend: EncoderBackend, codec: VideoCodec| -> Vec<String> {
+        let mut fc_args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
 
-    let mut fc_parts = Vec::new();
-    let mut concat_inputs = String::new();
-    for (idx, probe) in probes.iter().enumerate() {
-        fc_parts.push(format!(
-            "[{idx}:v:0]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=60,format=yuv420p,setpts=PTS-STARTPTS[v{idx}]"
-        ));
-        concat_inputs.push_str(&format!("[v{idx}]"));
-        if any_has_audio {
-            // A clip whose first track is already the game + mic mix uses just that track.
-            let track_count = probe.as_ref().map_or(0, |(i, _)| {
-                if i.tracks
-                    .first()
-                    .is_some_and(|t| t.role == AudioTrackRole::Mix)
-                {
-                    1
-                } else {
-                    i.tracks.len().min(8)
-                }
-            });
-            if track_count > 1 {
-                let ins: String = (0..track_count).map(|t| format!("[{idx}:a:{t}]")).collect();
-                fc_parts.push(format!(
-                    "{ins}amix=inputs={track_count}:duration=longest:normalize=0,aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
-                ));
-            } else if track_count == 1 {
-                fc_parts.push(format!(
-                    "[{idx}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
-                ));
-            } else {
-                let dur_secs = probe
-                    .as_ref()
-                    .map(|(i, _)| (i.duration_ms.max(200) as f64) / 1000.0)
-                    .unwrap_or(1.0);
-                fc_parts.push(format!(
-                    "anullsrc=r=48000:cl=stereo,atrim=0:{dur_secs:.3},asetpts=PTS-STARTPTS[a{idx}]"
-                ));
+        for (idx, (spec, &(start_ms, dur_ms))) in
+            specs.iter().zip(resolved_windows.iter()).enumerate()
+        {
+            let full_ms = probes[idx]
+                .as_ref()
+                .map(|(i, _)| i.duration_ms.max(200))
+                .unwrap_or(dur_ms);
+            if start_ms > 0 {
+                fc_args.extend(["-ss".into(), format!("{:.3}", start_ms as f64 / 1000.0)]);
             }
-            concat_inputs.push_str(&format!("[a{idx}]"));
+            if start_ms + dur_ms < full_ms {
+                fc_args.extend(["-t".into(), format!("{:.3}", dur_ms as f64 / 1000.0)]);
+            }
+            fc_args.extend(["-i".into(), spec.path.to_string_lossy().into_owned()]);
         }
-    }
-    let a_flag = if any_has_audio { 1 } else { 0 };
-    let out_labels = if any_has_audio {
-        "[vout][aout]"
-    } else {
-        "[vout]"
-    };
-    fc_parts.push(format!(
-        "{concat_inputs}concat=n={}:v=1:a={a_flag}{out_labels}",
-        input_paths.len()
-    ));
 
-    fc_args.extend(["-filter_complex".into(), fc_parts.join(";")]);
-    fc_args.extend(["-map".into(), "[vout]".into()]);
-    if any_has_audio {
-        fc_args.extend(["-map".into(), "[aout]".into()]);
+        let mut fc_parts = Vec::new();
+        for (idx, (probe, &(_, dur_ms))) in probes.iter().zip(resolved_windows.iter()).enumerate() {
+            let dur_secs = (dur_ms.max(200) as f64) / 1000.0;
+            fc_parts.push(format!(
+                "[{idx}:v:0]scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=decrease,pad={canvas_w}:{canvas_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=60,format=yuv420p,settb=1/60,setpts=PTS-STARTPTS[v{idx}]"
+            ));
+            if any_has_audio {
+                let track_count = probe.as_ref().map_or(0, |(i, _)| {
+                    if i.tracks
+                        .first()
+                        .is_some_and(|t| t.role == AudioTrackRole::Mix)
+                    {
+                        1
+                    } else {
+                        i.tracks.len().min(8)
+                    }
+                });
+                if track_count > 1 {
+                    let ins: String = (0..track_count).map(|t| format!("[{idx}:a:{t}]")).collect();
+                    fc_parts.push(format!(
+                        "{ins}amix=inputs={track_count}:duration=longest:normalize=0,aresample=48000,aformat=channel_layouts=stereo,atrim=0:{dur_secs:.3},asetpts=PTS-STARTPTS[a{idx}]"
+                    ));
+                } else if track_count == 1 {
+                    fc_parts.push(format!(
+                        "[{idx}:a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{dur_secs:.3},asetpts=PTS-STARTPTS[a{idx}]"
+                    ));
+                } else {
+                    fc_parts.push(format!(
+                        "anullsrc=r=48000:cl=stereo,atrim=0:{dur_secs:.3},asetpts=PTS-STARTPTS[a{idx}]"
+                    ));
+                }
+            }
+        }
+
+        let req_fade_s = (f64::from(transition_ms.clamp(100, 1500)) / 1000.0).min(1.5);
+        let use_crossfade = transition == MontageTransition::Crossfade && transition_ms > 0;
+
+        if use_crossfade {
+            let mut cur_v = "[v0]".to_string();
+            let mut cur_a = "[a0]".to_string();
+            let mut acc_dur = (resolved_windows[0].1.max(200) as f64) / 1000.0;
+
+            for (idx, &(_, next_dur_ms)) in resolved_windows.iter().enumerate().skip(1) {
+                let next_dur = (next_dur_ms.max(200) as f64) / 1000.0;
+                let fade_s = req_fade_s.min(acc_dur * 0.4).min(next_dur * 0.4).max(0.05);
+                let offset = (acc_dur - fade_s).max(0.0);
+                let next_v = if idx + 1 == specs.len() {
+                    "[vout]".to_string()
+                } else {
+                    format!("[vx{idx}]")
+                };
+                fc_parts.push(format!(
+                    "{cur_v}[v{idx}]xfade=transition=fade:duration={fade_s:.3}:offset={offset:.3}{next_v}"
+                ));
+                cur_v = next_v;
+                if any_has_audio {
+                    let next_a = if idx + 1 == specs.len() {
+                        "[aout]".to_string()
+                    } else {
+                        format!("[ax{idx}]")
+                    };
+                    fc_parts.push(format!(
+                        "{cur_a}[a{idx}]acrossfade=d={fade_s:.3}:c1=tri:c2=tri{next_a}"
+                    ));
+                    cur_a = next_a;
+                }
+                acc_dur = (offset + next_dur).max(0.2);
+            }
+        } else {
+            let mut concat_inputs = String::new();
+            for idx in 0..specs.len() {
+                concat_inputs.push_str(&format!("[v{idx}]"));
+                if any_has_audio {
+                    concat_inputs.push_str(&format!("[a{idx}]"));
+                }
+            }
+            let a_flag = if any_has_audio { 1 } else { 0 };
+            let out_labels = if any_has_audio {
+                "[vout][aout]"
+            } else {
+                "[vout]"
+            };
+            fc_parts.push(format!(
+                "{concat_inputs}concat=n={}:v=1:a={a_flag}{out_labels}",
+                specs.len()
+            ));
+        }
+
+        fc_args.extend(["-filter_complex".into(), fc_parts.join(";")]);
+        fc_args.extend(["-map".into(), "[vout]".into()]);
+        if any_has_audio {
+            fc_args.extend(["-map".into(), "[aout]".into()]);
+        } else {
+            fc_args.push("-an".into());
+        }
+        fc_args.extend([
+            "-c:v".into(),
+            ffmpeg_video_encoder_name(backend, codec).into(),
+        ]);
+        fc_args.extend(encoder_quality_args(backend, codec, 21, false));
+        if any_has_audio {
+            fc_args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+        }
+        if supports_mp4_faststart(output_path) {
+            fc_args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+        fc_args.push(output_path.to_string_lossy().into_owned());
+        fc_args
+    };
+
+    let (preferred_backend, preferred_codec) = choose_export_encoder(
+        ExportPreset::LosslessSmartCut,
+        available_backends,
+        supported_codecs,
+    );
+    let primary_args = build_fc_args(preferred_backend, preferred_codec);
+    let res = run_ffmpeg_cancellable(&primary_args, montage_timeout, cancel);
+    let final_res = if res.is_err()
+        && preferred_backend != EncoderBackend::X264
+        && !cancel.is_some_and(|f| f.load(Ordering::Acquire))
+    {
+        let _ = fs::remove_file(output_path);
+        let fallback_args = build_fc_args(EncoderBackend::X264, VideoCodec::H264);
+        run_ffmpeg_cancellable(&fallback_args, montage_timeout, cancel)
     } else {
-        fc_args.push("-an".into());
-    }
-    fc_args.extend([
-        "-c:v".into(),
-        "libx264".into(),
-        "-preset".into(),
-        "fast".into(),
-        "-crf".into(),
-        "21".into(),
-    ]);
-    if any_has_audio {
-        fc_args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
-    }
-    if supports_mp4_faststart(output_path) {
-        fc_args.extend(["-movflags".into(), "+faststart".into()]);
-    }
-    fc_args.push(output_path.to_string_lossy().into_owned());
-    let res = run_ffmpeg_cancellable(&fc_args, montage_timeout, cancel);
-    if res.is_err() && cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+        res
+    };
+    if final_res.is_err() && cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         let _ = fs::remove_file(output_path);
     }
-    res
+    final_res
 }
 
 fn sanitize_srt_text(raw: &str) -> String {
@@ -3296,6 +3468,275 @@ fn format_srt_ts(ms: i64) -> String {
     let secs = (clamped % 60_000) / 1_000;
     let millis = clamped % 1_000;
     format!("{hrs:02}:{mins:02}:{secs:02},{millis:03}")
+}
+
+fn format_ass_ts(ms: i64) -> String {
+    let clamped = ms.max(0);
+    let hrs = clamped / 3_600_000;
+    let mins = (clamped % 3_600_000) / 60_000;
+    let secs = (clamped % 60_000) / 1_000;
+    let centis = (clamped % 1_000) / 10;
+    format!("{hrs}:{mins:02}:{secs:02}.{centis:02}")
+}
+
+fn sanitize_ass_word(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '{' | '}' | '\\'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn segment_words_with_fallback(seg: &CaptionSegment) -> Vec<CaptionWord> {
+    let explicit: Vec<CaptionWord> = seg
+        .words
+        .iter()
+        .filter_map(|w| {
+            let text = sanitize_ass_word(&w.text);
+            if text.is_empty() || w.end_ms <= w.start_ms {
+                return None;
+            }
+            Some(CaptionWord {
+                text,
+                start_ms: w.start_ms.clamp(seg.start_ms, seg.end_ms),
+                end_ms: w.end_ms.clamp(seg.start_ms, seg.end_ms),
+            })
+        })
+        .filter(|w| w.end_ms > w.start_ms)
+        .collect();
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    let clean = sanitize_srt_text(&seg.text);
+    let parts: Vec<String> = clean
+        .split_whitespace()
+        .map(sanitize_ass_word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if parts.is_empty() || seg.end_ms <= seg.start_ms {
+        return Vec::new();
+    }
+    let total_chars: usize = parts.iter().map(|w| w.chars().count().max(1)).sum();
+    let total_dur = seg.end_ms.saturating_sub(seg.start_ms).max(1);
+    let mut out = Vec::with_capacity(parts.len());
+    let mut acc_chars = 0usize;
+    for (idx, word) in parts.into_iter().enumerate() {
+        let weight = word.chars().count().max(1);
+        let w_start = seg
+            .start_ms
+            .saturating_add((total_dur * acc_chars as i64) / total_chars.max(1) as i64);
+        acc_chars += weight;
+        let w_end = if idx + 1 == out.capacity() {
+            seg.end_ms
+        } else {
+            seg.start_ms
+                .saturating_add((total_dur * acc_chars as i64) / total_chars.max(1) as i64)
+        };
+        out.push(CaptionWord {
+            text: word,
+            start_ms: w_start,
+            end_ms: w_end.max(w_start + 10).min(seg.end_ms),
+        });
+    }
+    out
+}
+
+/// Renders an Advanced SubStation Alpha (`.ass`) subtitle script with word-by-word active-word
+/// styling (`Highlight`, `Pop`, or `Pill`) synchronized across trims and middle cuts.
+#[allow(clippy::too_many_arguments)]
+pub fn render_ass_for_intervals(
+    segments: &[CaptionSegment],
+    trim_start_ms: i64,
+    kept_rel: Option<&[(i64, i64)]>,
+    style: CaptionStyle,
+    font_name: &str,
+    bold: bool,
+    font_size_base: u32,
+) -> String {
+    let safe_font = {
+        let s = sanitize_font_family_for_ass(font_name);
+        if s.is_empty() {
+            "Arial".to_string()
+        } else {
+            s
+        }
+    };
+    let trim_start = trim_start_ms.max(0);
+    // Scale relative to a 1920x1080 virtual canvas so libass renders crisp proportions across all resolutions.
+    let font_size = ((font_size_base.clamp(16, 36) as f64) * 2.8).round() as u32;
+    let bold_flag = if bold { -1 } else { 0 };
+
+    let mut events: Vec<(i64, i64, String)> = Vec::new();
+
+    for seg in segments {
+        if seg.end_ms <= seg.start_ms {
+            continue;
+        }
+        let words = segment_words_with_fallback(seg);
+        if words.is_empty() {
+            continue;
+        }
+        let seg_start_rel = seg.start_ms.saturating_sub(trim_start);
+        let seg_end_rel = seg.end_ms.saturating_sub(trim_start);
+        if seg_end_rel <= 0 || seg_end_rel <= seg_start_rel {
+            continue;
+        }
+
+        // Collect mapped (output_start_ms, output_end_ms, mapped_words) slices for this segment.
+        let mut mapped_slices: Vec<(i64, i64, Vec<CaptionWord>)> = Vec::new();
+        if let Some(intervals) = kept_rel {
+            let mut output_cursor_ms = 0i64;
+            for &(k_start, k_end) in intervals {
+                let k_dur = k_end.saturating_sub(k_start).max(0);
+                let ov_start = seg_start_rel.max(k_start);
+                let ov_end = seg_end_rel.min(k_end);
+                if ov_end > ov_start {
+                    let mapped_s =
+                        output_cursor_ms.saturating_add(ov_start.saturating_sub(k_start));
+                    let mapped_e = output_cursor_ms.saturating_add(ov_end.saturating_sub(k_start));
+                    if mapped_e > mapped_s {
+                        let slice_words: Vec<CaptionWord> = words
+                            .iter()
+                            .filter_map(|w| {
+                                let ws_rel = w.start_ms.saturating_sub(trim_start).max(ov_start);
+                                let we_rel = w.end_ms.saturating_sub(trim_start).min(ov_end);
+                                if we_rel <= ws_rel {
+                                    return None;
+                                }
+                                let ms_s =
+                                    output_cursor_ms.saturating_add(ws_rel.saturating_sub(k_start));
+                                let ms_e =
+                                    output_cursor_ms.saturating_add(we_rel.saturating_sub(k_start));
+                                if ms_e > ms_s {
+                                    Some(CaptionWord {
+                                        text: w.text.clone(),
+                                        start_ms: ms_s,
+                                        end_ms: ms_e,
+                                    })
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !slice_words.is_empty() {
+                            mapped_slices.push((mapped_s, mapped_e, slice_words));
+                        }
+                    }
+                }
+                output_cursor_ms = output_cursor_ms.saturating_add(k_dur);
+            }
+        } else {
+            let mapped_s = seg_start_rel.max(0);
+            let mapped_e = seg_end_rel;
+            let slice_words: Vec<CaptionWord> = words
+                .iter()
+                .filter_map(|w| {
+                    let ms_s = w.start_ms.saturating_sub(trim_start).max(mapped_s);
+                    let ms_e = w.end_ms.saturating_sub(trim_start).min(mapped_e);
+                    if ms_e > ms_s {
+                        Some(CaptionWord {
+                            text: w.text.clone(),
+                            start_ms: ms_s,
+                            end_ms: ms_e,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !slice_words.is_empty() {
+                mapped_slices.push((mapped_s, mapped_e, slice_words));
+            }
+        }
+
+        for (slice_start, slice_end, slice_words) in mapped_slices {
+            if style == CaptionStyle::Classic {
+                let line = slice_words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                events.push((slice_start, slice_end, line));
+                continue;
+            }
+            for idx in 0..slice_words.len() {
+                let ev_start = if idx == 0 {
+                    slice_start
+                } else {
+                    slice_words[idx].start_ms.max(slice_start)
+                };
+                let ev_end = if idx + 1 < slice_words.len() {
+                    slice_words[idx + 1]
+                        .start_ms
+                        .max(slice_words[idx].end_ms)
+                        .min(slice_end)
+                } else {
+                    slice_end
+                };
+                if ev_end <= ev_start {
+                    continue;
+                }
+                let mut line = String::new();
+                for (w_idx, w) in slice_words.iter().enumerate() {
+                    if w_idx > 0 {
+                        line.push(' ');
+                    }
+                    if w_idx == idx {
+                        match style {
+                            CaptionStyle::Highlight => {
+                                line.push_str(r"{\c&H004DE1FF&\b1}");
+                                line.push_str(&w.text);
+                                line.push_str(r"{\r}");
+                            }
+                            CaptionStyle::Pop => {
+                                line.push_str(r"{\c&H004DE1FF&\fscx114\fscy114\b1}");
+                                line.push_str(&w.text);
+                                line.push_str(r"{\r}");
+                            }
+                            CaptionStyle::Pill => {
+                                line.push_str(
+                                    r"{\c&H00121212&\3c&H004DE1FF&\4c&H004DE1FF&\bord7\shad0\b1}",
+                                );
+                                line.push_str(&w.text);
+                                line.push_str(r"{\r}");
+                            }
+                            CaptionStyle::Classic => {
+                                line.push_str(&w.text);
+                            }
+                        }
+                    } else if w_idx < idx {
+                        line.push_str(r"{\c&H00DCDCDC&}");
+                        line.push_str(&w.text);
+                        line.push_str(r"{\r}");
+                    } else {
+                        line.push_str(&w.text);
+                    }
+                }
+                events.push((ev_start, ev_end, line));
+            }
+        }
+    }
+
+    if events.is_empty() {
+        return String::new();
+    }
+    events.sort_by_key(|(s, e, _)| (*s, *e));
+
+    let mut out = format!(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,{safe_font},{font_size},&H00FFFFFF,&H004DE1FF,&H00101010,&H80000000,{bold_flag},0,0,0,100,100,0,0,1,4.5,1.5,2,80,80,68,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    );
+    for (start_ms, end_ms, text) in events {
+        out.push_str(&format!(
+            "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+            format_ass_ts(start_ms),
+            format_ass_ts(end_ms),
+            text
+        ));
+    }
+    out
 }
 
 fn parse_fraction(s: &str) -> Option<f64> {
@@ -3518,6 +3959,7 @@ mod tests {
                 start_ms: 5_250,
                 end_ms: 10_430,
                 text: "Nice shot!".into(),
+                words: Vec::new(),
             }],
             4_000,
         );
@@ -3610,12 +4052,14 @@ mod tests {
                 start_ms: 1_000,
                 end_ms: 8_000,
                 text: "{\\fs200}<b>Span</b> --> cue\0".into(),
+                words: Vec::new(),
             },
             CaptionSegment {
                 id: 2,
                 start_ms: 2_000,
                 end_ms: 3_000,
                 text: "Inner cue".into(),
+                words: Vec::new(),
             },
         ];
         // Cut 4s..6s out of 0..10s -> kept intervals: (0, 4000), (6000, 10000)
@@ -4118,5 +4562,54 @@ mod tests {
             None
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ass_karaoke_renderer_styles_words_and_neutralizes_overrides() {
+        let segs = vec![CaptionSegment {
+            id: 1,
+            start_ms: 1_000,
+            end_ms: 3_000,
+            text: "Nice {\\fs99}shot!".into(),
+            words: vec![
+                CaptionWord {
+                    text: "Nice".into(),
+                    start_ms: 1_000,
+                    end_ms: 1_800,
+                },
+                CaptionWord {
+                    text: "{\\fs99}shot!".into(),
+                    start_ms: 1_800,
+                    end_ms: 3_000,
+                },
+            ],
+        }];
+        let ass_pop =
+            render_ass_for_intervals(&segs, 0, None, CaptionStyle::Pop, "Impact", false, 22);
+        assert!(ass_pop.contains("Style: Default,Impact,"));
+        assert!(ass_pop.contains(r"{\c&H004DE1FF&\fscx114\fscy114\b1}Nice{\r}"));
+        assert!(ass_pop.contains(r"{\c&H004DE1FF&\fscx114\fscy114\b1}fs99shot!{\r}"));
+        assert!(!ass_pop.contains(r"{\fs99}"));
+
+        // Fallback proportional word timing works when `words` is empty.
+        let fallback_segs = vec![CaptionSegment {
+            id: 1,
+            start_ms: 0,
+            end_ms: 2_000,
+            text: "Clutch win".into(),
+            words: Vec::new(),
+        }];
+        let ass_pill = render_ass_for_intervals(
+            &fallback_segs,
+            0,
+            None,
+            CaptionStyle::Pill,
+            "Arial",
+            true,
+            20,
+        );
+        assert!(ass_pill.contains(r"\3c&H004DE1FF&"));
+        assert!(ass_pill.contains("Clutch"));
+        assert!(ass_pill.contains("win"));
     }
 }

@@ -17,8 +17,9 @@ pub use ipc::{
 };
 pub use naming::{normalize_clip_path, render_clip_path, sanitize_filename_segment, NamingContext};
 pub use types::{
-    AudioCodec, AudioTrackRole, BufferMode, CaptionSegment, CaptureTarget, ClipEditPayload,
-    ClipHealth, ClipTrackMeta, CropPreset, CropSettings, DuckingSettings, EncoderBackend,
-    ExportPreset, MacPermissionStatus, PlatformKind, StorageBreakdownEntry, TccGrantState,
-    TimeRangeMs, TrackEditSettings, VideoCodec, MIX_TRACK_NAME,
+    AudioCodec, AudioTrackRole, BufferMode, CaptionSegment, CaptionStyle, CaptionWord,
+    CaptureTarget, ClipEditPayload, ClipHealth, ClipTrackMeta, CropPreset, CropSettings,
+    DuckingSettings, EncoderBackend, ExportPreset, MacPermissionStatus, PlatformKind,
+    StorageBreakdownEntry, TccGrantState, TimeRangeMs, TrackEditSettings, VideoCodec,
+    MIX_TRACK_NAME,
 };

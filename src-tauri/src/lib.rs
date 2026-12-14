@@ -1,4 +1,5 @@
 mod auto_update;
+mod clip_toast;
 mod commands;
 mod ipc_client;
 mod post_update;
@@ -9,7 +10,7 @@ mod updater;
 use state::AppState;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use truongclips_core::AppConfig;
 use updater::UpdaterAppState;
 
@@ -456,11 +457,82 @@ pub fn run() {
                 }
             }
             let _ = tray_builder.build(app)?;
+
+            // Background watcher: detects newly saved clips even while the main window is closed to
+            // tray, updates the main window immediately, and pops up the optional quick-edit corner
+            // toast without stealing focus from fullscreen games.
+            let watcher_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_clips_saved: Option<u64> = None;
+                let mut last_toasted_clip_id: Option<String> = None;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    let Some(st) = watcher_app.try_state::<AppState>() else {
+                        break;
+                    };
+                    if st.is_shutting_down() {
+                        break;
+                    }
+                    if st.is_quiescing_or_shutting_down() {
+                        continue;
+                    }
+                    let Ok(truongclips_core::IpcResponse::Status(status)) =
+                        ipc_client::send_request_with_timeout(
+                            st.ipc_endpoint(),
+                            &truongclips_core::IpcRequest::GetStatus,
+                            std::time::Duration::from_millis(900),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    let cur = status.clips_saved;
+                    let Some(prev) = last_clips_saved else {
+                        last_clips_saved = Some(cur);
+                        continue;
+                    };
+                    if cur <= prev {
+                        if cur < prev {
+                            // Daemon restarted and counter reset.
+                            last_clips_saved = Some(cur);
+                        }
+                        continue;
+                    }
+                    last_clips_saved = Some(cur);
+                    if let Some(main) = watcher_app.get_webview_window("main") {
+                        let _ = main.emit("clips-updated", ());
+                    }
+                    let toast_enabled = AppConfig::load_or_default(st.config_path())
+                        .is_ok_and(|c| c.daemon.borderless_toast_enabled);
+                    if !toast_enabled {
+                        continue;
+                    }
+                    let fetch_app = watcher_app.clone();
+                    let newest_opt = tokio::task::spawn_blocking(move || {
+                        let st = fetch_app.try_state::<AppState>()?;
+                        let db = st.db().lock().ok()?;
+                        db.list_clips(false).ok()?.into_iter().next()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(newest) = newest_opt {
+                        if last_toasted_clip_id.as_deref() != Some(newest.id.as_str()) {
+                            last_toasted_clip_id = Some(newest.id.clone());
+                            clip_toast::show_clip_toast(&watcher_app, newest);
+                        }
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             show_main_window_cmd,
             quit_app_cmd,
+            clip_toast::get_latest_toast_clip,
+            clip_toast::dismiss_clip_toast,
+            clip_toast::focus_clip_toast,
+            clip_toast::open_clip_from_toast,
             updater::check_update_feed,
             updater::install_native_update,
             auto_update::get_auto_update,
@@ -497,6 +569,9 @@ pub fn run() {
             commands::load_portable_config_file,
             commands::reveal_in_folder,
             commands::list_clips,
+            commands::check_missing_clips,
+            commands::preview_relink_folder,
+            commands::apply_relink_folder,
             commands::list_trashed_clips,
             commands::import_folder,
             commands::mark_clip_watched,
@@ -512,6 +587,7 @@ pub fn run() {
             commands::create_collection,
             commands::add_clip_to_collection,
             commands::list_collection_clip_ids,
+            commands::list_clip_collection_ids,
             commands::rename_collection,
             commands::delete_collection,
             commands::remove_clip_from_collection,

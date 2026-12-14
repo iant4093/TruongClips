@@ -9,7 +9,37 @@ import {
   savePreviewMuted,
   savePreviewVolume,
 } from '../lib/playerPrefs';
-import type { CaptionFontId, CaptionSegment, CustomCaptionFont } from '../types/ipc';
+import type {
+  CaptionFontId,
+  CaptionSegment,
+  CaptionStyle,
+  CaptionWord,
+  CustomCaptionFont,
+} from '../types/ipc';
+
+function resolveCaptionWords(seg: CaptionSegment): CaptionWord[] {
+  if (Array.isArray(seg.words) && seg.words.length > 0) {
+    const valid = seg.words.filter((w) => w.text.trim().length > 0 && w.end_ms > w.start_ms);
+    if (valid.length > 0) return valid;
+  }
+  const tokens = seg.text.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || seg.end_ms <= seg.start_ms) return [];
+  const totalChars = tokens.reduce((sum, t) => sum + Math.max(1, t.length), 0);
+  const dur = Math.max(1, seg.end_ms - seg.start_ms);
+  const out: CaptionWord[] = [];
+  let acc = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const w = tokens[i];
+    const start_ms = seg.start_ms + Math.round((dur * acc) / totalChars);
+    acc += Math.max(1, w.length);
+    const end_ms =
+      i + 1 === tokens.length
+        ? seg.end_ms
+        : Math.max(start_ms + 10, seg.start_ms + Math.round((dur * acc) / totalChars));
+    out.push({ text: w, start_ms, end_ms });
+  }
+  return out;
+}
 
 function formatClock(totalSecs: number): string {
   if (!Number.isFinite(totalSecs) || totalSecs < 0) return '0:00';
@@ -30,6 +60,8 @@ interface VideoPlayerProps extends VideoProps {
   captions?: CaptionSegment[];
   /** Selected caption font style applied to live captions (normal + fullscreen). */
   captionFont?: CaptionFontId;
+  /** Word-by-word animation style (`classic`, `highlight`, `pop`, `pill`). */
+  captionStyle?: CaptionStyle;
   /** Imported custom `.ttf`/`.otf` caption fonts available for live preview. */
   customCaptionFonts?: CustomCaptionFont[];
   /** Hides the floating player scrub/control overlay while inline (e.g. inside the NLE Editor), showing controls only when fullscreen. */
@@ -58,6 +90,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   overlay,
   captions,
   captionFont,
+  captionStyle = 'classic',
   customCaptionFonts,
   hideInlineControls = false,
   showCaptions: controlledShowCaptions,
@@ -83,6 +116,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const captionRef = useRef<HTMLDivElement | null>(null);
   const captionsDataRef = useRef<CaptionSegment[]>(captions ?? []);
   captionsDataRef.current = captions ?? [];
+  const captionStyleRef = useRef<CaptionStyle>(captionStyle);
+  captionStyleRef.current = captionStyle;
+  const lastCaptionRenderKeyRef = useRef<string>('');
   const scrubbingRef = useRef(false);
   const enteredNativeFsRef = useRef(false);
   const [paused, setPaused] = useState(true);
@@ -111,6 +147,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (captionRef.current) {
       captionRef.current.textContent = '';
       captionRef.current.style.display = 'none';
+      lastCaptionRenderKeyRef.current = '';
     }
   }, [videoProps.src]);
 
@@ -133,29 +170,93 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
     if (captionRef.current) {
       const segs = captionsDataRef.current;
+      const styleMode = captionStyleRef.current;
       if (!showCaptionsRef.current || segs.length === 0) {
-        captionRef.current.textContent = '';
-        captionRef.current.style.display = 'none';
+        if (lastCaptionRenderKeyRef.current !== '') {
+          captionRef.current.textContent = '';
+          captionRef.current.style.display = 'none';
+          lastCaptionRenderKeyRef.current = '';
+        }
       } else {
         const ms = Math.round(v.currentTime * 1000);
         // Use half-open [start_ms, end_ms) so adjacent cues sharing a boundary millisecond never
         // briefly stack/flash two captions on the transition frame.
-        const activeText = segs
-          .filter((s) => ms >= s.start_ms && (ms < s.end_ms || (s.end_ms <= s.start_ms && ms === s.start_ms)))
-          .map((s) => s.text.trim())
-          .filter(Boolean)
-          .join('\n');
-        if (captionRef.current.textContent !== activeText) {
-          captionRef.current.textContent = activeText;
+        const activeSegs = segs.filter(
+          (s) => ms >= s.start_ms && (ms < s.end_ms || (s.end_ms <= s.start_ms && ms === s.start_ms)),
+        );
+        if (activeSegs.length === 0) {
+          if (lastCaptionRenderKeyRef.current !== '') {
+            captionRef.current.textContent = '';
+            captionRef.current.style.display = 'none';
+            lastCaptionRenderKeyRef.current = '';
+          }
+        } else if (styleMode === 'classic') {
+          const activeText = activeSegs
+            .map((s) => s.text.trim())
+            .filter(Boolean)
+            .join('\n');
+          const key = `classic:${activeText}`;
+          if (lastCaptionRenderKeyRef.current !== key) {
+            captionRef.current.textContent = activeText;
+            captionRef.current.style.display = activeText ? 'block' : 'none';
+            lastCaptionRenderKeyRef.current = activeText ? key : '';
+          }
+        } else {
+          const renderedLines = activeSegs.map((seg) => {
+            const words = resolveCaptionWords(seg);
+            let activeIdx = -1;
+            for (let i = 0; i < words.length; i += 1) {
+              const w = words[i];
+              const nextStart = i + 1 < words.length ? words[i + 1].start_ms : seg.end_ms;
+              const effectiveEnd = Math.max(w.end_ms, nextStart);
+              if (ms >= w.start_ms && ms < effectiveEnd) {
+                activeIdx = i;
+                break;
+              }
+            }
+            if (activeIdx === -1 && words.length > 0) {
+              activeIdx = ms < words[0].start_ms ? 0 : words.length - 1;
+            }
+            return { segId: seg.id, words, activeIdx };
+          });
+          const key = `${styleMode}:${renderedLines
+            .map((l) => `${l.segId}:${l.activeIdx}:${l.words.map((w) => w.text).join(' ')}`)
+            .join('|')}`;
+          if (lastCaptionRenderKeyRef.current !== key) {
+            const frag = document.createDocumentFragment();
+            renderedLines.forEach((line, lineIdx) => {
+              if (lineIdx > 0) {
+                frag.appendChild(document.createElement('br'));
+              }
+              line.words.forEach((word, wIdx) => {
+                if (wIdx > 0) {
+                  frag.appendChild(document.createTextNode(' '));
+                }
+                const span = document.createElement('span');
+                span.className =
+                  wIdx === line.activeIdx
+                    ? 'caption-word is-active'
+                    : wIdx < line.activeIdx
+                      ? 'caption-word is-spoken'
+                      : 'caption-word';
+                span.textContent = word.text;
+                frag.appendChild(span);
+              });
+            });
+            captionRef.current.replaceChildren(frag);
+            captionRef.current.style.display = renderedLines.some((l) => l.words.length > 0)
+              ? 'block'
+              : 'none';
+            lastCaptionRenderKeyRef.current = key;
+          }
         }
-        captionRef.current.style.display = activeText ? 'block' : 'none';
       }
     }
   }, []);
 
   useEffect(() => {
     drawProgress();
-  }, [captions, showCaptions, drawProgress]);
+  }, [captions, showCaptions, captionStyle, drawProgress]);
 
   // Smooth progress only while playing; paused players cost nothing.
   useEffect(() => {
@@ -433,7 +534,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {overlay}
       <div
         ref={captionRef}
-        className="player-caption-overlay"
+        className={`player-caption-overlay style-${captionStyle}`}
         aria-live="off"
         style={{
           display: 'none',

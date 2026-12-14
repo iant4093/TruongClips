@@ -1,8 +1,43 @@
-import type { BuiltinCaptionFontId, CaptionFontId, CustomCaptionFont } from '../types/ipc';
+import type {
+  BuiltinCaptionFontId,
+  CaptionFontId,
+  CaptionStyle,
+  CustomCaptionFont,
+} from '../types/ipc';
 
 const VOLUME_KEY = 'truongclips:previewVolume';
 const MUTED_KEY = 'truongclips:previewMuted';
 const CAPTION_FONT_KEY = 'truongclips:captionFont';
+const CAPTION_STYLE_KEY = 'truongclips:captionStyle';
+
+export const CAPTION_STYLES: ReadonlyArray<readonly [CaptionStyle, string]> = [
+  ['classic', 'Classic'],
+  ['highlight', 'Word Highlight'],
+  ['pop', 'Word Pop'],
+  ['pill', 'Word Pill'],
+];
+
+export function isValidCaptionStyle(value: unknown): value is CaptionStyle {
+  return value === 'classic' || value === 'highlight' || value === 'pop' || value === 'pill';
+}
+
+export function loadCaptionStyle(): CaptionStyle {
+  try {
+    const raw = window.localStorage.getItem(CAPTION_STYLE_KEY);
+    if (isValidCaptionStyle(raw)) return raw;
+  } catch {
+    // ignore storage restrictions
+  }
+  return 'classic';
+}
+
+export function saveCaptionStyle(style: CaptionStyle): void {
+  try {
+    window.localStorage.setItem(CAPTION_STYLE_KEY, style);
+  } catch {
+    // ignore storage restrictions
+  }
+}
 
 export interface CaptionFontOption {
   id: BuiltinCaptionFontId;

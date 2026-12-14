@@ -17,6 +17,7 @@ import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig } from '../types/ipc';
 import { UpdateCard } from './UpdateCard';
 import { Dropdown } from './Dropdown';
+import { RelinkModal } from './RelinkModal';
 
 const INPUT_MONITORING_SETTINGS_URL =
   'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent';
@@ -220,6 +221,7 @@ export const SettingsView: React.FC = () => {
     macPermissions,
     saveConfig,
     importConfigFromFile,
+    refreshLibrary,
     pushToast,
   } = useStudioStore();
   const hasBluetoothHfp = audioDevices.some((d) => d.is_bluetooth_hfp);
@@ -234,6 +236,7 @@ export const SettingsView: React.FC = () => {
   const [recordingHotkey, setRecordingHotkey] = useState<HotkeyField | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [relinkOpen, setRelinkOpen] = useState(false);
 
   const isMac = appInfo?.platform === 'mac_os';
 
@@ -636,6 +639,28 @@ export const SettingsView: React.FC = () => {
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
+              <div>Show corner popup after clipping</div>
+              <div className="toggle-description">
+                Quick buttons to edit, rename, favorite, or copy for Discord without switching windows
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle-switch"
+              disabled={!draft}
+              checked={draft?.daemon.borderless_toast_enabled ?? true}
+              onChange={(e) =>
+                draft &&
+                setDraft({
+                  ...draft,
+                  daemon: { ...draft.daemon, borderless_toast_enabled: e.target.checked },
+                })
+              }
+            />
+          </label>
+
+          <label className="toggle-row" style={{ marginBottom: 0 }}>
+            <div>
               <div>Start when I log in</div>
               <div className="toggle-description">
                 Runs in the background, {draft?.daemon.startup_delay_secs ?? 20}s after login
@@ -924,6 +949,23 @@ export const SettingsView: React.FC = () => {
             </button>
           </div>
         </div>
+        {api.isTauriRuntime() && (
+          <div className="folder-row">
+            <div className="stack" style={{ minWidth: 0, flex: 1 }}>
+              <strong>Moved clips or external drive</strong>
+              <span className="muted" style={{ fontSize: 12 }}>
+                Reconnect clips if a drive letter changed or you moved your clips folder
+              </span>
+            </div>
+            <button
+              type="button"
+              className="button"
+              onClick={() => setRelinkOpen(true)}
+            >
+              Locate Moved Clips…
+            </button>
+          </div>
+        )}
         <div className="card-body stack-md">
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
@@ -1081,6 +1123,21 @@ export const SettingsView: React.FC = () => {
             <Save size={14} /> {saving ? 'Saving…' : 'Save Changes'}
           </button>
         </div>
+      )}
+      {relinkOpen && (
+        <RelinkModal
+          onClose={() => setRelinkOpen(false)}
+          onRelinked={(relinked, stillMissing) => {
+            pushToast(
+              'success',
+              stillMissing > 0
+                ? `Relinked ${relinked} ${relinked === 1 ? 'clip' : 'clips'} (${stillMissing} still missing).`
+                : `Relinked ${relinked} ${relinked === 1 ? 'clip' : 'clips'}.`,
+            );
+            void refreshLibrary();
+          }}
+          onError={(msg) => pushToast('error', msg)}
+        />
       )}
     </div>
   );

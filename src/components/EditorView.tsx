@@ -12,6 +12,7 @@ import {
   Download,
   Film,
   FolderOpen,
+  FolderPlus,
   Gamepad2,
   Headphones,
   Image as ImageIcon,
@@ -33,14 +34,18 @@ import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/th
 import { useMultiTrackAudioPreview } from '../lib/audioPreview';
 import {
   CAPTION_FONTS,
+  CAPTION_STYLES,
   ensureCustomCaptionFontLoaded,
   forgetCustomCaptionFont,
   getCaptionFontOption,
   isValidCaptionFont,
+  isValidCaptionStyle,
   loadCaptionFont,
+  loadCaptionStyle,
   loadPreviewMuted,
   loadPreviewVolume,
   saveCaptionFont,
+  saveCaptionStyle,
   savePreviewMuted,
   savePreviewVolume,
 } from '../lib/playerPrefs';
@@ -204,6 +209,7 @@ function defaultEdit(durationMs: number, tracks: ClipTrackMeta[]): ClipEditPaylo
     hdr_to_sdr: false,
     burn_captions: false,
     caption_font: loadCaptionFont(),
+    caption_style: loadCaptionStyle(),
   };
 }
 
@@ -254,6 +260,7 @@ export const EditorView: React.FC = () => {
   const {
     appInfo,
     clips,
+    collections,
     selectedClipId,
     whisperModels,
     config,
@@ -267,6 +274,7 @@ export const EditorView: React.FC = () => {
     useShallow((s) => ({
       appInfo: s.appInfo,
       clips: s.clips,
+      collections: s.collections,
       selectedClipId: s.selectedClipId,
       whisperModels: s.whisperModels,
       config: s.config,
@@ -341,6 +349,83 @@ export const EditorView: React.FC = () => {
   const [exportPreset, setExportPreset] = useState<ExportPreset>('original_quality');
   const [editingClipTitle, setEditingClipTitle] = useState(false);
   const [clipTitleDraft, setClipTitleDraft] = useState('');
+  const [clipCollectionIds, setClipCollectionIds] = useState<string[]>([]);
+  const [collectionsPopoverOpen, setCollectionsPopoverOpen] = useState(false);
+  const [newCollectionDraft, setNewCollectionDraft] = useState('');
+  const collectionsPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setCollectionsPopoverOpen(false);
+    if (!clipId || !api.isTauriRuntime()) {
+      setClipCollectionIds([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listClipCollectionIds(clipId)
+      .then((ids) => {
+        if (!cancelled) setClipCollectionIds(ids);
+      })
+      .catch(() => {
+        if (!cancelled) setClipCollectionIds([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [clipId, collections]);
+
+  useEffect(() => {
+    if (!collectionsPopoverOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        collectionsPopoverRef.current &&
+        !collectionsPopoverRef.current.contains(e.target as Node)
+      ) {
+        setCollectionsPopoverOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCollectionsPopoverOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [collectionsPopoverOpen]);
+
+  const handleToggleClipCollection = async (collectionId: string) => {
+    if (!clipId) return;
+    const exists = clipCollectionIds.includes(collectionId);
+    try {
+      if (exists) {
+        await api.removeClipFromCollection(collectionId, clipId);
+        setClipCollectionIds((prev) => prev.filter((id) => id !== collectionId));
+      } else {
+        await api.addClipToCollection(collectionId, clipId);
+        setClipCollectionIds((prev) => [...prev, collectionId]);
+      }
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
+
+  const handleCreateAndAssignCollection = async () => {
+    const name = newCollectionDraft.trim();
+    if (!clipId || !name) return;
+    try {
+      const created = await api.createCollection(name);
+      await api.addClipToCollection(created.id, clipId);
+      setClipCollectionIds((prev) => [...prev, created.id]);
+      setNewCollectionDraft('');
+      pushToast('success', `Added clip to ${created.name}.`);
+      await refreshLibrary();
+    } catch (err) {
+      pushToast('error', String(err));
+    }
+  };
   const [collapsedSections, setCollapsedSections] = useState<
     Record<InspectorSectionKey, boolean>
   >(() => loadCollapsedSections());
@@ -658,6 +743,7 @@ export const EditorView: React.FC = () => {
                   hdr_to_sdr?: unknown;
                   burn_captions?: unknown;
                   caption_font?: unknown;
+                  caption_style?: unknown;
                 })
               : {};
           const validIdxSet = new Set(parsedTracks.map((t) => t.index));
@@ -775,6 +861,9 @@ export const EditorView: React.FC = () => {
             caption_font: isValidCaptionFont(parsedTrackCfg.caption_font)
               ? parsedTrackCfg.caption_font
               : base.caption_font,
+            caption_style: isValidCaptionStyle(parsedTrackCfg.caption_style)
+              ? parsedTrackCfg.caption_style
+              : base.caption_style,
           };
           savedEditJsonRef.current = JSON.stringify(loadedEdit);
           setEdit(loadedEdit);
@@ -1610,6 +1699,7 @@ export const EditorView: React.FC = () => {
   };
 
   const activeFontId = (edit.caption_font ?? 'sans') as CaptionFontId;
+  const activeCaptionStyle = edit.caption_style ?? 'classic';
   const activeCustomFont = customFonts.find((f) => f.id === activeFontId) ?? null;
   const fontDropdownOptions: Array<readonly [CaptionFontId, string]> = [
     ...CAPTION_FONTS.map((f) => [f.id as CaptionFontId, f.label] as const),
@@ -1706,6 +1796,80 @@ export const EditorView: React.FC = () => {
                   <FolderOpen size={12} /> Open Location
                 </button>
               )}
+              {api.isTauriRuntime() && (
+                <div ref={collectionsPopoverRef} style={{ position: 'relative' }}>
+                  <button
+                    type="button"
+                    className={`button button-quiet timeline-mini-btn editor-open-loc-btn ${clipCollectionIds.length > 0 ? 'is-active' : ''}`}
+                    aria-expanded={collectionsPopoverOpen}
+                    title="Add or remove this clip from collections"
+                    onClick={() => setCollectionsPopoverOpen((v) => !v)}
+                  >
+                    <FolderPlus size={12} />{' '}
+                    {clipCollectionIds.length > 0
+                      ? `Collections (${clipCollectionIds.length})`
+                      : 'Collection'}
+                  </button>
+                  {collectionsPopoverOpen && (
+                    <div className="editor-collection-popover" role="menu">
+                      {collections.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 11.5, padding: '4px 6px' }}>
+                          No collections yet.
+                        </div>
+                      ) : (
+                        <div className="stack" style={{ gap: 2, maxHeight: 170, overflowY: 'auto' }}>
+                          {collections.map((col) => {
+                            const checked = clipCollectionIds.includes(col.id);
+                            return (
+                              <label key={col.id} className="editor-collection-option">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => void handleToggleClipCollection(col.id)}
+                                />
+                                <span
+                                  style={{
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {col.name}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <form
+                        className="row"
+                        style={{ gap: 4, marginTop: 6, paddingTop: 6, borderTop: '1px solid var(--border)' }}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleCreateAndAssignCollection();
+                        }}
+                      >
+                        <input
+                          type="text"
+                          className="text-input"
+                          style={{ minHeight: 26, fontSize: 11.5, padding: '2px 7px' }}
+                          placeholder="New collection…"
+                          maxLength={80}
+                          value={newCollectionDraft}
+                          onChange={(e) => setNewCollectionDraft(e.target.value)}
+                        />
+                        <button
+                          type="submit"
+                          className="button timeline-mini-btn"
+                          disabled={!newCollectionDraft.trim()}
+                        >
+                          Add
+                        </button>
+                      </form>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1778,6 +1942,7 @@ export const EditorView: React.FC = () => {
                   preload="auto"
                   captions={captions}
                   captionFont={activeFontId}
+                  captionStyle={activeCaptionStyle}
                   customCaptionFonts={customFonts}
                   onPlay={() => setIsPlaying(true)}
                   onPause={() => setIsPlaying(false)}
@@ -2292,6 +2457,16 @@ export const EditorView: React.FC = () => {
                 onClick={(e) => e.stopPropagation()}
               >
                 <Dropdown
+                  label="Caption style"
+                  className="dropdown-compact"
+                  value={activeCaptionStyle}
+                  options={CAPTION_STYLES}
+                  onChange={(style) => {
+                    saveCaptionStyle(style);
+                    setEdit((prev) => ({ ...prev, caption_style: style }));
+                  }}
+                />
+                <Dropdown
                   label="Caption font"
                   className="dropdown-compact"
                   value={activeFontId}
@@ -2478,7 +2653,9 @@ export const EditorView: React.FC = () => {
                           onChange={(e) => {
                             const text = e.target.value;
                             setCaptions((prev) =>
-                              prev.map((item, idx) => (idx === i ? { ...item, text } : item)),
+                              prev.map((item, idx) =>
+                                idx === i ? { ...item, text, words: undefined } : item,
+                              ),
                             );
                           }}
                         />

@@ -1,4 +1,6 @@
-use crate::types::{CaptionSegment, ClipEditPayload, StorageBreakdownEntry, TimeRangeMs};
+use crate::types::{
+    CaptionSegment, CaptionWord, ClipEditPayload, StorageBreakdownEntry, TimeRangeMs,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -950,11 +952,38 @@ impl Database {
                                         .saturating_add(ov_e.saturating_sub(s))
                                         .clamp(0, safe_dur);
                                     if new_e > new_s {
+                                        let remapped_words: Vec<CaptionWord> = seg
+                                            .words
+                                            .iter()
+                                            .filter_map(|w| {
+                                                let w_s = w.start_ms.max(ov_s);
+                                                let w_e = w.end_ms.min(ov_e);
+                                                if w_e <= w_s || w.text.trim().is_empty() {
+                                                    return None;
+                                                }
+                                                let mapped_ws = prior_kept
+                                                    .saturating_add(w_s.saturating_sub(s))
+                                                    .clamp(new_s, new_e);
+                                                let mapped_we = prior_kept
+                                                    .saturating_add(w_e.saturating_sub(s))
+                                                    .clamp(mapped_ws, new_e);
+                                                if mapped_we > mapped_ws {
+                                                    Some(CaptionWord {
+                                                        text: w.text.clone(),
+                                                        start_ms: mapped_ws,
+                                                        end_ms: mapped_we,
+                                                    })
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .collect();
                                         remapped_caps.push(CaptionSegment {
                                             id: (remapped_caps.len() + 1) as u32,
                                             start_ms: new_s,
                                             end_ms: new_e,
                                             text: seg.text.clone(),
+                                            words: remapped_words,
                                         });
                                     }
                                 }
@@ -1619,6 +1648,22 @@ impl Database {
              ORDER BY cc.added_at DESC",
         )?;
         let rows = stmt.query_map(params![collection_id], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for id in rows {
+            out.push(id?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_clip_collection_ids(&self, clip_id: &str) -> Result<Vec<String>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cc.collection_id
+             FROM collection_clips cc
+             INNER JOIN collections col ON col.id = cc.collection_id
+             WHERE cc.clip_id = ?1
+             ORDER BY col.name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map(params![clip_id], |r| r.get(0))?;
         let mut out = Vec::new();
         for id in rows {
             out.push(id?);

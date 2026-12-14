@@ -21,8 +21,13 @@ import type {
   LibrarySearchHit,
   LiveBufferInfo,
   MacPermissionStatus,
+  MissingClipsReport,
   MonitorSummary,
+  MontageItemInput,
+  MontageTransition,
   PingResult,
+  RelinkPreview,
+  RelinkResult,
   StorageBreakdownEntry,
   TagRecord,
   TranscriptRecord,
@@ -143,6 +148,14 @@ export const listClips = (includeDeleted = false) =>
   isTauriRuntime()
     ? invoke<ClipRecord[]>('list_clips', { includeDeleted })
     : Promise.resolve([]);
+export const checkMissingClips = () =>
+  isTauriRuntime()
+    ? invoke<MissingClipsReport>('check_missing_clips')
+    : Promise.resolve({ missing_count: 0, missing_clip_ids: [], sample_paths: [] });
+export const previewRelinkFolder = (folderPath: string) =>
+  invoke<RelinkPreview>('preview_relink_folder', { folderPath });
+export const applyRelinkFolder = (folderPath: string) =>
+  invoke<RelinkResult>('apply_relink_folder', { folderPath });
 export const listTrashedClips = () =>
   isTauriRuntime() ? invoke<ClipRecord[]>('list_trashed_clips') : Promise.resolve([]);
 export const importFolder = (folderPath: string) =>
@@ -177,6 +190,10 @@ export const addClipToCollection = (collectionId: string, clipId: string) =>
   invoke<void>('add_clip_to_collection', { collectionId, clipId });
 export const listCollectionClipIds = (collectionId: string) =>
   invoke<string[]>('list_collection_clip_ids', { collectionId });
+export const listClipCollectionIds = (clipId: string) =>
+  isTauriRuntime()
+    ? invoke<string[]>('list_clip_collection_ids', { clipId })
+    : Promise.resolve([]);
 export const renameCollection = (collectionId: string, name: string) =>
   invoke<void>('rename_collection', { collectionId, name });
 export const deleteCollection = (collectionId: string) =>
@@ -242,8 +259,24 @@ export const previewExportSample = (
   edit: ClipEditPayload,
 ) => invoke<string>('preview_export_sample', { clipId, preset, edit });
 
-export const stitchMontage = (clipIds: string[], outputPath: string) =>
-  invoke<string>('stitch_montage', { clipIds, outputPath });
+export const stitchMontage = (
+  clipIds: string[],
+  outputPath: string,
+  options?: {
+    items?: MontageItemInput[];
+    transition?: MontageTransition;
+    transitionMs?: number;
+    title?: string | null;
+  },
+) =>
+  invoke<string>('stitch_montage', {
+    clipIds,
+    outputPath,
+    items: options?.items ?? null,
+    transition: options?.transition ?? null,
+    transitionMs: options?.transitionMs ?? null,
+    title: options?.title ?? null,
+  });
 
 export const listWhisperModels = () =>
   isTauriRuntime() ? invoke<WhisperModelSpec[]>('list_whisper_models') : Promise.resolve([]);

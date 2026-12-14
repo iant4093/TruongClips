@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
-use truongclips_core::CaptionSegment;
+use truongclips_core::{CaptionSegment, CaptionWord};
 use truongclips_media::{
     locate_binary, run_binary_cancellable_background,
     run_binary_cancellable_background_with_stderr_lines, run_ffmpeg_cancellable,
@@ -1473,6 +1473,7 @@ fn group_parakeet_tokens_to_captions(
             start_ms: offset_ms.max(0),
             end_ms: max_end_ms.max(offset_ms + 500),
             text: trimmed.to_string(),
+            words: Vec::new(),
         }];
     }
 
@@ -1542,16 +1543,16 @@ fn group_parakeet_tokens_to_captions(
     let mut cur_text = String::new();
     let mut cur_start = 0i64;
     let mut cur_end = 0i64;
-    let mut cur_words = 0usize;
+    let mut cur_words: Vec<CaptionWord> = Vec::new();
 
     let flush_cue = |cues: &mut Vec<CaptionSegment>,
                      text: &mut String,
                      start: i64,
                      end: i64,
-                     count: &mut usize| {
+                     cue_words: &mut Vec<CaptionWord>| {
         let clean = text.trim().to_string();
         text.clear();
-        *count = 0;
+        let taken_words = std::mem::take(cue_words);
         if clean.is_empty() || is_non_speech_artifact(&clean) {
             return;
         }
@@ -1559,20 +1560,37 @@ fn group_parakeet_tokens_to_captions(
         let clamped_end = end
             .min(max_end_ms.max(clamped_start + 200))
             .max(clamped_start + 200);
+        let words: Vec<CaptionWord> = taken_words
+            .into_iter()
+            .map(|mut w| {
+                w.start_ms = w.start_ms.clamp(clamped_start, clamped_end);
+                w.end_ms = w
+                    .end_ms
+                    .clamp(w.start_ms, clamped_end)
+                    .max(w.start_ms + 20)
+                    .min(clamped_end);
+                w
+            })
+            .collect();
         cues.push(CaptionSegment {
             id: (cues.len() + 1) as u32,
             start_ms: clamped_start,
             end_ms: clamped_end,
             text: clean,
+            words,
         });
     };
 
     for (idx, w) in words.iter().enumerate() {
-        if cur_words == 0 {
+        if cur_words.is_empty() {
             cur_text.push_str(&w.text);
             cur_start = w.start_ms;
             cur_end = w.end_ms;
-            cur_words = 1;
+            cur_words.push(CaptionWord {
+                text: w.text.clone(),
+                start_ms: w.start_ms,
+                end_ms: w.end_ms,
+            });
         } else {
             let gap = w.start_ms - cur_end;
             let projected_len = cur_text.len() + 1 + w.text.len();
@@ -1581,7 +1599,7 @@ fn group_parakeet_tokens_to_captions(
             let should_split = gap >= PAUSE_SPLIT_MS
                 || projected_len > MAX_CUE_CHARS
                 || projected_dur > MAX_CUE_MS
-                || (prev_ended_sentence && (cur_words >= 3 || gap >= SENTENCE_PAUSE_MS));
+                || (prev_ended_sentence && (cur_words.len() >= 3 || gap >= SENTENCE_PAUSE_MS));
             if should_split {
                 flush_cue(
                     &mut cues,
@@ -1593,12 +1611,20 @@ fn group_parakeet_tokens_to_captions(
                 cur_text.push_str(&w.text);
                 cur_start = w.start_ms;
                 cur_end = w.end_ms;
-                cur_words = 1;
+                cur_words.push(CaptionWord {
+                    text: w.text.clone(),
+                    start_ms: w.start_ms,
+                    end_ms: w.end_ms,
+                });
             } else {
                 cur_text.push(' ');
                 cur_text.push_str(&w.text);
                 cur_end = cur_end.max(w.end_ms);
-                cur_words += 1;
+                cur_words.push(CaptionWord {
+                    text: w.text.clone(),
+                    start_ms: w.start_ms,
+                    end_ms: w.end_ms,
+                });
             }
         }
         if idx + 1 == words.len() {
@@ -1719,6 +1745,7 @@ pub fn parse_srt_segments(srt: &str) -> Vec<CaptionSegment> {
             start_ms,
             end_ms,
             text,
+            words: Vec::new(),
         });
         true
     };
