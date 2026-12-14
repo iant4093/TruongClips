@@ -3,9 +3,10 @@
 //! - Lazily created on first clip save and closed after 60s hidden so its WebView costs zero RAM
 //!   while idle.
 //! - Shown WITHOUT stealing focus from fullscreen/borderless games:
-//!   - Windows: sets `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` before showing with
-//!     `SW_SHOWNOACTIVATE`, and hides directly with `SW_HIDE` (avoiding tao's cached visibility
-//!     mismatch that previously left the popup stuck open).
+//!   - Windows: sets `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` + disables the Windows
+//!     11 DWM outer rectangular border (`DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`,
+//!     `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND`, `.shadow(false)`), shows via
+//!     `SW_SHOWNOACTIVATE`, and hides directly with `SW_HIDE`.
 //!   - macOS: uses `NSStatusWindowLevel` + `CanJoinAllSpaces | FullScreenAuxiliary` +
 //!     `orderFrontRegardless` / `orderOut`.
 //! - Enforces a Rust-side auto-dismiss timer (pausable while hovered/renaming/exporting) so the
@@ -47,6 +48,7 @@ fn toast_window(app: &AppHandle) -> Option<WebviewWindow> {
         .resizable(false)
         .decorations(false)
         .transparent(true)
+        .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(false)
@@ -56,7 +58,10 @@ fn toast_window(app: &AppHandle) -> Option<WebviewWindow> {
         .map_err(|err| tracing::warn!("clip toast window build failed: {err}"))
         .ok()?;
     #[cfg(target_os = "windows")]
-    set_windows_no_activate(&window, true);
+    {
+        set_windows_no_activate(&window, true);
+        disable_windows_dwm_border(&window);
+    }
     #[cfg(target_os = "macos")]
     configure_macos_nonactivating(&window);
     Some(window)
@@ -87,6 +92,45 @@ fn set_windows_no_activate(window: &WebviewWindow, no_activate: bool) {
             (cur & !WS_EX_NOACTIVATE) | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
         };
         SetWindowLongPtrW(raw, GWL_EXSTYLE, next);
+    }
+}
+
+/// Removes the Windows 11 DWM rectangular outer border around our transparent rounded toast
+/// so only the crisp rounded card renders (no highlighted outer square box).
+#[cfg(target_os = "windows")]
+fn disable_windows_dwm_border(window: &WebviewWindow) {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let raw = hwnd.0 as isize;
+    // SAFETY: Standard Win32 DWM attributes on our own live window HWND.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            raw,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&DWMWCP_DONOTROUND).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            raw,
+            DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&DWMWA_COLOR_NONE).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 }
 
@@ -139,6 +183,7 @@ fn show_without_focus(window: &WebviewWindow) {
     const SWP_FRAMECHANGED: u32 = 0x0020;
 
     set_windows_no_activate(window, true);
+    disable_windows_dwm_border(window);
     if let Ok(hwnd) = window.hwnd() {
         let raw = hwnd.0 as isize;
         // SAFETY: Win32 show/topmost with `WS_EX_NOACTIVATE` + `SW_SHOWNOACTIVATE` so fullscreen
@@ -168,8 +213,6 @@ fn hide_native(window: &WebviewWindow) {
     }
     const SW_HIDE: i32 = 0;
 
-    // Restore non-activating style in case the user was renaming, then force `SW_HIDE` directly
-    // so tao's cached visibility state can never skip hiding the window.
     set_windows_no_activate(window, true);
     if let Ok(hwnd) = window.hwnd() {
         // SAFETY: Valid HWND belonging to this live window.

@@ -10,6 +10,7 @@ import {
   Power,
   RefreshCw,
   Volume2,
+  X,
 } from 'lucide-react';
 import { formatSeconds, formatUptime } from '../lib/format';
 import * as api from '../lib/tauri';
@@ -280,9 +281,23 @@ export const LiveBufferView: React.FC = () => {
       {snapshotUrl && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-body stack">
-            <strong>
-              Preview (last {snapshotSecs > 0 ? `${snapshotSecs}s` : '20s'}, not saved)
-            </strong>
+            <div className="row-between">
+              <strong>
+                Preview (last {snapshotSecs > 0 ? `${snapshotSecs}s` : '20s'}, not saved)
+              </strong>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Close preview"
+                title="Close preview"
+                onClick={() => {
+                  videoRef.current?.pause();
+                  setSnapshotUrl(null);
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
             <VideoPlayer
               videoRef={videoRef}
               key={snapshotNonce}

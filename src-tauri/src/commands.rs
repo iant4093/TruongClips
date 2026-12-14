@@ -914,7 +914,8 @@ fn write_file_atomic_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String>
 fn is_allowed_user_artifact_path(state: &AppState, canonical: &Path) -> Result<bool, String> {
     let canon_data = canonical_data_dir(state);
     let snap_dir = canon_data.join("live_snapshots");
-    if path_is_within_dir(canonical, &snap_dir) {
+    let ring_dir = canon_data.join("ring_buffer");
+    if path_is_within_dir(canonical, &snap_dir) || path_is_within_dir(canonical, &ring_dir) {
         return Ok(true);
     }
     if path_is_within_dir(canonical, &canon_data) {

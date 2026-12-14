@@ -509,9 +509,12 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
 .editor-header-actions {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
+  flex-wrap: nowrap;
+  width: 100%;
+  box-sizing: border-box;
+  padding-right: 10px;
 }
 /* Viewport-Locked Studio Split Editor (Always-Visible Monitor + Scrollable Side Inspector) */
 .editor-studio-shell {
@@ -525,11 +528,10 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   gap: 10px;
 }
 .editor-topbar {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 400px;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
   flex-shrink: 0;
 }
 .editor-topbar-left {
@@ -589,8 +591,18 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding-right: 2px;
+  padding-right: 4px;
   padding-bottom: 10px;
+}
+.editor-inspector-pane::-webkit-scrollbar {
+  width: 6px;
+}
+.editor-inspector-pane::-webkit-scrollbar-track {
+  background: transparent;
+}
+.editor-inspector-pane::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
 }
 .editor-inspector-pane > .card {
   flex-shrink: 0;
@@ -691,6 +703,14 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   }
   .editor-studio-split {
     grid-template-columns: 1fr;
+  }
+  .editor-topbar {
+    grid-template-columns: 1fr;
+  }
+  .editor-header-actions {
+    justify-content: flex-start;
+    padding-right: 0;
+    flex-wrap: wrap;
   }
   .editor-monitor-card {
     aspect-ratio: 16 / 9;
@@ -1522,6 +1542,7 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   margin-bottom: 10px;
 }
 .stitch-seq-block {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -1535,6 +1556,18 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   font-size: 11.5px;
   cursor: pointer;
   overflow: hidden;
+}
+.stitch-seq-progress {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: rgba(255, 225, 77, 0.18);
+  pointer-events: none;
+}
+.stitch-seq-block > span:not(.stitch-seq-progress) {
+  position: relative;
+  z-index: 1;
 }
 .stitch-seq-block.is-active {
   border-color: #ededed;
@@ -1582,8 +1615,17 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
 .stitch-drag-handle {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  padding: 4px 2px;
   color: var(--text-muted);
   cursor: grab;
+  touch-action: none;
+}
+.stitch-drag-handle:active {
+  cursor: grabbing;
+  color: #fff;
 }
 .stitch-thumb {
   width: 56px;
@@ -1708,9 +1750,8 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   justify-content: space-between;
   padding: 12px 13px 13px;
   border-radius: 12px;
-  background: rgba(24, 24, 24, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  background: #18181a;
+  border: 1px solid rgba(255, 255, 255, 0.11);
   color: var(--text-primary);
   overflow: hidden;
   user-select: none;

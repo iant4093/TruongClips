@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Film,
   GripVertical,
+  ListVideo,
   Pause,
   Play,
   RotateCcw,
@@ -64,20 +65,32 @@ export const StitchModal: React.FC<StitchModalProps> = ({
   const [activeClipId, setActiveClipId] = useState<string>(clips[0]?.id ?? '');
   const [transition, setTransition] = useState<MontageTransition>('cut');
   const [title, setTitle] = useState(() => defaultMontageTitle(clips));
-  const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Pointer-based drag-to-reorder (reliable across Tauri WebView2 & WKWebView).
+  const [draggingRowId, setDraggingRowId] = useState<string | null>(null);
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const trimTrackRef = useRef<HTMLDivElement | null>(null);
+  const autoPlayNextRef = useRef(false);
+  const advancingRef = useRef(false);
   const [playing, setPlaying] = useState(false);
+  const [playAllMode, setPlayAllMode] = useState(false);
+  const playAllModeRef = useRef(false);
+  playAllModeRef.current = playAllMode;
   const [muted, setMuted] = useState(false);
   const [playheadSec, setPlayheadSec] = useState(0);
+  const [fadeOpacity, setFadeOpacity] = useState(1);
   const [draggingHandle, setDraggingHandle] = useState<'start' | 'end' | 'playhead' | null>(null);
 
-  const activeRow = useMemo(
-    () => rows.find((r) => r.clip.id === activeClipId) ?? rows[0] ?? null,
-    [rows, activeClipId],
-  );
+  const activeIdx = useMemo(() => {
+    const idx = rows.findIndex((r) => r.clip.id === activeClipId);
+    return idx >= 0 ? idx : 0;
+  }, [rows, activeClipId]);
+  const activeRow = rows[activeIdx] ?? null;
 
   // Pre-load each clip's saved trim points (if any) so existing trims carry into the stitch cleanly.
   useEffect(() => {
@@ -117,16 +130,20 @@ export const StitchModal: React.FC<StitchModalProps> = ({
     };
   }, [clips]);
 
-  // Reset preview playhead to the active clip's start trim when switching clips.
+  // Reset preview playhead when switching clips (auto-playing seamlessly when in Play All mode).
   useEffect(() => {
     if (!activeRow) return;
-    setPlaying(false);
+    advancingRef.current = false;
     setPlayheadSec(activeRow.startSec);
-    const v = videoRef.current;
-    if (v) {
-      v.pause();
-      if (Number.isFinite(v.duration) && v.duration > 0) {
-        v.currentTime = Math.min(v.duration, activeRow.startSec);
+    setFadeOpacity(1);
+    if (!autoPlayNextRef.current) {
+      setPlaying(false);
+      const v = videoRef.current;
+      if (v) {
+        v.pause();
+        if (Number.isFinite(v.duration) && v.duration > 0) {
+          v.currentTime = Math.min(v.duration, activeRow.startSec);
+        }
       }
     }
   }, [activeRow?.clip.id]);
@@ -140,6 +157,43 @@ export const StitchModal: React.FC<StitchModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [busy, onClose]);
 
+  // Pointer-based drag-to-reorder listener.
+  useEffect(() => {
+    if (!draggingRowId) return;
+    const onMove = (e: PointerEvent) => {
+      const currentRows = rowsRef.current;
+      const fromIdx = currentRows.findIndex((r) => r.clip.id === draggingRowId);
+      if (fromIdx < 0) return;
+      for (let i = 0; i < currentRows.length; i += 1) {
+        if (i === fromIdx) continue;
+        const el = rowRefs.current.get(currentRows[i].clip.id);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        const midY = rect.top + rect.height / 2;
+        if ((i < fromIdx && e.clientY < midY) || (i > fromIdx && e.clientY > midY)) {
+          setRows((prev) => {
+            const curFrom = prev.findIndex((r) => r.clip.id === draggingRowId);
+            if (curFrom < 0 || curFrom === i) return prev;
+            const next = [...prev];
+            const [moved] = next.splice(curFrom, 1);
+            next.splice(i, 0, moved);
+            return next;
+          });
+          break;
+        }
+      }
+    };
+    const onUp = () => setDraggingRowId(null);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [draggingRowId]);
+
   const totalSec = useMemo(() => {
     const raw = rows.reduce((sum, r) => sum + Math.max(0.2, r.endSec - r.startSec), 0);
     if (transition === 'crossfade' && rows.length > 1) {
@@ -147,6 +201,20 @@ export const StitchModal: React.FC<StitchModalProps> = ({
     }
     return raw;
   }, [rows, transition]);
+
+  const joinedElapsedSec = useMemo(() => {
+    let prior = 0;
+    for (let i = 0; i < activeIdx && i < rows.length; i += 1) {
+      prior += Math.max(0.2, rows[i].endSec - rows[i].startSec);
+      if (transition === 'crossfade') prior = Math.max(0, prior - 0.4);
+    }
+    if (!activeRow) return prior;
+    const within = Math.max(
+      0,
+      Math.min(activeRow.endSec - activeRow.startSec, playheadSec - activeRow.startSec),
+    );
+    return Math.min(totalSec, prior + within);
+  }, [rows, activeIdx, activeRow, playheadSec, transition, totalSec]);
 
   const moveRow = (from: number, to: number) => {
     if (to < 0 || to >= rows.length || from === to) return;
@@ -187,16 +255,59 @@ export const StitchModal: React.FC<StitchModalProps> = ({
     }
   };
 
-  const togglePlay = () => {
+  const togglePlayClip = () => {
     const v = videoRef.current;
     if (!v || !activeRow) return;
-    if (v.paused) {
-      if (v.currentTime < activeRow.startSec || v.currentTime >= activeRow.endSec - 0.08) {
-        v.currentTime = activeRow.startSec;
-      }
+    if (!v.paused && !playAllMode) {
+      v.pause();
+      return;
+    }
+    setPlayAllMode(false);
+    autoPlayNextRef.current = false;
+    if (v.currentTime < activeRow.startSec || v.currentTime >= activeRow.endSec - 0.08) {
+      v.currentTime = activeRow.startSec;
+    }
+    void v.play().catch(() => {});
+  };
+
+  const togglePlayAll = () => {
+    const v = videoRef.current;
+    if (rows.length === 0) return;
+    if (playing && playAllMode) {
+      setPlayAllMode(false);
+      autoPlayNextRef.current = false;
+      v?.pause();
+      return;
+    }
+    setPlayAllMode(true);
+    const first = rows[0];
+    if (activeRow?.clip.id === first.clip.id && v) {
+      autoPlayNextRef.current = false;
+      v.currentTime = first.startSec;
+      setPlayheadSec(first.startSec);
       void v.play().catch(() => {});
     } else {
-      v.pause();
+      autoPlayNextRef.current = true;
+      setActiveClipId(first.clip.id);
+    }
+  };
+
+  const advanceToNextJoinedClip = () => {
+    if (advancingRef.current) return;
+    advancingRef.current = true;
+    const nextIdx = activeIdx + 1;
+    if (nextIdx < rows.length) {
+      autoPlayNextRef.current = true;
+      setActiveClipId(rows[nextIdx].clip.id);
+    } else {
+      setPlayAllMode(false);
+      autoPlayNextRef.current = false;
+      setPlaying(false);
+      setFadeOpacity(1);
+      videoRef.current?.pause();
+      if (rows[0]) {
+        setActiveClipId(rows[0].clip.id);
+      }
     }
   };
 
@@ -295,7 +406,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
           <div>
             <h3 style={{ margin: 0, fontSize: 16 }}>Join {rows.length} Clips</h3>
             <div className="muted tabular" style={{ fontSize: 12, marginTop: 2 }}>
-              Click a clip to preview &amp; trim · Drag rows to reorder · Total {fmtShort(totalSec)}
+              Click a clip to trim · Drag handle to reorder · Total {fmtShort(totalSec)}
             </div>
           </div>
           <button
@@ -309,7 +420,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
           </button>
         </div>
 
-        {/* Live Preview + Visual Trim Bar for the Selected Clip */}
+        {/* Live Preview + Visual Trim Bar */}
         {activeRow && (
           <div className="stitch-preview-card">
             <div className="stitch-preview-stage">
@@ -319,12 +430,16 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                 src={`${api.toAssetUrl(activeRow.clip.file_path)}?v=${activeRow.clip.file_size_bytes}`}
                 muted={muted}
                 playsInline
-                preload="metadata"
-                onClick={togglePlay}
+                preload="auto"
+                style={{ opacity: fadeOpacity, transition: 'opacity 140ms linear' }}
+                onClick={playAllMode ? togglePlayAll : togglePlayClip}
                 onPlay={() => setPlaying(true)}
-                onPause={() => setPlaying(false)}
+                onPause={() => {
+                  if (!advancingRef.current) setPlaying(false);
+                }}
                 onLoadedMetadata={(e) => {
-                  const dur = e.currentTarget.duration;
+                  const v = e.currentTarget;
+                  const dur = v.duration;
                   if (Number.isFinite(dur) && dur > 0) {
                     const rounded = Math.round(dur * 10) / 10;
                     setRows((prev) =>
@@ -338,16 +453,42 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                           : r,
                       ),
                     );
-                    e.currentTarget.currentTime = Math.min(dur, activeRow.startSec);
+                    v.currentTime = Math.min(dur, activeRow.startSec);
+                  }
+                  if (autoPlayNextRef.current) {
+                    autoPlayNextRef.current = false;
+                    void v.play().catch(() => {
+                      setPlaying(false);
+                      setPlayAllMode(false);
+                    });
+                  }
+                }}
+                onEnded={() => {
+                  if (playAllModeRef.current) {
+                    advanceToNextJoinedClip();
+                  } else {
+                    setPlaying(false);
                   }
                 }}
                 onTimeUpdate={(e) => {
-                  const t = e.currentTarget.currentTime;
+                  const v = e.currentTarget;
+                  const t = v.currentTime;
                   setPlayheadSec(t);
-                  if (!e.currentTarget.paused && t >= activeRow.endSec) {
-                    e.currentTarget.pause();
-                    e.currentTarget.currentTime = activeRow.startSec;
-                    setPlayheadSec(activeRow.startSec);
+                  if (playAllModeRef.current && transition === 'crossfade' && !v.paused) {
+                    const nearEnd = activeIdx + 1 < rows.length && activeRow.endSec - t <= 0.22;
+                    const nearStart = activeIdx > 0 && t - activeRow.startSec <= 0.22;
+                    setFadeOpacity(nearEnd || nearStart ? 0.35 : 1);
+                  } else if (fadeOpacity !== 1) {
+                    setFadeOpacity(1);
+                  }
+                  if (!v.paused && t >= activeRow.endSec - 0.04) {
+                    if (playAllModeRef.current) {
+                      advanceToNextJoinedClip();
+                    } else {
+                      v.pause();
+                      v.currentTime = activeRow.startSec;
+                      setPlayheadSec(activeRow.startSec);
+                    }
                   }
                 }}
               />
@@ -358,12 +499,23 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                 <div className="row" style={{ gap: 6, minWidth: 0 }}>
                   <button
                     type="button"
-                    className="button timeline-mini-btn"
-                    style={{ height: 26 }}
-                    onClick={togglePlay}
+                    className={`button timeline-mini-btn ${playing && playAllMode ? 'button-primary' : ''}`}
+                    style={{ height: 26, whiteSpace: 'nowrap' }}
+                    title="Preview all joined clips back-to-back"
+                    onClick={togglePlayAll}
                   >
-                    {playing ? <Pause size={12} /> : <Play size={12} />}
-                    {playing ? 'Pause' : 'Preview'}
+                    {playing && playAllMode ? <Pause size={12} /> : <ListVideo size={12} />}
+                    {playing && playAllMode ? 'Pause All' : 'Play All'}
+                  </button>
+                  <button
+                    type="button"
+                    className="button timeline-mini-btn"
+                    style={{ height: 26, whiteSpace: 'nowrap' }}
+                    title="Preview only this clip"
+                    onClick={togglePlayClip}
+                  >
+                    {playing && !playAllMode ? <Pause size={12} /> : <Play size={12} />}
+                    {playing && !playAllMode ? 'Pause' : 'This Clip'}
                   </button>
                   <button
                     type="button"
@@ -382,15 +534,18 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                       whiteSpace: 'nowrap',
                     }}
                   >
-                    {activeRow.clip.title?.trim() || activeRow.clip.game_name}
+                    {playAllMode
+                      ? `Clip ${activeIdx + 1}/${rows.length}: ${activeRow.clip.title?.trim() || activeRow.clip.game_name}`
+                      : activeRow.clip.title?.trim() || activeRow.clip.game_name}
                   </strong>
                 </div>
                 <div className="row" style={{ gap: 6, flexShrink: 0 }}>
                   <span className="badge tabular">
-                    {fmtClock(activeRow.startSec)} – {fmtClock(activeRow.endSec)} (
-                    {fmtShort(activeRow.endSec - activeRow.startSec)})
+                    {playAllMode
+                      ? `${fmtShort(joinedElapsedSec)} / ${fmtShort(totalSec)}`
+                      : `${fmtClock(activeRow.startSec)} – ${fmtClock(activeRow.endSec)} (${fmtShort(activeRow.endSec - activeRow.startSec)})`}
                   </span>
-                  {activeIsTrimmed && (
+                  {activeIsTrimmed && !playAllMode && (
                     <button
                       type="button"
                       className="button button-quiet timeline-mini-btn"
@@ -412,6 +567,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                 className="stitch-trim-track"
                 onPointerDown={(e) => {
                   if (e.target !== e.currentTarget) return;
+                  setPlayAllMode(false);
                   const rect = e.currentTarget.getBoundingClientRect();
                   const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
                   seekPreview(ratio * activeRow.maxSec);
@@ -445,6 +601,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                   title="Drag to set start"
                   onPointerDown={(e) => {
                     e.stopPropagation();
+                    setPlayAllMode(false);
                     setDraggingHandle('start');
                   }}
                 />
@@ -456,6 +613,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                   title="Drag to set end"
                   onPointerDown={(e) => {
                     e.stopPropagation();
+                    setPlayAllMode(false);
                     setDraggingHandle('end');
                   }}
                 />
@@ -502,6 +660,15 @@ export const StitchModal: React.FC<StitchModalProps> = ({
             const dur = Math.max(0.2, row.endSec - row.startSec);
             const label = row.clip.title?.trim() || row.clip.game_name;
             const isActive = activeRow?.clip.id === row.clip.id;
+            const fillPct =
+              isActive && playAllMode
+                ? Math.max(
+                    0,
+                    Math.min(100, ((playheadSec - row.startSec) / dur) * 100),
+                  )
+                : idx < activeIdx && playAllMode
+                  ? 100
+                  : 0;
             return (
               <button
                 key={row.clip.id}
@@ -509,8 +676,19 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                 className={`stitch-seq-block ${isActive ? 'is-active' : ''}`}
                 style={{ flexGrow: dur }}
                 title={`${idx + 1}. ${label} (${fmtShort(dur)})`}
-                onClick={() => setActiveClipId(row.clip.id)}
+                onClick={() => {
+                  setPlayAllMode(false);
+                  autoPlayNextRef.current = false;
+                  setActiveClipId(row.clip.id);
+                }}
               >
+                {fillPct > 0 && (
+                  <span
+                    className="stitch-seq-progress"
+                    style={{ width: `${fillPct.toFixed(1)}%` }}
+                    aria-hidden="true"
+                  />
+                )}
                 <span className="stitch-seq-num">{idx + 1}</span>
                 <span className="stitch-seq-label">{label}</span>
                 <span className="stitch-seq-dur tabular">{fmtShort(dur)}</span>
@@ -519,7 +697,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
           })}
         </div>
 
-        {/* Compact Reorderable Clip List */}
+        {/* Compact Reorderable Clip List (Pointer Drag + Up/Down) */}
         <div className="stitch-list">
           {rows.map((row, idx) => {
             const thumb = getCachedThumbnail(
@@ -528,26 +706,39 @@ export const StitchModal: React.FC<StitchModalProps> = ({
             const displayTitle = row.clip.title?.trim() || row.clip.game_name;
             const trimmed = row.startSec > 0.05 || row.endSec < row.maxSec - 0.05;
             const isActive = activeRow?.clip.id === row.clip.id;
+            const isDragging = draggingRowId === row.clip.id;
             return (
               <div
                 key={row.clip.id}
-                className={`stitch-row ${isActive ? 'is-active' : ''} ${dragIdx === idx ? 'is-dragging' : ''}`}
-                draggable={!busy}
-                onClick={() => setActiveClipId(row.clip.id)}
-                onDragStart={() => setDragIdx(idx)}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  if (dragIdx !== null && dragIdx !== idx) {
-                    moveRow(dragIdx, idx);
-                    setDragIdx(idx);
-                  }
+                ref={(el) => {
+                  if (el) rowRefs.current.set(row.clip.id, el);
+                  else rowRefs.current.delete(row.clip.id);
                 }}
-                onDragEnd={() => setDragIdx(null)}
+                className={`stitch-row ${isActive ? 'is-active' : ''} ${isDragging ? 'is-dragging' : ''}`}
+                onClick={() => {
+                  if (draggingRowId) return;
+                  setPlayAllMode(false);
+                  autoPlayNextRef.current = false;
+                  setActiveClipId(row.clip.id);
+                }}
               >
                 <div className="stitch-row-main">
-                  <span className="stitch-drag-handle" aria-hidden="true" title="Drag to reorder">
+                  <button
+                    type="button"
+                    className="stitch-drag-handle"
+                    disabled={busy}
+                    aria-label={`Drag to reorder ${displayTitle}`}
+                    title="Drag to reorder"
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => {
+                      if (busy) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDraggingRowId(row.clip.id);
+                    }}
+                  >
                     <GripVertical size={14} />
-                  </span>
+                  </button>
                   <span className="badge tabular" style={{ minWidth: 22, justifyContent: 'center' }}>
                     {idx + 1}
                   </span>
