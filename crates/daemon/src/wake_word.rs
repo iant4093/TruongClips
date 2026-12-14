@@ -179,11 +179,10 @@ fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    // Keep ~180 ms of natural vocal decay after the final syllable so the end of
-                    // the wake phrase never sounds abruptly chopped, while stripping the excess
-                    // VAD end-silence wait from the clip's target cutoff timestamp.
+                    // Keep ~280 ms of natural vocal decay after the final detected speech frame so
+                    // soft trailing consonants ("Clip that") are never chopped off.
                     let silence_ms = (trailing_silence_frames as u64).saturating_mul(30);
-                    let back_ms = silence_ms.saturating_sub(180);
+                    let back_ms = silence_ms.saturating_sub(280);
                     let phrase_ended_at = Instant::now()
                         .checked_sub(Duration::from_millis(back_ms))
                         .unwrap_or_else(Instant::now);

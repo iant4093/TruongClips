@@ -498,6 +498,12 @@ impl DaemonState {
             return;
         }
         let wav = synthesize_chime_wav(kind);
+        // Notify the System Audio capture feed of this chime's exact duration (+140 ms buffer for
+        // Windows WinMM / macOS afplay start/teardown) so if our process isn't natively excluded
+        // at the OS mixer level, System Audio smoothly gates out TruongClips's own feedback sound.
+        let pcm_bytes = wav.len().saturating_sub(44);
+        let chime_ms = ((pcm_bytes as u64) * 1000) / (44_100 * 2);
+        crate::audio_feed::notify_chime_playing(Duration::from_millis(chime_ms + 140));
         #[cfg(target_os = "windows")]
         truongclips_platform_win::play_wav_chime_async(wav);
         #[cfg(target_os = "macos")]
@@ -947,16 +953,21 @@ async fn save_replay_inner(
 
     let active_codec = snap.active_codec;
     let fallback_seg_secs = f64::from(snap.segment_secs.max(1));
+    let target_media_end_secs = match (target_cutoff_at, snap.media_clock_origin) {
+        (Some(cutoff), Some(origin)) if cutoff > origin => {
+            Some(cutoff.saturating_duration_since(origin).as_secs_f64())
+        }
+        _ => None,
+    };
     // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
-    let staged_res =
-        tokio::task::spawn_blocking(move || stage_remux_segments_with_timing(&snap, true, None))
-            .await;
+    let staged_res = tokio::task::spawn_blocking(move || {
+        stage_remux_segments_with_timing(&snap, true, None, target_media_end_secs)
+    })
+    .await;
     let (stage_dir, segments, trim_tail_secs) = match staged_res {
         Ok(Ok(staged)) => {
-            let trim_tail = match (target_cutoff_at, staged.last_segment_closed_at) {
-                (Some(cutoff), Some(closed_at)) if closed_at > cutoff => {
-                    Some(closed_at.saturating_duration_since(cutoff).as_secs_f64())
-                }
+            let trim_tail = match (target_media_end_secs, staged.last_segment_media_end_secs) {
+                (Some(target), Some(seg_end)) if seg_end > target => Some(seg_end - target),
                 _ => None,
             };
             (staged.stage_dir, staged.segments, trim_tail)

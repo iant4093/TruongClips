@@ -2,7 +2,7 @@
 //! Runs zero-injection OS capture (DXGI ddagrab / gdigrab on Windows, AVFoundation on macOS)
 //! into crash-safe rolling `.mkv` segments with automatic encoder fallback and watchdog recovery.
 
-use crate::audio_feed::{AudioAnchor, AudioFeeds};
+use crate::audio_feed::{AudioAnchor, AudioFeeds, MediaClock};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -226,6 +226,7 @@ pub struct LiveCaptureSupervisor {
     last_spawn_sig: Option<String>,
     child: Option<Child>,
     feed_stop: Option<Arc<AtomicBool>>,
+    media_clock: Option<MediaClock>,
     stopping_ring_children: Arc<AtomicUsize>,
     started_at: Option<Instant>,
     last_segment_progress_at: Option<Instant>,
@@ -263,6 +264,7 @@ impl LiveCaptureSupervisor {
             last_spawn_sig: None,
             child: None,
             feed_stop: None,
+            media_clock: None,
             stopping_ring_children: Arc::new(AtomicUsize::new(0)),
             started_at: None,
             last_segment_progress_at: None,
@@ -295,6 +297,7 @@ impl LiveCaptureSupervisor {
         self.last_seen_newest_seq = None;
         self.last_seen_newest_bytes = 0;
         self.produced_finalized_segment = false;
+        self.media_clock = None;
         let feed_stop = self.feed_stop.take();
         if let Some(child) = self.child.take() {
             self.stopping_ring_children.fetch_add(1, Ordering::AcqRel);
@@ -464,6 +467,7 @@ impl LiveCaptureSupervisor {
                     self.last_seen_newest_seq = None;
                     self.last_seen_newest_bytes = 0;
                     self.produced_finalized_segment = false;
+                    self.media_clock = None;
                     if let Some(stop) = self.feed_stop.take() {
                         stop.store(true, Ordering::Relaxed);
                     }
@@ -624,6 +628,7 @@ impl LiveCaptureSupervisor {
                 let now = Instant::now();
                 self.child = Some(child);
                 self.feed_stop = Some(feeds.stop_handle());
+                self.media_clock = Some(feeds.media_clock());
                 self.started_at = Some(now);
                 self.last_segment_progress_at = Some(now);
                 self.last_seen_newest_seq = None;
@@ -652,6 +657,7 @@ impl LiveCaptureSupervisor {
         self.last_seen_newest_seq = None;
         self.last_seen_newest_bytes = 0;
         self.produced_finalized_segment = false;
+        self.media_clock = None;
     }
 
     /// Generations whose segments belong to the buffer, oldest first.
@@ -747,11 +753,13 @@ impl LiveCaptureSupervisor {
         RemuxSnapshot {
             ring_dir: self.ring_dir.clone(),
             generations: self.live_generations(),
+            current_generation: self.generation,
             segment_secs: self.segment_secs,
             max_duration_secs: self.max_duration_secs,
             is_capturing: self.child.is_some()
                 || self.stopping_ring_children.load(Ordering::Acquire) > 0,
             active_codec: self.active_profile().map(|p| p.codec),
+            media_clock_origin: self.media_clock.as_ref().and_then(MediaClock::origin),
         }
     }
 
@@ -805,11 +813,15 @@ pub struct RemuxSnapshot {
     pub ring_dir: PathBuf,
     /// Capture runs whose segments make up the buffer, oldest first.
     pub generations: Vec<u64>,
+    /// Active generation currently being written by FFmpeg.
+    pub current_generation: u64,
     pub segment_secs: u32,
     pub max_duration_secs: u32,
     pub is_capturing: bool,
     /// Known video codec of the active ring segments so remux can skip spawning `ffprobe`.
     pub active_codec: Option<VideoCodec>,
+    /// Wall-clock `Instant` corresponding to media timestamp `0.000s` in `current_generation`.
+    pub media_clock_origin: Option<Instant>,
 }
 
 /// Parses `seg_g<gen>_<seq>.mkv`.
@@ -855,6 +867,39 @@ fn read_segment_csv_durations(
             if dur.is_finite() && (0.2..=60.0).contains(&dur) {
                 map.insert(name.to_string(), dur);
             }
+        }
+    }
+    map
+}
+
+/// Reads each segment's exact media end timestamp relative to the generation's first frame
+/// (`seg_g<gen>_<seq>.mkv -> end - first_start`) from `segments_g<gen>.csv`, eliminating encode
+/// and mux pipeline buffering lag when matching a wall-clock voice cutoff to media PTS.
+fn read_segment_csv_rel_ends(ring_dir: &Path, generation: u64) -> HashMap<String, f64> {
+    let mut map = HashMap::new();
+    let csv_path = ring_dir.join(format!("segments_g{generation:06}.csv"));
+    let Ok(raw) = fs::read_to_string(&csv_path) else {
+        return map;
+    };
+    let mut first_start: Option<f64> = None;
+    for line in raw.lines() {
+        let mut cols = line.split(',');
+        let Some(name) = cols.next().map(str::trim) else {
+            continue;
+        };
+        let Some(start) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(end) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        if !start.is_finite() || !end.is_finite() || end <= start {
+            continue;
+        }
+        let origin = *first_start.get_or_insert(start);
+        let rel_end = end - origin;
+        if rel_end.is_finite() && rel_end > 0.0 {
+            map.insert(name.to_string(), rel_end);
         }
     }
     map
@@ -922,9 +967,10 @@ pub struct StagedRingSegments {
     pub stage_dir: PathBuf,
     pub segments: Vec<PathBuf>,
     pub buffered_secs: f32,
-    /// Exact monotonic instant when FFmpeg finalized the newest included segment (only `Some`
-    /// when `wait_for_current_segment` observed FFmpeg roll over to the next segment).
-    pub last_segment_closed_at: Option<Instant>,
+    /// Exact media end timestamp (seconds since `media_clock_origin`) of the last included segment
+    /// in `current_generation`, read directly from `segments_g<gen>.csv` so tail trimming operates
+    /// strictly in media PTS time (zero encode/mux pipeline latency error).
+    pub last_segment_media_end_secs: Option<f64>,
 }
 
 /// Collects the buffer's finished segments and stages them into a dedicated temp directory via
@@ -937,7 +983,7 @@ pub fn stage_remux_segments_off_lock(
     snap: &RemuxSnapshot,
     wait_for_current_segment: bool,
 ) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
-    let staged = stage_remux_segments_with_timing(snap, wait_for_current_segment, None)?;
+    let staged = stage_remux_segments_with_timing(snap, wait_for_current_segment, None, None)?;
     Ok((staged.stage_dir, staged.segments, staged.buffered_secs))
 }
 
@@ -948,16 +994,19 @@ pub fn stage_remux_segments_off_lock_limited(
     wait_for_current_segment: bool,
     max_tail_secs: Option<u32>,
 ) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
-    let staged = stage_remux_segments_with_timing(snap, wait_for_current_segment, max_tail_secs)?;
+    let staged =
+        stage_remux_segments_with_timing(snap, wait_for_current_segment, max_tail_secs, None)?;
     Ok((staged.stage_dir, staged.segments, staged.buffered_secs))
 }
 
-/// Stages finalized ring segments and also records the exact monotonic instant when FFmpeg
-/// closed the last included segment so voice triggers can trim rollover overshoot accurately.
+/// Stages finalized ring segments; when `target_media_end_secs` is supplied (voice triggers),
+/// waits until FFmpeg finalizes the segment covering `target_media_end_secs` in `segments_g<gen>.csv`
+/// and returns that segment's exact media end timestamp for zero-lag tail trimming.
 pub fn stage_remux_segments_with_timing(
     snap: &RemuxSnapshot,
     wait_for_current_segment: bool,
     max_tail_secs: Option<u32>,
+    target_media_end_secs: Option<f64>,
 ) -> Result<StagedRingSegments, String> {
     let list = || -> Vec<PathBuf> {
         list_ring_segments(&snap.ring_dir, &snap.generations)
@@ -970,34 +1019,74 @@ pub fn stage_remux_segments_with_timing(
         return Err("Nothing recorded yet. Try again in a few seconds.".into());
     }
 
-    let mut last_segment_closed_at: Option<Instant> = None;
+    let mut last_segment_media_end_secs: Option<f64> = None;
     if snap.is_capturing {
         let in_progress = segments.last().cloned();
         let mut finished = false;
         if wait_for_current_segment {
-            let deadline = Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
-            while Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(25));
-                let now = list();
-                // FFmpeg opens the next segment only after closing the current one.
-                if let Some(pos) = in_progress
-                    .as_ref()
-                    .and_then(|p| now.iter().position(|s| s == p))
-                {
-                    if pos + 1 < now.len() {
-                        segments = now[..=pos].to_vec();
-                        last_segment_closed_at = Some(Instant::now());
-                        finished = true;
+            if let Some(target_end) = target_media_end_secs {
+                // Wait until a finalized segment (strictly before the currently open last segment)
+                // covers `target_end` in media PTS time. Because encode/mux buffering can lag
+                // wall-clock time by ~0.8–1.5s, matching media PTS directly avoids cutting early.
+                let deadline =
+                    Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) * 2 + 4);
+                loop {
+                    let now = list();
+                    if now.len() >= 2 {
+                        let rel_ends =
+                            read_segment_csv_rel_ends(&snap.ring_dir, snap.current_generation);
+                        let finalized = &now[..now.len() - 1];
+                        if let Some((idx, end_secs)) =
+                            finalized.iter().enumerate().find_map(|(i, p)| {
+                                let name = p.file_name()?.to_str()?;
+                                let end = rel_ends.get(name).copied()?;
+                                (end >= target_end).then_some((i, end))
+                            })
+                        {
+                            segments = now[..=idx].to_vec();
+                            last_segment_media_end_secs = Some(end_secs);
+                            finished = true;
+                            break;
+                        }
+                    }
+                    if Instant::now() >= deadline {
                         break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            } else {
+                let deadline =
+                    Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                    let now = list();
+                    // FFmpeg opens the next segment only after closing the current one.
+                    if let Some(pos) = in_progress
+                        .as_ref()
+                        .and_then(|p| now.iter().position(|s| s == p))
+                    {
+                        if pos + 1 < now.len() {
+                            segments = now[..=pos].to_vec();
+                            finished = true;
+                            break;
+                        }
                     }
                 }
             }
         }
         if !finished {
-            if segments.len() < 2 {
+            let now = list();
+            if now.len() < 2 {
                 return Err("Still starting up. Try again in a few seconds.".into());
             }
-            segments.pop();
+            segments = now[..now.len() - 1].to_vec();
+            if target_media_end_secs.is_some() {
+                let rel_ends = read_segment_csv_rel_ends(&snap.ring_dir, snap.current_generation);
+                last_segment_media_end_secs = segments
+                    .last()
+                    .and_then(|p| p.file_name()?.to_str())
+                    .and_then(|name| rel_ends.get(name).copied());
+            }
         }
     }
     if let Some(limit_secs) = max_tail_secs {
@@ -1069,7 +1158,7 @@ pub fn stage_remux_segments_with_timing(
         stage_dir,
         segments: staged,
         buffered_secs,
-        last_segment_closed_at,
+        last_segment_media_end_secs,
     })
 }
 
@@ -2404,10 +2493,12 @@ mod tests {
         let snap = RemuxSnapshot {
             ring_dir: dir.clone(),
             generations: vec![2, 3],
+            current_generation: 3,
             segment_secs: 2,
             max_duration_secs: 60,
             is_capturing: true,
             active_codec: None,
+            media_clock_origin: None,
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         assert_eq!(staged.len(), 2);
@@ -2476,10 +2567,12 @@ mod tests {
         let snap = RemuxSnapshot {
             ring_dir: dir.clone(),
             generations: vec![1, 2],
+            current_generation: 2,
             segment_secs: 2,
             max_duration_secs: 60,
             is_capturing: false,
             active_codec: Some(VideoCodec::H264),
+            media_clock_origin: None,
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         let out = dir.join("clip.mp4");
@@ -2620,5 +2713,22 @@ mod tests {
         assert!((bounded - 39.5).abs() < 1e-6);
         let short_clip = compute_tail_trimmed_duration(3.5, Some(5.0), 6.5).unwrap();
         assert!((short_clip - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn segment_csv_rel_ends_normalizes_nonzero_pts_origin() {
+        let dir = std::env::temp_dir().join(format!("tc_csv_pts_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Simulate macOS AVFoundation non-zero initial PTS (e.g. 5000.0s)
+        fs::write(
+            dir.join("segments_g000004.csv"),
+            "seg_g000004_000000.mkv,5000.000000,5002.020000\nseg_g000004_000001.mkv,5002.020000,5004.020000\n",
+        )
+        .unwrap();
+        let ends = read_segment_csv_rel_ends(&dir, 4);
+        assert!((ends["seg_g000004_000000.mkv"] - 2.02).abs() < 1e-6);
+        assert!((ends["seg_g000004_000001.mkv"] - 4.02).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

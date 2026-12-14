@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -93,6 +93,65 @@ pub fn is_voice_app_exe(exe_or_name: &str) -> bool {
 /// Set if Windows rejects process loopback with an unsupported-OS error so System falls back to
 /// full loopback instead of dropping desktop sound on older Windows 10 (< 20348) builds.
 static PROCESS_LOOPBACK_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Monotonic epoch + millisecond deadline during which TruongClips itself is playing a UI/action
+/// chime. Used by `System Audio` ONLY when the active OS loopback mode cannot natively exclude
+/// our own chime process (e.g., Windows single-PID exclude when Discord or a game occupies the
+/// sole exclude slot, or macOS `afplay` child process). Game Audio, Voice Chat, and Mic are never
+/// gated.
+static CHIME_GATE_EPOCH: OnceLock<Instant> = OnceLock::new();
+static CHIME_GATE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn chime_gate_now_ms() -> u64 {
+    let epoch = CHIME_GATE_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u64
+}
+
+pub fn notify_chime_playing(duration: Duration) {
+    let now_ms = chime_gate_now_ms();
+    let until_ms = now_ms.saturating_add(duration.as_millis() as u64);
+    CHIME_GATE_UNTIL_MS.fetch_max(until_ms, Ordering::Relaxed);
+}
+
+fn is_chime_gate_active() -> bool {
+    let until = CHIME_GATE_UNTIL_MS.load(Ordering::Relaxed);
+    until > 0 && chime_gate_now_ms() < until
+}
+
+/// Smoothly attenuates interleaved stereo PCM to zero while `active` is true (15 ms linear ramp
+/// down/up) so gating out a chime never causes clicks or pops.
+struct ChimeGate {
+    gain: f32,
+}
+
+impl Default for ChimeGate {
+    fn default() -> Self {
+        Self { gain: 1.0 }
+    }
+}
+
+impl ChimeGate {
+    fn apply(&mut self, stereo: &mut [f32], active: bool) {
+        let target = if active { 0.0f32 } else { 1.0f32 };
+        if (self.gain - target).abs() < 1e-5 {
+            if target == 0.0 {
+                stereo.fill(0.0);
+            }
+            return;
+        }
+        // 15 ms ramp at 48 kHz = 720 frames.
+        let step = 1.0f32 / 720.0;
+        for frame in stereo.chunks_exact_mut(2) {
+            if self.gain > target {
+                self.gain = (self.gain - step).max(target);
+            } else if self.gain < target {
+                self.gain = (self.gain + step).min(target);
+            }
+            frame[0] *= self.gain;
+            frame[1] *= self.gain;
+        }
+    }
+}
 
 type VoiceTap = Mutex<Option<std::sync::mpsc::SyncSender<Vec<f32>>>>;
 /// Where a copy of the microphone audio goes while the wake phrase listener runs.
@@ -189,6 +248,7 @@ fn compute_routing_snapshot(
     game_root: Option<u32>,
     mut voice_roots: Vec<u32>,
     active_other_roots: Vec<u32>,
+    self_pid: Option<u32>,
     process_loopback_disabled: bool,
     multi_exclude: bool,
 ) -> RoutingSnapshot {
@@ -212,13 +272,34 @@ fn compute_routing_snapshot(
     isolated.extend_from_slice(&voice_roots);
 
     let system_mode = match isolated.as_slice() {
-        [] => SystemCaptureMode::FullSystemLoopback,
-        [single] => SystemCaptureMode::ExcludeTrees(vec![*single]),
-        _ if multi_exclude => SystemCaptureMode::ExcludeTrees(isolated),
+        [] => match self_pid {
+            // Natively exclude TruongClips daemon itself so action chimes never bleed into clips
+            // even while capturing 100% of desktop audio.
+            Some(pid) if pid != 0 => SystemCaptureMode::ExcludeTrees(vec![pid]),
+            _ => SystemCaptureMode::FullSystemLoopback,
+        },
+        [single] => {
+            if multi_exclude {
+                let mut ex = vec![*single];
+                if let Some(pid) = self_pid.filter(|&p| p != 0 && p != *single) {
+                    ex.push(pid);
+                }
+                SystemCaptureMode::ExcludeTrees(ex)
+            } else {
+                SystemCaptureMode::ExcludeTrees(vec![*single])
+            }
+        }
+        _ if multi_exclude => {
+            let mut ex = isolated;
+            if let Some(pid) = self_pid.filter(|&p| p != 0 && !ex.contains(&p)) {
+                ex.push(pid);
+            }
+            SystemCaptureMode::ExcludeTrees(ex)
+        }
         _ => {
             let mut others: Vec<u32> = active_other_roots
                 .into_iter()
-                .filter(|pid| !isolated.contains(pid))
+                .filter(|pid| !isolated.contains(pid) && Some(*pid) != self_pid)
                 .collect();
             others.sort_unstable();
             others.dedup();
@@ -293,6 +374,7 @@ fn current_routing_snapshot() -> RoutingSnapshot {
             game_root,
             voice_roots,
             retained_others,
+            Some(std::process::id()),
             disabled,
             supports_multi_exclude(),
         );
@@ -304,6 +386,7 @@ fn current_routing_snapshot() -> RoutingSnapshot {
             game_root,
             voice_roots,
             active_others,
+            Some(std::process::id()),
             disabled,
             supports_multi_exclude(),
         )
@@ -348,12 +431,28 @@ struct SharedClock {
     reanchored_at: Option<Instant>,
 }
 
+/// Read-only handle to the active capture session's wall-clock `t = 0` (`media PTS 0.000s`).
+#[derive(Clone)]
+pub struct MediaClock {
+    inner: Arc<Mutex<SharedClock>>,
+}
+
+impl MediaClock {
+    pub fn origin(&self) -> Option<Instant> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|c| c.reanchored_at.or(c.base_anchor))
+    }
+}
+
 /// Four listening audio feeds (`Game`, `Voice Chat`, `System`, `Microphone`). Dropping this does
 /// not stop them; each feed ends by itself when FFmpeg disconnects, never connects, or `stop()` is
 /// called.
 pub struct AudioFeeds {
     ports: [u16; 4],
     stop: Arc<AtomicBool>,
+    clock: MediaClock,
 }
 
 impl AudioFeeds {
@@ -377,7 +476,17 @@ impl AudioFeeds {
                 return Err(e);
             }
         }
-        Ok(Self { ports, stop })
+        Ok(Self {
+            ports,
+            stop,
+            clock: MediaClock {
+                inner: shared_clock,
+            },
+        })
+    }
+
+    pub fn media_clock(&self) -> MediaClock {
+        self.clock.clone()
     }
 
     /// FFmpeg input arguments for the four streams in order:
@@ -832,10 +941,23 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
     let mut multi = MultiProcessCapture::new("system audio");
     let mut raw: Vec<f32> = Vec::new();
     let mut stereo: Vec<f32> = Vec::new();
+    let mut chime_gate = ChimeGate::default();
+    let self_pid = std::process::id();
 
     while !done.load(Ordering::Relaxed) {
         let now = Instant::now();
         let snap = current_routing_snapshot();
+        // On Windows, `ExcludeTrees([self_pid])` and `IncludeOtherRoots` already exclude our own
+        // chimes natively at the WASAPI Audio Engine level without touching desktop audio. Only
+        // engage the smooth chime gate when our own chime process isn't natively excluded (e.g.
+        // Windows single-PID exclude occupied by Discord/Game, or macOS `afplay` child process).
+        let self_natively_excluded = cfg!(target_os = "windows")
+            && match &snap.system_mode {
+                SystemCaptureMode::ExcludeTrees(pids) => pids.contains(&self_pid),
+                SystemCaptureMode::IncludeOtherRoots(_) => true,
+                SystemCaptureMode::FullSystemLoopback => false,
+            };
+        let gate_active = !self_natively_excluded && is_chime_gate_active();
 
         match snap.system_mode {
             SystemCaptureMode::FullSystemLoopback => {
@@ -881,6 +1003,7 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
                     } else {
                         stereo.clear();
                         single_converter.process(&raw, &mut stereo);
+                        chime_gate.apply(&mut stereo, gate_active);
                         push_stereo(out, &stereo);
                     }
                 }
@@ -932,6 +1055,7 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
                     } else {
                         stereo.clear();
                         single_converter.process(&raw, &mut stereo);
+                        chime_gate.apply(&mut stereo, gate_active);
                         push_stereo(out, &stereo);
                     }
                 }
@@ -943,6 +1067,7 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
                 }
                 multi.sync_targets(&other_roots, now);
                 multi.read_mixed(&mut stereo, now);
+                chime_gate.apply(&mut stereo, gate_active);
                 push_stereo(out, &stereo);
             }
         }
@@ -1070,14 +1195,18 @@ mod tests {
 
     #[test]
     fn routing_plan_separates_game_voice_and_system_without_overlap() {
-        // 1. Neither game nor voice app running -> full system loopback
-        let idle = compute_routing_snapshot(None, vec![], vec![], false, false);
+        let me = Some(9999);
+        // 1. Neither game nor voice app running -> excludes TruongClips daemon natively
+        let idle = compute_routing_snapshot(None, vec![], vec![], me, false, false);
         assert_eq!(idle.game_root, None);
         assert!(idle.voice_roots.is_empty());
-        assert_eq!(idle.system_mode, SystemCaptureMode::FullSystemLoopback);
+        assert_eq!(
+            idle.system_mode,
+            SystemCaptureMode::ExcludeTrees(vec![9999])
+        );
 
         // 2. Discord running, no game -> Voice includes Discord, System excludes Discord
-        let voice_only = compute_routing_snapshot(None, vec![4200], vec![999], false, false);
+        let voice_only = compute_routing_snapshot(None, vec![4200], vec![999], me, false, false);
         assert_eq!(voice_only.game_root, None);
         assert_eq!(voice_only.voice_roots, vec![4200]);
         assert_eq!(
@@ -1086,7 +1215,7 @@ mod tests {
         );
 
         // 3. Fullscreen game running, no voice app -> Game includes Game, System excludes Game
-        let game_only = compute_routing_snapshot(Some(1337), vec![], vec![999], false, false);
+        let game_only = compute_routing_snapshot(Some(1337), vec![], vec![999], me, false, false);
         assert_eq!(game_only.game_root, Some(1337));
         assert!(game_only.voice_roots.is_empty());
         assert_eq!(
@@ -1094,9 +1223,15 @@ mod tests {
             SystemCaptureMode::ExcludeTrees(vec![1337])
         );
 
-        // 4. Both Game and Discord on Windows (single-PID exclude) -> IncludeOtherRoots
-        let both_win =
-            compute_routing_snapshot(Some(1337), vec![4200], vec![4200, 8888, 1337], false, false);
+        // 4. Both Game and Discord on Windows (single-PID exclude) -> IncludeOtherRoots (skips self)
+        let both_win = compute_routing_snapshot(
+            Some(1337),
+            vec![4200],
+            vec![4200, 8888, 9999, 1337],
+            me,
+            false,
+            false,
+        );
         assert_eq!(both_win.game_root, Some(1337));
         assert_eq!(both_win.voice_roots, vec![4200]);
         assert_eq!(
@@ -1104,15 +1239,17 @@ mod tests {
             SystemCaptureMode::IncludeOtherRoots(vec![8888])
         );
 
-        // 5. Both Game and Discord on macOS (multi-PID exclude) -> single native ExcludeTrees
-        let both_mac = compute_routing_snapshot(Some(1337), vec![4200], vec![8888], false, true);
+        // 5. Both Game and Discord on macOS (multi-PID exclude) -> excludes Game, Discord, and self
+        let both_mac =
+            compute_routing_snapshot(Some(1337), vec![4200], vec![8888], me, false, true);
         assert_eq!(
             both_mac.system_mode,
-            SystemCaptureMode::ExcludeTrees(vec![1337, 4200])
+            SystemCaptureMode::ExcludeTrees(vec![1337, 4200, 9999])
         );
 
         // 6. Fallback when process loopback disabled
-        let fallback = compute_routing_snapshot(Some(1337), vec![4200], vec![8888], true, false);
+        let fallback =
+            compute_routing_snapshot(Some(1337), vec![4200], vec![8888], me, true, false);
         assert_eq!(fallback.game_root, None);
         assert!(fallback.voice_roots.is_empty());
         assert_eq!(fallback.system_mode, SystemCaptureMode::FullSystemLoopback);
@@ -1284,5 +1421,21 @@ mod tests {
             (*resumed.last().unwrap() - 0.75).abs() < 1e-6,
             "resumed audio must sit at the end (wall-clock now)"
         );
+    }
+
+    #[test]
+    fn chime_gate_smoothly_silences_and_restores_audio() {
+        let mut gate = ChimeGate::default();
+        let mut buf = vec![0.5f32; 1000 * 2];
+        gate.apply(&mut buf, true);
+        // Ramps down smoothly from near 0.5 to 0.0 within 720 frames.
+        assert!(buf[0] > 0.45);
+        assert_eq!(*buf.last().unwrap(), 0.0);
+
+        let mut buf2 = vec![0.5f32; 1000 * 2];
+        gate.apply(&mut buf2, false);
+        // Ramps back up smoothly from near 0.0 to 0.5.
+        assert!(buf2[0] < 0.05);
+        assert!((*buf2.last().unwrap() - 0.5).abs() < 1e-5);
     }
 }
