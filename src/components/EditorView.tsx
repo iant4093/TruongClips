@@ -1891,14 +1891,6 @@ export const EditorView: React.FC = () => {
                 )}
                 <Volume2 size={14} />
                 <strong>Audio Mix</strong>
-                {multiTrackPreviewActive && (
-                  <span
-                    className="badge badge-ok"
-                    title="Your track volumes, mutes, sync offset, bleeps, and ducking are playing live in the video preview"
-                  >
-                    Live Preview
-                  </span>
-                )}
               </button>
               {collapsedSections.audio && (
                 <span className="editor-card-summary">
@@ -2127,7 +2119,7 @@ export const EditorView: React.FC = () => {
               <div className="editor-audio-toggles">
                 <label className="toggle-row" style={{ marginBottom: 0 }}>
                   <div>
-                    <div>Duck game when speaking</div>
+                    <div>Lower game volume when speaking</div>
                     {!canDuck && (
                       <div className="toggle-description">Needs separate game &amp; mic tracks</div>
                     )}
@@ -2151,7 +2143,7 @@ export const EditorView: React.FC = () => {
                   style={{ marginBottom: 0, cursor: tracks.length > 0 ? 'pointer' : 'not-allowed' }}
                 >
                   <div>
-                    <div>Normalize loudness (-14 LUFS)</div>
+                    <div>Normalize audio</div>
                   </div>
                   <input
                     type="checkbox"

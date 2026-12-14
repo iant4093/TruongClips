@@ -1,8 +1,9 @@
 use crate::capture_engine::{
     finalize_session_recording, probe_capture_devices, remux_preview_segments_to_mp4,
-    remux_staged_segments_to_mp4_with_codec, salvage_session_mkv, spawn_session_recording_off_lock,
-    stage_remux_segments_off_lock, stage_remux_segments_off_lock_limited, stop_child_blocking,
-    CaptureProfile, DetachedRingChild, LiveCaptureSupervisor, PreprobedCaptureDevices,
+    remux_staged_segments_to_mp4_with_tail_trim, salvage_session_mkv,
+    spawn_session_recording_off_lock, stage_remux_segments_off_lock_limited,
+    stage_remux_segments_with_timing, stop_child_blocking, CaptureProfile, DetachedRingChild,
+    LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
@@ -894,8 +895,9 @@ async fn save_replay_inner(
     state: &Arc<RwLock<DaemonState>>,
     tag: Option<String>,
     play_initial_chime: bool,
+    target_cutoff_at: Option<Instant>,
 ) -> (IpcResponse, bool) {
-    let saved_at = Instant::now();
+    let saved_at = target_cutoff_at.unwrap_or_else(Instant::now);
     let (snap, _job, cancel_remux) = {
         let guard = state.read().await;
         if guard.shutting_down {
@@ -944,11 +946,21 @@ async fn save_replay_inner(
     let _saving_guard = SavingInFlightGuard::acquire();
 
     let active_codec = snap.active_codec;
+    let fallback_seg_secs = f64::from(snap.segment_secs.max(1));
     // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
     let staged_res =
-        tokio::task::spawn_blocking(move || stage_remux_segments_off_lock(&snap, true)).await;
-    let (stage_dir, segments) = match staged_res {
-        Ok(Ok((dir, segs, _))) => (dir, segs),
+        tokio::task::spawn_blocking(move || stage_remux_segments_with_timing(&snap, true, None))
+            .await;
+    let (stage_dir, segments, trim_tail_secs) = match staged_res {
+        Ok(Ok(staged)) => {
+            let trim_tail = match (target_cutoff_at, staged.last_segment_closed_at) {
+                (Some(cutoff), Some(closed_at)) if closed_at > cutoff => {
+                    Some(closed_at.saturating_duration_since(cutoff).as_secs_f64())
+                }
+                _ => None,
+            };
+            (staged.stage_dir, staged.segments, trim_tail)
+        }
         Ok(Err(err)) => {
             state.read().await.play_chime(ChimeKind::Warning);
             return (
@@ -1016,11 +1028,13 @@ async fn save_replay_inner(
     let res = tokio::task::spawn_blocking(move || {
         let dest_reservation = reserve_unique_dest_path(raw_dest, &reserved);
         let dest = dest_reservation.path.clone();
-        let count = remux_staged_segments_to_mp4_with_codec(
+        let count = remux_staged_segments_to_mp4_with_tail_trim(
             &stage_dir,
             &segments,
             &dest,
             active_codec,
+            trim_tail_secs,
+            fallback_seg_secs,
             Some(&cancel_remux),
         )?;
         index_saved_clip_detached(
@@ -1596,7 +1610,7 @@ async fn dispatch_request(
                 false,
             )
         }
-        IpcRequest::TriggerSaveReplay { tag } => save_replay_inner(state, tag, true).await,
+        IpcRequest::TriggerSaveReplay { tag } => save_replay_inner(state, tag, true, None).await,
         IpcRequest::CreateLiveSnapshot => {
             let (snap_dir, snap, stats, _job, cancel_snapshots) = {
                 let guard = state.read().await;
@@ -2310,10 +2324,10 @@ async fn init_daemon_runtime(
                     }
                 }
                 Some(action) = hk_rx.recv() => {
-                    if action == HotkeyAction::VoiceSaveReplay {
-                        // Play confirmation chime immediately on phrase recognition, then wait for
-                        // the active ring segment (plus any user-configured post-phrase reaction
-                        // seconds) to rotate to disk before cutting off and saving the clip.
+                    if let HotkeyAction::VoiceSaveReplay { phrase_ended_at } = action {
+                        // Play confirmation chime immediately on phrase recognition, wait only
+                        // until `phrase_ended_at + wake_word_post_secs` (never an extra full
+                        // segment!), and trim any segment rollover past `cutoff_at` during remux.
                         let plan = {
                             let guard = hk_state.read().await;
                             if guard.shutting_down {
@@ -2326,37 +2340,35 @@ async fn init_daemon_runtime(
                                 } else {
                                     guard.play_chime(ChimeKind::ReplaySaved);
                                     let post_secs = u64::from(guard.config.ai.wake_word_post_secs);
-                                    let seg_secs =
-                                        u64::from(guard.config.buffer.disk_segment_secs.max(2));
-                                    Some((
-                                        Duration::from_secs(post_secs + seg_secs),
-                                        JobGuard::acquire(&guard.in_flight_jobs),
-                                    ))
+                                    let cutoff_at =
+                                        phrase_ended_at + Duration::from_secs(post_secs);
+                                    Some((cutoff_at, JobGuard::acquire(&guard.in_flight_jobs)))
                                 }
                             }
                         };
-                        if let Some((wait_dur, job_guard)) = plan {
+                        if let Some((cutoff_at, job_guard)) = plan {
                             let task_state = Arc::clone(&hk_state);
                             tokio::spawn(async move {
                                 let _job = job_guard;
                                 let _saving = SavingInFlightGuard::acquire();
-                                let deadline = Instant::now() + wait_dur;
-                                while Instant::now() < deadline {
+                                while Instant::now() < cutoff_at {
                                     if task_state.read().await.shutting_down {
                                         return;
                                     }
-                                    let rem = deadline.saturating_duration_since(Instant::now());
-                                    tokio::time::sleep(rem.min(Duration::from_millis(150))).await;
+                                    let rem = cutoff_at.saturating_duration_since(Instant::now());
+                                    tokio::time::sleep(rem.min(Duration::from_millis(100))).await;
                                 }
-                                let (resp, _) = save_replay_inner(&task_state, None, false).await;
-                                info!("VoiceSaveReplay handled after {wait_dur:?} -> {resp:?}");
+                                let (resp, _) =
+                                    save_replay_inner(&task_state, None, false, Some(cutoff_at))
+                                        .await;
+                                info!("VoiceSaveReplay handled -> {resp:?}");
                             });
                         }
                         continue;
                     }
                     let req = match action {
                         HotkeyAction::SaveReplay => IpcRequest::TriggerSaveReplay { tag: None },
-                        HotkeyAction::VoiceSaveReplay => unreachable!(),
+                        HotkeyAction::VoiceSaveReplay { .. } => unreachable!(),
                         HotkeyAction::ToggleRecording => IpcRequest::ToggleRecording,
                         HotkeyAction::DropBookmark => IpcRequest::DropBookmark {
                             note: "Hotkey bookmark".into(),

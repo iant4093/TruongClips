@@ -22,8 +22,9 @@ const RATE: usize = 16_000;
 const FRAME: usize = RATE * 30 / 1000;
 /// Speech kept from just before the voice got loud, so the first word isn't cut.
 const PRE_ROLL_FRAMES: usize = 12;
-/// This much quiet ends an utterance (~420 ms).
-const END_SILENCE_FRAMES: usize = 14;
+/// This much quiet ends an utterance (~300 ms — fast enough for responsive chimes while keeping
+/// multi-word phrases like "Clip that" intact).
+const END_SILENCE_FRAMES: usize = 10;
 /// The phrase is short, so long talking is cut into ~3.6 s pieces with overlap.
 const MAX_UTTERANCE_FRAMES: usize = 3_600 / 30;
 /// Overlap kept into the next window when long speech hits `MAX_UTTERANCE_FRAMES` (~600 ms),
@@ -45,8 +46,13 @@ const MAX_CHECKS_PER_MINUTE: usize = 30;
 /// Keep only the newest few pending utterances so Whisper never falls seconds behind live speech.
 const MAX_QUEUED_UTTERANCES: usize = 3;
 
+struct QueuedUtterance {
+    samples: Vec<f32>,
+    phrase_ended_at: Instant,
+}
+
 struct UtteranceQueue {
-    items: Mutex<VecDeque<Vec<f32>>>,
+    items: Mutex<VecDeque<QueuedUtterance>>,
     ready: Condvar,
 }
 
@@ -58,7 +64,7 @@ impl UtteranceQueue {
         }
     }
 
-    fn push_latest(&self, utterance: Vec<f32>) {
+    fn push_latest(&self, utterance: QueuedUtterance) {
         if let Ok(mut q) = self.items.lock() {
             while q.len() >= MAX_QUEUED_UTTERANCES {
                 q.pop_front();
@@ -68,7 +74,7 @@ impl UtteranceQueue {
         }
     }
 
-    fn pop_wait(&self, stop: &AtomicBool) -> Option<Vec<f32>> {
+    fn pop_wait(&self, stop: &AtomicBool) -> Option<QueuedUtterance> {
         let mut q = self.items.lock().ok()?;
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -169,11 +175,22 @@ fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
             Ok(stereo_48k) => {
                 mono.clear();
                 down.push(&stereo_48k, &mut mono);
-                for utterance in vad.push(&mono) {
+                for (samples, trailing_silence_frames) in vad.push_with_tail(&mono) {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    queue.push_latest(utterance);
+                    // Keep ~180 ms of natural vocal decay after the final syllable so the end of
+                    // the wake phrase never sounds abruptly chopped, while stripping the excess
+                    // VAD end-silence wait from the clip's target cutoff timestamp.
+                    let silence_ms = (trailing_silence_frames as u64).saturating_mul(30);
+                    let back_ms = silence_ms.saturating_sub(180);
+                    let phrase_ended_at = Instant::now()
+                        .checked_sub(Duration::from_millis(back_ms))
+                        .unwrap_or_else(Instant::now);
+                    queue.push_latest(QueuedUtterance {
+                        samples,
+                        phrase_ended_at,
+                    });
                 }
             }
             // No mic audio (muted, or not recording): forget any half-heard speech.
@@ -213,7 +230,13 @@ fn run_whisper(
         }
         recent_checks.push_back(now);
 
-        match transcribe_wake_snippet(&utterance, model, work_dir, Some(phrase), Some(stop)) {
+        match transcribe_wake_snippet(
+            &utterance.samples,
+            model,
+            work_dir,
+            Some(phrase),
+            Some(stop),
+        ) {
             Ok(text) => {
                 if failures > 0 {
                     failures = 0;
@@ -227,7 +250,9 @@ fn run_whisper(
                 let now_ms = started.elapsed().as_millis() as i64;
                 if guard.check_utterance(&text, now_ms) {
                     info!("Heard the wake phrase \"{text}\"; saving a voice replay");
-                    let _ = tx.blocking_send(HotkeyAction::VoiceSaveReplay);
+                    let _ = tx.blocking_send(HotkeyAction::VoiceSaveReplay {
+                        phrase_ended_at: utterance.phrase_ended_at,
+                    });
                 }
             }
             Err(e) => {
@@ -305,8 +330,9 @@ impl Detector {
         self.noise_floor = floor;
     }
 
-    /// Feeds 16 kHz mono samples; returns any utterances that just ended.
-    fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+    /// Feeds 16 kHz mono samples; returns any utterances that just ended along with how many
+    /// trailing 30 ms silence frames elapsed after the last speech frame.
+    fn push_with_tail(&mut self, samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
         let mut done = Vec::new();
         for &s in samples {
             self.frame.push(s);
@@ -318,6 +344,14 @@ impl Detector {
             }
         }
         done
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+        self.push_with_tail(samples)
+            .into_iter()
+            .map(|(u, _)| u)
+            .collect()
     }
 
     fn update_noise_floor(&mut self, rms: f32) {
@@ -336,7 +370,7 @@ impl Detector {
         self.noise_floor = p15;
     }
 
-    fn push_frame(&mut self, frame: Vec<f32>) -> Option<Vec<f32>> {
+    fn push_frame(&mut self, frame: Vec<f32>) -> Option<(Vec<f32>, usize)> {
         // Subtract per-frame mean to eliminate USB microphone DC offset before measuring loudness.
         let mean = frame.iter().copied().sum::<f32>() / frame.len() as f32;
         let rms = (frame
@@ -390,6 +424,7 @@ impl Detector {
         let hit_max = frames >= MAX_UTTERANCE_FRAMES;
         if self.silent_run >= END_SILENCE_FRAMES || hit_max {
             let enough = self.speech_frames >= MIN_SPEECH_FRAMES;
+            let trailing_silence = self.silent_run;
             let utterance = std::mem::take(&mut self.utterance);
             self.in_speech = false;
             self.loud_run = 0;
@@ -404,7 +439,7 @@ impl Detector {
                     self.history.push_back(chunk.to_vec());
                 }
             }
-            return enough.then_some(utterance);
+            return enough.then_some((utterance, trailing_silence));
         }
         None
     }

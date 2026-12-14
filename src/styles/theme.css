@@ -88,8 +88,12 @@ button svg { flex-shrink: 0; }
 .sidebar-resources:hover { background: rgba(255, 255, 255, 0.055); border-color: var(--border-strong); }
 .sidebar-resources:active { transform: scale(0.985); }
 .sidebar-resources.is-active { background: rgba(255, 255, 255, 0.075); border-color: var(--border-strong); }
-.resource-row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.resource-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .resource-row > span:first-child { color: var(--text-secondary); }
+.resource-status { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); }
+.nav-new-pill { margin-left: auto; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; line-height: 1.5; color: #dbeafe; background: rgba(59, 130, 246, 0.28); border: 1px solid rgba(96, 165, 250, 0.42); white-space: nowrap; }
+.clip-thumb-badges { position: absolute; left: 6px; top: 6px; display: flex; align-items: center; gap: 4px; pointer-events: none; z-index: 2; }
+.clip-new-badge { color: #eff6ff; background: rgba(37, 99, 235, 0.92); border: 1px solid rgba(147, 197, 253, 0.45); font-weight: 600; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45); }
 .ws-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #666; flex-shrink: 0; }
 .ws-dot.is-connected { background: var(--ok); }
 .ws-dot.is-recording { background: var(--danger-text); }

@@ -12,8 +12,10 @@ use truongclips_core::config::HotkeyConfig;
 pub enum HotkeyAction {
     SaveReplay,
     /// Triggered by spoken wake phrase ("Clip that"): chimes immediately on recognition, then
-    /// waits for the active segment (plus optional user post-phrase seconds) before cutting off.
-    VoiceSaveReplay,
+    /// cuts off cleanly at `phrase_ended_at + wake_word_post_secs` (trimming segment rollover tail).
+    VoiceSaveReplay {
+        phrase_ended_at: std::time::Instant,
+    },
     ToggleRecording,
     DropBookmark,
     TogglePrivacyMode,

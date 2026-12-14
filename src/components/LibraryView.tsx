@@ -259,9 +259,48 @@ function formatClipDate(unixSecs: number): string {
 
 const CLIPS_PER_PAGE = 90;
 
+/**
+ * Observes a newly captured clip card and marks it seen once it actually appears in the viewport
+ * while the window is visible (so background/closed-window saves stay marked New until seen).
+ */
+const NewClipSeenSentinel: React.FC<{
+  clipId: string;
+  enabled: boolean;
+  onSeen: (clipId: string) => void;
+}> = ({ clipId, enabled, onSeen }) => {
+  const ref = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    if (!enabled || document.hidden) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      onSeen(clipId);
+      return;
+    }
+    const el = ref.current;
+    if (!el) return;
+    const card = el.closest('.selectable-card') ?? el;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!document.hidden && entries.some((entry) => entry.isIntersecting)) {
+          onSeen(clipId);
+          observer.disconnect();
+        }
+      },
+      { root: el.closest('.content-viewport'), threshold: 0.35 },
+    );
+    observer.observe(card);
+    return () => observer.disconnect();
+  }, [clipId, enabled, onSeen]);
+
+  return <span ref={ref} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} aria-hidden="true" />;
+};
+
 export const LibraryView: React.FC = () => {
   const {
     clips,
+    unseenClipIds,
+    highlightedNewClipIds,
+    markClipsSeen,
     config,
     appInfo,
     daemonConnected,
@@ -278,6 +317,24 @@ export const LibraryView: React.FC = () => {
     stopCompetingRecorder,
     pushToast,
   } = useStudioStore();
+
+  const unseenSet = useMemo(() => new Set(unseenClipIds), [unseenClipIds]);
+  const highlightedNewSet = useMemo(
+    () => new Set(highlightedNewClipIds),
+    [highlightedNewClipIds],
+  );
+  const [windowVisible, setWindowVisible] = useState(() => !document.hidden);
+  useEffect(() => {
+    const onVis = () => setWindowVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+  const handleMarkClipSeen = React.useCallback(
+    (id: string) => {
+      markClipsSeen([id]);
+    },
+    [markClipsSeen],
+  );
 
   const activeCollection = libraryScope.startsWith('col:')
     ? (collections.find((c) => `col:${c.id}` === libraryScope) ?? null)
@@ -1315,13 +1372,20 @@ export const LibraryView: React.FC = () => {
                       }}
                     >
                       <ClipThumb clip={clip} />
-                      {clip.is_hdr && (
-                        <span
-                          className="badge badge-info"
-                          style={{ position: 'absolute', left: 6, top: 6, pointerEvents: 'none' }}
-                        >
-                          HDR
-                        </span>
+                      {unseenSet.has(clip.id) && (
+                        <NewClipSeenSentinel
+                          clipId={clip.id}
+                          enabled={windowVisible}
+                          onSeen={handleMarkClipSeen}
+                        />
+                      )}
+                      {(highlightedNewSet.has(clip.id) || clip.is_hdr) && (
+                        <div className="clip-thumb-badges">
+                          {highlightedNewSet.has(clip.id) && (
+                            <span className="badge clip-new-badge">New</span>
+                          )}
+                          {clip.is_hdr && <span className="badge badge-info">HDR</span>}
+                        </div>
                       )}
                     </div>
 

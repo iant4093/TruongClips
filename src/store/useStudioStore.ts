@@ -1,4 +1,11 @@
 import { create } from 'zustand';
+import {
+  buildBaselineWatermark,
+  computeUnseenClipIds,
+  loadSeenWatermark,
+  markClipsSeenInWatermark,
+  saveSeenWatermark,
+} from '../lib/newClips';
 import * as api from '../lib/tauri';
 import type {
   AppConfig,
@@ -41,6 +48,8 @@ interface StudioState {
   macPermissions: MacPermissionStatus | null;
   config: AppConfig | null;
   clips: ClipRecord[];
+  unseenClipIds: string[];
+  highlightedNewClipIds: string[];
   trashedClips: ClipRecord[];
   collections: CollectionRecord[];
   tags: TagRecord[];
@@ -53,6 +62,8 @@ interface StudioState {
   setActiveView: (view: StudioView) => void;
   showLibrary: (scope: LibraryScope) => void;
   openClipInEditor: (clipId: string) => void;
+  markClipsSeen: (clipIds: string[]) => void;
+  syncHighlightedNewClips: () => void;
   pushToast: (kind: ToastItem['kind'], message: string) => void;
   dismissToast: (id: number) => void;
   hydrate: () => Promise<void>;
@@ -97,6 +108,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   macPermissions: null,
   config: null,
   clips: [],
+  unseenClipIds: [],
+  highlightedNewClipIds: [],
   trashedClips: [],
   collections: [],
   tags: [],
@@ -106,16 +119,59 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   loading: false,
   toasts: [],
 
-  setActiveView: (view) => set({ activeView: view }),
+  setActiveView: (view) =>
+    set((s) => ({
+      activeView: view,
+      // When leaving the Clips grid, drop visit-only New highlights for clips already seen.
+      highlightedNewClipIds:
+        s.activeView === 'library' && view !== 'library'
+          ? s.highlightedNewClipIds.filter((id) => s.unseenClipIds.includes(id))
+          : s.highlightedNewClipIds,
+    })),
 
-  showLibrary: (scope) => set({ activeView: 'library', libraryScope: scope }),
+  showLibrary: (scope) =>
+    set((s) => ({
+      activeView: 'library',
+      libraryScope: scope,
+      highlightedNewClipIds:
+        s.activeView === 'library' && s.libraryScope !== scope
+          ? s.highlightedNewClipIds.filter((id) => s.unseenClipIds.includes(id))
+          : s.highlightedNewClipIds,
+    })),
 
   openClipInEditor: (clipId) => {
-    set({ selectedClipId: clipId, activeView: 'editor' });
+    get().markClipsSeen([clipId]);
+    set((s) => ({
+      selectedClipId: clipId,
+      activeView: 'editor',
+      highlightedNewClipIds: s.highlightedNewClipIds.filter(
+        (id) => id !== clipId && s.unseenClipIds.includes(id),
+      ),
+    }));
     if (api.isTauriRuntime()) {
       void api.markClipWatched(clipId).catch(() => {});
     }
   },
+
+  markClipsSeen: (clipIds) => {
+    if (clipIds.length === 0) return;
+    const { clips, unseenClipIds } = get();
+    const unseenSet = new Set(unseenClipIds);
+    const relevant = clipIds.filter((id) => unseenSet.has(id));
+    if (relevant.length === 0) return;
+    const existing = loadSeenWatermark() ?? buildBaselineWatermark(clips);
+    const nextWatermark = markClipsSeenInWatermark(clips, existing, relevant);
+    saveSeenWatermark(nextWatermark);
+    const nextUnseen = computeUnseenClipIds(clips, nextWatermark);
+    set({ unseenClipIds: nextUnseen });
+  },
+
+  syncHighlightedNewClips: () =>
+    set((s) => ({
+      highlightedNewClipIds: s.highlightedNewClipIds.filter((id) =>
+        s.unseenClipIds.includes(id),
+      ),
+    })),
 
   pushToast: (kind, message) => {
     const id = nextToastId++;
@@ -194,8 +250,20 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
 
       if (lSeq === libraryReqSeq) {
-        if (results[3].status === 'fulfilled') patch.clips = results[3].value;
-        else failures.push('clips');
+        if (results[3].status === 'fulfilled') {
+          const loadedClips = results[3].value;
+          patch.clips = loadedClips;
+          let watermark = loadSeenWatermark();
+          if (!watermark) {
+            watermark = buildBaselineWatermark(loadedClips);
+            saveSeenWatermark(watermark);
+          }
+          const unseen = computeUnseenClipIds(loadedClips, watermark);
+          patch.unseenClipIds = unseen;
+          patch.highlightedNewClipIds = unseen;
+        } else {
+          failures.push('clips');
+        }
 
         if (results[4].status === 'fulfilled') patch.trashedClips = results[4].value;
         if (results[5].status === 'fulfilled') patch.collections = results[5].value;
@@ -231,7 +299,25 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     ]);
     if (seq !== libraryReqSeq) return;
     const patch: Partial<StudioState> = {};
-    if (results[0].status === 'fulfilled') patch.clips = results[0].value;
+    if (results[0].status === 'fulfilled') {
+      const loadedClips = results[0].value;
+      patch.clips = loadedClips;
+      let watermark = loadSeenWatermark();
+      if (!watermark) {
+        watermark = buildBaselineWatermark(loadedClips);
+        saveSeenWatermark(watermark);
+      }
+      const unseen = computeUnseenClipIds(loadedClips, watermark);
+      const validIds = new Set(loadedClips.map((c) => c.id));
+      const mergedHighlights = Array.from(
+        new Set([
+          ...get().highlightedNewClipIds.filter((id) => validIds.has(id)),
+          ...unseen,
+        ]),
+      );
+      patch.unseenClipIds = unseen;
+      patch.highlightedNewClipIds = mergedHighlights;
+    }
     if (results[1].status === 'fulfilled') patch.trashedClips = results[1].value;
     if (results[2].status === 'fulfilled') {
       patch.collections = results[2].value;
@@ -256,6 +342,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         .map((c) => ({ ...c, deleted_at: nowSecs }));
       return {
         clips: s.clips.filter((c) => !idSet.has(c.id)),
+        unseenClipIds: s.unseenClipIds.filter((id) => !idSet.has(id)),
+        highlightedNewClipIds: s.highlightedNewClipIds.filter((id) => !idSet.has(id)),
         trashedClips: removed.length > 0 ? [...removed, ...s.trashedClips] : s.trashedClips,
       };
     });

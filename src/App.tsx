@@ -74,6 +74,8 @@ export const App: React.FC = () => {
     libraryScope,
     showLibrary,
     clips,
+    unseenClipIds,
+    syncHighlightedNewClips,
     trashedClips,
     collections,
     refreshLibrary: reloadLibrary,
@@ -162,21 +164,30 @@ export const App: React.FC = () => {
     };
   }, [refreshDaemon]);
 
-  // Pick up clips saved while the window was in the background (throttled)
+  // Pick up clips saved while the window was closed/hidden to tray immediately on reopen,
+  // and clear visit-only New badges once hidden if all new clips were already seen.
   useEffect(() => {
-    let lastRefresh = Date.now();
+    let lastFocusRefresh = Date.now();
     const onFocus = () => {
-      if (document.hidden || Date.now() - lastRefresh < 5000) return;
-      lastRefresh = Date.now();
+      if (document.hidden || Date.now() - lastFocusRefresh < 5000) return;
+      lastFocusRefresh = Date.now();
       void refreshLibrary();
     };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        syncHighlightedNewClips();
+      } else {
+        lastFocusRefresh = Date.now();
+        void refreshLibrary();
+      }
+    };
     window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [refreshLibrary]);
+  }, [refreshLibrary, syncHighlightedNewClips]);
 
   // Escape dismisses macOS TCC modal
   useEffect(() => {
@@ -286,7 +297,20 @@ export const App: React.FC = () => {
           >
             <Film size={15} />
             <span className="nav-label">Clips</span>
-            {clips.length > 0 && <span className="nav-count tabular" aria-hidden="true">{clips.length}</span>}
+            {unseenClipIds.length > 0 ? (
+              <span
+                className="nav-new-pill"
+                aria-label={`${unseenClipIds.length} new ${unseenClipIds.length === 1 ? 'clip' : 'clips'}`}
+              >
+                {unseenClipIds.length === 1 ? 'New' : `${unseenClipIds.length} new`}
+              </span>
+            ) : (
+              clips.length > 0 && (
+                <span className="nav-count tabular" aria-hidden="true">
+                  {clips.length}
+                </span>
+              )
+            )}
           </button>
           {libraryItem(
             'fav',
@@ -377,15 +401,15 @@ export const App: React.FC = () => {
               return (
                 <>
                   <div className="resource-row">
-                    <span className="row" style={{ gap: 6 }}>
+                    <span>Recorder</span>
+                    <span className="resource-status">
                       <span className={`ws-dot ${dotClass}`} />
-                      Recorder
+                      {daemonConnected ? formatStateLabel(st) : 'Off'}
                     </span>
-                    <span>{daemonConnected ? formatStateLabel(st) : 'Off'}</span>
                   </div>
                   <div className="resource-row">
                     <span>Replay</span>
-                    <span>
+                    <span className="resource-status">
                       {!daemonConnected || !daemonStatus
                         ? 'Off'
                         : !replayOn
@@ -395,11 +419,11 @@ export const App: React.FC = () => {
                   </div>
                   <div className="resource-row">
                     <span>Mic</span>
-                    <span className="row" style={{ gap: 5 }}>
+                    <span className="resource-status">
                       <span
                         className={`ws-dot ${!daemonConnected ? 'is-off' : micMuted ? 'is-warn' : 'is-connected'}`}
                       />
-                      {!daemonConnected ? '—' : micMuted ? 'Muted' : 'On'}
+                      {!daemonConnected ? 'Off' : micMuted ? 'Muted' : 'On'}
                     </span>
                   </div>
                 </>

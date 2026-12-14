@@ -28,8 +28,10 @@ const sampleClip = {
 
 describe('TruongClips Studio Shell', () => {
   beforeEach(() => {
+    window.localStorage.removeItem('truongclips.clips.seen.v1');
     useStudioStore.setState({
       activeView: 'library',
+      libraryScope: 'all',
       selectedClipId: null,
       appInfo: null,
       config: null,
@@ -38,6 +40,8 @@ describe('TruongClips Studio Shell', () => {
       daemonStatus: null,
       daemonError: null,
       clips: [],
+      unseenClipIds: [],
+      highlightedNewClipIds: [],
       trashedClips: [],
       collections: [],
       tags: [],
@@ -383,5 +387,68 @@ describe('TruongClips Studio Shell', () => {
       expect(screen.getByText('Clutch Ace')).toBeInTheDocument();
     });
     expect(screen.getByText('Valorant')).toBeInTheDocument();
+
+    // All three sidebar status labels align flush left with dots in .resource-status on the right
+    const leftLabels = Array.from(
+      container.querySelectorAll('.sidebar-resources .resource-row > span:first-child'),
+    ).map((el) => el.textContent?.trim());
+    expect(leftLabels).toEqual(['Recorder', 'Replay', 'Mic']);
+    expect(container.querySelectorAll('.sidebar-resources .resource-status .ws-dot').length).toBe(2);
+  });
+
+  it('uses simplified audio labels, omits Live Preview badge, and tracks New clip badges until seen', async () => {
+    // 1. Editor audio labels & no Live Preview badge
+    useStudioStore.setState({
+      activeView: 'editor',
+      selectedClipId: sampleClip.id,
+      clips: [sampleClip],
+    });
+    const { unmount } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('Lower game volume when speaking')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Normalize audio')).toBeInTheDocument();
+    expect(screen.queryByText('Live Preview')).not.toBeInTheDocument();
+    expect(screen.queryByText(/LUFS/i)).not.toBeInTheDocument();
+    unmount();
+
+    // 2. New clip indicator: clip saved after watermark shows New badge on sidebar while away,
+    // shows New badge on clip card when visiting Clips, and clears once seen & navigated away.
+    const newerClip = {
+      ...sampleClip,
+      id: 'clip-new-2',
+      game_name: 'Apex Legends',
+      created_at: sampleClip.created_at + 120,
+    };
+    window.localStorage.setItem(
+      'truongclips.clips.seen.v1',
+      JSON.stringify({ lastSeenCreatedAt: sampleClip.created_at, seenIds: [sampleClip.id] }),
+    );
+    useStudioStore.setState({
+      activeView: 'settings',
+      clips: [newerClip, sampleClip],
+      unseenClipIds: [newerClip.id],
+      highlightedNewClipIds: [newerClip.id],
+    });
+    render(<App />);
+    expect(screen.getByLabelText('1 new clip')).toBeInTheDocument();
+
+    // Opening Clips shows the New badge on the card and marks it seen (clearing the sidebar pill)
+    fireEvent.click(screen.getByRole('button', { name: /Clips/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Apex Legends', { selector: 'strong' })).toBeInTheDocument();
+    });
+    expect(screen.getByText('New', { selector: '.clip-new-badge' })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByLabelText('1 new clip')).not.toBeInTheDocument();
+    });
+
+    // Switching away and returning to Clips clears the card New badge because all new clips were seen
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(screen.getByRole('button', { name: /Clips/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Apex Legends', { selector: 'strong' })).toBeInTheDocument();
+    });
+    expect(screen.queryByText('New', { selector: '.clip-new-badge' })).not.toBeInTheDocument();
   });
 });

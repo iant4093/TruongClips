@@ -918,6 +918,15 @@ fn list_ring_segments(ring_dir: &Path, generations: &[u64]) -> Vec<RingSegment> 
     segs
 }
 
+pub struct StagedRingSegments {
+    pub stage_dir: PathBuf,
+    pub segments: Vec<PathBuf>,
+    pub buffered_secs: f32,
+    /// Exact monotonic instant when FFmpeg finalized the newest included segment (only `Some`
+    /// when `wait_for_current_segment` observed FFmpeg roll over to the next segment).
+    pub last_segment_closed_at: Option<Instant>,
+}
+
 /// Collects the buffer's finished segments and stages them into a dedicated temp directory via
 /// hard-links (fallback copy); safe to invoke inside `spawn_blocking`.
 ///
@@ -928,7 +937,8 @@ pub fn stage_remux_segments_off_lock(
     snap: &RemuxSnapshot,
     wait_for_current_segment: bool,
 ) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
-    stage_remux_segments_off_lock_limited(snap, wait_for_current_segment, None)
+    let staged = stage_remux_segments_with_timing(snap, wait_for_current_segment, None)?;
+    Ok((staged.stage_dir, staged.segments, staged.buffered_secs))
 }
 
 /// Same as [`stage_remux_segments_off_lock`], with an optional `max_tail_secs` cap so quick
@@ -938,6 +948,17 @@ pub fn stage_remux_segments_off_lock_limited(
     wait_for_current_segment: bool,
     max_tail_secs: Option<u32>,
 ) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
+    let staged = stage_remux_segments_with_timing(snap, wait_for_current_segment, max_tail_secs)?;
+    Ok((staged.stage_dir, staged.segments, staged.buffered_secs))
+}
+
+/// Stages finalized ring segments and also records the exact monotonic instant when FFmpeg
+/// closed the last included segment so voice triggers can trim rollover overshoot accurately.
+pub fn stage_remux_segments_with_timing(
+    snap: &RemuxSnapshot,
+    wait_for_current_segment: bool,
+    max_tail_secs: Option<u32>,
+) -> Result<StagedRingSegments, String> {
     let list = || -> Vec<PathBuf> {
         list_ring_segments(&snap.ring_dir, &snap.generations)
             .into_iter()
@@ -949,6 +970,7 @@ pub fn stage_remux_segments_off_lock_limited(
         return Err("Nothing recorded yet. Try again in a few seconds.".into());
     }
 
+    let mut last_segment_closed_at: Option<Instant> = None;
     if snap.is_capturing {
         let in_progress = segments.last().cloned();
         let mut finished = false;
@@ -964,6 +986,7 @@ pub fn stage_remux_segments_off_lock_limited(
                 {
                     if pos + 1 < now.len() {
                         segments = now[..=pos].to_vec();
+                        last_segment_closed_at = Some(Instant::now());
                         finished = true;
                         break;
                     }
@@ -1042,7 +1065,12 @@ pub fn stage_remux_segments_off_lock_limited(
         let _ = fs::write(stage_dir.join("segment_durations.csv"), duration_lines);
     }
 
-    Ok((stage_dir, staged, buffered_secs))
+    Ok(StagedRingSegments {
+        stage_dir,
+        segments: staged,
+        buffered_secs,
+        last_segment_closed_at,
+    })
 }
 
 struct StageDirGuard(PathBuf);
@@ -1125,7 +1153,40 @@ pub fn remux_staged_segments_to_mp4_with_codec(
     active_codec: Option<VideoCodec>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
-    remux_staged_segments_internal(stage_dir, segments, dest_mp4, active_codec, false, cancel)
+    remux_staged_segments_internal(
+        stage_dir,
+        segments,
+        dest_mp4,
+        active_codec,
+        false,
+        None,
+        2.0,
+        cancel,
+    )
+}
+
+/// Remuxes staged segments with an optional tail trim (`trim_tail_secs`) so voice-triggered clips
+/// end right at the user's chosen cutoff (`phrase_ended_at + wake_word_post_secs`) instead of
+/// including 1–3 seconds of segment-boundary rollover past the phrase.
+pub fn remux_staged_segments_to_mp4_with_tail_trim(
+    stage_dir: &Path,
+    segments: &[PathBuf],
+    dest_mp4: &Path,
+    active_codec: Option<VideoCodec>,
+    trim_tail_secs: Option<f64>,
+    fallback_segment_secs: f64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<usize, String> {
+    remux_staged_segments_internal(
+        stage_dir,
+        segments,
+        dest_mp4,
+        active_codec,
+        false,
+        trim_tail_secs,
+        fallback_segment_secs,
+        cancel,
+    )
 }
 
 /// Fast preview remux: copies only the video stream and the primary mixed audio track (`0:a:0?`)
@@ -1137,15 +1198,45 @@ pub fn remux_preview_segments_to_mp4(
     active_codec: Option<VideoCodec>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
-    remux_staged_segments_internal(stage_dir, segments, dest_mp4, active_codec, true, cancel)
+    remux_staged_segments_internal(
+        stage_dir,
+        segments,
+        dest_mp4,
+        active_codec,
+        true,
+        None,
+        2.0,
+        cancel,
+    )
 }
 
+fn compute_tail_trimmed_duration(
+    total_secs: f64,
+    trim_tail_secs: Option<f64>,
+    max_trim_secs: f64,
+) -> Option<f64> {
+    let trim = trim_tail_secs?;
+    if !trim.is_finite() || trim <= 0.08 || !total_secs.is_finite() || total_secs <= 2.5 {
+        return None;
+    }
+    let clamped = trim
+        .min(max_trim_secs.max(0.0))
+        .min((total_secs - 2.0).max(0.0));
+    if clamped <= 0.08 {
+        return None;
+    }
+    Some(total_secs - clamped)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn remux_staged_segments_internal(
     stage_dir: &Path,
     segments: &[PathBuf],
     dest_mp4: &Path,
     active_codec: Option<VideoCodec>,
     mix_audio_only: bool,
+    trim_tail_secs: Option<f64>,
+    fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
     let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
@@ -1236,6 +1327,25 @@ fn remux_staged_segments_internal(
     // Single-pass MP4 write (no `+faststart` second-pass full-file copy) cuts local Save Replay
     // disk I/O in half; local range-based players seek trailing `moov` atoms instantly, and share
     // exports apply `+faststart` when encoding for upload.
+    if trim_tail_secs.is_some() {
+        let seg_fb = fallback_segment_secs.clamp(1.0, 10.0);
+        let total_secs: f64 = segments
+            .iter()
+            .map(|seg| {
+                seg.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|fname| seg_durations.get(fname).copied())
+                    .unwrap_or(seg_fb)
+            })
+            .sum();
+        let max_trim = seg_fb * 2.5 + 1.5;
+        if let Some(target_dur) =
+            compute_tail_trimmed_duration(total_secs, trim_tail_secs, max_trim)
+        {
+            args.push("-t".into());
+            args.push(format!("{target_dur:.3}"));
+        }
+    }
     args.push(tmp_mp4.to_string_lossy().into_owned());
 
     truongclips_media::run_ffmpeg_cancellable(&args, Duration::from_secs(30 * 60), cancel)
@@ -2494,5 +2604,21 @@ mod tests {
             &mut last_seq,
             &mut last_bytes
         ));
+    }
+
+    #[test]
+    fn tail_trim_cuts_voice_rollover_overshoot_with_safety_bounds() {
+        // 46.0 s of staged segments where the last segment rolled over 2.25 s past "Clip that"
+        let trimmed = compute_tail_trimmed_duration(46.0, Some(2.25), 6.5).unwrap();
+        assert!((trimmed - 43.75).abs() < 1e-6, "got {trimmed}");
+
+        // Tiny sub-80 ms overshoot is ignored.
+        assert_eq!(compute_tail_trimmed_duration(46.0, Some(0.05), 6.5), None);
+
+        // Huge overshoot (e.g. system sleep) is bounded by max_trim and never shrinks below 2 s.
+        let bounded = compute_tail_trimmed_duration(46.0, Some(20.0), 6.5).unwrap();
+        assert!((bounded - 39.5).abs() < 1e-6);
+        let short_clip = compute_tail_trimmed_duration(3.5, Some(5.0), 6.5).unwrap();
+        assert!((short_clip - 2.0).abs() < 1e-6);
     }
 }
