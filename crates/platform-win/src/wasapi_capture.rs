@@ -20,7 +20,7 @@ impl PcmCapture {
     pub fn open_system_loopback() -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         {
-            imp::WasapiStream::open(true).map(|inner| Self { inner })
+            imp::WasapiStream::open(true, None).map(|inner| Self { inner })
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -53,12 +53,19 @@ impl PcmCapture {
 
     /// Opens capture of the default microphone.
     pub fn open_default_mic() -> Result<Self, String> {
+        Self::open_mic(None)
+    }
+
+    /// Opens capture of a specific microphone by WASAPI endpoint ID, falling back to the system
+    /// default microphone when `device_id` is `None` or the requested device is unavailable.
+    pub fn open_mic(device_id: Option<&str>) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         {
-            imp::WasapiStream::open(false).map(|inner| Self { inner })
+            imp::WasapiStream::open(false, device_id).map(|inner| Self { inner })
         }
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = device_id;
             Err("Microphone capture is only implemented on Windows in this crate.".into())
         }
     }
@@ -319,7 +326,7 @@ mod imp {
     }
 
     impl WasapiStream {
-        pub fn open(loopback: bool) -> Result<Self, String> {
+        pub fn open(loopback: bool, target_id: Option<&str>) -> Result<Self, String> {
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             if hr.is_err() && hr != RPC_E_CHANGED_MODE {
                 return Err(format!("COM init failed: {hr:?}"));
@@ -330,8 +337,27 @@ mod imp {
                 unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                     .map_err(|e| e.to_string())?;
             let flow = if loopback { eRender } else { eCapture };
-            let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
-                .map_err(|e| e.to_string())?;
+            let requested = target_id.map(str::trim).filter(|s| !s.is_empty());
+            let mut pinned = false;
+            let device = if !loopback {
+                if let Some(req_id) = requested {
+                    let wide: Vec<u16> = req_id.encode_utf16().chain(std::iter::once(0)).collect();
+                    match unsafe { enumerator.GetDevice(windows::core::PCWSTR(wide.as_ptr())) } {
+                        Ok(dev) => {
+                            pinned = true;
+                            dev
+                        }
+                        Err(_) => unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+                            .map_err(|e| e.to_string())?,
+                    }
+                } else {
+                    unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+                        .map_err(|e| e.to_string())?
+                }
+            } else {
+                unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+                    .map_err(|e| e.to_string())?
+            };
             let device_id = device_id(&device).unwrap_or_default();
             let client: IAudioClient =
                 unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| e.to_string())?;
@@ -364,7 +390,7 @@ mod imp {
             Ok(Self {
                 client,
                 capture,
-                enumerator: Some(enumerator),
+                enumerator: if pinned { None } else { Some(enumerator) },
                 flow,
                 device_id,
                 sample_rate,

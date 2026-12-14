@@ -641,7 +641,7 @@ export const SettingsView: React.FC = () => {
             <div>
               <div>Show corner popup after clipping</div>
               <div className="toggle-description">
-                Quick buttons to edit, rename, favorite, or copy for Discord without switching windows
+                Quick buttons to edit, rename, favorite, or copy for Discord without taking focus from games
               </div>
             </div>
             <input
@@ -658,6 +658,39 @@ export const SettingsView: React.FC = () => {
               }
             />
           </label>
+
+          {draft?.daemon.borderless_toast_enabled !== false && (
+            <div className="row-between" style={{ gap: 10 }}>
+              <div>
+                <div style={{ fontSize: 13 }}>Popup auto-hide time</div>
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  Pauses automatically while hovering over the popup
+                </div>
+              </div>
+              <Dropdown
+                label="Popup auto-hide time"
+                className="dropdown-compact"
+                disabled={!draft}
+                value={draft?.daemon.borderless_toast_secs ?? 6}
+                options={[
+                  [3, '3 seconds'] as const,
+                  [5, '5 seconds'] as const,
+                  [6, '6 seconds (default)'] as const,
+                  [8, '8 seconds'] as const,
+                  [10, '10 seconds'] as const,
+                  [15, '15 seconds'] as const,
+                  [20, '20 seconds'] as const,
+                ]}
+                onChange={(secs) =>
+                  draft &&
+                  setDraft({
+                    ...draft,
+                    daemon: { ...draft.daemon, borderless_toast_secs: secs },
+                  })
+                }
+              />
+            </div>
+          )}
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
@@ -680,6 +713,40 @@ export const SettingsView: React.FC = () => {
               }
             />
           </label>
+
+          <div className="settings-field" style={{ marginBottom: 0 }}>
+            <span>Microphone</span>
+            {(() => {
+              const mics = audioDevices.filter((d) => d.is_input);
+              const defMic = mics.find((d) => d.is_default);
+              const curId = draft?.audio.mic_device_id ?? '__default__';
+              const val =
+                curId !== '__default__' && mics.some((m) => m.id === curId)
+                  ? curId
+                  : '__default__';
+              return (
+                <Dropdown
+                  label="Microphone"
+                  disabled={!draft}
+                  value={val}
+                  options={[
+                    [
+                      '__default__',
+                      defMic ? `System Default (${defMic.name})` : 'System Default',
+                    ] as const,
+                    ...mics.map((m) => [m.id, m.name] as const),
+                  ]}
+                  onChange={(next) =>
+                    draft &&
+                    setDraft({
+                      ...draft,
+                      audio: { ...draft.audio, mic_device_id: next === '__default__' ? null : next },
+                    })
+                  }
+                />
+              );
+            })()}
+          </div>
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>

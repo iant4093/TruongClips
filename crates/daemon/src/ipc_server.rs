@@ -238,6 +238,7 @@ impl DaemonState {
         let privacy_mode = config.audio.privacy_mode_active;
         let replay_enabled = config.buffer.enabled;
         crate::audio_feed::set_mic_muted(privacy_mode);
+        crate::audio_feed::set_mic_device_id(config.audio.mic_device_id.clone());
         crate::audio_feed::set_voice_apps(config.audio.voice_apps.clone());
         let capture_target = config.recording.capture_target.clone();
         let ring_dir = effective_ring_dir(&data_dir, &config);
@@ -1385,6 +1386,7 @@ async fn dispatch_request(
                 guard.privacy_mode = cfg.audio.privacy_mode_active;
                 guard.replay_enabled = cfg.buffer.enabled;
                 crate::audio_feed::set_mic_muted(guard.privacy_mode);
+                crate::audio_feed::set_mic_device_id(cfg.audio.mic_device_id.clone());
                 crate::audio_feed::set_voice_apps(cfg.audio.voice_apps.clone());
                 guard.capture_target = cfg.recording.capture_target.clone();
                 guard.cfr_pacer = CfrPacer::new(cfg.recording.fps);

@@ -425,6 +425,7 @@ export interface AppConfig {
     sensitive_window_blacklist: string[];
     audio_chimes_enabled: boolean;
     borderless_toast_enabled: boolean;
+    borderless_toast_secs?: number;
     prevent_sleep_while_active: boolean;
     close_to_tray?: boolean;
   };

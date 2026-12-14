@@ -1218,18 +1218,23 @@ pub async fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String
 
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
             let explorer = std::env::var_os("SystemRoot")
                 .or_else(|| std::env::var_os("WINDIR"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
                 .join("explorer.exe");
+            let win_path = clean.to_string_lossy().replace('/', "\\");
+            if win_path.contains('"') || win_path.chars().any(char::is_control) {
+                return Err("File path contains unsupported characters.".into());
+            }
             let mut cmd = Command::new(explorer);
             if is_file {
-                let mut arg = std::ffi::OsString::from("/select,");
-                arg.push(&clean);
-                cmd.arg(arg);
+                // Windows explorer.exe requires `/select,"C:\path with spaces\file.mp4"` —
+                // quoting the whole token as `"/select,C:\..."` causes explorer to fall back to Documents.
+                cmd.raw_arg(format!("/select,\"{win_path}\""));
             } else {
-                cmd.arg(&clean);
+                cmd.raw_arg(format!("\"{win_path}\""));
             }
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())

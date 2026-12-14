@@ -5,7 +5,10 @@ import { Check, Copy, Film, Pencil, Scissors, Star, X } from 'lucide-react';
 import * as api from '../lib/tauri';
 import type { ClipEditPayload, ClipRecord, ClipTrackMeta } from '../types/ipc';
 
-const AUTO_DISMISS_MS = 8500;
+interface ToastPayload {
+  clip: ClipRecord;
+  duration_secs: number;
+}
 
 function formatDuration(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -50,21 +53,26 @@ function defaultExportEdit(clip: ClipRecord): ClipEditPayload {
 
 export const ClipToastApp: React.FC = () => {
   const [clip, setClip] = useState<ClipRecord | null>(null);
+  const [durationMs, setDurationMs] = useState(6000);
   const [thumb, setThumb] = useState<string | null>(null);
   const [hovered, setHovered] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
   const [discordState, setDiscordState] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
   const [progress, setProgress] = useState(100);
-  const remainingRef = useRef(AUTO_DISMISS_MS);
+  const remainingRef = useRef(6000);
 
-  const loadClip = (next: ClipRecord) => {
+  const loadPayload = (payload: ToastPayload) => {
+    const next = payload.clip;
+    const ms = Math.max(2000, Math.min(30000, (payload.duration_secs || 6) * 1000));
     setClip(next);
+    setDurationMs(ms);
     setThumb(null);
+    setHovered(false);
     setRenaming(false);
     setRenameDraft(next.title?.trim() || next.game_name);
     setDiscordState('idle');
-    remainingRef.current = AUTO_DISMISS_MS;
+    remainingRef.current = ms;
     setProgress(100);
     void api
       .clipThumbnail(next.id)
@@ -74,14 +82,14 @@ export const ClipToastApp: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    void invoke<ClipRecord | null>('get_latest_toast_clip')
+    void invoke<ToastPayload | null>('get_latest_toast_clip')
       .then((initial) => {
-        if (active && initial) loadClip(initial);
+        if (active && initial?.clip) loadPayload(initial);
       })
       .catch(() => {});
     let unlisten: (() => void) | undefined;
-    void listen<ClipRecord>('clip-toast-payload', (ev) => {
-      if (active && ev.payload) loadClip(ev.payload);
+    void listen<ToastPayload>('clip-toast-payload', (ev) => {
+      if (active && ev.payload?.clip) loadPayload(ev.payload);
     }).then((fn) => {
       if (!active) fn();
       else unlisten = fn;
@@ -93,31 +101,41 @@ export const ClipToastApp: React.FC = () => {
   }, []);
 
   const dismiss = () => {
+    setClip(null);
+    setHovered(false);
+    setRenaming(false);
     void invoke('dismiss_clip_toast').catch(() => {});
   };
 
-  // Auto-dismiss countdown (pauses while hovered, renaming, or exporting for Discord).
+  // Keep Rust's auto-dismiss watchdog paused while hovering, renaming, or copying for Discord.
+  const isPaused = hovered || renaming || discordState === 'copying';
   useEffect(() => {
     if (!clip) return;
-    const paused = hovered || renaming || discordState === 'copying';
-    if (paused) return;
+    void invoke('set_toast_paused', { paused: isPaused }).catch(() => {});
+  }, [clip, isPaused]);
+
+  // Smooth JS countdown bar synced with the configured duration.
+  useEffect(() => {
+    if (!clip || isPaused) return;
     let last = performance.now();
     const timer = window.setInterval(() => {
       const now = performance.now();
       remainingRef.current = Math.max(0, remainingRef.current - (now - last));
       last = now;
-      setProgress((remainingRef.current / AUTO_DISMISS_MS) * 100);
+      setProgress((remainingRef.current / Math.max(1000, durationMs)) * 100);
       if (remainingRef.current <= 0) {
         window.clearInterval(timer);
         dismiss();
       }
     }, 60);
     return () => window.clearInterval(timer);
-  }, [clip, hovered, renaming, discordState]);
+  }, [clip, isPaused, durationMs]);
 
   const handleOpenEditor = () => {
     if (!clip) return;
-    void invoke('open_clip_from_toast', { clipId: clip.id }).catch(() => {});
+    const id = clip.id;
+    setClip(null);
+    void invoke('open_clip_from_toast', { clipId: id }).catch(() => {});
   };
 
   const handleStartRename = () => {
@@ -167,7 +185,7 @@ export const ClipToastApp: React.FC = () => {
       }
       await api.copyFileToClipboard(job.output_path || out);
       setDiscordState('copied');
-      remainingRef.current = 3500;
+      remainingRef.current = 3000;
     } catch {
       setDiscordState('error');
     }

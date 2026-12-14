@@ -41,6 +41,35 @@ pub fn set_mic_muted(muted: bool) {
     MIC_MUTED.store(muted, Ordering::Relaxed);
 }
 
+/// Optional user-selected microphone device ID (`None` = follow OS default microphone).
+static MIC_DEVICE_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static MIC_DEVICE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn mic_device_slot() -> &'static Mutex<Option<String>> {
+    MIC_DEVICE_ID.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_mic_device_id(id: Option<String>) {
+    let cleaned = id.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    });
+    if let Ok(mut slot) = mic_device_slot().lock() {
+        if *slot != cleaned {
+            *slot = cleaned;
+            MIC_DEVICE_GEN.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn current_mic_device_id() -> Option<String> {
+    mic_device_slot().lock().ok().and_then(|g| g.clone())
+}
+
 /// Active fullscreen game PID reported by the daemon watcher (`0` = no fullscreen game active).
 static ACTIVE_GAME_PID: AtomicU32 = AtomicU32::new(0);
 
@@ -901,18 +930,31 @@ fn run_mic_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
     let mut next_open = Instant::now();
     let mut next_default_check = next_open + DEFAULT_CHECK_EVERY;
     let mut open_failed_logged = false;
+    let mut seen_gen = MIC_DEVICE_GEN.load(Ordering::Acquire);
     let mut converter = Converter::new(RATE, 2);
     let mut raw: Vec<f32> = Vec::new();
     let mut stereo: Vec<f32> = Vec::new();
     while !done.load(Ordering::Relaxed) {
         let now = Instant::now();
+        let cur_gen = MIC_DEVICE_GEN.load(Ordering::Acquire);
+        if cur_gen != seen_gen {
+            seen_gen = cur_gen;
+            if capture.is_some() {
+                info!("Switching microphone to newly selected device");
+                capture = None;
+            }
+            next_open = now;
+            open_failed_logged = false;
+        }
         if MIC_MUTED.load(Ordering::Relaxed) {
             capture = None;
         } else if capture.is_none() && now >= next_open {
-            match PcmCapture::open_default_mic() {
+            let selected_id = current_mic_device_id();
+            match PcmCapture::open_mic(selected_id.as_deref()) {
                 Ok(c) => {
                     info!(
-                        "Recording microphone at {} Hz, {} ch",
+                        "Recording microphone ({}) at {} Hz, {} ch",
+                        selected_id.as_deref().unwrap_or("system default"),
                         c.sample_rate(),
                         c.channels()
                     );

@@ -502,8 +502,14 @@ pub fn run() {
                     if let Some(main) = watcher_app.get_webview_window("main") {
                         let _ = main.emit("clips-updated", ());
                     }
-                    let toast_enabled = AppConfig::load_or_default(st.config_path())
-                        .is_ok_and(|c| c.daemon.borderless_toast_enabled);
+                    let (toast_enabled, toast_secs) =
+                        match AppConfig::load_or_default(st.config_path()) {
+                            Ok(c) => (
+                                c.daemon.borderless_toast_enabled,
+                                c.daemon.borderless_toast_secs,
+                            ),
+                            Err(_) => (false, 6),
+                        };
                     if !toast_enabled {
                         continue;
                     }
@@ -519,7 +525,7 @@ pub fn run() {
                     if let Some(newest) = newest_opt {
                         if last_toasted_clip_id.as_deref() != Some(newest.id.as_str()) {
                             last_toasted_clip_id = Some(newest.id.clone());
-                            clip_toast::show_clip_toast(&watcher_app, newest);
+                            clip_toast::show_clip_toast(&watcher_app, newest, toast_secs);
                         }
                     }
                 }
@@ -531,6 +537,7 @@ pub fn run() {
             quit_app_cmd,
             clip_toast::get_latest_toast_clip,
             clip_toast::dismiss_clip_toast,
+            clip_toast::set_toast_paused,
             clip_toast::focus_clip_toast,
             clip_toast::open_clip_from_toast,
             updater::check_update_feed,

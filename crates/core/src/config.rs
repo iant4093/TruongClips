@@ -29,6 +29,10 @@ fn default_max_disk_cache_mb() -> u32 {
     4096
 }
 
+fn default_borderless_toast_secs() -> u32 {
+    6
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingConfig {
@@ -178,6 +182,8 @@ pub struct DaemonConfig {
     pub sensitive_window_blacklist: Vec<String>,
     pub audio_chimes_enabled: bool,
     pub borderless_toast_enabled: bool,
+    #[serde(default = "default_borderless_toast_secs")]
+    pub borderless_toast_secs: u32,
     pub prevent_sleep_while_active: bool,
     /// Hide the desktop window to the system tray when closed so the tray icon stays visible.
     #[serde(default = "default_true")]
@@ -199,6 +205,7 @@ impl Default for DaemonConfig {
             ],
             audio_chimes_enabled: true,
             borderless_toast_enabled: true,
+            borderless_toast_secs: default_borderless_toast_secs(),
             prevent_sleep_while_active: true,
             close_to_tray: true,
         }
@@ -668,6 +675,11 @@ impl AppConfig {
         if self.daemon.idle_afk_pause_mins > 1440 {
             return Err(ConfigError::Validation(
                 "Idle AFK pause duration must be at most 1440 minutes.".into(),
+            ));
+        }
+        if !(2..=30).contains(&self.daemon.borderless_toast_secs) {
+            return Err(ConfigError::Validation(
+                "Corner popup duration must be between 2 and 30 seconds.".into(),
             ));
         }
         if self.export.discord_default_target_mb == 0 || self.export.discord_default_target_mb > 500

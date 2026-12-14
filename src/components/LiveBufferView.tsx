@@ -3,15 +3,19 @@ import {
   Activity,
   Bookmark,
   CircleDot,
+  Mic,
   MicOff,
   Monitor,
   Play,
   Power,
+  RefreshCw,
+  Volume2,
 } from 'lucide-react';
 import { formatSeconds, formatUptime } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { CaptureTarget } from '../types/ipc';
+import { Dropdown } from './Dropdown';
 import { VideoPlayer } from './VideoPlayer';
 
 let nextSnapshotNonce = 0;
@@ -35,6 +39,7 @@ function stateText(state: string): string {
 
 export const LiveBufferView: React.FC = () => {
   const {
+    config,
     daemonConnected,
     daemonStatus,
     daemonError,
@@ -46,9 +51,48 @@ export const LiveBufferView: React.FC = () => {
     toggleReplayEnabled,
     togglePrivacyMode,
     refreshDaemon,
+    saveConfig,
     pushToast,
   } = useStudioStore();
   const replayEnabled = daemonStatus?.replay_enabled ?? true;
+  const [refreshingDevices, setRefreshingDevices] = useState(false);
+
+  const micDevices = audioDevices.filter((d) => d.is_input);
+  const outputDevices = audioDevices.filter((d) => !d.is_input);
+  const defaultMic = micDevices.find((d) => d.is_default);
+  const defaultOutput = outputDevices.find((d) => d.is_default) ?? outputDevices[0];
+  const selectedMicId = config?.audio.mic_device_id ?? '__default__';
+  const effectiveMicValue =
+    selectedMicId !== '__default__' && micDevices.some((d) => d.id === selectedMicId)
+      ? selectedMicId
+      : '__default__';
+
+  const handleSelectMic = async (nextVal: string) => {
+    if (!config) return;
+    const nextId = nextVal === '__default__' ? null : nextVal;
+    const chosenName =
+      nextId === null
+        ? 'System Default'
+        : (micDevices.find((d) => d.id === nextId)?.name ?? 'Selected microphone');
+    await saveConfig(
+      { ...config, audio: { ...config.audio, mic_device_id: nextId } },
+      { silent: true },
+    );
+    pushToast('success', `Microphone set to ${chosenName}.`);
+  };
+
+  const handleRefreshAudioDevices = async () => {
+    if (refreshingDevices) return;
+    setRefreshingDevices(true);
+    try {
+      const devices = await api.listAudioDevices();
+      useStudioStore.setState({ audioDevices: devices });
+    } catch {
+      // ignore
+    } finally {
+      setRefreshingDevices(false);
+    }
+  };
 
   const [liveBookmarkNote, setLiveBookmarkNote] = useState('');
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
@@ -324,19 +368,55 @@ export const LiveBufferView: React.FC = () => {
             <div className="muted" style={{ fontSize: 12 }}>
               Saved with the next clip.
             </div>
-            <div className="section-title" style={{ margin: '6px 0 0' }}>
-              Audio Devices
+            <div className="row-between" style={{ marginTop: 6 }}>
+              <div className="row" style={{ gap: 6 }}>
+                <Mic size={14} />
+                <strong>Audio</strong>
+              </div>
+              <button
+                type="button"
+                className="button button-quiet timeline-mini-btn"
+                disabled={refreshingDevices}
+                title="Rescan connected microphones and speakers"
+                onClick={() => void handleRefreshAudioDevices()}
+              >
+                <RefreshCw size={11} /> {refreshingDevices ? 'Scanning…' : 'Refresh'}
+              </button>
             </div>
-            <div className="stack">
-              {audioDevices.map((d) => (
-                <div key={d.id} className="row-between muted">
-                  <span>{d.name}</span>
-                  <div className="row" style={{ gap: 4 }}>
-                    {d.is_bluetooth_hfp && <span className="badge badge-warn">Bluetooth call mode</span>}
-                    <span className="badge">{d.is_input ? 'Mic' : 'Speakers'}</span>
-                  </div>
+            <div className="settings-field" style={{ marginBottom: 0 }}>
+              <span>Microphone</span>
+              <Dropdown
+                label="Microphone"
+                disabled={!config}
+                value={effectiveMicValue}
+                options={[
+                  [
+                    '__default__',
+                    defaultMic ? `System Default (${defaultMic.name})` : 'System Default',
+                  ] as const,
+                  ...micDevices.map(
+                    (d) =>
+                      [
+                        d.id,
+                        d.is_bluetooth_hfp ? `${d.name} (Bluetooth call mode)` : d.name,
+                      ] as const,
+                  ),
+                ]}
+                onChange={(val) => void handleSelectMic(val)}
+              />
+            </div>
+            <div className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
+              <Volume2 size={14} style={{ marginTop: 2, flexShrink: 0 }} className="muted" />
+              <div className="stack" style={{ gap: 2 }}>
+                <div style={{ fontSize: 12.5 }}>
+                  Game &amp; desktop audio:{' '}
+                  <strong>{defaultOutput ? defaultOutput.name : 'Automatic'}</strong>
                 </div>
-              ))}
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  Game, Discord/voice chat, and system audio are captured automatically on separate
+                  tracks from your active playback device.
+                </div>
+              </div>
             </div>
           </div>
         </div>

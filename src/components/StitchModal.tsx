@@ -1,5 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, Film, GripVertical, Scissors, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Film,
+  GripVertical,
+  Pause,
+  Play,
+  RotateCcw,
+  Trash2,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 import * as api from '../lib/tauri';
 import { getCachedThumbnail, thumbCacheKey } from '../lib/thumbCache';
 import type { ClipRecord, MontageTransition } from '../types/ipc';
@@ -18,11 +30,17 @@ interface StitchModalProps {
   onError: (message: string) => void;
 }
 
-function fmtDur(secs: number): string {
+function fmtClock(secs: number): string {
+  const clamped = Math.max(0, secs);
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${m}:${s < 10 ? '0' : ''}${s.toFixed(1)}`;
+}
+
+function fmtShort(secs: number): string {
   const s = Math.max(0, Math.round(secs));
   const m = Math.floor(s / 60);
-  const r = s % 60;
-  return `${m}:${String(r).padStart(2, '0')}`;
+  return `${m}:${String(s % 60).padStart(2, '0')}`;
 }
 
 function defaultMontageTitle(clips: ClipRecord[]): string {
@@ -43,11 +61,23 @@ export const StitchModal: React.FC<StitchModalProps> = ({
       return { clip, startSec: 0, endSec: maxSec, maxSec };
     }),
   );
+  const [activeClipId, setActiveClipId] = useState<string>(clips[0]?.id ?? '');
   const [transition, setTransition] = useState<MontageTransition>('cut');
   const [title, setTitle] = useState(() => defaultMontageTitle(clips));
-  const [expandedTrimId, setExpandedTrimId] = useState<string | null>(null);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const trimTrackRef = useRef<HTMLDivElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [playheadSec, setPlayheadSec] = useState(0);
+  const [draggingHandle, setDraggingHandle] = useState<'start' | 'end' | 'playhead' | null>(null);
+
+  const activeRow = useMemo(
+    () => rows.find((r) => r.clip.id === activeClipId) ?? rows[0] ?? null,
+    [rows, activeClipId],
+  );
 
   // Pre-load each clip's saved trim points (if any) so existing trims carry into the stitch cleanly.
   useEffect(() => {
@@ -86,6 +116,20 @@ export const StitchModal: React.FC<StitchModalProps> = ({
       cancelled = true;
     };
   }, [clips]);
+
+  // Reset preview playhead to the active clip's start trim when switching clips.
+  useEffect(() => {
+    if (!activeRow) return;
+    setPlaying(false);
+    setPlayheadSec(activeRow.startSec);
+    const v = videoRef.current;
+    if (v) {
+      v.pause();
+      if (Number.isFinite(v.duration) && v.duration > 0) {
+        v.currentTime = Math.min(v.duration, activeRow.startSec);
+      }
+    }
+  }, [activeRow?.clip.id]);
 
   // Escape closes modal unless a stitch is actively running.
   useEffect(() => {
@@ -133,6 +177,63 @@ export const StitchModal: React.FC<StitchModalProps> = ({
     );
   };
 
+  const seekPreview = (sec: number) => {
+    if (!activeRow) return;
+    const clamped = Math.max(0, Math.min(activeRow.maxSec, sec));
+    setPlayheadSec(clamped);
+    const v = videoRef.current;
+    if (v && Number.isFinite(v.duration) && v.duration > 0) {
+      v.currentTime = Math.min(v.duration, clamped);
+    }
+  };
+
+  const togglePlay = () => {
+    const v = videoRef.current;
+    if (!v || !activeRow) return;
+    if (v.paused) {
+      if (v.currentTime < activeRow.startSec || v.currentTime >= activeRow.endSec - 0.08) {
+        v.currentTime = activeRow.startSec;
+      }
+      void v.play().catch(() => {});
+    } else {
+      v.pause();
+    }
+  };
+
+  // Dragging handles on the visual trim track scrubs the video live.
+  useEffect(() => {
+    if (!draggingHandle || !activeRow) return;
+    const applyPointer = (clientX: number) => {
+      const track = trimTrackRef.current;
+      if (!track) return;
+      const rect = track.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const sec = Math.round(ratio * activeRow.maxSec * 10) / 10;
+      if (draggingHandle === 'start') {
+        const clamped = Math.min(sec, activeRow.endSec - 0.2);
+        updateTrim(activeRow.clip.id, { startSec: clamped });
+        seekPreview(clamped);
+      } else if (draggingHandle === 'end') {
+        const clamped = Math.max(sec, activeRow.startSec + 0.2);
+        updateTrim(activeRow.clip.id, { endSec: clamped });
+        seekPreview(clamped);
+      } else {
+        seekPreview(sec);
+      }
+    };
+    const onMove = (e: PointerEvent) => applyPointer(e.clientX);
+    const onUp = () => setDraggingHandle(null);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [draggingHandle, activeRow]);
+
   const handleJoin = async () => {
     if (busy || rows.length < 2) return;
     setBusy(true);
@@ -172,6 +273,15 @@ export const StitchModal: React.FC<StitchModalProps> = ({
     }
   };
 
+  const activeStartPct = activeRow ? (activeRow.startSec / activeRow.maxSec) * 100 : 0;
+  const activeEndPct = activeRow ? (activeRow.endSec / activeRow.maxSec) * 100 : 100;
+  const activePlayheadPct = activeRow
+    ? Math.max(0, Math.min(100, (playheadSec / activeRow.maxSec) * 100))
+    : 0;
+  const activeIsTrimmed = Boolean(
+    activeRow && (activeRow.startSec > 0.05 || activeRow.endSec < activeRow.maxSec - 0.05),
+  );
+
   return (
     <div
       className="modal-backdrop"
@@ -180,12 +290,12 @@ export const StitchModal: React.FC<StitchModalProps> = ({
       aria-label="Join Clips"
       onClick={() => !busy && onClose()}
     >
-      <div className="modal-card stitch-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="row-between" style={{ marginBottom: 12 }}>
+      <div className="modal-card stitch-modal-wide" onClick={(e) => e.stopPropagation()}>
+        <div className="row-between" style={{ marginBottom: 10 }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 16 }}>Join {rows.length} Clips</h3>
             <div className="muted tabular" style={{ fontSize: 12, marginTop: 2 }}>
-              Drag to reorder · Total {fmtDur(totalSec)}
+              Click a clip to preview &amp; trim · Drag rows to reorder · Total {fmtShort(totalSec)}
             </div>
           </div>
           <button
@@ -199,6 +309,217 @@ export const StitchModal: React.FC<StitchModalProps> = ({
           </button>
         </div>
 
+        {/* Live Preview + Visual Trim Bar for the Selected Clip */}
+        {activeRow && (
+          <div className="stitch-preview-card">
+            <div className="stitch-preview-stage">
+              <video
+                ref={videoRef}
+                key={activeRow.clip.id}
+                src={`${api.toAssetUrl(activeRow.clip.file_path)}?v=${activeRow.clip.file_size_bytes}`}
+                muted={muted}
+                playsInline
+                preload="metadata"
+                onClick={togglePlay}
+                onPlay={() => setPlaying(true)}
+                onPause={() => setPlaying(false)}
+                onLoadedMetadata={(e) => {
+                  const dur = e.currentTarget.duration;
+                  if (Number.isFinite(dur) && dur > 0) {
+                    const rounded = Math.round(dur * 10) / 10;
+                    setRows((prev) =>
+                      prev.map((r) =>
+                        r.clip.id === activeRow.clip.id && Math.abs(r.maxSec - rounded) > 0.3
+                          ? {
+                              ...r,
+                              maxSec: rounded,
+                              endSec: Math.min(r.endSec, rounded),
+                            }
+                          : r,
+                      ),
+                    );
+                    e.currentTarget.currentTime = Math.min(dur, activeRow.startSec);
+                  }
+                }}
+                onTimeUpdate={(e) => {
+                  const t = e.currentTarget.currentTime;
+                  setPlayheadSec(t);
+                  if (!e.currentTarget.paused && t >= activeRow.endSec) {
+                    e.currentTarget.pause();
+                    e.currentTarget.currentTime = activeRow.startSec;
+                    setPlayheadSec(activeRow.startSec);
+                  }
+                }}
+              />
+            </div>
+
+            <div className="stitch-trim-controls">
+              <div className="row-between" style={{ gap: 8, marginBottom: 8 }}>
+                <div className="row" style={{ gap: 6, minWidth: 0 }}>
+                  <button
+                    type="button"
+                    className="button timeline-mini-btn"
+                    style={{ height: 26 }}
+                    onClick={togglePlay}
+                  >
+                    {playing ? <Pause size={12} /> : <Play size={12} />}
+                    {playing ? 'Pause' : 'Preview'}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    style={{ width: 26, height: 26 }}
+                    aria-label={muted ? 'Unmute preview' : 'Mute preview'}
+                    onClick={() => setMuted((m) => !m)}
+                  >
+                    {muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                  </button>
+                  <strong
+                    style={{
+                      fontSize: 12.5,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {activeRow.clip.title?.trim() || activeRow.clip.game_name}
+                  </strong>
+                </div>
+                <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                  <span className="badge tabular">
+                    {fmtClock(activeRow.startSec)} – {fmtClock(activeRow.endSec)} (
+                    {fmtShort(activeRow.endSec - activeRow.startSec)})
+                  </span>
+                  {activeIsTrimmed && (
+                    <button
+                      type="button"
+                      className="button button-quiet timeline-mini-btn"
+                      style={{ height: 24 }}
+                      onClick={() => {
+                        updateTrim(activeRow.clip.id, { startSec: 0, endSec: activeRow.maxSec });
+                        seekPreview(0);
+                      }}
+                    >
+                      <RotateCcw size={11} /> Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Visual Dual-Handle Trim Bar */}
+              <div
+                ref={trimTrackRef}
+                className="stitch-trim-track"
+                onPointerDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                  seekPreview(ratio * activeRow.maxSec);
+                  setDraggingHandle('playhead');
+                }}
+              >
+                <div
+                  className="stitch-trim-dim"
+                  style={{ left: 0, width: `${activeStartPct}%` }}
+                />
+                <div
+                  className="stitch-trim-keep"
+                  style={{
+                    left: `${activeStartPct}%`,
+                    width: `${Math.max(1, activeEndPct - activeStartPct)}%`,
+                  }}
+                />
+                <div
+                  className="stitch-trim-dim"
+                  style={{ left: `${activeEndPct}%`, right: 0 }}
+                />
+                <div
+                  className="stitch-trim-playhead"
+                  style={{ left: `${activePlayheadPct}%` }}
+                />
+                <button
+                  type="button"
+                  className="stitch-trim-handle is-start"
+                  style={{ left: `${activeStartPct}%` }}
+                  aria-label="Trim start"
+                  title="Drag to set start"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    setDraggingHandle('start');
+                  }}
+                />
+                <button
+                  type="button"
+                  className="stitch-trim-handle is-end"
+                  style={{ left: `${activeEndPct}%` }}
+                  aria-label="Trim end"
+                  title="Drag to set end"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    setDraggingHandle('end');
+                  }}
+                />
+              </div>
+
+              <div className="row-between" style={{ marginTop: 6 }}>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="button button-quiet timeline-mini-btn"
+                    style={{ height: 24 }}
+                    onClick={() =>
+                      updateTrim(activeRow.clip.id, {
+                        startSec: Math.min(playheadSec, activeRow.endSec - 0.2),
+                      })
+                    }
+                  >
+                    Set Start Here
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-quiet timeline-mini-btn"
+                    style={{ height: 24 }}
+                    onClick={() =>
+                      updateTrim(activeRow.clip.id, {
+                        endSec: Math.max(playheadSec, activeRow.startSec + 0.2),
+                      })
+                    }
+                  >
+                    Set End Here
+                  </button>
+                </div>
+                <span className="muted tabular" style={{ fontSize: 11 }}>
+                  Playhead {fmtClock(playheadSec)} / {fmtClock(activeRow.maxSec)}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Proportional Joined Sequence Bar */}
+        <div className="stitch-sequence-strip" aria-label="Joined clip order">
+          {rows.map((row, idx) => {
+            const dur = Math.max(0.2, row.endSec - row.startSec);
+            const label = row.clip.title?.trim() || row.clip.game_name;
+            const isActive = activeRow?.clip.id === row.clip.id;
+            return (
+              <button
+                key={row.clip.id}
+                type="button"
+                className={`stitch-seq-block ${isActive ? 'is-active' : ''}`}
+                style={{ flexGrow: dur }}
+                title={`${idx + 1}. ${label} (${fmtShort(dur)})`}
+                onClick={() => setActiveClipId(row.clip.id)}
+              >
+                <span className="stitch-seq-num">{idx + 1}</span>
+                <span className="stitch-seq-label">{label}</span>
+                <span className="stitch-seq-dur tabular">{fmtShort(dur)}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Compact Reorderable Clip List */}
         <div className="stitch-list">
           {rows.map((row, idx) => {
             const thumb = getCachedThumbnail(
@@ -206,12 +527,13 @@ export const StitchModal: React.FC<StitchModalProps> = ({
             );
             const displayTitle = row.clip.title?.trim() || row.clip.game_name;
             const trimmed = row.startSec > 0.05 || row.endSec < row.maxSec - 0.05;
-            const trimOpen = expandedTrimId === row.clip.id;
+            const isActive = activeRow?.clip.id === row.clip.id;
             return (
               <div
                 key={row.clip.id}
-                className={`stitch-row ${dragIdx === idx ? 'is-dragging' : ''}`}
+                className={`stitch-row ${isActive ? 'is-active' : ''} ${dragIdx === idx ? 'is-dragging' : ''}`}
                 draggable={!busy}
+                onClick={() => setActiveClipId(row.clip.id)}
                 onDragStart={() => setDragIdx(idx)}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -250,20 +572,15 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                       {displayTitle}
                     </div>
                     <div className="muted tabular" style={{ fontSize: 11.5 }}>
-                      {fmtDur(row.endSec - row.startSec)}
-                      {trimmed ? ` (trimmed ${row.startSec.toFixed(1)}s–${row.endSec.toFixed(1)}s)` : ''}
+                      {fmtShort(row.endSec - row.startSec)}
+                      {trimmed ? ` · Trimmed ${fmtClock(row.startSec)}–${fmtClock(row.endSec)}` : ''}
                     </div>
                   </div>
-                  <div className="row" style={{ gap: 2, flexShrink: 0 }}>
-                    <button
-                      type="button"
-                      className={`button button-quiet timeline-mini-btn ${trimOpen || trimmed ? 'is-active' : ''}`}
-                      disabled={busy}
-                      title="Light trim start and end"
-                      onClick={() => setExpandedTrimId(trimOpen ? null : row.clip.id)}
-                    >
-                      <Scissors size={11} /> Trim
-                    </button>
+                  <div
+                    className="row"
+                    style={{ gap: 2, flexShrink: 0 }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     <button
                       type="button"
                       className="icon-button"
@@ -288,55 +605,20 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                       disabled={busy || rows.length <= 2}
                       aria-label="Remove clip"
                       title={rows.length <= 2 ? 'Need at least 2 clips' : 'Remove from list'}
-                      onClick={() => setRows((prev) => prev.filter((r) => r.clip.id !== row.clip.id))}
+                      onClick={() => {
+                        setRows((prev) => {
+                          const next = prev.filter((r) => r.clip.id !== row.clip.id);
+                          if (activeClipId === row.clip.id && next[0]) {
+                            setActiveClipId(next[0].clip.id);
+                          }
+                          return next;
+                        });
+                      }}
                     >
                       <Trash2 size={12} />
                     </button>
                   </div>
                 </div>
-                {trimOpen && (
-                  <div className="stitch-trim-bar">
-                    <label className="row" style={{ gap: 6, fontSize: 11.5 }}>
-                      <span className="muted">Start (s)</span>
-                      <input
-                        type="number"
-                        className="text-input tabular"
-                        style={{ width: 72, minHeight: 26, padding: '2px 6px', fontSize: 12 }}
-                        min={0}
-                        max={Math.max(0, row.endSec - 0.2)}
-                        step={0.5}
-                        value={row.startSec}
-                        onChange={(e) =>
-                          updateTrim(row.clip.id, { startSec: Number(e.target.value) })
-                        }
-                      />
-                    </label>
-                    <label className="row" style={{ gap: 6, fontSize: 11.5 }}>
-                      <span className="muted">End (s)</span>
-                      <input
-                        type="number"
-                        className="text-input tabular"
-                        style={{ width: 72, minHeight: 26, padding: '2px 6px', fontSize: 12 }}
-                        min={Math.min(row.maxSec, row.startSec + 0.2)}
-                        max={row.maxSec}
-                        step={0.5}
-                        value={row.endSec}
-                        onChange={(e) =>
-                          updateTrim(row.clip.id, { endSec: Number(e.target.value) })
-                        }
-                      />
-                    </label>
-                    {trimmed && (
-                      <button
-                        type="button"
-                        className="button button-quiet timeline-mini-btn"
-                        onClick={() => updateTrim(row.clip.id, { startSec: 0, endSec: row.maxSec })}
-                      >
-                        Reset
-                      </button>
-                    )}
-                  </div>
-                )}
               </div>
             );
           })}

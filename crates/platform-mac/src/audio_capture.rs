@@ -45,12 +45,19 @@ impl PcmCapture {
 
     /// Opens the default input device (needs Microphone permission).
     pub fn open_default_mic() -> Result<Self, String> {
+        Self::open_mic(None)
+    }
+
+    /// Opens a specific input microphone by Core Audio UID or device name, falling back to the
+    /// default input device if `device_id` is `None` or unavailable.
+    pub fn open_mic(device_id: Option<&str>) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
-            imp::CoreAudioStream::open_default_input().map(|inner| Self { inner })
+            imp::CoreAudioStream::open_input(device_id).map(|inner| Self { inner })
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = device_id;
             Err("Microphone capture is only implemented on macOS in this crate.".into())
         }
     }
@@ -253,7 +260,9 @@ mod imp {
     const kAudioObjectSystemObject: AudioObjectID = 1;
     const kAudioHardwarePropertyDefaultInputDevice: u32 = fourcc(b"dIn ");
     const kAudioHardwarePropertyDefaultOutputDevice: u32 = fourcc(b"dOut");
+    const kAudioHardwarePropertyDevices: u32 = fourcc(b"dev#");
     const kAudioHardwarePropertyProcessObjectList: u32 = fourcc(b"prs#");
+    const kAudioObjectPropertyName: u32 = fourcc(b"lnam");
     const kAudioProcessPropertyPID: u32 = fourcc(b"ppid");
     const kAudioProcessPropertyBundleID: u32 = fourcc(b"pbid");
     const kAudioProcessPropertyIsRunningOutput: u32 = fourcc(b"piro");
@@ -1011,28 +1020,105 @@ mod imp {
     }
 
     impl CoreAudioStream {
-        pub fn open_default_input() -> Result<Self, String> {
-            let device: AudioObjectID = get_property(
-                kAudioObjectSystemObject,
-                kAudioHardwarePropertyDefaultInputDevice,
-                kAudioObjectPropertyScopeGlobal,
-            )
-            .filter(|d| *d != 0)
-            .ok_or("No default microphone")?;
+        fn find_input_device(target: &str) -> Option<AudioObjectID> {
+            let needle = target.trim();
+            if needle.is_empty() {
+                return None;
+            }
+            let addr = AudioObjectPropertyAddress {
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain,
+            };
+            let mut size = 0u32;
+            let status = unsafe {
+                AudioObjectGetPropertyDataSize(
+                    kAudioObjectSystemObject,
+                    &addr,
+                    0,
+                    std::ptr::null(),
+                    &mut size,
+                )
+            };
+            if status != 0 || size == 0 {
+                return None;
+            }
+            let count = (size as usize) / std::mem::size_of::<AudioObjectID>();
+            let mut ids = vec![0u32; count];
+            let status = unsafe {
+                AudioObjectGetPropertyData(
+                    kAudioObjectSystemObject,
+                    &addr,
+                    0,
+                    std::ptr::null(),
+                    &mut size,
+                    ids.as_mut_ptr() as *mut c_void,
+                )
+            };
+            if status != 0 {
+                return None;
+            }
+            for dev in ids {
+                if dev == 0 {
+                    continue;
+                }
+                let has_input = get_property::<AudioStreamBasicDescription>(
+                    dev,
+                    kAudioDevicePropertyStreamFormat,
+                    kAudioObjectPropertyScopeInput,
+                )
+                .is_some_and(|f| f.mChannelsPerFrame > 0);
+                if !has_input {
+                    continue;
+                }
+                let uid_match = get_cfstring_property(dev, kAudioDevicePropertyDeviceUID)
+                    .is_some_and(|u| u == needle);
+                let name_match = get_cfstring_property(dev, kAudioObjectPropertyName)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(needle));
+                if uid_match || name_match {
+                    return Some(dev);
+                }
+            }
+            None
+        }
+
+        pub fn open_input(target_id: Option<&str>) -> Result<Self, String> {
+            let mut pinned = false;
+            let device: AudioObjectID =
+                if let Some(req) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(found) = Self::find_input_device(req) {
+                        pinned = true;
+                        found
+                    } else {
+                        get_property(
+                            kAudioObjectSystemObject,
+                            kAudioHardwarePropertyDefaultInputDevice,
+                            kAudioObjectPropertyScopeGlobal,
+                        )
+                        .filter(|d| *d != 0)
+                        .ok_or("No default microphone")?
+                    }
+                } else {
+                    get_property(
+                        kAudioObjectSystemObject,
+                        kAudioHardwarePropertyDefaultInputDevice,
+                        kAudioObjectPropertyScopeGlobal,
+                    )
+                    .filter(|d| *d != 0)
+                    .ok_or("No default microphone")?
+                };
             let fmt: AudioStreamBasicDescription = get_property(
                 device,
                 kAudioDevicePropertyStreamFormat,
                 kAudioObjectPropertyScopeInput,
             )
             .ok_or("Could not read microphone format")?;
-            Self::start(
-                device,
-                fmt,
-                None,
-                None,
-                std::ptr::null_mut(),
-                (kAudioHardwarePropertyDefaultInputDevice, device),
-            )
+            let followed = if pinned {
+                (0, device)
+            } else {
+                (kAudioHardwarePropertyDefaultInputDevice, device)
+            };
+            Self::start(device, fmt, None, None, std::ptr::null_mut(), followed)
         }
 
         pub fn open_system_tap() -> Result<Self, String> {
@@ -1298,6 +1384,9 @@ mod imp {
         }
 
         pub fn default_changed(&self) -> bool {
+            if self.followed.0 == 0 {
+                return false;
+            }
             let current: Option<AudioObjectID> = get_property(
                 kAudioObjectSystemObject,
                 self.followed.0,

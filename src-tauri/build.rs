@@ -87,6 +87,7 @@ fn main() {
         "quit_app_cmd",
         "get_latest_toast_clip",
         "dismiss_clip_toast",
+        "set_toast_paused",
         "focus_clip_toast",
         "open_clip_from_toast",
     ]);

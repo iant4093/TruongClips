@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-toast-paused"
+description = "Enables the set_toast_paused command without any pre-configured scope."
+commands.allow = ["set_toast_paused"]
+
+[[permission]]
+identifier = "deny-set-toast-paused"
+description = "Denies the set_toast_paused command without any pre-configured scope."
+commands.deny = ["set_toast_paused"]

@@ -1431,16 +1431,144 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   flex-direction: column;
   gap: 6px;
   overflow-y: auto;
-  max-height: 320px;
+  max-height: 176px;
   padding-right: 2px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
+}
+.stitch-modal-wide {
+  width: min(680px, calc(100vw - 32px));
+  max-height: min(90vh, 780px);
+}
+.stitch-preview-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-card, #191919);
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+.stitch-preview-stage {
+  background: #0d0d0d;
+  height: 196px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.stitch-preview-stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  cursor: pointer;
+}
+.stitch-trim-controls {
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+}
+.stitch-trim-track {
+  position: relative;
+  height: 28px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+}
+.stitch-trim-dim {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.52);
+  pointer-events: none;
+}
+.stitch-trim-keep {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(255, 255, 255, 0.14);
+  border-top: 2px solid #ededed;
+  border-bottom: 2px solid #ededed;
+  pointer-events: none;
+}
+.stitch-trim-playhead {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  background: #ffe14d;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 2;
+}
+.stitch-trim-handle {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 12px;
+  transform: translateX(-50%);
+  border-radius: 4px;
+  border: 1px solid #111;
+  background: #ededed;
+  cursor: ew-resize;
+  z-index: 3;
+  padding: 0;
+}
+.stitch-trim-handle:hover {
+  background: #fff;
+}
+.stitch-sequence-strip {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.stitch-seq-block {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 68px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-card, #1d1d1d);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  overflow: hidden;
+}
+.stitch-seq-block.is-active {
+  border-color: #ededed;
+  background: rgba(255, 255, 255, 0.11);
+  color: #fff;
+}
+.stitch-seq-num {
+  font-weight: 700;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+.stitch-seq-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  text-align: left;
+}
+.stitch-seq-dur {
+  font-size: 10.5px;
+  opacity: 0.75;
+  flex-shrink: 0;
 }
 .stitch-row {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface-card, #1d1d1d);
   padding: 7px 9px;
-  transition: opacity 120ms ease, border-color 120ms ease;
+  cursor: pointer;
+  transition: opacity 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+.stitch-row.is-active {
+  border-color: rgba(255, 255, 255, 0.45);
+  background: rgba(255, 255, 255, 0.05);
 }
 .stitch-row.is-dragging {
   opacity: 0.55;

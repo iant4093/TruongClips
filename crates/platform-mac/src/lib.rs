@@ -629,7 +629,7 @@ impl MacAppDetector {
 
                                         if has_in {
                                             devices.push(AudioDeviceInfo {
-                                                id: format!("coreaudio-in-{seq}"),
+                                                id: name.clone(),
                                                 name: name.clone(),
                                                 is_default: default_in,
                                                 is_input: true,

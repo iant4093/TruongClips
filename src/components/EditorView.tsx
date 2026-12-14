@@ -1130,6 +1130,34 @@ export const EditorView: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [clipId, knownDurationMs, maxDurationMs, confirmReplace]);
 
+  const keptDurationMs = useMemo(() => {
+    if (trimEnd <= trimStart) return 0;
+    const clamped = edit.middle_cuts
+      .map((c) => ({
+        start_ms: Math.max(trimStart, Math.min(trimEnd, c.start_ms)),
+        end_ms: Math.max(trimStart, Math.min(trimEnd, c.end_ms)),
+      }))
+      .filter((c) => c.end_ms > c.start_ms)
+      .sort((a, b) => a.start_ms - b.start_ms);
+    let cutTotal = 0;
+    let curS = -1;
+    let curE = -1;
+    for (const c of clamped) {
+      if (curS < 0) {
+        curS = c.start_ms;
+        curE = c.end_ms;
+      } else if (c.start_ms <= curE) {
+        curE = Math.max(curE, c.end_ms);
+      } else {
+        cutTotal += curE - curS;
+        curS = c.start_ms;
+        curE = c.end_ms;
+      }
+    }
+    if (curS >= 0) cutTotal += curE - curS;
+    return Math.max(0, trimEnd - trimStart - cutTotal);
+  }, [trimStart, trimEnd, edit.middle_cuts]);
+
   if (!clip) {
     return (
       <div className="view-content">
@@ -1631,33 +1659,6 @@ export const EditorView: React.FC = () => {
     (selectedEngine === 'parakeet'
       ? appInfo.parakeet_available === false
       : appInfo.whisper_available === false);
-  const keptDurationMs = useMemo(() => {
-    if (trimEnd <= trimStart) return 0;
-    const clamped = edit.middle_cuts
-      .map((c) => ({
-        start_ms: Math.max(trimStart, Math.min(trimEnd, c.start_ms)),
-        end_ms: Math.max(trimStart, Math.min(trimEnd, c.end_ms)),
-      }))
-      .filter((c) => c.end_ms > c.start_ms)
-      .sort((a, b) => a.start_ms - b.start_ms);
-    let cutTotal = 0;
-    let curS = -1;
-    let curE = -1;
-    for (const c of clamped) {
-      if (curS < 0) {
-        curS = c.start_ms;
-        curE = c.end_ms;
-      } else if (c.start_ms <= curE) {
-        curE = Math.max(curE, c.end_ms);
-      } else {
-        cutTotal += curE - curS;
-        curS = c.start_ms;
-        curE = c.end_ms;
-      }
-    }
-    if (curS >= 0) cutTotal += curE - curS;
-    return Math.max(0, trimEnd - trimStart - cutTotal);
-  }, [trimStart, trimEnd, edit.middle_cuts]);
 
   const handleMasterToggleMute = () => {
     const nextMuted = !playerMuted;
@@ -2451,11 +2452,16 @@ export const EditorView: React.FC = () => {
                   <span className="editor-tab-count">{captions.length}</span>
                 )}
               </button>
-              <div
-                className="row"
-                style={{ gap: 5 }}
-                onClick={(e) => e.stopPropagation()}
-              >
+              {collapsedSections.captions && (
+                <span className="editor-card-summary">
+                  {CAPTION_STYLES.find(([id]) => id === activeCaptionStyle)?.[1] ?? 'Classic'} ·{' '}
+                  {getCaptionFontOption(activeFontId, customFonts).label}
+                </span>
+              )}
+            </div>
+            {!collapsedSections.captions && (
+            <div id="inspector-section-captions" className="card-body stack-md">
+              <div className="row-wrap" style={{ gap: 6, alignItems: 'center' }}>
                 <Dropdown
                   label="Caption style"
                   className="dropdown-compact"
@@ -2480,7 +2486,7 @@ export const EditorView: React.FC = () => {
                   <button
                     type="button"
                     className="icon-button"
-                    style={{ width: 26, height: 26 }}
+                    style={{ width: 28, height: 28, flexShrink: 0 }}
                     title={`Remove imported font "${activeCustomFont.family}"`}
                     aria-label="Remove imported font"
                     onClick={() => void handleDeleteCustomFont(activeCustomFont.id)}
@@ -2491,6 +2497,7 @@ export const EditorView: React.FC = () => {
                 <button
                   type="button"
                   className="button timeline-mini-btn"
+                  style={{ height: 28, whiteSpace: 'nowrap', flexShrink: 0 }}
                   disabled={!api.isTauriRuntime() || busyAction !== null}
                   title="Import a .ttf or .otf font file for captions"
                   onClick={() => void handleImportCaptionFont()}
@@ -2498,9 +2505,6 @@ export const EditorView: React.FC = () => {
                   <Upload size={11} /> Import Font
                 </button>
               </div>
-            </div>
-            {!collapsedSections.captions && (
-            <div id="inspector-section-captions" className="card-body stack-md">
               <div className="stack" style={{ gap: 8 }}>
                 <div className="row-wrap" style={{ gap: 8 }}>
                   {tracks.length > 1 && (

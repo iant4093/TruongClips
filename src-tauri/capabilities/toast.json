@@ -9,6 +9,7 @@
     "core:window:allow-set-focus",
     "allow-get-latest-toast-clip",
     "allow-dismiss-clip-toast",
+    "allow-set-toast-paused",
     "allow-focus-clip-toast",
     "allow-open-clip-from-toast",
     "allow-clip-thumbnail",
