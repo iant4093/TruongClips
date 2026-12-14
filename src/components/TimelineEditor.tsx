@@ -341,11 +341,10 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     keptGrad.addColorStop(0.5, '#7f98c7');
     keptGrad.addColorStop(1, '#adc3eb');
 
+    ctx.fillStyle = keptGrad;
     for (let i = 0; i < barCount; i++) {
       const startRatio = i / barCount;
       const endRatio = (i + 1) / barCount;
-      const midRatio = (startRatio + endRatio) * 0.5;
-      const barMs = midRatio * safeDur;
 
       const pStart = Math.floor(startRatio * normalizedPeaks.length);
       const pEnd = Math.max(pStart + 1, Math.ceil(endRatio * normalizedPeaks.length));
@@ -354,23 +353,11 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         if (normalizedPeaks[k] > amp) amp = normalizedPeaks[k];
       }
 
-      const inTrim = barMs >= trimStartMs && barMs <= trimEndMs;
-      const inCut = middleCuts.some((c) => barMs >= c.start_ms && barMs <= c.end_ms);
-
       const halfH = Math.max(1.5, amp * maxHalfH);
       const x = i * pitch + 0.5;
-
-      if (inCut) {
-        ctx.fillStyle = 'rgba(214, 92, 92, 0.45)';
-      } else if (inTrim) {
-        ctx.fillStyle = keptGrad;
-      } else {
-        ctx.fillStyle = '#3a3e47';
-      }
-
       ctx.fillRect(x, midY - halfH, barW, halfH * 2);
     }
-  }, [canvasWidth, normalizedPeaks, safeDur, trimStartMs, trimEndMs, middleCuts, ticks]);
+  }, [canvasWidth, normalizedPeaks, ticks]);
 
   const keptDurationMs = computeKeptDurationMs(trimStartMs, trimEndMs, middleCuts);
   const isTrimmed = trimStartMs > 0 || (!trimEndUnbounded && trimEndMs < safeDur);

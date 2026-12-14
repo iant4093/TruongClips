@@ -156,15 +156,19 @@ impl ChimeGate {
 type VoiceTap = Mutex<Option<std::sync::mpsc::SyncSender<Vec<f32>>>>;
 /// Where a copy of the microphone audio goes while the wake phrase listener runs.
 static VOICE_TAP: VoiceTap = Mutex::new(None);
+/// Lock-free fast-path gate so disabled wake-word triggers zero mutex locking at 100 Hz.
+static VOICE_TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_voice_tap(tap: Option<std::sync::mpsc::SyncSender<Vec<f32>>>) {
+    let active = tap.is_some();
     if let Ok(mut slot) = VOICE_TAP.lock() {
         *slot = tap;
     }
+    VOICE_TAP_ACTIVE.store(active, Ordering::Release);
 }
 
 fn send_to_voice_tap(stereo: &[f32]) {
-    if stereo.is_empty() {
+    if stereo.is_empty() || !VOICE_TAP_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     if let Ok(slot) = VOICE_TAP.lock() {
@@ -177,7 +181,7 @@ fn send_to_voice_tap(stereo: &[f32]) {
 
 const RATE: u32 = 48_000;
 const BYTES_PER_FRAME: usize = 8; // stereo f32
-const ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(8);
 const REOPEN_DELAY: Duration = Duration::from_secs(3);
 const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(3);
 const ROUTING_REFRESH_EVERY: Duration = Duration::from_millis(1500);
@@ -221,17 +225,20 @@ struct RoutingSnapshot {
 }
 
 struct RoutingCache {
-    snapshot: RoutingSnapshot,
+    snapshot: Arc<RoutingSnapshot>,
     refreshed_at: Option<Instant>,
     recent_other_roots: HashMap<u32, Instant>,
 }
 
 static ROUTING_CACHE: OnceLock<Mutex<RoutingCache>> = OnceLock::new();
+/// Single-flight guard preventing 3 concurrent 10 ms audio threads from stampeding into parallel
+/// full OS process snapshots when the 1.5 s routing cache TTL expires.
+static ROUTING_REFRESHING: AtomicBool = AtomicBool::new(false);
 
 fn routing_cache() -> &'static Mutex<RoutingCache> {
     ROUTING_CACHE.get_or_init(|| {
         Mutex::new(RoutingCache {
-            snapshot: RoutingSnapshot::default(),
+            snapshot: Arc::new(RoutingSnapshot::default()),
             refreshed_at: None,
             recent_other_roots: HashMap::new(),
         })
@@ -315,18 +322,46 @@ fn compute_routing_snapshot(
     }
 }
 
-fn current_routing_snapshot() -> RoutingSnapshot {
-    let now = Instant::now();
-    {
-        if let Ok(cache) = routing_cache().lock() {
-            if cache
-                .refreshed_at
-                .is_some_and(|t| now.duration_since(t) < ROUTING_REFRESH_EVERY)
-            {
-                return cache.snapshot.clone();
-            }
-        }
+struct ClearOnDrop(&'static AtomicBool);
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
+}
+
+fn current_routing_snapshot() -> Arc<RoutingSnapshot> {
+    let now = Instant::now();
+    let (cached_snap, stale, candidate_recent): (Arc<RoutingSnapshot>, bool, Vec<u32>) = {
+        if let Ok(cache) = routing_cache().lock() {
+            let fresh = cache
+                .refreshed_at
+                .is_some_and(|t| now.duration_since(t) < ROUTING_REFRESH_EVERY);
+            if fresh {
+                return Arc::clone(&cache.snapshot);
+            }
+            let recent = cache
+                .recent_other_roots
+                .iter()
+                .filter(|(_, seen_at)| now.duration_since(**seen_at) <= OTHER_SESSION_RETENTION)
+                .map(|(&pid, _)| pid)
+                .collect();
+            (Arc::clone(&cache.snapshot), true, recent)
+        } else {
+            (Arc::new(RoutingSnapshot::default()), true, Vec::new())
+        }
+    };
+    if !stale {
+        return cached_snap;
+    }
+    // Single-flight: if another audio thread is already refreshing OS process snapshots, keep
+    // serving the last `Arc<RoutingSnapshot>` without blocking real-time audio capture.
+    if ROUTING_REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return cached_snap;
+    }
+    let _refresh_guard = ClearOnDrop(&ROUTING_REFRESHING);
 
     let disabled = PROCESS_LOOPBACK_DISABLED.load(Ordering::Relaxed);
     let voice_apps = voice_apps_slot()
@@ -335,8 +370,8 @@ fn current_routing_snapshot() -> RoutingSnapshot {
         .unwrap_or_default();
     let raw_game_pid = ACTIVE_GAME_PID.load(Ordering::Relaxed);
 
-    let (game_root, voice_roots, active_others) = if disabled {
-        (None, Vec::new(), Vec::new())
+    let (game_root, voice_roots, active_others, alive_recent) = if disabled {
+        (None, Vec::new(), Vec::new(), Vec::new())
     } else {
         let v_roots = find_matching_process_roots(&voice_apps);
         let g_root = if raw_game_pid != 0 {
@@ -354,12 +389,23 @@ fn current_routing_snapshot() -> RoutingSnapshot {
         } else {
             Vec::new()
         };
-        (g_root, v_roots, others)
+        // Check liveness of previously active non-game/non-voice apps OFF the routing_cache lock.
+        let alive: Vec<u32> = if isolated.len() >= 2 && !supports_multi_exclude() {
+            candidate_recent
+                .into_iter()
+                .filter(|&pid| {
+                    g_root != Some(pid)
+                        && !v_roots.contains(&pid)
+                        && (others.contains(&pid) || resolve_process_tree_root(pid).is_some())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (g_root, v_roots, others, alive)
     };
 
     if let Ok(mut cache) = routing_cache().lock() {
-        // Keep recently active non-game/non-voice apps attached for 30s (while alive) so brief
-        // silence between YouTube videos or tracks never misses the next syllable.
         for &pid in &active_others {
             cache.recent_other_roots.insert(pid, now);
         }
@@ -367,29 +413,29 @@ fn current_routing_snapshot() -> RoutingSnapshot {
             now.duration_since(*seen_at) <= OTHER_SESSION_RETENTION
                 && game_root != Some(pid)
                 && !voice_roots.contains(&pid)
-                && resolve_process_tree_root(pid).is_some()
+                && (active_others.contains(&pid) || alive_recent.contains(&pid))
         });
         let retained_others: Vec<u32> = cache.recent_other_roots.keys().copied().collect();
-        let snap = compute_routing_snapshot(
+        let snap = Arc::new(compute_routing_snapshot(
             game_root,
             voice_roots,
             retained_others,
             Some(std::process::id()),
             disabled,
             supports_multi_exclude(),
-        );
-        cache.snapshot = snap.clone();
+        ));
+        cache.snapshot = Arc::clone(&snap);
         cache.refreshed_at = Some(now);
         snap
     } else {
-        compute_routing_snapshot(
+        Arc::new(compute_routing_snapshot(
             game_root,
             voice_roots,
             active_others,
             Some(std::process::id()),
             disabled,
             supports_multi_exclude(),
-        )
+        ))
     }
 }
 
@@ -598,11 +644,15 @@ fn run_feed(
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        let now = Instant::now();
         // If a sibling feed already observed FFmpeg start reading after filtergraph startup,
         // snap this feed to the exact same shared `reanchored_at` instant so all 4 tracks stay
-        // phase-locked.
+        // phase-locked. Once the 3 s startup window elapses, close the check permanently so we
+        // never lock `shared_clock` at 400 Hz for the rest of a multi-hour session.
         if !did_startup_reanchor && anchor == AudioAnchor::FfmpegStart {
-            if let Ok(clock) = shared_clock.lock() {
+            if now.saturating_duration_since(accepted_at) >= Duration::from_secs(3) {
+                did_startup_reanchor = true;
+            } else if let Ok(clock) = shared_clock.lock() {
                 if let Some(reanchored) = clock.reanchored_at {
                     did_startup_reanchor = true;
                     anchor_at = reanchored;
@@ -613,7 +663,6 @@ fn run_feed(
             }
         }
 
-        let now = Instant::now();
         stereo.clear();
         if let Ok(mut buf) = captured.lock() {
             std::mem::swap(&mut *buf, &mut stereo);
@@ -622,15 +671,18 @@ fn run_feed(
             send_to_voice_tap(&stereo);
         }
 
-        // Keep the stream on the wall clock: pad silent loopback streams cleanly to 0 ms lag
-        // and trim a device that runs fast.
-        let expected =
+        // Keep the stream on the wall clock: guard against large OS sleep/wake jumps (>5 s) so
+        // waking from hours of standby never attempts a multi-gigabyte silence allocation.
+        let mut expected =
             (now.saturating_duration_since(anchor_at).as_secs_f64() * f64::from(RATE)) as u64;
-        pace_frames(&mut stereo, &mut produced, expected, &mut empty_ticks);
-        pending.reserve(stereo.len() * 4);
-        for s in &stereo {
-            pending.extend_from_slice(&s.to_le_bytes());
+        if expected.saturating_sub(produced) > u64::from(RATE) * 5 {
+            anchor_at = now;
+            produced = 0;
+            expected = 0;
+            empty_ticks = 0;
         }
+        pace_frames(&mut stereo, &mut produced, expected, &mut empty_ticks);
+        append_f32_le_bytes(&mut pending, &stereo);
 
         // Send what FFmpeg will take without blocking for long.
         while sent < pending.len() {
@@ -959,7 +1011,7 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
             };
         let gate_active = !self_natively_excluded && is_chime_gate_active();
 
-        match snap.system_mode {
+        match &snap.system_mode {
             SystemCaptureMode::FullSystemLoopback => {
                 multi.clear();
                 if single_mode != Some(ActiveSingleMode::Full) {
@@ -1010,13 +1062,17 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
             }
             SystemCaptureMode::ExcludeTrees(excluded_pids) => {
                 multi.clear();
-                if single_mode.as_ref() != Some(&ActiveSingleMode::Exclude(excluded_pids.clone())) {
+                let mode_changed = !matches!(
+                    single_mode.as_ref(),
+                    Some(ActiveSingleMode::Exclude(cur)) if cur.as_slice() == excluded_pids.as_slice()
+                );
+                if mode_changed {
                     single_capture = None;
                     single_mode = Some(ActiveSingleMode::Exclude(excluded_pids.clone()));
                     next_open = now;
                 }
                 if single_capture.is_none() && now >= next_open {
-                    match PcmCapture::open_multi_process_loopback(&excluded_pids, false) {
+                    match PcmCapture::open_multi_process_loopback(excluded_pids, false) {
                         Ok(c) => {
                             info!(
                                 "Recording system audio (excluding PIDs {:?}) at {} Hz, {} ch",
@@ -1065,7 +1121,7 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
                     single_capture = None;
                     single_mode = None;
                 }
-                multi.sync_targets(&other_roots, now);
+                multi.sync_targets(other_roots, now);
                 multi.read_mixed(&mut stereo, now);
                 chime_gate.apply(&mut stereo, gate_active);
                 push_stereo(out, &stereo);
@@ -1074,6 +1130,35 @@ fn run_system_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// Bulk-appends `f32` samples as little-endian bytes into `dst`.
+fn append_f32_le_bytes(dst: &mut Vec<u8>, samples: &[f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` has no padding bytes and little-endian representation matches `to_le_bytes`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                samples.as_ptr() as *const u8,
+                std::mem::size_of_val(samples),
+            )
+        };
+        dst.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        dst.reserve(samples.len() * 4);
+        for s in samples {
+            dst.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+}
+
+/// Hard upper bound on silence padded in a single 10 ms tick (1 second = 384 KB) so clock jumps
+/// or OS sleep/wake discontinuities can never trigger a multi-gigabyte OOM allocation.
+const MAX_PAD_FRAMES_PER_TICK: usize = RATE as usize;
 
 /// Paces one 10 ms tick of captured stereo frames against the wall-clock `expected` frame count.
 ///
@@ -1090,7 +1175,7 @@ fn pace_frames(stereo: &mut Vec<f32>, produced: &mut u64, expected: u64, empty_t
             && (*empty_ticks >= SILENCE_TICKS_BEFORE_PAD
                 || *produced + MAX_BEHIND_FRAMES < expected);
         if should_pad {
-            let pad = (expected - *produced) as usize;
+            let pad = ((expected - *produced) as usize).min(MAX_PAD_FRAMES_PER_TICK);
             stereo.resize(pad * 2, 0.0);
             new_frames = pad as u64;
         }
@@ -1098,12 +1183,13 @@ fn pace_frames(stereo: &mut Vec<f32>, produced: &mut u64, expected: u64, empty_t
         *empty_ticks = 0;
         let total = *produced + new_frames;
         if total + MAX_BEHIND_FRAMES < expected {
-            let pad_samples = (expected - total) as usize * 2;
+            let pad_frames = ((expected - total) as usize).min(MAX_PAD_FRAMES_PER_TICK);
+            let pad_samples = pad_frames * 2;
             let orig_len = stereo.len();
             stereo.resize(orig_len + pad_samples, 0.0);
             stereo.copy_within(0..orig_len, pad_samples);
             stereo[..pad_samples].fill(0.0);
-            new_frames += (pad_samples / 2) as u64;
+            new_frames += pad_frames as u64;
         } else if total > expected + MAX_AHEAD_FRAMES {
             let drop_frames = ((total - expected) as usize).min(stereo.len() / 2);
             stereo.drain(..drop_frames * 2);
@@ -1437,5 +1523,22 @@ mod tests {
         // Ramps back up smoothly from near 0.0 to 0.5.
         assert!(buf2[0] < 0.05);
         assert!((*buf2.last().unwrap() - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pace_frames_caps_single_tick_padding_on_sleep_wake_jump() {
+        // Simulate an 8-hour sleep discontinuity (1.38 billion frames expected in one tick):
+        // must cap padding to <= 1 second (48,000 frames) instead of OOM-allocating gigabytes.
+        let mut stereo = Vec::new();
+        let mut produced = 0u64;
+        let mut empty_ticks = 10u32;
+        pace_frames(
+            &mut stereo,
+            &mut produced,
+            u64::from(RATE) * 8 * 3600,
+            &mut empty_ticks,
+        );
+        assert_eq!(stereo.len(), MAX_PAD_FRAMES_PER_TICK * 2);
+        assert_eq!(produced, MAX_PAD_FRAMES_PER_TICK as u64);
     }
 }

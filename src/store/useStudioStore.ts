@@ -91,7 +91,6 @@ const toastTimers = new Map<number, number>();
 let daemonReqSeq = 0;
 let libraryReqSeq = 0;
 let configReqSeq = 0;
-let lastCompetingCheckAt = 0;
 let uiTriggerSavesInFlight = 0;
 
 export const useStudioStore = create<StudioState>((set, get) => ({
@@ -375,18 +374,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   refreshDaemon: async () => {
     const seq = ++daemonReqSeq;
     try {
-      const now = Date.now();
-      const shouldCheckCompeting = now - lastCompetingCheckAt >= 15_000;
-      if (shouldCheckCompeting) lastCompetingCheckAt = now;
-      const [daemon, competingRecorders] = await Promise.all([
-        api.getDaemonStatus(),
-        shouldCheckCompeting
-          ? api.detectCompetingRecorders().catch(() => get().competingRecorders)
-          : Promise.resolve(get().competingRecorders),
-      ]);
+      const daemon = await api.getDaemonStatus();
       if (seq !== daemonReqSeq) return;
       const prevSaved = get().daemonStatus?.clips_saved;
       const nextSaved = daemon.status?.clips_saved;
+      const competingRecorders = daemon.status?.competing_recorders ?? get().competingRecorders;
       set({
         daemonConnected: daemon.connected,
         daemonStatus: daemon.status,

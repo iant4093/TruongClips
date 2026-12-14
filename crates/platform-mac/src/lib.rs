@@ -685,7 +685,7 @@ impl MacAppDetector {
         #[cfg(target_os = "macos")]
         {
             use std::ffi::c_void;
-            if pid <= 1 || pid == std::process::id() {
+            if pid <= 1 || pid == std::process::id() || pid > i32::MAX as u32 {
                 return Err(CaptureError::Backend(
                     "Refusing to stop invalid PID.".into(),
                 ));
@@ -946,8 +946,32 @@ impl AppDetector for MacAppDetector {
     fn resolve_volume_for_path(&self, path: &Path) -> Result<Option<VolumeInfo>, CaptureError> {
         #[cfg(target_os = "macos")]
         {
-            // Walk up to nearest existing ancestor so df/diskutil work even if output_dir isn't created yet.
-            let mut probe_path = path;
+            // If the path targets an external volume under `/Volumes/<name>/...` that is currently
+            // unmounted, do NOT walk up to `/Volumes` (which sits on root APFS `/` and would
+            // falsely report Macintosh HD's UUID and free space).
+            let mut comps = path.components();
+            if matches!(comps.next(), Some(std::path::Component::RootDir))
+                && matches!(
+                    comps.next(),
+                    Some(std::path::Component::Normal(v)) if v == "Volumes"
+                )
+            {
+                if let Some(std::path::Component::Normal(vol_name)) = comps.next() {
+                    let mount_root = Path::new("/Volumes").join(vol_name);
+                    if !mount_root.exists() {
+                        return Ok(None);
+                    }
+                }
+            }
+
+            // Walk up to nearest existing directory so df/diskutil work even if output_dir isn't
+            // created yet, and key the cache by parent directory (not unique file path) so bulk
+            // folder imports achieve ~100% cache hit rates instead of spawning 2 processes/file.
+            let mut probe_path = if path.is_file() {
+                path.parent().unwrap_or(path)
+            } else {
+                path
+            };
             while !probe_path.exists() {
                 match probe_path.parent() {
                     Some(p) if !p.as_os_str().is_empty() => probe_path = p,

@@ -80,8 +80,21 @@ export async function ensureCustomCaptionFontLoaded(
   }
   if (loadedCustomFonts.has(font.id)) return;
   try {
+    const safeUrl = assetUrl
+      .replace(/[\r\n\0]/g, '')
+      .replace(/\\/g, '%5C')
+      .replace(/"/g, '%22');
+    if (
+      !safeUrl ||
+      (!safeUrl.startsWith('asset:') &&
+        !safeUrl.startsWith('http://asset.localhost/') &&
+        !safeUrl.startsWith('https://asset.localhost/') &&
+        !safeUrl.startsWith('blob:'))
+    ) {
+      return;
+    }
     const cssName = customFontCssFamily(font.id);
-    const face = new FontFace(cssName, `url("${assetUrl.replace(/"/g, '%22')}")`);
+    const face = new FontFace(cssName, `url("${safeUrl}")`);
     const loaded = await face.load();
     document.fonts.add(loaded);
     loadedCustomFonts.add(font.id);

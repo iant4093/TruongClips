@@ -191,9 +191,47 @@ fn effective_ring_dir(data_dir: &std::path::Path, config: &AppConfig) -> PathBuf
         .unwrap_or_else(|| data_dir.join("ring_segments"))
 }
 
+fn sweep_stale_daemon_temps(data_dir: &std::path::Path) {
+    let stale_after = Duration::from_secs(60);
+    for (sub, prefix, suffix) in [
+        ("live_snapshots", "live_buffer_latest.tmp.", ".mp4"),
+        ("voice_work", "wake_", ".wav"),
+    ] {
+        let dir = data_dir.join(sub);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with(prefix) || !name.ends_with(suffix) {
+                continue;
+            }
+            let old = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > stale_after);
+            if old {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 impl DaemonState {
     pub fn new(config_path: PathBuf) -> Self {
         let data_dir = default_data_dir();
+        sweep_stale_daemon_temps(&data_dir);
         let config = AppConfig::load_or_default(&config_path).unwrap_or_default();
         let gpu = probe_platform_gpu();
         let monitors_cached = platform_detector().list_monitors().unwrap_or_default();
@@ -750,20 +788,21 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
     };
 
     // Execute all potentially blocking OS probes off the Tokio runtime and without holding any lock!
+    // Disk free-space queries run on the 10 s slow poll (instead of every 2 s) so sleeping external
+    // USB HDDs aren't constantly spun up and a stalled mapped drive can't stall the 2 s watchdog.
     let probe = tokio::task::spawn_blocking(move || {
         let detector = platform_detector();
         let fg = detector.foreground_app().ok().flatten();
-        let volume = detector.resolve_volume_for_path(&output_dir).ok().flatten();
-        let cache_volume = detector
-            .resolve_volume_for_path(&ring_dir)
-            .ok()
-            .flatten()
-            .filter(|cache| {
-                volume
-                    .as_ref()
-                    .is_none_or(|out| out.mount_point != cache.mount_point)
-            });
-        let slow_poll = if do_slow_poll {
+        let (volume, cache_volume, slow_poll) = if do_slow_poll {
+            let vol = detector.resolve_volume_for_path(&output_dir).ok().flatten();
+            let cache_vol = detector
+                .resolve_volume_for_path(&ring_dir)
+                .ok()
+                .flatten()
+                .filter(|cache| {
+                    vol.as_ref()
+                        .is_none_or(|out| out.mount_point != cache.mount_point)
+                });
             let on_batt = is_on_battery();
             let recorders = detector
                 .detect_competing_recorders()
@@ -776,9 +815,9 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
                 })
                 .collect();
             let monitors = detector.list_monitors().unwrap_or_default();
-            Some((on_batt, recorders, monitors))
+            (vol, cache_vol, Some((on_batt, recorders, monitors)))
         } else {
-            None
+            (None, None, None)
         };
         WatcherProbeResult {
             fg,
@@ -2719,22 +2758,29 @@ pub async fn run_ipc_server(
             // while granting Administrators (BA) + SYSTEM (SY) full pipe creation rights so
             // a Medium-IL process cannot squat additional server instances or alter the DACL.
             const SDDL_REVISION_1: u32 = 1;
-            let sid = current_user_sid_string().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Failed to resolve current user SID for Named Pipe security descriptor",
-                )
-            })?;
-            let sddl_str = if is_current_process_elevated() {
-                format!(
-                    "O:{sid}D:P(A;;RC;;;OW)(A;;0x0012019b;;;{sid})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0"
-                )
-            } else {
-                format!(
-                    "O:{sid}D:P(A;;RC;;;OW)(A;;0x0012019f;;;{sid})(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0"
-                )
-            };
-            let sddl: Vec<u16> = sddl_str.encode_utf16().collect();
+            // Cache the current process's SDDL UTF-16 string once (SID and elevation never change
+            // during process lifetime, avoiding 5 Win32 token syscalls on every 1 s IPC accept).
+            static CACHED_SDDL: std::sync::OnceLock<Result<Vec<u16>, String>> =
+                std::sync::OnceLock::new();
+            let sddl = CACHED_SDDL
+                .get_or_init(|| {
+                    let sid = current_user_sid_string().ok_or_else(|| {
+                        "Failed to resolve current user SID for Named Pipe security descriptor"
+                            .to_string()
+                    })?;
+                    let sddl_str = if is_current_process_elevated() {
+                        format!(
+                            "O:{sid}D:P(A;;RC;;;OW)(A;;0x0012019b;;;{sid})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0"
+                        )
+                    } else {
+                        format!(
+                            "O:{sid}D:P(A;;RC;;;OW)(A;;0x0012019f;;;{sid})(A;;GA;;;SY)S:(ML;;NRNW;;;ME)\0"
+                        )
+                    };
+                    Ok(sddl_str.encode_utf16().collect())
+                })
+                .as_ref()
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg.clone()))?;
             let mut sd_ptr: *mut c_void = std::ptr::null_mut();
             let ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(

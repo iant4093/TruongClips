@@ -823,6 +823,143 @@ fn sync_daemon_autostart(config: &AppConfig) {
     let _ = (config, daemon_bin);
 }
 
+/// Rejects sensitive OS system or user credential directories (defense-in-depth so `output_dir`
+/// or `cache_dir` can never be pointed at `~/.ssh`, `~/.aws`, `C:\Windows`, `/etc`, etc.).
+fn is_sensitive_system_or_cred_dir(path: &Path) -> bool {
+    let norm = strip_win_verbatim_prefix(path);
+    let lower = norm
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    for seg in ["/.ssh", "/.aws", "/.gnupg", "/.kube"] {
+        if lower.ends_with(seg) || lower.contains(&format!("{seg}/")) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for prefix in [
+            "c:/windows",
+            "c:/program files",
+            "c:/program files (x86)",
+            "c:/programdata",
+        ] {
+            if lower == prefix || lower.starts_with(&format!("{prefix}/")) {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for prefix in ["/system", "/etc", "/private/etc", "/usr", "/bin", "/sbin"] {
+            if lower == prefix || lower.starts_with(&format!("{prefix}/")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Atomically writes `bytes` to a unique sibling temp file created with `create_new(true)` and
+/// commits it to `dest` after re-verifying no symlink ancestors or symlink target (closing TOCTOU).
+fn write_file_atomic_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    verify_no_symlink_ancestors(dest)?;
+    if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("Refusing to overwrite a symlinked file.".into());
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let mut tmp_os = dest.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{seq}.{nanos}.tmp", std::process::id()));
+    let tmp_pb = PathBuf::from(tmp_os);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_pb)
+        .map_err(|e| e.to_string())?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_pb);
+        return Err(err.to_string());
+    }
+    drop(file);
+    verify_no_symlink_ancestors(dest).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp_pb);
+    })?;
+    if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = fs::remove_file(&tmp_pb);
+        return Err("Refusing to overwrite a symlinked file.".into());
+    }
+    if fs::rename(&tmp_pb, dest).is_err() {
+        if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = fs::remove_file(&tmp_pb);
+            return Err("Refusing to overwrite a symlinked file.".into());
+        }
+        let _ = fs::remove_file(dest);
+        if let Err(err) = fs::rename(&tmp_pb, dest) {
+            let _ = fs::remove_file(&tmp_pb);
+            return Err(err.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether `canonical` is an indexed library clip, an export job output, or resides inside
+/// `output_dir`, `cache_dir`, or `data_dir/live_snapshots` (while rejecting `data_dir` internals).
+fn is_allowed_user_artifact_path(state: &AppState, canonical: &Path) -> Result<bool, String> {
+    let canon_data = canonical_data_dir(state);
+    let snap_dir = canon_data.join("live_snapshots");
+    if path_is_within_dir(canonical, &snap_dir) {
+        return Ok(true);
+    }
+    if path_is_within_dir(canonical, &canon_data) {
+        return Ok(false);
+    }
+    let cfg = {
+        let _lock = state
+            .config_lock()
+            .lock()
+            .map_err(|_| "Config mutex poisoned".to_string())?;
+        AppConfig::load_or_default(state.config_path()).unwrap_or_default()
+    };
+    if let Ok(out_dir) = resolve_path_with_existing_ancestor(&cfg.output_dir) {
+        if path_is_within_dir(canonical, &out_dir) {
+            return Ok(true);
+        }
+    }
+    if let Some(ref cache_dir) = cfg.buffer.cache_dir {
+        if let Ok(resolved_cache) = resolve_path_with_existing_ancestor(cache_dir) {
+            if path_is_within_dir(canonical, &resolved_cache) {
+                return Ok(true);
+            }
+        }
+    }
+    let norm = normalize_clip_path(canonical);
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    if db
+        .find_clip_id_by_path(&norm)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let jobs = db.list_export_jobs().map_err(|e| e.to_string())?;
+    let in_exports = jobs.iter().any(|j| {
+        let cand = normalize_clip_path(Path::new(&j.output_path));
+        if cfg!(target_os = "windows") {
+            cand.eq_ignore_ascii_case(&norm)
+        } else {
+            cand == norm
+        }
+    });
+    Ok(in_exports)
+}
+
 #[tauri::command]
 pub async fn update_config(
     app: AppHandle,
@@ -836,7 +973,10 @@ pub async fn update_config(
         return Err("That path is a file, not a folder.".into());
     }
     let canon_data = canonical_data_dir(&state);
-    if is_bare_filesystem_root(&resolved_out) || paths_overlap(&resolved_out, &canon_data) {
+    if is_bare_filesystem_root(&resolved_out)
+        || paths_overlap(&resolved_out, &canon_data)
+        || is_sensitive_system_or_cred_dir(&resolved_out)
+    {
         return Err("Pick a different folder for clips.".into());
     }
     if let Some(ref cache_dir) = config.buffer.cache_dir {
@@ -845,7 +985,10 @@ pub async fn update_config(
         if fs::symlink_metadata(&resolved_cache).is_ok_and(|m| !m.is_dir()) {
             return Err("That cache path is a file, not a folder.".into());
         }
-        if is_bare_filesystem_root(&resolved_cache) || paths_overlap(&resolved_cache, &canon_data) {
+        if is_bare_filesystem_root(&resolved_cache)
+            || paths_overlap(&resolved_cache, &canon_data)
+            || is_sensitive_system_or_cred_dir(&resolved_cache)
+        {
             return Err("Pick a different folder for the replay buffer cache.".into());
         }
     }
@@ -915,6 +1058,10 @@ pub async fn import_portable_config(
     state: State<'_, AppState>,
     raw_json: String,
 ) -> Result<AppConfig, String> {
+    const MAX_PORTABLE_JSON_BYTES: usize = 1024 * 1024;
+    if raw_json.len() > MAX_PORTABLE_JSON_BYTES {
+        return Err("Backup JSON is too large (max 1 MB).".into());
+    }
     let save_app = app.clone();
     let cfg = tokio::task::spawn_blocking(move || {
         let mut cfg = AppConfig::import_portable_json(&raw_json).map_err(|e| e.to_string())?;
@@ -924,12 +1071,16 @@ pub async fn import_portable_config(
                 .config_lock()
                 .lock()
                 .map_err(|_| "Config mutex poisoned".to_string())?;
-            // Preserve machine-local/security-sensitive fields rather than letting pasted portable
-            // JSON redirect output_dir (e.g. SMB/root), silently enable OS autostart, or pin foreign windows.
+            // Preserve machine-local and privacy/security-sensitive fields rather than letting
+            // an imported JSON redirect output_dir, unmute a muted mic, disable password-manager
+            // auto-pause, silently enable always-on wake-word listening, or enable OS autostart.
             let existing = AppConfig::load_or_default(st.config_path()).unwrap_or_default();
             cfg.output_dir = existing.output_dir;
             cfg.buffer.cache_dir = existing.buffer.cache_dir;
             cfg.daemon.autostart = existing.daemon.autostart;
+            cfg.daemon.sensitive_window_auto_pause = existing.daemon.sensitive_window_auto_pause;
+            cfg.audio.privacy_mode_active = existing.audio.privacy_mode_active;
+            cfg.ai.wake_word_enabled = existing.ai.wake_word_enabled;
             cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
             cfg.validate().map_err(|e| e.to_string())?;
             cfg.save_atomic(st.config_path())
@@ -995,17 +1146,7 @@ pub async fn save_portable_config_file(
         if let Some(parent) = out_pb.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let mut tmp_os = out_pb.as_os_str().to_os_string();
-        tmp_os.push(format!(".{}.tmp", std::process::id()));
-        let tmp_pb = PathBuf::from(tmp_os);
-        fs::write(&tmp_pb, payload.as_bytes()).map_err(|e| e.to_string())?;
-        if fs::rename(&tmp_pb, &out_pb).is_err() {
-            let _ = fs::remove_file(&out_pb);
-            if let Err(err) = fs::rename(&tmp_pb, &out_pb) {
-                let _ = fs::remove_file(&tmp_pb);
-                return Err(err.to_string());
-            }
-        }
+        write_file_atomic_no_symlink(&out_pb, payload.as_bytes())?;
         Ok::<PathBuf, String>(out_pb)
     })
     .await
@@ -1047,7 +1188,7 @@ pub async fn load_portable_config_file(
 }
 
 #[tauri::command]
-pub async fn reveal_in_folder(path: String) -> Result<(), String> {
+pub async fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let trimmed = path.trim();
         if trimmed.is_empty() || trimmed.starts_with('-') || path.chars().any(|c| c.is_control()) {
@@ -1068,12 +1209,21 @@ pub async fn reveal_in_folder(path: String) -> Result<(), String> {
         if is_unc_or_network_path(&canonical) {
             return Err("Network paths are not allowed.".into());
         }
+        let st = app.state::<AppState>();
+        if !is_allowed_user_artifact_path(&st, &canonical)? {
+            return Err("Only clip, export, or configured recording folders can be opened.".into());
+        }
         let clean = strip_win_verbatim_prefix(&canonical);
         let is_file = clean.is_file();
 
         #[cfg(target_os = "windows")]
         {
-            let mut cmd = Command::new("explorer.exe");
+            let explorer = std::env::var_os("SystemRoot")
+                .or_else(|| std::env::var_os("WINDIR"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join("explorer.exe");
+            let mut cmd = Command::new(explorer);
             if is_file {
                 let mut arg = std::ffi::OsString::from("/select,");
                 arg.push(&clean);
@@ -1090,11 +1240,22 @@ pub async fn reveal_in_folder(path: String) -> Result<(), String> {
         }
         #[cfg(target_os = "macos")]
         {
-            let mut cmd = Command::new("open");
-            if is_file {
+            // Never pass a macOS bundle directory (.app, .pkg, .workflow, .scptd, etc.) to `open`
+            // without `-R`, which would execute the bundle instead of revealing it in Finder.
+            let is_bundle = clean.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "app" | "pkg" | "workflow" | "scptd" | "action" | "bundle" | "command"
+                )
+            });
+            let mut cmd = Command::new("/usr/bin/open");
+            if is_file || is_bundle {
                 cmd.arg("-R");
+            } else {
+                cmd.args(["-a", "Finder"]);
             }
-            cmd.arg(&clean)
+            cmd.arg("--")
+                .arg(&clean)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1586,7 +1747,11 @@ pub async fn clip_thumbnail(
         // Drop stills of older versions of this clip (before a trim or a new cover).
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy() != name.as_str() {
+                if entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+                    && entry.file_name().to_string_lossy() != name.as_str()
+                {
                     let _ = fs::remove_file(entry.path());
                 }
             }
@@ -1909,22 +2074,16 @@ fn ensure_known_media_path(state: &AppState, canonical: &Path) -> Result<(), Str
     // Allow live buffer snapshots inside `data_dir/live_snapshots`
     let snap_dir = state.data_dir().join("live_snapshots");
     if let Ok(canon_snap) = fs::canonicalize(&snap_dir) {
-        let norm_snap = strip_win_verbatim_prefix(&canon_snap);
-        if canonical.starts_with(&norm_snap) {
+        if path_is_within_dir(canonical, &canon_snap) {
             return Ok(());
         }
     }
     let norm = normalize_clip_path(canonical);
     let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    let clips = db.list_clips(true).map_err(|e| e.to_string())?;
-    let matches = clips.iter().any(|c| {
-        let candidate = normalize_clip_path(Path::new(&c.file_path));
-        if cfg!(target_os = "windows") {
-            candidate.eq_ignore_ascii_case(&norm)
-        } else {
-            candidate == norm
-        }
-    });
+    let matches = db
+        .find_clip_id_by_path(&norm)
+        .map_err(|e| e.to_string())?
+        .is_some();
     if matches {
         Ok(())
     } else {
@@ -2124,18 +2283,84 @@ pub async fn prepare_audio_preview_tracks(
         return Ok(Vec::new());
     }
     let cache_prefix = format!("s{}_{}", clip.file_size_bytes, clip.duration_ms);
+    let stems_root = canonical_data_dir(&state)
+        .join("previews")
+        .join("audio_stems");
+    let _permit = state
+        .stem_sem()
+        .acquire_owned()
+        .await
+        .map_err(|_| "Audio preview worker shut down.".to_string())?;
     tokio::task::spawn_blocking(move || {
-        truongclips_media::extract_audio_preview_stems_cancellable(
+        let result = truongclips_media::extract_audio_preview_stems_cancellable(
             &orig,
             &target_tracks,
             &stems_dir,
             &cache_prefix,
             Some(&cancel_flag),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+        if result.is_ok() {
+            // Keep audio_stems cache bounded at 512 MB across long 24/7 tray sessions.
+            prune_audio_stems_lru(&stems_root, &stems_dir, 512 * 1024 * 1024);
+        }
+        result
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn prune_audio_stems_lru(stems_root: &Path, keep_dir: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(stems_root) else {
+        return;
+    };
+    let mut dirs: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let p = entry.path();
+        let mut dir_bytes = 0u64;
+        let mut newest = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if let Ok(files) = fs::read_dir(&p) {
+            for f in files.flatten() {
+                if f.file_type().is_ok_and(|t| t.is_file() && !t.is_symlink()) {
+                    if let Ok(m) = f.metadata() {
+                        dir_bytes = dir_bytes.saturating_add(m.len());
+                        if let Ok(mt) = m.modified() {
+                            if mt > newest {
+                                newest = mt;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        total = total.saturating_add(dir_bytes);
+        if p != keep_dir {
+            dirs.push((p, dir_bytes, newest));
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    dirs.sort_by_key(|(_, _, modified)| *modified);
+    for (p, bytes, _) in dirs {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_dir_all(&p).is_ok() {
+            total = total.saturating_sub(bytes);
+        }
+    }
 }
 
 #[tauri::command]
@@ -2408,12 +2633,11 @@ pub async fn import_caption_font(
         };
         let safe_fname = format!("{}.{ext}", base_stem.chars().take(100).collect::<String>());
         let dest = fonts_dir.join(&safe_fname);
-        let tmp = fonts_dir.join(format!(".{safe_fname}.{}.tmp", std::process::id()));
-        fs::write(&tmp, &bytes).map_err(|e| format!("Failed to store font file: {e}"))?;
-        if let Err(err) = fs::rename(&tmp, &dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("Failed to install font file: {err}"));
+        if has_unsafe_windows_component(Path::new(&safe_fname)) {
+            return Err("Font filename uses a reserved system name.".into());
         }
+        write_file_atomic_no_symlink(&dest, &bytes)
+            .map_err(|e| format!("Failed to store font file: {e}"))?;
 
         Ok(CustomCaptionFont {
             id: format!("custom:{safe_fname}"),
@@ -3339,14 +3563,40 @@ pub async fn discord_copy_path(
         .into_owned())
 }
 
-/// Puts a video file on the clipboard the way the file manager does, so it pastes into Discord
-/// (or a chat, email or folder) as an attachment.
+/// Puts a validated media file on the clipboard the way the file manager does, so it pastes into
+/// Discord (or a chat, email or folder) as an attachment. Restricted strictly to allowlisted media
+/// extensions belonging to library clips, exports, or the configured clips folder.
 #[tauri::command]
-pub async fn copy_file_to_clipboard(path: String) -> Result<(), String> {
-    let file = validate_media_input_path(&path)?;
-    tokio::task::spawn_blocking(move || copy_file_to_clipboard_blocking(&file))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn copy_file_to_clipboard(app: AppHandle, path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let file = validate_media_input_path(&path)?;
+        let ext_ok = file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "mp4"
+                    | "mkv"
+                    | "mov"
+                    | "webm"
+                    | "gif"
+                    | "webp"
+                    | "mp3"
+                    | "wav"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+            )
+        });
+        if !ext_ok {
+            return Err("Only clip and export media files can be copied to the clipboard.".into());
+        }
+        let st = app.state::<AppState>();
+        if !is_allowed_user_artifact_path(&st, &file)? {
+            return Err("Only library clips and exports can be copied to the clipboard.".into());
+        }
+        copy_file_to_clipboard_blocking(&file)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "windows")]

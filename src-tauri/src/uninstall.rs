@@ -109,10 +109,19 @@ pub fn remove_reg_value(key: &str, name: &str) {
 }
 
 #[cfg(target_os = "windows")]
+fn system32_exe(name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+#[cfg(target_os = "windows")]
 fn reg(args: &[&str]) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("reg")
+    let _ = std::process::Command::new(system32_exe("reg.exe"))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
@@ -127,7 +136,7 @@ fn reg(args: &[&str]) {
 pub fn end_helpers(exe_name: &str) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("taskkill")
+    let _ = std::process::Command::new(system32_exe("taskkill.exe"))
         .args(["/F", "/T", "/IM", exe_name])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
@@ -188,7 +197,7 @@ pub fn remove_saved_secret(service: &str, account: &str) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("cmdkey")
+        let _ = std::process::Command::new(system32_exe("cmdkey.exe"))
             .arg(format!("/delete:{account}.{service}"))
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(std::process::Stdio::null())
@@ -283,10 +292,31 @@ fn delete_data() {
     // Never the clips folder, should it have been set inside the data folder.
     let mut keep = Vec::new();
     if let Some(output) = config.as_ref().map(|c| c.output_dir.as_path()) {
-        if let Ok(rest) = output.strip_prefix(&data_dir) {
-            if let Some(first) = rest.components().next() {
-                keep.push(first.as_os_str().to_string_lossy().into_owned());
-            }
+        let rest_first = output
+            .strip_prefix(&data_dir)
+            .ok()
+            .and_then(|r| r.components().next())
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .or_else(|| {
+                // Case-insensitive fallback on Windows when drive/folder casing differs.
+                let out_s = output.to_string_lossy().replace('/', "\\");
+                let mut data_s = data_dir.to_string_lossy().replace('/', "\\");
+                if !data_s.ends_with('\\') {
+                    data_s.push('\\');
+                }
+                if out_s.len() > data_s.len() && out_s[..data_s.len()].eq_ignore_ascii_case(&data_s)
+                {
+                    out_s[data_s.len()..]
+                        .split('\\')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            });
+        if let Some(first) = rest_first {
+            keep.push(first);
         }
     }
     let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
@@ -307,8 +337,23 @@ fn delete_data() {
 }
 
 /// Removes the replay buffer's `seg_g*.mkv` / `segments_g*.csv` files from `dir`, and `dir`
-/// when that leaves it empty.
+/// when that leaves it empty. Refuses to traverse symlinks or junctions.
 fn remove_ring_segments(dir: &std::path::Path) {
+    let mut anc = std::path::PathBuf::new();
+    for comp in dir.components() {
+        anc.push(comp.as_os_str());
+        if let Ok(m) = std::fs::symlink_metadata(&anc) {
+            if m.file_type().is_symlink() {
+                return;
+            }
+        }
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -317,7 +362,11 @@ fn remove_ring_segments(dir: &std::path::Path) {
         let Some(name) = name.to_str() else { continue };
         let segment = (name.starts_with("seg_g") && name.ends_with(".mkv"))
             || (name.starts_with("segments_g") && name.ends_with(".csv"));
-        if segment && entry.file_type().is_ok_and(|t| t.is_file()) {
+        if segment
+            && entry
+                .file_type()
+                .is_ok_and(|t| t.is_file() && !t.is_symlink())
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }

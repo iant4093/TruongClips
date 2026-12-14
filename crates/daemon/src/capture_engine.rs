@@ -232,6 +232,8 @@ pub struct LiveCaptureSupervisor {
     last_segment_progress_at: Option<Instant>,
     last_seen_newest_seq: Option<u64>,
     last_seen_newest_bytes: u64,
+    first_segment_pts: Option<f64>,
+    cached_ring_stats: RingStats,
     produced_finalized_segment: bool,
     profiles: Vec<CaptureProfile>,
     active_profile_idx: usize,
@@ -270,6 +272,13 @@ impl LiveCaptureSupervisor {
             last_segment_progress_at: None,
             last_seen_newest_seq: None,
             last_seen_newest_bytes: 0,
+            first_segment_pts: None,
+            cached_ring_stats: RingStats {
+                segment_count: 0,
+                buffered_secs: 0.0,
+                total_bytes: 0,
+                segments: Vec::new(),
+            },
             produced_finalized_segment: false,
             profiles,
             active_profile_idx: 0,
@@ -296,6 +305,7 @@ impl LiveCaptureSupervisor {
         self.last_segment_progress_at = None;
         self.last_seen_newest_seq = None;
         self.last_seen_newest_bytes = 0;
+        self.first_segment_pts = None;
         self.produced_finalized_segment = false;
         self.media_clock = None;
         let feed_stop = self.feed_stop.take();
@@ -435,7 +445,7 @@ impl LiveCaptureSupervisor {
     }
 
     pub fn tick(&mut self) -> Option<DetachedRingChild> {
-        self.prune_old_segments();
+        let current_gen_segs = self.prune_and_scan_segments();
 
         if self.paused || capture_disabled_by_env() {
             return None;
@@ -466,6 +476,7 @@ impl LiveCaptureSupervisor {
                     self.last_segment_progress_at = None;
                     self.last_seen_newest_seq = None;
                     self.last_seen_newest_bytes = 0;
+                    self.first_segment_pts = None;
                     self.produced_finalized_segment = false;
                     self.media_clock = None;
                     if let Some(stop) = self.feed_stop.take() {
@@ -480,18 +491,26 @@ impl LiveCaptureSupervisor {
                     }
                 }
                 Ok(None) => {
+                    // Capture the first segment's initial PTS once per generation so voice cutoff
+                    // calculations remain accurate even after FFmpeg rotates older CSV lines out.
+                    if self.first_segment_pts.is_none() && !current_gen_segs.is_empty() {
+                        self.first_segment_pts =
+                            read_segment_csv_first_start(&self.ring_dir, self.generation);
+                    }
                     // Stall watchdog: ensure the active FFmpeg process is actually writing and
                     // rotating segments rather than silently hung on D3D11/WGC/AVFoundation/audio.
                     // Track the newest segment's monotonic sequence number and byte size (NOT
-                    // total ring count/bytes, which stay flat or drop once `prune_old_segments()`
-                    // caps the full 60s ring and deletes older larger segments).
-                    let gen_segs = list_ring_segments(&self.ring_dir, &[self.generation]);
-                    let seg_count = gen_segs.len();
-                    if seg_count >= 2 && gen_segs[..seg_count - 1].iter().any(|s| s.bytes > 1024) {
+                    // total ring count/bytes, which stay flat or drop once pruning caps the ring).
+                    let seg_count = current_gen_segs.len();
+                    if seg_count >= 2
+                        && current_gen_segs[..seg_count - 1]
+                            .iter()
+                            .any(|s| s.bytes > 1024)
+                    {
                         self.produced_finalized_segment = true;
                     }
                     if update_segment_progress(
-                        &gen_segs,
+                        &current_gen_segs,
                         &mut self.last_seen_newest_seq,
                         &mut self.last_seen_newest_bytes,
                     ) {
@@ -521,6 +540,33 @@ impl LiveCaptureSupervisor {
                         orphaned_child = self.take_ring_child();
                         self.record_profile_failure(reason);
                         return orphaned_child;
+                    }
+
+                    // If we fell back to a lower-priority profile (e.g. CPU libx264 after a sleep
+                    // or transient GPU TDR), promote back to the preferred GPU profile once its
+                    // cooldown has expired so the daemon doesn't stay stuck on CPU forever.
+                    if self.active_profile_idx > 0 {
+                        self.failed_profiles
+                            .retain(|_, at| at.elapsed() < FAILED_PROFILE_RETRY);
+                        let preferred_ready = self
+                            .profiles
+                            .first()
+                            .is_some_and(|p| !self.failed_profiles.contains_key(&p.label));
+                        if preferred_ready
+                            && self
+                                .started_at
+                                .is_some_and(|t| t.elapsed() >= FAILED_PROFILE_RETRY)
+                        {
+                            info!(
+                                "Promoting capture back to preferred profile '{}' after fallback cooldown",
+                                self.profiles[0].label
+                            );
+                            orphaned_child = self.take_ring_child();
+                            self.active_profile_idx = 0;
+                            self.consecutive_failures = 0;
+                            self.next_retry_at = None;
+                            return orphaned_child;
+                        }
                     }
 
                     if self.produced_finalized_segment
@@ -589,8 +635,13 @@ impl LiveCaptureSupervisor {
                 return;
             }
         };
+        let list_size = ((self.max_duration_secs / self.segment_secs.max(1)) + 16).max(64);
         let mut args = assemble_capture_args(profile, &feeds, self.audio_kbps);
-        args.extend(segment_output_args(self.segment_secs, &list_name));
+        args.extend(segment_output_args(
+            self.segment_secs,
+            &list_name,
+            list_size,
+        ));
         args.push(pattern);
 
         let _ = fs::create_dir_all(&self.ring_dir);
@@ -633,6 +684,7 @@ impl LiveCaptureSupervisor {
                 self.last_segment_progress_at = Some(now);
                 self.last_seen_newest_seq = None;
                 self.last_seen_newest_bytes = 0;
+                self.first_segment_pts = None;
                 self.produced_finalized_segment = false;
             }
             Err(err) => {
@@ -656,8 +708,10 @@ impl LiveCaptureSupervisor {
         self.last_segment_progress_at = None;
         self.last_seen_newest_seq = None;
         self.last_seen_newest_bytes = 0;
+        self.first_segment_pts = None;
         self.produced_finalized_segment = false;
         self.media_clock = None;
+        let _ = self.prune_and_scan_segments();
     }
 
     /// Generations whose segments belong to the buffer, oldest first.
@@ -667,42 +721,43 @@ impl LiveCaptureSupervisor {
         gens
     }
 
+    /// Returns cached ring-buffer statistics updated on every 2 s supervisor tick (O(1), zero
+    /// disk I/O under `DaemonState` locks during 1 s `GetStatus` polling).
     pub fn ring_stats(&self) -> RingStats {
-        let mut segs = list_ring_segments(&self.ring_dir, &self.live_generations());
-        let total_bytes: u64 = segs.iter().map(|s| s.bytes).sum();
-        // While FFmpeg is actively capturing, the newest segment is still open/unfinalized.
-        // Exclude it (and <=1 KiB header-only files) from ready segment count and buffered duration
-        // so the UI and replay trigger don't report a half-initialized buffer as saveable.
-        if self.child.is_some() && !segs.is_empty() {
-            segs.pop();
-        }
-        segs.retain(|s| s.bytes > 1024);
-        let segments: Vec<PathBuf> = segs.into_iter().map(|s| s.path).collect();
-        let count = segments.len();
-        let buffered_secs =
-            (count as f32 * self.segment_secs as f32).min(self.max_duration_secs as f32);
-
-        RingStats {
-            segment_count: count,
-            buffered_secs,
-            total_bytes,
-            segments,
-        }
+        self.cached_ring_stats.clone()
     }
 
-    fn prune_old_segments(&mut self) {
+    /// Single-pass `read_dir` scan: removes stale/orphan segments, enforces count and disk-cache
+    /// caps in-memory, refreshes `cached_ring_stats`, and returns segments belonging to the
+    /// active generation for the stall watchdog.
+    fn prune_and_scan_segments(&mut self) -> Vec<RingSegment> {
         let gens = self.live_generations();
-        // Best-effort cleanup of segments from runs that are not part of the buffer, once
-        // their FFmpeg has let go of them.
+        let order = |g: u64| gens.iter().position(|&x| x == g).unwrap_or(0);
+        let mut segs: Vec<RingSegment> = Vec::new();
+
         if let Ok(entries) = fs::read_dir(&self.ring_dir) {
             for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
                 let path = entry.path();
                 let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if let Some((seg_gen, _)) = parse_segment_name(fname) {
+                if let Some((seg_gen, seq)) = parse_segment_name(fname) {
                     if !gens.contains(&seg_gen) {
                         let _ = fs::remove_file(path);
+                    } else if let Ok(meta) = entry.metadata() {
+                        segs.push(RingSegment {
+                            generation: seg_gen,
+                            seq,
+                            path,
+                            bytes: meta.len(),
+                            modified: meta.modified().ok(),
+                        });
                     }
                 } else if let Some(csv_gen) = parse_segment_list_name(fname) {
                     if !gens.contains(&csv_gen) {
@@ -712,39 +767,72 @@ impl LiveCaptureSupervisor {
             }
         }
 
-        let segs = list_ring_segments(&self.ring_dir, &gens);
-        let max_keep = ((self.max_duration_secs / self.segment_secs).max(2) + 2) as usize;
-        // Segments from earlier runs that are older than the buffer length (for example from
-        // before a long pause) no longer belong in a replay.
+        segs.sort_by_key(|s| (order(s.generation), s.generation, s.seq));
+
+        let max_keep = ((self.max_duration_secs / self.segment_secs.max(1)).max(2) + 2) as usize;
         let max_age = Duration::from_secs(u64::from(self.max_duration_secs + self.segment_secs));
         let excess = segs.len().saturating_sub(max_keep);
-        for (i, seg) in segs.iter().enumerate() {
+        let mut kept: Vec<RingSegment> = Vec::with_capacity(segs.len());
+        for (i, seg) in segs.into_iter().enumerate() {
             let stale = seg.generation != self.generation
                 && seg
                     .modified
                     .is_some_and(|m| m.elapsed().unwrap_or_default() > max_age);
             if i < excess || stale {
                 let _ = fs::remove_file(&seg.path);
+            } else {
+                kept.push(seg);
             }
         }
+
         // Enforce optional max disk cache byte limit while always preserving the 2 newest segments.
-        if self.max_disk_cache_bytes > 0 {
-            let current = list_ring_segments(&self.ring_dir, &gens);
-            let mut total_bytes: u64 = current.iter().map(|s| s.bytes).sum();
-            let keep_tail = 2usize;
-            for seg in current.iter().take(current.len().saturating_sub(keep_tail)) {
-                if total_bytes <= self.max_disk_cache_bytes {
+        if self.max_disk_cache_bytes > 0 && kept.len() > 2 {
+            let mut total_bytes: u64 = kept.iter().map(|s| s.bytes).sum();
+            let mut drop_prefix = 0usize;
+            let limit = kept.len() - 2;
+            while drop_prefix < limit && total_bytes > self.max_disk_cache_bytes {
+                if fs::remove_file(&kept[drop_prefix].path).is_ok() {
+                    total_bytes = total_bytes.saturating_sub(kept[drop_prefix].bytes);
+                    drop_prefix += 1;
+                } else {
                     break;
                 }
-                if fs::remove_file(&seg.path).is_ok() {
-                    total_bytes = total_bytes.saturating_sub(seg.bytes);
-                }
+            }
+            if drop_prefix > 0 {
+                kept.drain(..drop_prefix);
             }
         }
+
         // Forget runs that have no segments left.
-        let remaining = list_ring_segments(&self.ring_dir, &gens);
         self.kept_gens
-            .retain(|g| remaining.iter().any(|s| s.generation == *g));
+            .retain(|g| kept.iter().any(|s| s.generation == *g));
+
+        // Update cached RingStats from the surviving in-memory segment list (zero extra syscalls).
+        let total_bytes: u64 = kept.iter().map(|s| s.bytes).sum();
+        let ready_slice = if self.child.is_some() && !kept.is_empty() {
+            &kept[..kept.len() - 1]
+        } else {
+            &kept[..]
+        };
+        let ready_paths: Vec<PathBuf> = ready_slice
+            .iter()
+            .filter(|s| s.bytes > 1024)
+            .map(|s| s.path.clone())
+            .collect();
+        let count = ready_paths.len();
+        let buffered_secs =
+            (count as f32 * self.segment_secs as f32).min(self.max_duration_secs as f32);
+        self.cached_ring_stats = RingStats {
+            segment_count: count,
+            buffered_secs,
+            total_bytes,
+            segments: ready_paths,
+        };
+
+        let cur_gen = self.generation;
+        kept.into_iter()
+            .filter(|s| s.generation == cur_gen)
+            .collect()
     }
 
     /// Captures lightweight metadata so segment scanning and hard-link/copy staging can run
@@ -760,6 +848,7 @@ impl LiveCaptureSupervisor {
                 || self.stopping_ring_children.load(Ordering::Acquire) > 0,
             active_codec: self.active_profile().map(|p| p.codec),
             media_clock_origin: self.media_clock.as_ref().and_then(MediaClock::origin),
+            first_segment_pts: self.first_segment_pts,
         }
     }
 
@@ -822,6 +911,9 @@ pub struct RemuxSnapshot {
     pub active_codec: Option<VideoCodec>,
     /// Wall-clock `Instant` corresponding to media timestamp `0.000s` in `current_generation`.
     pub media_clock_origin: Option<Instant>,
+    /// Recorded `start` PTS of the very first segment in `current_generation` (persisted across
+    /// CSV line evictions so multi-hour/24h uptime never drifts `rel_end`).
+    pub first_segment_pts: Option<f64>,
 }
 
 /// Parses `seg_g<gen>_<seq>.mkv`.
@@ -872,16 +964,36 @@ fn read_segment_csv_durations(
     map
 }
 
+/// Reads the initial `start` PTS from the first valid row of `segments_g<gen>.csv`.
+fn read_segment_csv_first_start(ring_dir: &Path, generation: u64) -> Option<f64> {
+    let csv_path = ring_dir.join(format!("segments_g{generation:06}.csv"));
+    let raw = fs::read_to_string(&csv_path).ok()?;
+    for line in raw.lines() {
+        let mut cols = line.split(',');
+        let _name = cols.next()?;
+        let start = cols.next().and_then(|s| s.trim().parse::<f64>().ok())?;
+        let end = cols.next().and_then(|s| s.trim().parse::<f64>().ok())?;
+        if start.is_finite() && end.is_finite() && end > start {
+            return Some(start);
+        }
+    }
+    None
+}
+
 /// Reads each segment's exact media end timestamp relative to the generation's first frame
-/// (`seg_g<gen>_<seq>.mkv -> end - first_start`) from `segments_g<gen>.csv`, eliminating encode
-/// and mux pipeline buffering lag when matching a wall-clock voice cutoff to media PTS.
-fn read_segment_csv_rel_ends(ring_dir: &Path, generation: u64) -> HashMap<String, f64> {
+/// (`seg_g<gen>_<seq>.mkv -> end - origin`) from `segments_g<gen>.csv`, using the supervisor's
+/// latched `known_origin` so rolling CSV eviction after hours of capture never resets `origin`.
+fn read_segment_csv_rel_ends(
+    ring_dir: &Path,
+    generation: u64,
+    known_origin: Option<f64>,
+) -> HashMap<String, f64> {
     let mut map = HashMap::new();
     let csv_path = ring_dir.join(format!("segments_g{generation:06}.csv"));
     let Ok(raw) = fs::read_to_string(&csv_path) else {
         return map;
     };
-    let mut first_start: Option<f64> = None;
+    let mut first_start: Option<f64> = known_origin;
     for line in raw.lines() {
         let mut cols = line.split(',');
         let Some(name) = cols.next().map(str::trim) else {
@@ -1026,15 +1138,29 @@ pub fn stage_remux_segments_with_timing(
         if wait_for_current_segment {
             if let Some(target_end) = target_media_end_secs {
                 // Wait until a finalized segment (strictly before the currently open last segment)
-                // covers `target_end` in media PTS time. Because encode/mux buffering can lag
-                // wall-clock time by ~0.8–1.5s, matching media PTS directly avoids cutting early.
+                // covers `target_end` in media PTS time. Re-parse the CSV only when its metadata
+                // changes so polling never wastes CPU/IO.
+                let csv_path = snap
+                    .ring_dir
+                    .join(format!("segments_g{:06}.csv", snap.current_generation));
+                let mut last_csv_sig: Option<(u64, Option<std::time::SystemTime>)> = None;
+                let mut rel_ends = HashMap::new();
                 let deadline =
                     Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) * 2 + 4);
                 loop {
                     let now = list();
                     if now.len() >= 2 {
-                        let rel_ends =
-                            read_segment_csv_rel_ends(&snap.ring_dir, snap.current_generation);
+                        let sig = fs::metadata(&csv_path)
+                            .ok()
+                            .map(|m| (m.len(), m.modified().ok()));
+                        if sig != last_csv_sig {
+                            rel_ends = read_segment_csv_rel_ends(
+                                &snap.ring_dir,
+                                snap.current_generation,
+                                snap.first_segment_pts,
+                            );
+                            last_csv_sig = sig;
+                        }
                         let finalized = &now[..now.len() - 1];
                         if let Some((idx, end_secs)) =
                             finalized.iter().enumerate().find_map(|(i, p)| {
@@ -1052,13 +1178,13 @@ pub fn stage_remux_segments_with_timing(
                     if Instant::now() >= deadline {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    std::thread::sleep(Duration::from_millis(80));
                 }
             } else {
                 let deadline =
                     Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
                 while Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(25));
+                    std::thread::sleep(Duration::from_millis(80));
                     let now = list();
                     // FFmpeg opens the next segment only after closing the current one.
                     if let Some(pos) = in_progress
@@ -1081,7 +1207,11 @@ pub fn stage_remux_segments_with_timing(
             }
             segments = now[..now.len() - 1].to_vec();
             if target_media_end_secs.is_some() {
-                let rel_ends = read_segment_csv_rel_ends(&snap.ring_dir, snap.current_generation);
+                let rel_ends = read_segment_csv_rel_ends(
+                    &snap.ring_dir,
+                    snap.current_generation,
+                    snap.first_segment_pts,
+                );
                 last_segment_media_end_secs = segments
                     .last()
                     .and_then(|p| p.file_name()?.to_str())
@@ -1172,13 +1302,20 @@ impl Drop for StageDirGuard {
 fn sweep_ring_dir(ring_dir: &Path) {
     if let Ok(entries) = fs::read_dir(ring_dir) {
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if p.is_dir() {
+            if ft.is_dir() {
                 if name.starts_with("remux_stage_") {
                     let _ = fs::remove_dir_all(p);
                 }
-            } else if parse_segment_name(name).is_some() || parse_segment_list_name(name).is_some()
+            } else if ft.is_file()
+                && (parse_segment_name(name).is_some() || parse_segment_list_name(name).is_some())
             {
                 // Only ever remove TruongClips-owned rolling segment files (`seg_g<gen>_<seq>.mkv`
                 // and `segments_g<gen>.csv`), so a user-selected cache directory never loses
@@ -1695,7 +1832,7 @@ fn x264_quality(cqp: u8) -> Vec<String> {
     ]
 }
 
-fn segment_output_args(segment_secs: u32, list_name: &str) -> Vec<String> {
+fn segment_output_args(segment_secs: u32, list_name: &str, list_size: u32) -> Vec<String> {
     vec![
         "-f".into(),
         "segment".into(),
@@ -1710,7 +1847,7 @@ fn segment_output_args(segment_secs: u32, list_name: &str) -> Vec<String> {
         "-segment_list_type".into(),
         "csv".into(),
         "-segment_list_size".into(),
-        "2000".into(),
+        list_size.to_string(),
     ]
 }
 
@@ -2499,6 +2636,7 @@ mod tests {
             is_capturing: true,
             active_codec: None,
             media_clock_origin: None,
+            first_segment_pts: None,
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         assert_eq!(staged.len(), 2);
@@ -2551,7 +2689,7 @@ mod tests {
         for generation in 1..=2u64 {
             let feeds = AudioFeeds::start(profile.anchor).unwrap();
             let mut args = assemble_capture_args(&profile, &feeds, 128);
-            args.extend(segment_output_args(2, "segments_g000001.csv"));
+            args.extend(segment_output_args(2, "segments_g000001.csv", 64));
             args.push(format!("seg_g{generation:06}_%06d.mkv"));
             let mut child = Command::new(&ffmpeg)
                 .current_dir(&dir)
@@ -2573,6 +2711,7 @@ mod tests {
             is_capturing: false,
             active_codec: Some(VideoCodec::H264),
             media_clock_origin: None,
+            first_segment_pts: None,
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         let out = dir.join("clip.mp4");
@@ -2726,9 +2865,18 @@ mod tests {
             "seg_g000004_000000.mkv,5000.000000,5002.020000\nseg_g000004_000001.mkv,5002.020000,5004.020000\n",
         )
         .unwrap();
-        let ends = read_segment_csv_rel_ends(&dir, 4);
+        let ends = read_segment_csv_rel_ends(&dir, 4, None);
         assert!((ends["seg_g000004_000000.mkv"] - 2.02).abs() < 1e-6);
         assert!((ends["seg_g000004_000001.mkv"] - 4.02).abs() < 1e-6);
+        // After hours of capture when older CSV rows rotate out, passing the latched
+        // `first_segment_pts` keeps `rel_end` anchored to generation start (0.0s).
+        fs::write(
+            dir.join("segments_g000004.csv"),
+            "seg_g000004_002500.mkv,10000.000000,10002.000000\n",
+        )
+        .unwrap();
+        let later = read_segment_csv_rel_ends(&dir, 4, Some(5000.0));
+        assert!((later["seg_g000004_002500.mkv"] - 5002.0).abs() < 1e-6);
         let _ = fs::remove_dir_all(&dir);
     }
 }

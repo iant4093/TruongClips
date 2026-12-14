@@ -8,6 +8,7 @@ interface StemNode {
   gain: GainNode | null;
   analyser: AnalyserNode | null;
   analyserBuf: Float32Array<ArrayBuffer> | null;
+  lastGain: number;
 }
 
 interface UseMultiTrackAudioPreviewOptions {
@@ -104,6 +105,8 @@ export function useMultiTrackAudioPreview({
           src.connect(analyser);
           analyser.connect(gain);
           gain.connect(masterGain);
+          audio.muted = false;
+          audio.volume = 1;
         } catch {
           gain = null;
           analyser = null;
@@ -117,8 +120,12 @@ export function useMultiTrackAudioPreview({
         gain,
         analyser,
         analyserBuf,
+        lastGain: -1,
       };
     });
+
+    let lastMasterGain = -1;
+    let pollTimerId = 0;
 
     const getTrackSetting = (trackIndex: number): TrackEditSettings | undefined =>
       mixRef.current.tracks.find((t) => t.track_index === trackIndex);
@@ -162,8 +169,9 @@ export function useMultiTrackAudioPreview({
       }
 
       const effMaster = mMuted ? 0 : Math.max(0, Math.min(1, mVol));
-      if (ctx && masterGain) {
+      if (ctx && masterGain && Math.abs(effMaster - lastMasterGain) > 1e-4) {
         masterGain.gain.setTargetAtTime(effMaster, ctx.currentTime, 0.015);
+        lastMasterGain = effMaster;
       }
 
       const vDur = video.duration;
@@ -189,13 +197,17 @@ export function useMultiTrackAudioPreview({
         const finalGain = isDuckTarget ? rawVol * duckMult : rawVol;
 
         if (ctx && node.gain) {
-          node.gain.gain.setTargetAtTime(finalGain, ctx.currentTime, 0.015);
-          node.audio.muted = false;
-          node.audio.volume = 1;
+          if (Math.abs(finalGain - node.lastGain) > 1e-4) {
+            node.gain.gain.setTargetAtTime(finalGain, ctx.currentTime, 0.015);
+            node.lastGain = finalGain;
+          }
         } else {
           const fallbackVol = Math.max(0, Math.min(1, finalGain * effMaster));
-          node.audio.muted = fallbackVol <= 0.0001;
-          node.audio.volume = fallbackVol;
+          if (Math.abs(fallbackVol - node.lastGain) > 1e-4) {
+            node.audio.muted = fallbackVol <= 0.0001;
+            node.audio.volume = fallbackVol;
+            node.lastGain = fallbackVol;
+          }
         }
       }
     };
@@ -290,15 +302,25 @@ export function useMultiTrackAudioPreview({
     };
 
     const startLoop = () => {
-      if (rafId) return;
+      if (rafId || pollTimerId) return;
       const tick = () => {
+        rafId = 0;
+        pollTimerId = 0;
         if (disposed) return;
         if (video.paused || video.ended) {
-          rafId = 0;
           return;
         }
         syncAll(false, true);
-        rafId = window.requestAnimationFrame(tick);
+        // Only drive frame-rate RAF when live sidechain ducking or spot-mutes need sub-50ms
+        // precision; otherwise check drift smoothly every 160 ms without pegging 144-240 Hz displays.
+        const needsHighRate =
+          mixRef.current.ducking.enabled ||
+          mixRef.current.tracks.some((t) => t.spot_mutes.length > 0);
+        if (needsHighRate) {
+          rafId = window.requestAnimationFrame(tick);
+        } else {
+          pollTimerId = window.setTimeout(tick, 160);
+        }
       };
       rafId = window.requestAnimationFrame(tick);
     };
@@ -307,6 +329,10 @@ export function useMultiTrackAudioPreview({
       if (rafId) {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
+      }
+      if (pollTimerId) {
+        window.clearTimeout(pollTimerId);
+        pollTimerId = 0;
       }
     };
 

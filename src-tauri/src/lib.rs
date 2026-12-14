@@ -112,6 +112,7 @@ pub fn run() {
                     }
                 }
             }
+            let mut allowed_out_dir: Option<std::path::PathBuf> = None;
             if let Ok(cfg) = AppConfig::load_or_default(state.config_path()) {
                 if state::has_no_symlink_ancestors(&cfg.output_dir) {
                     if let Ok(resolved_out) =
@@ -130,15 +131,31 @@ pub fn run() {
                             let _ = app
                                 .asset_protocol_scope()
                                 .allow_directory(&resolved_out, true);
+                            allowed_out_dir = Some(resolved_out);
                         }
                     }
                 }
             }
-            if let Ok(db) = state.db().lock() {
-                if let Ok(clips) = db.list_clips(true) {
+            // Register external clips (outside `output_dir`) asynchronously off the UI startup
+            // thread so libraries with thousands of clips never block window creation and never
+            // bloat `asset_protocol_scope` with redundant per-file patterns already inside `output_dir`.
+            let scope_app = app.handle().clone();
+            let scope_data = canon_data.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let Some(st) = scope_app.try_state::<AppState>() else {
+                        return;
+                    };
+                    let clip_paths: Vec<String> = match st.db().lock() {
+                        Ok(db) => db
+                            .list_clips(true)
+                            .map(|list| list.into_iter().map(|c| c.file_path).collect())
+                            .unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    };
                     let mut allowed = std::collections::HashSet::new();
-                    for c in clips {
-                        let p = std::path::PathBuf::from(&c.file_path);
+                    for raw_path in clip_paths {
+                        let p = std::path::PathBuf::from(&raw_path);
                         let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
                             matches!(
                                 ext.to_ascii_lowercase().as_str(),
@@ -159,18 +176,25 @@ pub fn run() {
                         if let Ok(meta) = std::fs::symlink_metadata(&p) {
                             if meta.is_file() && !meta.file_type().is_symlink() {
                                 if let Ok(canon) = std::fs::canonicalize(&p) {
+                                    // Skip clips already covered by `allow_directory(&resolved_out, true)`.
+                                    if allowed_out_dir.as_ref().is_some_and(|out| {
+                                        state::path_is_within_canonical(&canon, out)
+                                    }) {
+                                        continue;
+                                    }
                                     if !truongclips_core::config::is_unc_or_network_path(&canon)
-                                        && !state::path_is_within_canonical(&canon, &canon_data)
+                                        && !state::path_is_within_canonical(&canon, &scope_data)
                                         && allowed.insert(canon.clone())
                                     {
-                                        let _ = app.asset_protocol_scope().allow_file(&canon);
+                                        let _ = scope_app.asset_protocol_scope().allow_file(&canon);
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }
+                })
+                .await;
+            });
 
             // Auto-start bundled headless daemon silently if it isn't already running.
             let startup_app = app.handle().clone();

@@ -93,29 +93,30 @@ fn dict_i64(dict: *const c_void, key: *const c_void) -> Option<i64> {
     ok.then_some(out)
 }
 
-/// Returns `true` when the macOS user session screen is locked (e.g., `Ctrl+Cmd+Q`, Fast User
-/// Switching, or idle lock). Works reliably in-process with zero TCC permissions required.
+fn dict_bool(dict: *const c_void, name: &str) -> Option<bool> {
+    let key_c = CString::new(name).ok()?;
+    let key =
+        unsafe { CFStringCreateWithCString(std::ptr::null(), key_c.as_ptr(), CF_STRING_UTF8) };
+    if key.is_null() {
+        return None;
+    }
+    let val = unsafe { CFDictionaryGetValue(dict, key) };
+    let out = (!val.is_null()).then(|| unsafe { CFBooleanGetValue(val) } != 0);
+    unsafe { CFRelease(key) };
+    out
+}
+
+/// Returns `true` when the macOS user session screen is locked or switched off-console (e.g.,
+/// `Ctrl+Cmd+Q`, Fast User Switching, or idle lock). Works in-process with zero TCC prompts.
 pub fn is_session_screen_locked() -> bool {
     let dict = unsafe { CGSessionCopyCurrentDictionary() };
     if dict.is_null() {
         return false;
     }
-    let Ok(key_c) = CString::new("CGSSessionScreenIsLocked") else {
-        unsafe { CFRelease(dict) };
-        return false;
-    };
-    let key =
-        unsafe { CFStringCreateWithCString(std::ptr::null(), key_c.as_ptr(), CF_STRING_UTF8) };
-    let locked = if !key.is_null() {
-        let val = unsafe { CFDictionaryGetValue(dict, key) };
-        let is_locked = !val.is_null() && unsafe { CFBooleanGetValue(val) } != 0;
-        unsafe { CFRelease(key) };
-        is_locked
-    } else {
-        false
-    };
+    let screen_locked = dict_bool(dict, "CGSSessionScreenIsLocked") == Some(true);
+    let off_console = dict_bool(dict, "kCGSessionOnConsoleKey") == Some(false);
     unsafe { CFRelease(dict) };
-    locked
+    screen_locked || off_console
 }
 
 fn nominal_refresh_hz(display_id: u32) -> Option<u32> {

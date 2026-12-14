@@ -621,6 +621,33 @@ impl AppConfig {
                 ));
             }
         }
+        if self.recording.codec_preference.len() > 8 {
+            return Err(ConfigError::Validation(
+                "Codec preference list must contain at most 8 entries.".into(),
+            ));
+        }
+        for (list_name, list) in [
+            ("voice_apps", &self.audio.voice_apps),
+            ("music_apps", &self.audio.music_apps),
+            (
+                "sensitive_window_blacklist",
+                &self.daemon.sensitive_window_blacklist,
+            ),
+        ] {
+            if list.len() > 64 {
+                return Err(ConfigError::Validation(format!(
+                    "{list_name} must contain at most 64 entries."
+                )));
+            }
+            for entry in list {
+                let t = entry.trim();
+                if t.is_empty() || t.len() > 128 || entry.chars().any(|c| c.is_control()) {
+                    return Err(ConfigError::Validation(format!(
+                        "{list_name} entries must be 1..=128 printable characters."
+                    )));
+                }
+            }
+        }
         if self.audio.bitrate_kbps < 64 || self.audio.bitrate_kbps > 512 {
             return Err(ConfigError::Validation(
                 "Audio bitrate must be between 64 and 512 kbps.".into(),

@@ -177,7 +177,12 @@ fn verify_pipe_server_same_user(
         return Err("Refusing IPC connection: could not verify Named Pipe owner SID".into());
     }
 
-    let self_buf = current_user_sid_buf()?;
+    static CACHED_SELF_SID: std::sync::OnceLock<Result<Vec<u64>, String>> =
+        std::sync::OnceLock::new();
+    let self_buf = CACHED_SELF_SID
+        .get_or_init(current_user_sid_buf)
+        .as_ref()
+        .map_err(Clone::clone)?;
     let self_sid = unsafe { *(self_buf.as_ptr().cast::<*mut c_void>()) };
     if self_sid.is_null() || unsafe { EqualSid(self_sid, owner_sid) } == 0 {
         return Err(

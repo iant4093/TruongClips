@@ -298,6 +298,7 @@ struct Detector {
     frame: Vec<f32>,
     history: VecDeque<Vec<f32>>,
     rms_window: VecDeque<f32>,
+    rms_scratch: Vec<f32>,
     utterance: Vec<f32>,
     in_speech: bool,
     speech_frames: usize,
@@ -312,6 +313,7 @@ impl Default for Detector {
             frame: Vec::with_capacity(FRAME),
             history: VecDeque::with_capacity(PRE_ROLL_FRAMES + 1),
             rms_window: VecDeque::with_capacity(NOISE_WINDOW_FRAMES + 1),
+            rms_scratch: Vec::with_capacity(NOISE_WINDOW_FRAMES),
             utterance: Vec::new(),
             in_speech: false,
             speech_frames: 0,
@@ -361,11 +363,13 @@ impl Detector {
         if self.rms_window.len() < NOISE_WARMUP_FRAMES {
             return;
         }
-        let mut sorted: Vec<f32> = self.rms_window.iter().copied().collect();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        // 15th percentile reflects the quiet pauses / steady room floor even during speech bursts.
-        let idx = (sorted.len() * 15) / 100;
-        let p15 = sorted[idx].clamp(0.0005, MAX_NOISE_FLOOR_RMS);
+        self.rms_scratch.clear();
+        self.rms_scratch.extend(self.rms_window.iter().copied());
+        // 15th percentile reflects the quiet pauses / steady room floor even during speech bursts
+        // using O(N) quickselect with zero heap allocation per 30 ms frame.
+        let idx = (self.rms_scratch.len() * 15) / 100;
+        let (_, &mut nth, _) = self.rms_scratch.select_nth_unstable_by(idx, f32::total_cmp);
+        let p15 = nth.clamp(0.0005, MAX_NOISE_FLOOR_RMS);
         self.noise_floor = p15;
     }
 

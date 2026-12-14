@@ -5,7 +5,7 @@ use std::path::Path;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 /// Finished export jobs kept in the Exports list.
 const MAX_EXPORT_JOB_HISTORY: i64 = 300;
 
@@ -245,9 +245,11 @@ impl Database {
     fn configure_pragmas(&self, in_memory: bool) -> Result<(), DbError> {
         // Set busy_timeout FIRST so concurrent daemon/UI opens wait instead of throwing SQLITE_BUSY.
         self.conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
+            "PRAGMA busy_timeout = 8000;
              PRAGMA foreign_keys = ON;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
         )?;
         if !in_memory {
             let current_mode: String = self
@@ -354,6 +356,14 @@ impl Database {
                 self.conn.execute_batch(MIGRATION_V4)?;
                 self.conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (4, strftime('%s','now'))",
+                    [],
+                )?;
+                current = 4;
+            }
+            if current < 5 {
+                self.conn.execute_batch(MIGRATION_V5)?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (5, strftime('%s','now'))",
                     [],
                 )?;
             }
@@ -2040,6 +2050,11 @@ CREATE INDEX IF NOT EXISTS idx_clips_path_folded ON clips (LOWER(REPLACE(file_pa
 
 const MIGRATION_V4: &str = r#"
 ALTER TABLE clips ADD COLUMN title TEXT;
+"#;
+
+const MIGRATION_V5: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_export_jobs_created ON export_jobs (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_clips_cleanup ON clips (file_size_bytes DESC) WHERE deleted_at IS NULL AND watched_at IS NULL AND is_favorite = 0;
 "#;
 
 fn compute_kept_intervals_abs(

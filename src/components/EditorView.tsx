@@ -47,6 +47,7 @@ import {
 import { VideoPlayer } from './VideoPlayer';
 import { TimelineEditor } from './TimelineEditor';
 import { Dropdown } from './Dropdown';
+import { useShallow } from 'zustand/react/shallow';
 import { useStudioStore } from '../store/useStudioStore';
 import type {
   AudioPreviewStem,
@@ -262,7 +263,21 @@ export const EditorView: React.FC = () => {
     refreshWhisperModels,
     saveConfig,
     pushToast,
-  } = useStudioStore();
+  } = useStudioStore(
+    useShallow((s) => ({
+      appInfo: s.appInfo,
+      clips: s.clips,
+      selectedClipId: s.selectedClipId,
+      whisperModels: s.whisperModels,
+      config: s.config,
+      setActiveView: s.setActiveView,
+      refreshLibrary: s.refreshLibrary,
+      renameClip: s.renameClip,
+      refreshWhisperModels: s.refreshWhisperModels,
+      saveConfig: s.saveConfig,
+      pushToast: s.pushToast,
+    })),
+  );
 
   const clip = useMemo(
     () => clips.find((c) => c.id === selectedClipId) ?? clips[0] ?? null,

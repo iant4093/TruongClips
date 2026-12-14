@@ -77,8 +77,19 @@ export function markClipsSeenInWatermark(
   const validIds = new Set(
     clips.filter((c) => c.created_at >= watermark.lastSeenCreatedAt).map((c) => c.id),
   );
+  const filteredSeen = [...seenSet].filter((id) => validIds.has(id));
+  // Bound `seenIds` in localStorage so an old filtered-out clip can never cause unbounded growth.
+  const MAX_TRACKED_SEEN_IDS = 500;
+  if (filteredSeen.length > MAX_TRACKED_SEEN_IDS) {
+    const maxCreatedAt = clips.reduce(
+      (max, c) => Math.max(max, c.created_at),
+      watermark.lastSeenCreatedAt,
+    );
+    const idsAtMax = clips.filter((c) => c.created_at === maxCreatedAt).map((c) => c.id);
+    return { lastSeenCreatedAt: maxCreatedAt, seenIds: idsAtMax };
+  }
   return {
     lastSeenCreatedAt: watermark.lastSeenCreatedAt,
-    seenIds: [...seenSet].filter((id) => validIds.has(id)),
+    seenIds: filteredSeen,
   };
 }

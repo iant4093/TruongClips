@@ -59,6 +59,7 @@ pub struct AppState {
     active_clip_ops: Arc<Mutex<HashSet<String>>>,
     active_model_downloads: Arc<Mutex<HashSet<String>>>,
     active_bg_ops: Arc<Mutex<usize>>,
+    stem_sem: Arc<tokio::sync::Semaphore>,
     update_lock: Arc<AtomicBool>,
     quiescing: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
@@ -204,20 +205,23 @@ fn sweep_stale_temp_artifacts(data_dir: &Path) {
             }
         }
     }
-    // Remove orphaned .part model downloads
+    // Remove orphaned .part model downloads and interrupted .stage extraction directories
     let models_dir = data_dir.join("models");
     if is_real_dir(&models_dir) {
         if let Ok(entries) = fs::read_dir(&models_dir) {
             for entry in entries.flatten() {
-                if !entry
-                    .file_type()
-                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
-                {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
                     continue;
                 }
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("part") {
+                if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("part") {
                     let _ = fs::remove_file(path);
+                } else if ft.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("stage")
+                {
+                    let _ = fs::remove_dir_all(path);
                 }
             }
         }
@@ -329,6 +333,7 @@ impl AppState {
             active_clip_ops: Arc::new(Mutex::new(HashSet::new())),
             active_model_downloads: Arc::new(Mutex::new(HashSet::new())),
             active_bg_ops: Arc::new(Mutex::new(0)),
+            stem_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             update_lock: Arc::new(AtomicBool::new(false)),
             quiescing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -342,6 +347,10 @@ impl AppState {
 
     pub fn ipc_endpoint(&self) -> &str {
         &self.ipc_endpoint
+    }
+
+    pub fn stem_sem(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.stem_sem)
     }
 
     pub fn gpu_caps(&self) -> &GpuCapabilities {

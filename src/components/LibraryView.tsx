@@ -16,6 +16,7 @@ import {
 import { displayHotkey, formatBytes, formatSeconds } from '../lib/format';
 import * as api from '../lib/tauri';
 import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/thumbCache';
+import { useShallow } from 'zustand/react/shallow';
 import { useStudioStore } from '../store/useStudioStore';
 import type { ClipRecord, LibrarySearchHit } from '../types/ipc';
 import { Dropdown } from './Dropdown';
@@ -316,7 +317,29 @@ export const LibraryView: React.FC = () => {
     pingDaemon,
     stopCompetingRecorder,
     pushToast,
-  } = useStudioStore();
+  } = useStudioStore(
+    useShallow((s) => ({
+      clips: s.clips,
+      unseenClipIds: s.unseenClipIds,
+      highlightedNewClipIds: s.highlightedNewClipIds,
+      markClipsSeen: s.markClipsSeen,
+      config: s.config,
+      appInfo: s.appInfo,
+      daemonConnected: s.daemonConnected,
+      competingRecorders: s.competingRecorders,
+      collections: s.collections,
+      libraryScope: s.libraryScope,
+      showLibrary: s.showLibrary,
+      openClipInEditor: s.openClipInEditor,
+      refreshLibrary: s.refreshLibrary,
+      removeClipsLocally: s.removeClipsLocally,
+      renameClip: s.renameClip,
+      startDaemon: s.startDaemon,
+      pingDaemon: s.pingDaemon,
+      stopCompetingRecorder: s.stopCompetingRecorder,
+      pushToast: s.pushToast,
+    })),
+  );
 
   const unseenSet = useMemo(() => new Set(unseenClipIds), [unseenClipIds]);
   const highlightedNewSet = useMemo(
@@ -1514,13 +1537,14 @@ export const LibraryView: React.FC = () => {
                       <span style={{ marginLeft: 'auto' }}>{formatClipDate(clip.created_at)}</span>
                     </div>
 
-                    {droppedFrames(clip.health_json) > 0 && (
-                      <div className="row-wrap" style={{ gap: 4 }}>
-                        <span className="badge badge-warn">
-                          {droppedFrames(clip.health_json)} dropped frames
-                        </span>
-                      </div>
-                    )}
+                    {(() => {
+                      const drops = droppedFrames(clip.health_json);
+                      return drops > 0 ? (
+                        <div className="row-wrap" style={{ gap: 4 }}>
+                          <span className="badge badge-warn">{drops} dropped frames</span>
+                        </div>
+                      ) : null;
+                    })()}
                   </div>
                   );
                 })}

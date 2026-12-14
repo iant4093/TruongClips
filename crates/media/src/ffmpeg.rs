@@ -318,6 +318,25 @@ pub struct ExportPlan {
 /// Locates a bundled sidecar binary next to the executable or in `resources/bin`, falling back to
 /// absolute directories in PATH (skipping empty/relative PATH entries to prevent CWD hijacking).
 pub fn locate_binary(name: &str) -> Option<PathBuf> {
+    static BIN_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
+    > = std::sync::OnceLock::new();
+    let cache = BIN_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(name) {
+            if hit.is_file() {
+                return Some(hit.clone());
+            }
+        }
+    }
+    let found = locate_binary_uncached(name)?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(name.to_string(), found.clone());
+    }
+    Some(found)
+}
+
+fn locate_binary_uncached(name: &str) -> Option<PathBuf> {
     let exe_name = if cfg!(target_os = "windows") {
         format!("{name}.exe")
     } else {
@@ -703,18 +722,41 @@ pub fn parse_sfnt_font_family(bytes: &[u8]) -> Option<String> {
 }
 
 /// Validates a `custom:<filename>` caption font ID against `fonts_dir` and returns its safe
-/// internal font family name and full file path.
+/// internal font family name and full file path. Rejects Windows drive-relative paths (`C:foo.ttf`),
+/// Alternate Data Streams (`foo.ttf:bar`), reserved device names, and symlink escapes.
 pub fn resolve_custom_caption_font(fonts_dir: &Path, font_id: &str) -> Option<(String, PathBuf)> {
     let fname = font_id.strip_prefix("custom:")?;
     if fname.is_empty()
         || fname.len() > 160
         || fname.contains('/')
         || fname.contains('\\')
+        || fname.contains(':')
         || fname.contains("..")
         || fname.chars().any(|c| c.is_control())
     {
         return None;
     }
+    let fname_path = Path::new(fname);
+    let mut comps = fname_path.components();
+    if !matches!(comps.next(), Some(std::path::Component::Normal(c)) if c == fname)
+        || comps.next().is_some()
+    {
+        return None;
+    }
+    if truongclips_core::config::has_unsafe_windows_component(fname_path) {
+        return None;
+    }
+    // Reject symlinked fonts_dir or ancestors before touching any file inside it.
+    let mut anc = PathBuf::new();
+    for comp in fonts_dir.components() {
+        anc.push(comp.as_os_str());
+        if let Ok(m) = fs::symlink_metadata(&anc) {
+            if m.file_type().is_symlink() {
+                return None;
+            }
+        }
+    }
+    let canon_fonts_dir = fs::canonicalize(fonts_dir).ok()?;
     let path = fonts_dir.join(fname);
     let ext_ok = path
         .extension()
@@ -727,14 +769,19 @@ pub fn resolve_custom_caption_font(fonts_dir: &Path, font_id: &str) -> Option<(S
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 25 * 1024 * 1024 {
         return None;
     }
-    let bytes = fs::read(&path).ok()?;
+    let canon_file = fs::canonicalize(&path).ok()?;
+    if !canon_file.starts_with(&canon_fonts_dir) {
+        return None;
+    }
+    let bytes = fs::read(&canon_file).ok()?;
     let family = parse_sfnt_font_family(&bytes).or_else(|| {
-        path.file_stem()
+        canon_file
+            .file_stem()
             .and_then(|s| s.to_str())
             .map(sanitize_font_family_for_ass)
             .filter(|s| !s.is_empty())
     })?;
-    Some((family, path))
+    Some((family, canon_file))
 }
 
 /// Maps a user-selected caption font preset ID to a safe, allowlisted FFmpeg/libass `force_style`
@@ -1839,9 +1886,15 @@ pub fn extract_audio_preview_stems_cancellable(
         // Sweep any stale stems belonging to older trims/sizes of this clip.
         if let Ok(entries) = fs::read_dir(out_dir) {
             for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if !name.starts_with(cache_prefix) && p.is_file() {
+                    if !name.starts_with(cache_prefix) {
                         let _ = fs::remove_file(&p);
                     }
                 }
@@ -4048,5 +4101,22 @@ mod tests {
         sfnt.extend_from_slice(&(name_tbl.len() as u32).to_be_bytes());
         sfnt.extend_from_slice(&name_tbl);
         assert_eq!(parse_sfnt_font_family(&sfnt).as_deref(), Some("Bangers"));
+
+        // Windows drive-relative paths (`C:evil.ttf`), Alternate Data Streams, and reserved device
+        // names must always be rejected by `resolve_custom_caption_font`.
+        let dir = std::env::temp_dir().join(format!("tc_font_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(resolve_custom_caption_font(&dir, "custom:C:evil.ttf"), None);
+        assert_eq!(
+            resolve_custom_caption_font(&dir, "custom:foo.ttf:ads.ttf"),
+            None
+        );
+        assert_eq!(resolve_custom_caption_font(&dir, "custom:CON.ttf"), None);
+        assert_eq!(
+            resolve_custom_caption_font(&dir, "custom:../escape.ttf"),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

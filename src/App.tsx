@@ -235,7 +235,10 @@ export const App: React.FC = () => {
 
   const frameClass = `app-window-frame studio-shell ${isWin ? 'windows-caption' : 'native-titlebar'}`;
   const currentTitle = VIEW_TITLES[activeView] ?? 'Clips';
-  const favoriteCount = clips.filter((c) => c.is_favorite).length;
+  const favoriteCount = React.useMemo(
+    () => clips.reduce((acc, c) => acc + (c.is_favorite ? 1 : 0), 0),
+    [clips],
+  );
   const libraryItem = (
     key: string,
     label: string,
