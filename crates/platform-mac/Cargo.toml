@@ -11,7 +11,9 @@ truongclips-capture-traits.workspace = true
 truongclips-core.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 libc = "0.2"
+objc2.workspace = true
 
 [lints]
 workspace = true

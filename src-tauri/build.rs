@@ -24,6 +24,7 @@ fn main() {
         "delete_custom_caption_font",
         "create_live_snapshot",
         "get_mac_permissions",
+        "request_mac_permission",
         "clip_thumbnail",
         "dismiss_post_update_marker",
         "get_config",

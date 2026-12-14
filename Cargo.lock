@@ -5122,7 +5122,9 @@ dependencies = [
 name = "truongclips-platform-mac"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "libc",
+ "objc2",
  "serde_json",
  "truongclips-capture-traits",
  "truongclips-core",

@@ -567,6 +567,7 @@ pub fn run() {
             commands::delete_custom_caption_font,
             commands::create_live_snapshot,
             commands::get_mac_permissions,
+            commands::request_mac_permission,
             commands::dismiss_post_update_marker,
             commands::get_config,
             commands::update_config,

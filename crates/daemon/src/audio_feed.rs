@@ -567,11 +567,13 @@ impl AudioFeeds {
     /// FFmpeg input arguments for the four streams in order:
     /// `N`: Game Audio, `N+1`: Voice Chat, `N+2`: System Audio, `N+3`: Microphone.
     pub fn input_args(&self) -> Vec<String> {
+        let use_input_tqs = ffmpeg_supports_input_thread_queue_size();
         let mut args = Vec::new();
         for port in self.ports {
+            if use_input_tqs {
+                args.extend(["-thread_queue_size".into(), "2048".into()]);
+            }
             args.extend([
-                "-thread_queue_size".into(),
-                "2048".into(),
                 // Raw PCM needs no probing; this keeps FFmpeg from waiting on it at startup.
                 "-probesize".into(),
                 "32".into(),
@@ -597,6 +599,51 @@ impl AudioFeeds {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// FFmpeg 9.1 removed `-thread_queue_size` as a demuxer/input option (keeping it only on the
+/// muxer/output side), so passing it before `-i` aborts FFmpeg immediately with exit code 234.
+/// Detect once per process whether the located FFmpeg still accepts input `-thread_queue_size`.
+fn parse_supports_input_thread_queue_size(help_output: &str) -> bool {
+    help_output.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("-thread_queue_size") && lower.contains("demuxer")
+    })
+}
+
+fn ffmpeg_supports_input_thread_queue_size() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    static SUPPORTS_INPUT_TQS: OnceLock<bool> = OnceLock::new();
+    *SUPPORTS_INPUT_TQS.get_or_init(|| {
+        let Some(ffmpeg) = truongclips_media::locate_binary("ffmpeg") else {
+            return false;
+        };
+        let args = [
+            std::ffi::OsString::from("-hide_banner"),
+            std::ffi::OsString::from("-h"),
+            std::ffi::OsString::from("long"),
+        ];
+        match truongclips_media::run_binary_cancellable(
+            &ffmpeg,
+            &args,
+            Duration::from_secs(5),
+            None,
+            512 * 1024,
+            64 * 1024,
+        ) {
+            Ok((_, stdout, stderr)) => {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&stdout),
+                    String::from_utf8_lossy(&stderr)
+                );
+                parse_supports_input_thread_queue_size(&text)
+            }
+            Err(_) => false,
+        }
+    })
 }
 
 fn accept_ffmpeg(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
@@ -1582,5 +1629,18 @@ mod tests {
         );
         assert_eq!(stereo.len(), MAX_PAD_FRAMES_PER_TICK * 2);
         assert_eq!(produced, MAX_PAD_FRAMES_PER_TICK as u64);
+    }
+
+    #[test]
+    fn detects_ffmpeg_input_thread_queue_size_support() {
+        let ff8_help = "Advanced per-file options (input and output):\n\
+                        -bitexact           bitexact mode\n\
+                        -thread_queue_size  set the maximum number of queued packets from the demuxer\n";
+        assert!(parse_supports_input_thread_queue_size(ff8_help));
+
+        let ff91_help = "-attach <filename>  add an attachment to the output file\n\
+                         -thread_queue_size  set the maximum number of queued packets per stream on the muxer\n\
+                         -muxdelay <seconds> set the maximum demux-decode delay\n";
+        assert!(!parse_supports_input_thread_queue_size(ff91_help));
     }
 }

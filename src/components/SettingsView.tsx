@@ -219,6 +219,7 @@ export const SettingsView: React.FC = () => {
     daemonStatus,
     audioDevices,
     macPermissions,
+    requestMacPermission,
     saveConfig,
     importConfigFromFile,
     refreshLibrary,
@@ -487,17 +488,18 @@ export const SettingsView: React.FC = () => {
           <div className="card">
             {(
               [
-                ['Screen Recording', 'Video', macPermissions.screen_recording, macPermissions.screen_settings_url],
-                ['System Audio', 'Game & voice apps', macPermissions.system_audio, macPermissions.audio_settings_url],
-                ['Microphone', 'Your voice', macPermissions.microphone, macPermissions.mic_settings_url],
+                ['screen', 'Screen Recording', 'Video', macPermissions.screen_recording, macPermissions.screen_settings_url],
+                ['audio', 'System Audio', 'Game & voice apps', macPermissions.system_audio, macPermissions.audio_settings_url],
+                ['microphone', 'Microphone', 'Your voice', macPermissions.microphone, macPermissions.mic_settings_url],
                 [
+                  'input_monitoring',
                   'Input Monitoring',
                   'Global hotkeys',
                   macPermissions.input_monitoring ?? 'granted',
                   macPermissions.input_monitoring_settings_url || INPUT_MONITORING_SETTINGS_URL,
                 ],
               ] as const
-            ).map(([title, sub, state, url]) => (
+            ).map(([kind, title, sub, state, url]) => (
               <div key={title} className="folder-row">
                 <div className="stack">
                   <div className="row" style={{ gap: 8 }}>
@@ -511,9 +513,28 @@ export const SettingsView: React.FC = () => {
                 <button
                   type="button"
                   className="button"
-                  onClick={() => openMacSetting(url)}
+                  onClick={() => {
+                    if (state === 'granted') {
+                      openMacSetting(url);
+                      return;
+                    }
+                    void (async () => {
+                      const updated = await requestMacPermission(kind);
+                      const nextState =
+                        kind === 'screen'
+                          ? updated?.screen_recording
+                          : kind === 'audio'
+                            ? updated?.system_audio
+                            : kind === 'microphone'
+                              ? updated?.microphone
+                              : updated?.input_monitoring;
+                      if (nextState !== 'granted') {
+                        openMacSetting(url);
+                      }
+                    })();
+                  }}
                 >
-                  <ExternalLink size={13} /> Open Settings
+                  <ExternalLink size={13} /> {state === 'granted' ? 'Open Settings' : 'Allow'}
                 </button>
               </div>
             ))}

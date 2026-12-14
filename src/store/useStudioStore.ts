@@ -82,6 +82,8 @@ interface StudioState {
   saveConfig: (next: AppConfig, options?: { silent?: boolean }) => Promise<void>;
   importConfig: (rawJson: string) => Promise<AppConfig>;
   importConfigFromFile: (inputPath: string) => Promise<AppConfig>;
+  refreshMacPermissions: () => Promise<MacPermissionStatus | null>;
+  requestMacPermission: (kind: api.MacPermissionKind) => Promise<MacPermissionStatus | null>;
   dismissMacPostUpdateModal: () => Promise<void>;
 }
 
@@ -92,6 +94,7 @@ let daemonReqSeq = 0;
 let libraryReqSeq = 0;
 let configReqSeq = 0;
 let uiTriggerSavesInFlight = 0;
+let macModalDismissed = false;
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeView: 'library',
@@ -547,7 +550,37 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return imported;
   },
 
+  refreshMacPermissions: async () => {
+    try {
+      const next = await api.getMacPermissions();
+      if (!next) return null;
+      const merged = macModalDismissed
+        ? { ...next, post_update_regrant_recommended: false }
+        : next;
+      set({ macPermissions: merged });
+      return merged;
+    } catch {
+      return null;
+    }
+  },
+
+  requestMacPermission: async (kind) => {
+    try {
+      const next = await api.requestMacPermission(kind);
+      if (!next) return null;
+      const merged = macModalDismissed
+        ? { ...next, post_update_regrant_recommended: false }
+        : next;
+      set({ macPermissions: merged });
+      return merged;
+    } catch (err) {
+      get().pushToast('error', String(err));
+      return null;
+    }
+  },
+
   dismissMacPostUpdateModal: async () => {
+    macModalDismissed = true;
     try {
       if (api.isTauriRuntime()) {
         await api.dismissPostUpdateMarker();

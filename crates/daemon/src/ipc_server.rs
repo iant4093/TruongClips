@@ -486,7 +486,7 @@ impl DaemonState {
 
         // 5. Sync pause state cleanly (detaching any child to stop off-lock without clobbering
         //    a child already detached by display reconfiguration above)
-        let should_pause = !self.replay_enabled || self.sensitive_paused || self.low_disk_paused;
+        let should_pause = self.should_pause_ring();
         if let Some(prev) = self.capture.set_paused(should_pause) {
             effects.ring_children_to_stop.push(prev);
         }
@@ -530,6 +530,15 @@ impl DaemonState {
         effects.orphaned_ring_child = self.capture.tick();
 
         effects
+    }
+
+    fn should_pause_ring(&self) -> bool {
+        !self.replay_enabled
+            || self.sensitive_paused
+            || self.low_disk_paused
+            || (cfg!(target_os = "macos")
+                && (self.recorder_state == RecorderState::RecordingSession
+                    || self.session_finalizing.load(Ordering::Acquire) > 0))
     }
 
     fn play_chime(&self, kind: ChimeKind) {
@@ -1401,8 +1410,7 @@ async fn dispatch_request(
                     guard
                         .capture
                         .reconfigure(ring_dir, &cfg, &gpu, &mons_cached, &preprobed);
-                let should_pause =
-                    !guard.replay_enabled || guard.sensitive_paused || guard.low_disk_paused;
+                let should_pause = guard.should_pause_ring();
                 let paused_child = guard.capture.set_paused(should_pause);
                 if !guard.replay_enabled && guard.recorder_state != RecorderState::RecordingSession
                 {
@@ -1452,7 +1460,7 @@ async fn dispatch_request(
                 }
                 guard.replay_enabled = enabled;
                 guard.config.buffer.enabled = enabled;
-                let should_pause = !enabled || guard.sensitive_paused || guard.low_disk_paused;
+                let should_pause = guard.should_pause_ring();
                 let detached = guard.capture.set_paused(should_pause);
                 if !enabled {
                     if guard.recorder_state != RecorderState::RecordingSession {
@@ -1783,6 +1791,7 @@ async fn dispatch_request(
                 Start {
                     _job: JobGuard,
                     _start_guard: AtomicFlagGuard,
+                    ring_child_to_stop: Option<DetachedRingChild>,
                     raw_dest: PathBuf,
                     reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
                     game: String,
@@ -1875,13 +1884,23 @@ async fn dispatch_request(
                             &guard.config.naming_template,
                             &ctx,
                         );
+                        // On macOS, ScreenCaptureKit (`SLSDisplayStreamCreateProxying`) stalls when
+                        // two AVFoundation screen captures from the same app bundle run at once;
+                        // pause and release the ring capture before spawning the session recorder.
+                        let profile = guard.capture.active_profile().cloned();
+                        let ring_child_to_stop = if cfg!(target_os = "macos") {
+                            guard.capture.set_paused(true)
+                        } else {
+                            None
+                        };
                         break TogglePlan::Start {
                             _job: JobGuard::acquire(&guard.in_flight_jobs),
                             _start_guard: start_guard,
+                            ring_child_to_stop,
                             raw_dest,
                             reserved: Arc::clone(&guard.reserved_dest_paths),
                             game,
-                            profile: guard.capture.active_profile().cloned(),
+                            profile,
                             config: Box::new(guard.config.clone()),
                             gpu: guard.gpu.clone(),
                             monitors: guard.monitors_cached.clone(),
@@ -1902,6 +1921,7 @@ async fn dispatch_request(
                 TogglePlan::Start {
                     _job,
                     _start_guard,
+                    ring_child_to_stop,
                     raw_dest,
                     reserved,
                     game,
@@ -1912,9 +1932,13 @@ async fn dispatch_request(
                     preprobed,
                 } => {
                     let mut start_guard = Some(_start_guard);
-                    // Reserve unique path + spawn FFmpeg + acquire SleepGuard completely off-lock.
+                    // Reserve unique path + stop conflicting macOS ring stream + spawn FFmpeg +
+                    // acquire SleepGuard completely off-lock.
                     let prevent_sleep = config.daemon.prevent_sleep_while_active;
                     let spawned_res = tokio::task::spawn_blocking(move || {
+                        if let Some(prev_ring) = ring_child_to_stop {
+                            prev_ring.stop_blocking();
+                        }
                         let dest_res = reserve_unique_dest_path(raw_dest, &reserved);
                         let handle = if cfg!(test) {
                             None
@@ -1938,7 +1962,13 @@ async fn dispatch_request(
                     let (handle, dest_res, sleep_guard) = match spawned_res {
                         Ok(Ok(v)) => v,
                         Ok(Err(err)) => {
-                            state.read().await.play_chime(ChimeKind::Warning);
+                            drop(start_guard.take());
+                            {
+                                let mut guard = state.write().await;
+                                let should_pause = guard.should_pause_ring();
+                                let _ = guard.capture.set_paused(should_pause);
+                                guard.play_chime(ChimeKind::Warning);
+                            }
                             return (
                                 IpcResponse::Error {
                                     code: "session_start_failed".into(),
@@ -1948,7 +1978,13 @@ async fn dispatch_request(
                             );
                         }
                         Err(err) => {
-                            state.read().await.play_chime(ChimeKind::Warning);
+                            drop(start_guard.take());
+                            {
+                                let mut guard = state.write().await;
+                                let should_pause = guard.should_pause_ring();
+                                let _ = guard.capture.set_paused(should_pause);
+                                guard.play_chime(ChimeKind::Warning);
+                            }
                             return (
                                 IpcResponse::Error {
                                     code: "session_start_failed".into(),
@@ -2017,6 +2053,12 @@ async fn dispatch_request(
                             drop(res_guard);
                         })
                         .await;
+                        drop(start_guard.take());
+                        if cfg!(target_os = "macos") {
+                            let mut guard = state.write().await;
+                            let should_pause = guard.should_pause_ring();
+                            let _ = guard.capture.set_paused(should_pause);
+                        }
                         return (
                             IpcResponse::Error {
                                 code: code.into(),
@@ -2101,6 +2143,15 @@ async fn dispatch_request(
                             message: "Recording stopped.".into(),
                         }
                     };
+                    drop(_fin_guard);
+                    if cfg!(target_os = "macos") {
+                        let mut guard = state.write().await;
+                        if !guard.shutting_down {
+                            let should_pause = guard.should_pause_ring();
+                            let _ = guard.capture.set_paused(should_pause);
+                            let _ = guard.capture.tick();
+                        }
+                    }
                     (resp, false)
                 }
             }

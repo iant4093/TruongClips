@@ -1704,6 +1704,7 @@ fn probe_avfoundation_indices(
             .unwrap_or(0),
         _ => 0,
     };
+    let target_label = format!("Capture screen {desired_screen_num}");
 
     if let Some(ffmpeg) = locate_binary("ffmpeg") {
         let probe_args: Vec<std::ffi::OsString> = [
@@ -1732,7 +1733,7 @@ fn probe_avfoundation_indices(
             let mut first_screen: Option<String> = None;
             let mut matched_screen: Option<String> = None;
             let mut first_audio: Option<String> = None;
-            let target_label = format!("Capture screen {desired_screen_num}");
+            let target_prefix = format!("{target_label} ");
 
             for line in stderr.lines() {
                 if line.contains("AVFoundation video devices:") {
@@ -1758,7 +1759,7 @@ fn probe_avfoundation_indices(
                                 if first_screen.is_none() {
                                     first_screen = Some(idx_str.to_string());
                                 }
-                                if rest == target_label {
+                                if rest == target_label || rest.starts_with(&target_prefix) {
                                     matched_screen = Some(idx_str.to_string());
                                 }
                             } else if in_audio && first_audio.is_none() {
@@ -1773,7 +1774,9 @@ fn probe_avfoundation_indices(
             }
         }
     }
-    ("0".to_string(), Some("0".to_string()))
+    // Never fall back to device index `"0"` (which is typically the FaceTime webcam on Macs);
+    // fall back to AVFoundation's screen device name so the camera is never opened by mistake.
+    (target_label, None)
 }
 
 fn is_hardware_encoder_backend(backend: EncoderBackend) -> bool {
@@ -2509,6 +2512,8 @@ fn build_capture_profiles(
             "bt709".to_string(),
             "-colorspace".to_string(),
             "bt709".to_string(),
+            "-color_range".to_string(),
+            "tv".to_string(),
         ];
         let mut vt_video_args = video_encode_args(
             Some(scale_vf.clone()),

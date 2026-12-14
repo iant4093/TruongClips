@@ -18,6 +18,19 @@ pub fn system_tap_permission_state() -> Option<bool> {
     }
 }
 
+/// Probes/triggers macOS System Audio Recording permission by creating and immediately destroying
+/// a minimal global Core Audio process tap. Returns `true` if macOS allowed the tap.
+pub fn probe_or_request_system_tap_access() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        imp::probe_or_request_system_tap_access()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 /// macOS `CATapDescription` natively excludes an arbitrary list of processes in a single tap.
 pub const fn supports_multi_exclude() -> bool {
     cfg!(target_os = "macos")
@@ -411,8 +424,6 @@ mod imp {
         static kCFTypeArrayCallBacks: CFArrayCallBacks;
         static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
         static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
-        static kCFBooleanTrue: CFTypeRef;
-        static kCFBooleanFalse: CFTypeRef;
         fn CFStringCreateWithCString(
             alloc: CFTypeRef,
             c_str: *const c_char,
@@ -1015,6 +1026,10 @@ mod imp {
         tap_desc: Id,
         /// Default-device property this stream follows, and the device it was opened on.
         followed: (u32, AudioObjectID),
+        /// For input microphones, whether TCC Microphone access was already granted when opened.
+        /// If access is granted later while the stream is open, `default_changed()` triggers a
+        /// clean reopen so Core Audio exits its muted-zeros state immediately.
+        mic_was_authorized: bool,
         pub sample_rate: u32,
         pub channels: u16,
     }
@@ -1118,7 +1133,16 @@ mod imp {
             } else {
                 (kAudioHardwarePropertyDefaultInputDevice, device)
             };
-            Self::start(device, fmt, None, None, std::ptr::null_mut(), followed)
+            let mic_was_authorized = crate::microphone_authorization_status() == 3;
+            Self::start(
+                device,
+                fmt,
+                None,
+                None,
+                std::ptr::null_mut(),
+                followed,
+                mic_was_authorized,
+            )
         }
 
         pub fn open_system_tap() -> Result<Self, String> {
@@ -1207,7 +1231,15 @@ mod imp {
             };
 
             let uuid = unsafe { send0(desc, "UUID") };
-            let tap_uid = unsafe { send0(uuid, "UUIDString") } as CFTypeRef;
+            let tap_uid = if !uuid.is_null() {
+                unsafe { send0(uuid, "UUIDString") as CFTypeRef }
+            } else {
+                std::ptr::null()
+            };
+            if tap_uid.is_null() {
+                cleanup_tap(desc);
+                return Err("Could not read the system audio tap UUID".into());
+            }
             let output_dev: Option<AudioObjectID> = get_property(
                 kAudioObjectSystemObject,
                 kAudioHardwarePropertyDefaultOutputDevice,
@@ -1236,6 +1268,7 @@ mod imp {
             let v_agg_uid = cf_str(&agg_uid);
             let v_name = cf_str("TruongClips System Audio");
             let one: i32 = 1;
+            let zero: i32 = 0;
             let v_one = unsafe {
                 CFNumberCreate(
                     std::ptr::null(),
@@ -1243,7 +1276,13 @@ mod imp {
                     &one as *const i32 as *const c_void,
                 )
             };
-            let (t, f) = unsafe { (kCFBooleanTrue, kCFBooleanFalse) };
+            let v_zero = unsafe {
+                CFNumberCreate(
+                    std::ptr::null(),
+                    kCFNumberSInt32Type,
+                    &zero as *const i32 as *const c_void,
+                )
+            };
             let sub = unsafe { cf_dict(&[(k_uid, output_uid)]) };
             let subs = unsafe { cf_array(&[sub]) };
             let tap_entry = unsafe { cf_dict(&[(k_uid, tap_uid), (k_drift, v_one)]) };
@@ -1253,9 +1292,9 @@ mod imp {
                     (k_name, v_name),
                     (k_uid, v_agg_uid),
                     (k_master, output_uid),
-                    (k_private, t),
-                    (k_stacked, f),
-                    (k_autostart, t),
+                    (k_private, v_one),
+                    (k_stacked, v_zero),
+                    (k_autostart, v_one),
                     (k_subdevices, subs),
                     (k_taps, taps),
                 ])
@@ -1269,6 +1308,7 @@ mod imp {
                     tap_entry,
                     subs,
                     sub,
+                    v_zero,
                     v_one,
                     v_name,
                     v_agg_uid,
@@ -1296,7 +1336,15 @@ mod imp {
             }
 
             // On failure `start` releases the aggregate device, tap and description itself.
-            Self::start(aggregate, fmt, Some(aggregate), Some(tap), desc, followed)
+            Self::start(
+                aggregate,
+                fmt,
+                Some(aggregate),
+                Some(tap),
+                desc,
+                followed,
+                true,
+            )
         }
 
         fn start(
@@ -1306,6 +1354,7 @@ mod imp {
             tap: Option<AudioObjectID>,
             tap_desc: Id,
             followed: (u32, AudioObjectID),
+            mic_was_authorized: bool,
         ) -> Result<Self, String> {
             let release_all = || unsafe {
                 if let Some(a) = aggregate {
@@ -1378,12 +1427,16 @@ mod imp {
                 tap,
                 tap_desc,
                 followed,
+                mic_was_authorized,
                 sample_rate,
                 channels: channels as u16,
             })
         }
 
         pub fn default_changed(&self) -> bool {
+            if !self.mic_was_authorized && crate::microphone_authorization_status() == 3 {
+                return true;
+            }
             if self.followed.0 == 0 {
                 return false;
             }
@@ -1405,6 +1458,39 @@ mod imp {
             }
             Ok(())
         }
+    }
+
+    pub fn probe_or_request_system_tap_access() -> bool {
+        let pool = unsafe { objc_autoreleasePoolPush() };
+        let ok = (|| {
+            let tap_class = class("CATapDescription");
+            if tap_class.is_null() {
+                return false;
+            }
+            let empty = unsafe { send0(class("NSMutableArray"), "array") };
+            let desc = unsafe { send0(tap_class, "alloc") };
+            let desc = unsafe { send_id(desc, "initStereoGlobalTapButExcludeProcesses:", empty) };
+            if desc.is_null() {
+                return false;
+            }
+            unsafe {
+                send_bool(desc, "setPrivate:", true);
+                send_isize(desc, "setMuteBehavior:", 0);
+            }
+            let mut tap: AudioObjectID = 0;
+            let status = unsafe { AudioHardwareCreateProcessTap(desc, &mut tap) };
+            let granted = status == 0 && tap != 0;
+            if granted {
+                SYSTEM_TAP_STATUS.store(1, Ordering::Relaxed);
+                unsafe { AudioHardwareDestroyProcessTap(tap) };
+            } else {
+                SYSTEM_TAP_STATUS.store(2, Ordering::Relaxed);
+            }
+            unsafe { send0(desc, "release") };
+            granted
+        })();
+        unsafe { objc_autoreleasePoolPop(pool) };
+        ok
     }
 
     impl Drop for CoreAudioStream {

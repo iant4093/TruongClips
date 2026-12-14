@@ -20,7 +20,7 @@ use truongclips_core::{
     CaptureTarget, ClipEditPayload, ClipEditRecord, ClipRecord, CollectionRecord,
     CompetingRecorderSummary, DaemonStatus, ExportJobRecord, ExportPreset, IpcRequest, IpcResponse,
     LibrarySearchHit, LiveBufferInfo, MacPermissionStatus, MonitorSummary, NewClip, PlatformKind,
-    StorageBreakdownEntry, TagRecord, TranscriptRecord,
+    StorageBreakdownEntry, TagRecord, TccGrantState, TranscriptRecord,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -774,9 +774,42 @@ pub async fn create_live_snapshot(state: State<'_, AppState>) -> Result<LiveBuff
     }
 }
 
+async fn merged_mac_permissions(state: &AppState) -> MacPermissionStatus {
+    let mut status = truongclips_platform_mac::check_tcc_permissions(state.data_dir());
+    if let Ok(IpcResponse::MacPermissions(daemon_status)) = ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::GetMacPermissions,
+        std::time::Duration::from_millis(800),
+    )
+    .await
+    {
+        if daemon_status.system_audio == TccGrantState::DeniedOrStale {
+            status.system_audio = TccGrantState::DeniedOrStale;
+            status.post_update_regrant_recommended = true;
+        }
+    }
+    status
+}
+
 #[tauri::command]
-pub fn get_mac_permissions(state: State<'_, AppState>) -> MacPermissionStatus {
-    truongclips_platform_mac::check_tcc_permissions(state.data_dir())
+pub async fn get_mac_permissions(
+    state: State<'_, AppState>,
+) -> Result<MacPermissionStatus, String> {
+    Ok(merged_mac_permissions(&state).await)
+}
+
+#[tauri::command]
+pub async fn request_mac_permission(
+    state: State<'_, AppState>,
+    kind: String,
+) -> Result<MacPermissionStatus, String> {
+    let kind_owned = kind.trim().to_ascii_lowercase();
+    tokio::task::spawn_blocking(move || {
+        truongclips_platform_mac::request_tcc_permission(&kind_owned)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(merged_mac_permissions(&state).await)
 }
 
 #[tauri::command]

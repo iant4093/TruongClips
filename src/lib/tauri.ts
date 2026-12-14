@@ -125,9 +125,15 @@ export const detectCompetingRecorders = () =>
 export const stopCompetingRecorder = (pid: number) =>
   invoke<string>('stop_competing_recorder', { pid });
 export const createLiveSnapshot = () => invoke<LiveBufferInfo>('create_live_snapshot');
+export type MacPermissionKind = 'screen' | 'audio' | 'microphone' | 'input_monitoring';
+
 export const getMacPermissions = () =>
   isTauriRuntime()
     ? invoke<MacPermissionStatus>('get_mac_permissions')
+    : Promise.resolve(null);
+export const requestMacPermission = (kind: MacPermissionKind) =>
+  isTauriRuntime()
+    ? invoke<MacPermissionStatus>('request_mac_permission', { kind })
     : Promise.resolve(null);
 export const dismissPostUpdateMarker = () => invoke<void>('dismiss_post_update_marker');
 

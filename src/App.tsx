@@ -91,6 +91,8 @@ export const App: React.FC = () => {
     refreshLibrary,
     openClipInEditor,
     dismissToast,
+    refreshMacPermissions,
+    requestMacPermission,
     dismissMacPostUpdateModal,
     pushToast,
     triggerSaveReplay,
@@ -167,11 +169,16 @@ export const App: React.FC = () => {
   }, [refreshDaemon]);
 
   // Pick up clips saved while the window was closed/hidden to tray immediately on reopen,
+  // refresh macOS permission badges when returning from System Settings,
   // and clear visit-only New badges once hidden if all new clips were already seen.
   useEffect(() => {
     let lastFocusRefresh = Date.now();
     const onFocus = () => {
-      if (document.hidden || Date.now() - lastFocusRefresh < 5000) return;
+      if (document.hidden) return;
+      if (useStudioStore.getState().appInfo?.platform === 'mac_os') {
+        void refreshMacPermissions();
+      }
+      if (Date.now() - lastFocusRefresh < 5000) return;
       lastFocusRefresh = Date.now();
       void refreshLibrary();
     };
@@ -181,6 +188,9 @@ export const App: React.FC = () => {
       } else {
         lastFocusRefresh = Date.now();
         void refreshLibrary();
+        if (useStudioStore.getState().appInfo?.platform === 'mac_os') {
+          void refreshMacPermissions();
+        }
       }
     };
     window.addEventListener('focus', onFocus);
@@ -189,7 +199,7 @@ export const App: React.FC = () => {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [refreshLibrary, syncHighlightedNewClips]);
+  }, [refreshLibrary, refreshMacPermissions, syncHighlightedNewClips]);
 
   // React immediately when the corner post-clip toast requests opening a clip or when background
   // saves finish while the main window is open.
@@ -540,25 +550,39 @@ export const App: React.FC = () => {
             <div className="stack" style={{ gap: 8 }}>
               {(
                 [
-                  ['Screen Recording', macPermissions.screen_recording, macPermissions.screen_settings_url],
-                  ['System Audio', macPermissions.system_audio, macPermissions.audio_settings_url],
-                  ['Microphone', macPermissions.microphone, macPermissions.mic_settings_url],
+                  ['screen', 'Screen Recording', macPermissions.screen_recording, macPermissions.screen_settings_url],
+                  ['audio', 'System Audio', macPermissions.system_audio, macPermissions.audio_settings_url],
+                  ['microphone', 'Microphone', macPermissions.microphone, macPermissions.mic_settings_url],
                   [
+                    'input_monitoring',
                     'Input Monitoring (Hotkeys)',
                     macPermissions.input_monitoring ?? 'granted',
                     macPermissions.input_monitoring_settings_url ||
                       'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent',
                   ],
                 ] as const
-              ).map(([label, state, url]) => (
+              ).map(([kind, label, state, url]) => (
                 <button
                   key={label}
                   type="button"
                   className="button row-between"
                   onClick={() => {
-                    if (isTauriRuntime()) {
-                      void openShellUrl(url).catch((err) => pushToast('error', String(err)));
-                    }
+                    if (!isTauriRuntime()) return;
+                    void (async () => {
+                      const updated =
+                        state !== 'granted' ? await requestMacPermission(kind) : macPermissions;
+                      const nextState =
+                        kind === 'screen'
+                          ? updated?.screen_recording
+                          : kind === 'audio'
+                            ? updated?.system_audio
+                            : kind === 'microphone'
+                              ? updated?.microphone
+                              : updated?.input_monitoring;
+                      if (nextState !== 'granted') {
+                        await openShellUrl(url).catch((err) => pushToast('error', String(err)));
+                      }
+                    })();
                   }}
                 >
                   <span className="row" style={{ gap: 6 }}>

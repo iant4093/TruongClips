@@ -38,6 +38,7 @@
     "allow-delete-custom-caption-font",
     "allow-create-live-snapshot",
     "allow-get-mac-permissions",
+    "allow-request-mac-permission",
     "allow-dismiss-post-update-marker",
     "allow-get-config",
     "allow-update-config",
