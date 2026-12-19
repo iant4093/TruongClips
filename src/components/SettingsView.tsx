@@ -18,6 +18,7 @@ import type { AppConfig } from '../types/ipc';
 import { UpdateCard } from './UpdateCard';
 import { Dropdown } from './Dropdown';
 import { RelinkModal } from './RelinkModal';
+import { ThemePicker } from '../theme/ThemePicker';
 
 const INPUT_MONITORING_SETTINGS_URL =
   'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent';
@@ -1146,6 +1147,13 @@ export const SettingsView: React.FC = () => {
           </span>
         </div>
       )}
+
+      <div className="section-title">Theme</div>
+      <div className="card">
+        <div className="card-body">
+          <ThemePicker />
+        </div>
+      </div>
 
       <div className="section-title">Backup &amp; restore</div>
       <div className="card">
