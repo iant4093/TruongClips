@@ -40,6 +40,9 @@ truongclips-platform-mac = { path = "crates/platform-mac" }
 truongclips-media = { path = "crates/media" }
 truongclips-ai-local = { path = "crates/ai-local" }
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 

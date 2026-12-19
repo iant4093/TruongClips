@@ -215,7 +215,7 @@ async function stageWindows() {
     '  foreach ($e in $zip.Entries) {',
     "    $norm = $e.FullName -replace '\\\\', '/'",
     "    if ($norm.StartsWith('/') -or $norm.Contains('..')) { throw \"Unsafe ZIP entry: $norm\" }",
-    "    $leaf = [System.IO.Path]::GetFileName($norm).ToLowerInvariant()",
+    '    $leaf = [System.IO.Path]::GetFileName($norm).ToLowerInvariant()',
     "    if ($leaf -eq 'ffmpeg.exe' -or $leaf -eq 'ffprobe.exe') {",
     `      $dst = Join-Path '${stageDir.replace(/'/g, "''")}' $leaf`,
     '      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dst, $true)',
@@ -247,7 +247,13 @@ function extractSafeMacBinary(zipPath, targetName, outPath) {
   // then stream ONLY the matched regular binary via `unzip -p` (zero directory/symlink creation).
   const listing = execFileSync('unzip', ['-Z', '-s', zipPath], { encoding: 'utf8' })
     .split(/\r?\n/)
-    .filter((line) => line.length > 0 && !line.startsWith('Archive:') && !line.startsWith('Zip file size:') && !/^\d+\s+files?,/.test(line));
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !line.startsWith('Archive:') &&
+        !line.startsWith('Zip file size:') &&
+        !/^\d+\s+files?,/.test(line),
+    );
   let matchedEntry = null;
   for (const line of listing) {
     // Format: `<mode> <ver> <os> <size> <attr> <method> <date> <time> <name>`
@@ -279,7 +285,9 @@ function extractSafeMacBinary(zipPath, targetName, outPath) {
     maxBuffer: 256 * 1024 * 1024,
   });
   if (!binary || binary.length < 1024 * 1024) {
-    throw new Error(`Extracted '${targetName}' from ${zipPath} looks truncated (${binary?.length ?? 0} bytes)`);
+    throw new Error(
+      `Extracted '${targetName}' from ${zipPath} looks truncated (${binary?.length ?? 0} bytes)`,
+    );
   }
   const ws = createWriteStream(outPath, { flags: 'wx', mode: 0o755 });
   return new Promise((resolvePromise, rejectPromise) => {
@@ -300,12 +308,10 @@ async function stageMacOs() {
   // Pinned immutable Apple Silicon (arm64) FFmpeg 9.1 & FFprobe with VideoToolbox, AVFoundation, libx264, SVT-AV1.
   const PINNED_FFMPEG_URL =
     'https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip';
-  const PINNED_FFMPEG_SHA =
-    '1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1';
+  const PINNED_FFMPEG_SHA = '1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1';
   const PINNED_FFPROBE_URL =
     'https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffprobe.zip';
-  const PINNED_FFPROBE_SHA =
-    '6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd';
+  const PINNED_FFPROBE_SHA = '6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd';
 
   const ffmpegUrl = customFfmpeg || PINNED_FFMPEG_URL;
   const ffprobeUrl = customFfprobe || PINNED_FFPROBE_URL;
@@ -445,7 +451,9 @@ async function stageSherpaWindows() {
 
   await downloadFile(PINNED_URL, archivePath, PINNED_SHA);
 
-  console.log('[sidecars] Extracting Windows static sherpa-onnx-offline (NVIDIA Parakeet runtime)...');
+  console.log(
+    '[sidecars] Extracting Windows static sherpa-onnx-offline (NVIDIA Parakeet runtime)...',
+  );
   const staged = extractSafeTarBz2Members(
     archivePath,
     {
@@ -506,7 +514,9 @@ async function stageSherpaMacOs() {
 
   commitVerifiedBinary(dylibStaged, join(targetDir, 'libonnxruntime.dylib'));
   commitVerifiedBinary(binStaged, sherpaDest);
-  console.log(`[sidecars] Staged & ad-hoc signed macOS arm64 sherpa-onnx-offline into ${targetDir}`);
+  console.log(
+    `[sidecars] Staged & ad-hoc signed macOS arm64 sherpa-onnx-offline into ${targetDir}`,
+  );
 }
 
 try {

@@ -5,15 +5,16 @@ import { useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 
-const isTauri = (): boolean =>
-  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 export type MiniTone = 'ok' | 'warn' | 'danger' | 'info' | 'muted';
 
 /** Hides the mini view (Escape, or after a button opened the main window). */
 export function hideMiniView(): void {
   if (!isTauri()) return;
-  void getCurrentWebviewWindow().hide().catch(() => {});
+  void getCurrentWebviewWindow()
+    .hide()
+    .catch(() => {});
 }
 
 /**
@@ -67,11 +68,21 @@ interface MiniViewProps {
   actions?: ReactNode;
   /** Opens the main window; the mini view hides itself afterwards. */
   onOpen: () => Promise<unknown> | void;
+  /** Quits through `quit.rs`: `invoke('request_quit')`, which asks first while something runs. */
   onQuit: () => Promise<unknown> | void;
   error?: string | null;
 }
 
-export function MiniView({ name, icon, status, children, actions, onOpen, onQuit, error }: MiniViewProps) {
+export function MiniView({
+  name,
+  icon,
+  status,
+  children,
+  actions,
+  onOpen,
+  onQuit,
+  error,
+}: MiniViewProps) {
   return (
     <div className="app-window-frame mini-view">
       <div className="mini-view-header">

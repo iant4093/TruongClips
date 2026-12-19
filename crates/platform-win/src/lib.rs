@@ -1140,7 +1140,7 @@ impl AppDetector for WinAppDetector {
                     return BOOL(0);
                 }
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let monitors = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+                    let monitors = unsafe { &mut *(lparam.0 as *mut Vec<MonitorInfo>) };
                     if let Some(mon) = monitor_info_from_hmonitor(hmon) {
                         monitors.push(mon);
                     }

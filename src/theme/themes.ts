@@ -15,8 +15,8 @@
  * same app follow a change made in any of them.
  *
  * The choice is saved twice: in localStorage, read at once for the first paint,
- * and through the app's `get_theme` / `set_theme` commands (desktop-shell/theme.rs)
- * in its config folder, which survives updates when the web view's storage may not.
+ * and through the app's `get_theme` / `set_theme` commands (desktop-shell/settings_file.rs)
+ * in its settings.json, which survives updates when the web view's storage may not.
  */
 
 import { invoke } from '@tauri-apps/api/core';
@@ -97,7 +97,13 @@ const toHex = ([r, g, b]: [number, number, number]) => `#${hex2(r)}${hex2(g)}${h
 
 function parseHex(hex: string): [number, number, number] {
   const h = hex.replace('#', '');
-  const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
+  const full =
+    h.length === 3
+      ? h
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : h;
   return [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16)) as [number, number, number];
 }
 
@@ -125,7 +131,9 @@ export function tintedGray(theme: Theme, level: number): string {
 function mixHex(a: string, b: string, t: number): string {
   const pa = parseHex(a);
   const pb = parseHex(b);
-  return toHex([0, 1, 2].map((i) => Math.round(pa[i] + (pb[i] - pa[i]) * t)) as [number, number, number]);
+  return toHex(
+    [0, 1, 2].map((i) => Math.round(pa[i] + (pb[i] - pa[i]) * t)) as [number, number, number],
+  );
 }
 
 /** CSS variables a theme sets. The default theme returns an empty map. */

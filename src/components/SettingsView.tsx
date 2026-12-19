@@ -15,7 +15,7 @@ import { displayHotkey, formatBytes } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig } from '../types/ipc';
-import { UpdateCard } from './UpdateCard';
+import { UpdateSettingsCard } from './UpdateSettingsCard';
 import { Dropdown } from './Dropdown';
 import { RelinkModal } from './RelinkModal';
 import { ThemePicker } from '../theme/ThemePicker';
@@ -233,9 +233,7 @@ export const SettingsView: React.FC = () => {
     duration_secs: String(config?.buffer.duration_secs ?? 120),
     low_disk_threshold_gb: String(config?.buffer.low_disk_threshold_gb ?? 5),
   });
-  const [voiceAppsText, setVoiceAppsText] = useState(
-    (config?.audio.voice_apps ?? []).join(', '),
-  );
+  const [voiceAppsText, setVoiceAppsText] = useState((config?.audio.voice_apps ?? []).join(', '));
   const [recordingHotkey, setRecordingHotkey] = useState<HotkeyField | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -424,7 +422,8 @@ export const SettingsView: React.FC = () => {
     ? String(currentDuration)
     : 'custom';
   const currentCacheMb = draft?.buffer.max_disk_cache_mb ?? 4096;
-  const effectiveCacheDir = draft?.buffer.cache_dir || appInfo?.default_cache_dir || 'Default cache folder';
+  const effectiveCacheDir =
+    draft?.buffer.cache_dir || appInfo?.default_cache_dir || 'Default cache folder';
 
   const openMacSetting = (url: string) => {
     if (!api.isTauriRuntime()) return;
@@ -443,9 +442,7 @@ export const SettingsView: React.FC = () => {
       <div className="view-header">
         <div>
           <h2>Settings</h2>
-          <div className="view-subtitle">
-            {unsaved ? 'Unsaved changes' : 'All changes saved'}
-          </div>
+          <div className="view-subtitle">{unsaved ? 'Unsaved changes' : 'All changes saved'}</div>
         </div>
         {draft && (
           <div className="view-actions">
@@ -467,9 +464,7 @@ export const SettingsView: React.FC = () => {
           <div className="card-body row-between">
             <div className="stack" style={{ gap: 2 }}>
               <strong>Video tools are missing</strong>
-              <span className="muted">
-                Reinstall TruongClips to fix exports and trimming.
-              </span>
+              <span className="muted">Reinstall TruongClips to fix exports and trimming.</span>
             </div>
             <div className="row" style={{ gap: 6 }}>
               <span className={`badge ${appInfo?.ffmpeg_available ? 'badge-ok' : 'badge-warn'}`}>
@@ -490,9 +485,27 @@ export const SettingsView: React.FC = () => {
           <div className="card">
             {(
               [
-                ['screen', 'Screen Recording', 'Video', macPermissions.screen_recording, macPermissions.screen_settings_url],
-                ['audio', 'System Audio', 'Game & voice apps', macPermissions.system_audio, macPermissions.audio_settings_url],
-                ['microphone', 'Microphone', 'Your voice', macPermissions.microphone, macPermissions.mic_settings_url],
+                [
+                  'screen',
+                  'Screen Recording',
+                  'Video',
+                  macPermissions.screen_recording,
+                  macPermissions.screen_settings_url,
+                ],
+                [
+                  'audio',
+                  'System Audio',
+                  'Game & voice apps',
+                  macPermissions.system_audio,
+                  macPermissions.audio_settings_url,
+                ],
+                [
+                  'microphone',
+                  'Microphone',
+                  'Your voice',
+                  macPermissions.microphone,
+                  macPermissions.mic_settings_url,
+                ],
                 [
                   'input_monitoring',
                   'Input Monitoring',
@@ -638,7 +651,11 @@ export const SettingsView: React.FC = () => {
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>{isMac ? 'Keep running in menu bar when closed' : 'Keep running in system tray when closed'}</div>
+              <div>
+                {isMac
+                  ? 'Keep running in menu bar when closed'
+                  : 'Keep running in system tray when closed'}
+              </div>
               <div className="toggle-description">
                 {isMac
                   ? 'Hides window to the menu bar and keeps recording.'
@@ -716,7 +733,8 @@ export const SettingsView: React.FC = () => {
             <div>
               <div>Start when I log in</div>
               <div className="toggle-description">
-                Opens in the tray and starts recording {draft?.daemon.startup_delay_secs ?? 20}s after login
+                Opens in the tray and starts recording {draft?.daemon.startup_delay_secs ?? 20}s
+                after login
               </div>
             </div>
             <input
@@ -741,9 +759,7 @@ export const SettingsView: React.FC = () => {
               const defMic = mics.find((d) => d.is_default);
               const curId = draft?.audio.mic_device_id ?? '__default__';
               const val =
-                curId !== '__default__' && mics.some((m) => m.id === curId)
-                  ? curId
-                  : '__default__';
+                curId !== '__default__' && mics.some((m) => m.id === curId) ? curId : '__default__';
               return (
                 <Dropdown
                   label="Microphone"
@@ -760,7 +776,10 @@ export const SettingsView: React.FC = () => {
                     draft &&
                     setDraft({
                       ...draft,
-                      audio: { ...draft.audio, mic_device_id: next === '__default__' ? null : next },
+                      audio: {
+                        ...draft.audio,
+                        mic_device_id: next === '__default__' ? null : next,
+                      },
                     })
                   }
                 />
@@ -771,9 +790,7 @@ export const SettingsView: React.FC = () => {
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
               <div>Limit mic volume</div>
-              <div className="toggle-description">
-                Stops shouts from distorting
-              </div>
+              <div className="toggle-description">Stops shouts from distorting</div>
             </div>
             <input
               type="checkbox"
@@ -903,7 +920,12 @@ export const SettingsView: React.FC = () => {
                   ...CACHE_SIZE_PRESETS,
                   ...(CACHE_SIZE_PRESETS.some(([mb]) => mb === currentCacheMb)
                     ? []
-                    : [[currentCacheMb, `${(currentCacheMb / 1024).toFixed(1)} GB (custom)`] as const]),
+                    : [
+                        [
+                          currentCacheMb,
+                          `${(currentCacheMb / 1024).toFixed(1)} GB (custom)`,
+                        ] as const,
+                      ]),
                 ]}
                 onChange={(mb) =>
                   draft &&
@@ -936,12 +958,7 @@ export const SettingsView: React.FC = () => {
                 }}
                 onBlur={(e) => {
                   if (!draft) return;
-                  const val = clampInt(
-                    e.target.value,
-                    1,
-                    1024,
-                    draft.buffer.low_disk_threshold_gb,
-                  );
+                  const val = clampInt(e.target.value, 1, 1024, draft.buffer.low_disk_threshold_gb);
                   setNumDrafts((prev) => ({ ...prev, low_disk_threshold_gb: String(val) }));
                   setDraft({
                     ...draft,
@@ -1038,11 +1055,7 @@ export const SettingsView: React.FC = () => {
             <div className="stack" style={{ minWidth: 0, flex: 1 }}>
               <strong>Moved clips or external drive</strong>
             </div>
-            <button
-              type="button"
-              className="button"
-              onClick={() => setRelinkOpen(true)}
-            >
+            <button type="button" className="button" onClick={() => setRelinkOpen(true)}>
               Locate Moved Clips…
             </button>
           </div>
@@ -1051,9 +1064,7 @@ export const SettingsView: React.FC = () => {
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
               <div>Folder per app</div>
-              <div className="toggle-description">
-                Organize clips into app subfolders
-              </div>
+              <div className="toggle-description">Organize clips into app subfolders</div>
             </div>
             <input
               type="checkbox"
@@ -1072,9 +1083,7 @@ export const SettingsView: React.FC = () => {
               className="text-input mono"
               disabled={!draft}
               value={draft?.naming_template ?? '{game} {date} - {time}.{ms}.DVR.mp4'}
-              onChange={(e) =>
-                draft && setDraft({ ...draft, naming_template: e.target.value })
-              }
+              onChange={(e) => draft && setDraft({ ...draft, naming_template: e.target.value })}
             />
           </label>
         </div>
@@ -1143,8 +1152,8 @@ export const SettingsView: React.FC = () => {
       {hasBluetoothHfp && (
         <div className="warn-banner" style={{ marginTop: 14 }}>
           <span className="row" style={{ gap: 6 }}>
-            <AlertTriangle size={14} /> Recording a Bluetooth headset mic makes game sound worse.
-            A wired or USB mic avoids this.
+            <AlertTriangle size={14} /> Recording a Bluetooth headset mic makes game sound worse. A
+            wired or USB mic avoids this.
           </span>
         </div>
       )}
@@ -1183,6 +1192,15 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
+      <div className="section-title">Updates</div>
+      <div style={{ marginBottom: 10 }}>
+        <UpdateSettingsCard
+          appName={appInfo?.name ?? 'TruongClips'}
+          currentVersion={appInfo?.version ?? '0.1.0'}
+          releasesUrl={appInfo?.releases_url ?? 'https://github.com/iant4093/TruongClips/releases'}
+          onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)}
+        />
+      </div>
       <div className="section-title">About</div>
       <div className="card" style={{ marginBottom: 10 }}>
         <div className="card-body row" style={{ gap: 10 }}>
@@ -1192,12 +1210,6 @@ export const SettingsView: React.FC = () => {
           </span>
         </div>
       </div>
-      <UpdateCard
-        appName={appInfo?.name ?? 'TruongClips'}
-        currentVersion={appInfo?.version ?? '0.1.0'}
-        releasesUrl={appInfo?.releases_url ?? 'https://github.com/iant4093/TruongClips/releases'}
-        onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)}
-      />
       <div style={{ marginTop: 10 }}>
         <AboutCard onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)} />
       </div>
@@ -1241,13 +1253,17 @@ const VoiceSettings: React.FC<{
   setDraft: React.Dispatch<React.SetStateAction<AppConfig | null>>;
   saved: AppConfig | null;
 }> = ({ draft, setDraft, saved }) => {
-  const { whisperModels, daemonStatus, daemonConnected, refreshWhisperModels, refreshDaemon, pushToast } =
-    useStudioStore();
+  const {
+    whisperModels,
+    daemonStatus,
+    daemonConnected,
+    refreshWhisperModels,
+    refreshDaemon,
+    pushToast,
+  } = useStudioStore();
   const [downloading, setDownloading] = useState<string | null>(null);
 
-  const installed = VOICE_MODEL_IDS.some(
-    (id) => whisperModels.find((m) => m.id === id)?.installed,
-  );
+  const installed = VOICE_MODEL_IDS.some((id) => whisperModels.find((m) => m.id === id)?.installed);
   const tiny = whisperModels.find((m) => m.id === 'tiny.en');
 
   useEffect(() => {
@@ -1340,7 +1356,8 @@ const VoiceSettings: React.FC<{
               placeholder="Clip that"
               value={draft?.ai.wake_word_phrase ?? 'Clip that'}
               onChange={(e) =>
-                draft && setDraft({ ...draft, ai: { ...draft.ai, wake_word_phrase: e.target.value } })
+                draft &&
+                setDraft({ ...draft, ai: { ...draft.ai, wake_word_phrase: e.target.value } })
               }
             />
           </label>

@@ -2,7 +2,12 @@ import React, { useCallback, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Circle, Pause, Play, Save, Square } from 'lucide-react';
 import { MiniActions, MiniRow, MiniView, useMiniViewVisibility, type MiniTone } from './MiniView';
-import { getDaemonStatus, setReplayEnabled, toggleRecording, triggerSaveReplay } from '../lib/tauri';
+import {
+  getDaemonStatus,
+  setReplayEnabled,
+  toggleRecording,
+  triggerSaveReplay,
+} from '../lib/tauri';
 import { formatSeconds } from '../lib/format';
 import type { DaemonConnectionResult } from '../types/ipc';
 
@@ -46,7 +51,8 @@ export const TrayApp: React.FC = () => {
   useMiniViewVisibility(
     () => {
       void refresh();
-      if (timer.current === null) timer.current = window.setInterval(() => void refresh(), REFRESH_MS);
+      if (timer.current === null)
+        timer.current = window.setInterval(() => void refresh(), REFRESH_MS);
     },
     () => {
       if (timer.current !== null) window.clearInterval(timer.current);

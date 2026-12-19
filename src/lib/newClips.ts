@@ -44,10 +44,7 @@ export function buildBaselineWatermark(
   return { lastSeenCreatedAt: maxCreatedAt, seenIds };
 }
 
-export function computeUnseenClipIds(
-  clips: ClipRecord[],
-  watermark: SeenClipsWatermark,
-): string[] {
+export function computeUnseenClipIds(clips: ClipRecord[], watermark: SeenClipsWatermark): string[] {
   const seenSet = new Set(watermark.seenIds);
   return clips
     .filter((c) => c.created_at >= watermark.lastSeenCreatedAt && !seenSet.has(c.id))

@@ -58,7 +58,8 @@ export const CAPTION_FONTS: readonly CaptionFontOption[] = [
   {
     id: 'sans',
     label: 'Clean Sans',
-    fontFamily: "'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif",
+    fontFamily:
+      "'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif",
     fontWeight: 600,
   },
   {
