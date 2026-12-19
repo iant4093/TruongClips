@@ -23,7 +23,9 @@ use directories::{BaseDirs, ProjectDirs};
 /// The folder name the app uses in Application Support / Local AppData.
 pub const APP_FOLDER: &str = "TruongClips";
 /// Written in the new folder once the move (or a fresh start) is complete.
-const DONE_MARKER: &str = ".layout-v1";
+/// Written last: the only sign the move finished (TruongLauncher reads it too).
+const DONE_MARKER: &str = "layout.json";
+const LAYOUT_VERSION: u32 = 1;
 /// Present in the new folder while one process is moving files.
 const LOCK_FILE: &str = ".moving";
 /// Written in the old folder after a move, with the time of the move, for the 30-day clean-up.
@@ -99,6 +101,19 @@ pub fn logs_dir_now() -> PathBuf {
     }
 }
 
+fn is_current(home: &Path) -> bool {
+    fs::read(home.join(DONE_MARKER))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("version").and_then(serde_json::Value::as_u64))
+        .is_some_and(|v| v >= u64::from(LAYOUT_VERSION))
+}
+
+fn layout_record() -> String {
+    serde_json::json!({ "version": LAYOUT_VERSION, "moved_at": now_secs(), "backups": [] })
+        .to_string()
+}
+
 /// Removes this layout's own bookkeeping files from `home` (used when deleting app data).
 pub fn forget_markers(home: &Path) {
     for name in [DONE_MARKER, LOCK_FILE] {
@@ -109,7 +124,7 @@ pub fn forget_markers(home: &Path) {
 /// True when an old folder still holds data that hasn't been moved to the new one.
 pub fn needs_move() -> bool {
     let home = standard_home();
-    if home.join(DONE_MARKER).is_file() {
+    if is_current(&home) {
         return false;
     }
     legacy_home().is_some_and(|old| old != home && has_legacy_data(&old))
@@ -120,7 +135,7 @@ fn has_legacy_data(dir: &Path) -> bool {
 }
 
 fn resolve(home: &Path, legacy: Option<&Path>) -> Layout {
-    if home.join(DONE_MARKER).is_file() {
+    if is_current(home) {
         return Layout::standard(home);
     }
     match legacy {
@@ -154,7 +169,7 @@ fn now_secs() -> u64 {
 }
 
 fn move_between(home: &Path, legacy: Option<&Path>) -> MoveOutcome {
-    if home.join(DONE_MARKER).is_file() {
+    if is_current(home) {
         if let Some(old) = legacy {
             remove_old_copies_after_keep_period(old);
         }
@@ -163,7 +178,7 @@ fn move_between(home: &Path, legacy: Option<&Path>) -> MoveOutcome {
     let Some(old) = legacy.filter(|o| *o != home && has_legacy_data(o)) else {
         // A new install: mark the new layout as in use.
         if fs::create_dir_all(home).is_ok() {
-            let _ = write_file_synced(&home.join(DONE_MARKER), now_secs().to_string().as_bytes());
+            let _ = write_file_synced(&home.join(DONE_MARKER), layout_record().as_bytes());
         }
         return MoveOutcome::NothingToMove;
     };
@@ -174,7 +189,7 @@ fn move_between(home: &Path, legacy: Option<&Path>) -> MoveOutcome {
         // Another process is moving the files: wait for it (bounded), then report what it did.
         for _ in 0..300 {
             std::thread::sleep(Duration::from_millis(200));
-            if home.join(DONE_MARKER).is_file() {
+            if is_current(home) {
                 return MoveOutcome::Moved;
             }
             if !home.join(LOCK_FILE).exists() {
@@ -183,7 +198,7 @@ fn move_between(home: &Path, legacy: Option<&Path>) -> MoveOutcome {
         }
         return MoveOutcome::Busy;
     };
-    if home.join(DONE_MARKER).is_file() {
+    if is_current(home) {
         return MoveOutcome::Moved;
     }
 
@@ -191,7 +206,7 @@ fn move_between(home: &Path, legacy: Option<&Path>) -> MoveOutcome {
     match run_move(old, home, &mut undo) {
         Ok(()) => {
             let stamp = now_secs().to_string();
-            if let Err(e) = write_file_synced(&home.join(DONE_MARKER), stamp.as_bytes()) {
+            if let Err(e) = write_file_synced(&home.join(DONE_MARKER), layout_record().as_bytes()) {
                 undo.run();
                 return MoveOutcome::Failed(format!("Couldn't finish the move: {e}"));
             }

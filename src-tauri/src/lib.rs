@@ -434,11 +434,19 @@ pub fn run() {
                 }
             });
 
-            let auto_updater = auto_update::AutoUpdater::load(
-                &app.path()
-                    .app_local_data_dir()
-                    .unwrap_or_else(|_| state.data_dir().to_path_buf()),
-            );
+            // The auto-update switch lives in the TruongClips folder's root, where
+            // TruongLauncher looks for it. Older versions kept it in the app id folder.
+            let update_home = truongclips_core::layout::standard_home();
+            let _ = std::fs::create_dir_all(&update_home);
+            if !update_home.join("auto_update.json").exists() {
+                if let Ok(old_dir) = app.path().app_local_data_dir() {
+                    let _ = std::fs::copy(
+                        old_dir.join("auto_update.json"),
+                        update_home.join("auto_update.json"),
+                    );
+                }
+            }
+            let auto_updater = auto_update::AutoUpdater::load(&update_home);
             app.manage(std::sync::Arc::clone(&auto_updater));
             auto_update::start(
                 app.handle(),

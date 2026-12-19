@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const MAX_BYTES: u64 = 1024 * 1024;
+/// Past this size `errors.log` becomes `errors.old.log`, so both together stay near 1 MB.
+const ROTATE_AT: u64 = 512 * 1024;
+const OLD_FILE_NAME: &str = "errors.old.log";
 const FILE_NAME: &str = "errors.log";
 const REPEAT_WINDOW: Duration = Duration::from_secs(60);
 /// Words whose value is a secret: what follows them is removed.
@@ -73,26 +75,12 @@ fn record_to(path: &Path, source: &str, message: &str) {
         let _ = fs::create_dir_all(dir);
     }
     let size = fs::metadata(path).map_or(0, |m| m.len());
-    if size + line.len() as u64 > MAX_BYTES {
-        keep_newest_half(path);
+    if size > 0 && size + line.len() as u64 > ROTATE_AT {
+        // A rename, so the recorder and the window can both write without rewriting the file.
+        let _ = fs::rename(path, path.with_file_name(OLD_FILE_NAME));
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
-    }
-}
-
-fn keep_newest_half(path: &Path) {
-    let Ok(bytes) = fs::read(path) else {
-        return;
-    };
-    let mid = bytes.len() / 2;
-    let start = bytes[mid..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(bytes.len(), |i| mid + i + 1);
-    let tmp = path.with_extension("log.tmp");
-    if fs::write(&tmp, &bytes[start..]).is_ok() {
-        let _ = fs::rename(&tmp, path);
     }
 }
 
@@ -102,9 +90,8 @@ pub fn recent(max: usize) -> Vec<String> {
 }
 
 fn recent_from(path: &Path, max: usize) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
+    let old = fs::read_to_string(path.with_file_name(OLD_FILE_NAME)).unwrap_or_default();
+    let text = old + &fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(max)..]
         .iter()
@@ -260,12 +247,16 @@ mod tests {
         record_to(&path, "test", "first problem");
         assert_eq!(recent_from(&path, 10).len(), 1);
 
-        let filler = "x".repeat(200);
+        let filler = "word ".repeat(40);
         for i in 0..8_000 {
             record_to(&path, "fill", &format!("{i} {filler}"));
         }
         let size = fs::metadata(&path).unwrap().len();
-        assert!(size <= MAX_BYTES, "log grew to {size} bytes");
+        let old = fs::metadata(path.with_file_name(OLD_FILE_NAME))
+            .unwrap()
+            .len();
+        assert!(size <= ROTATE_AT, "log grew to {size} bytes");
+        assert!(old <= ROTATE_AT, "old log grew to {old} bytes");
         let newest = recent_from(&path, 1);
         assert!(newest[0].contains("7999"));
     }

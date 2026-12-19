@@ -295,7 +295,7 @@ fn delete_data() {
     } else {
         // On Windows this folder is also where the app is installed, so only TruongClips's own
         // entries go; the uninstaller removes the program files itself.
-        for name in ["settings.json", "data", "cache", "logs"] {
+        for name in ["settings.json", "auto_update.json", "data", "cache", "logs"] {
             let path = home.join(name);
             if output.as_deref().is_some_and(|o| o.starts_with(&path)) {
                 continue;
