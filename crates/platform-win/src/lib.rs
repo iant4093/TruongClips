@@ -380,6 +380,7 @@ pub fn classify_windows_gpu(vendor_id: u32, adapter_name: &str) -> GpuCapabiliti
         || lower.contains("mx250")
         || lower.contains("mx330")
         || lower.contains("mx450")
+        || lower.contains("rx 6300")
         || lower.contains("rx 6400")
         || lower.contains("rx 6500")
         || lower.contains("microsoft basic render");
@@ -413,14 +414,20 @@ pub fn classify_windows_gpu(vendor_id: u32, adapter_name: &str) -> GpuCapabiliti
         }
         0x1002 => {
             let mut codecs = vec![VideoCodec::Hevc, VideoCodec::H264];
+            // AV1 encoding: RDNA 3 and newer (RX 7000/9000, Radeon PRO W7000, and the
+            // 780M/880M/890M and Strix Halo built-in graphics). Old "Radeon HD 7xxx" cards share
+            // the model numbers but have no AV1 encoder.
+            let rdna3_number = !lower.contains("hd ")
+                && ["7900", "7800", "7700", "7600", "9070", "9060"]
+                    .iter()
+                    .any(|n| lower.contains(n));
             if lower.contains("rx 7")
                 || lower.contains("rx 8")
                 || lower.contains("rx 9")
-                || lower.contains("7900")
-                || lower.contains("7800")
-                || lower.contains("7700")
-                || lower.contains("7600")
-                || lower.contains("9070")
+                || rdna3_number
+                || ["780m", "880m", "890m", "8060s", "8050s", "8040s"]
+                    .iter()
+                    .any(|n| lower.contains(n))
             {
                 codecs.insert(0, VideoCodec::Av1);
             }
@@ -1416,6 +1423,23 @@ mod tests {
 
         let arc = classify_windows_gpu(0x8086, "Intel(R) Arc(TM) A770 Graphics");
         assert!(arc.supported_codecs.contains(&VideoCodec::Av1));
+
+        let rx7800 = classify_windows_gpu(0x1002, "AMD Radeon RX 7800 XT");
+        assert_eq!(rx7800.available_backends[0], EncoderBackend::Amf);
+        assert!(rx7800.supported_codecs.contains(&VideoCodec::Av1));
+        assert!(rx7800.supported_codecs.contains(&VideoCodec::H264));
+
+        let igpu = classify_windows_gpu(0x1002, "AMD Radeon 780M Graphics");
+        assert!(igpu.supported_codecs.contains(&VideoCodec::Av1));
+
+        let rx6700 = classify_windows_gpu(0x1002, "AMD Radeon RX 6700 XT");
+        assert_eq!(rx6700.available_backends[0], EncoderBackend::Amf);
+        assert!(!rx6700.supported_codecs.contains(&VideoCodec::Av1));
+
+        let old = classify_windows_gpu(0x1002, "AMD Radeon HD 7600M Series");
+        assert!(!old.supported_codecs.contains(&VideoCodec::Av1));
+
+        assert!(classify_windows_gpu(0x1002, "AMD Radeon RX 6300").software_fallback_only);
     }
 
     #[test]

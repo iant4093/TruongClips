@@ -214,11 +214,50 @@ pub fn spawn_global_hotkeys(
 
             let mut registered = register_all(&hotkeys);
 
+            // `RegisterHotKey` never fires while some fullscreen games have focus (games that
+            // read the keyboard through raw input or exclusive input turn off app hotkeys). A
+            // low-level keyboard hook sees every key press before the game does, so the clip
+            // keys work there too. It only watches: keys still reach the game unchanged, and
+            // this thread runs at high priority so it never holds up a key press.
+            fn hook_bindings(cfg: &HotkeyConfig) -> Vec<(u32, u32, HotkeyAction)> {
+                let mut out: Vec<(u32, u32, HotkeyAction)> = Vec::new();
+                for (combo, action) in [
+                    (&cfg.save_replay, HotkeyAction::SaveReplay),
+                    (&cfg.toggle_recording, HotkeyAction::ToggleRecording),
+                    (&cfg.drop_bookmark, HotkeyAction::DropBookmark),
+                    (&cfg.toggle_privacy_mode, HotkeyAction::TogglePrivacyMode),
+                ] {
+                    if let Some((mods, vk)) = parse_windows_hotkey(combo) {
+                        if !out.iter().any(|&(m, v, _)| m == mods && v == vk) {
+                            out.push((mods, vk, action));
+                        }
+                    }
+                }
+                out
+            }
+            {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                };
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+            }
+            win_hook::set(hook_bindings(&hotkeys), tx.clone());
+            let hook = win_hook::install();
+            if hook.is_none() {
+                warn!(
+                    "Could not watch the keyboard in fullscreen games; using standard hotkeys only"
+                );
+            }
+
             let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                 if msg.message == WM_HOTKEY {
                     let id = msg.wParam.0 as i32;
                     if let Some(&(_, action)) = registered.iter().find(|(rid, _)| *rid == id) {
+                        // The keyboard hook already handled this press.
+                        if hook.is_some() && win_hook::fired_recently(action) {
+                            continue;
+                        }
                         match tx.try_send(action) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -242,11 +281,13 @@ pub fn spawn_global_hotkeys(
                     if let Some(new_cfg) = latest {
                         unregister_all(&mut registered);
                         registered = register_all(&new_cfg);
+                        win_hook::set(hook_bindings(&new_cfg), tx.clone());
                     }
                 }
             }
 
             unregister_all(&mut registered);
+            win_hook::uninstall(hook);
 
             fn parse_windows_hotkey(combo: &str) -> Option<(u32, u32)> {
                 let mut mods = 0u32;
@@ -555,6 +596,130 @@ fn mac_keycode(key: &str) -> Option<(u16, bool)> {
                 | "MEDIAPREVTRACK"
         );
     Some((code, standalone))
+}
+
+#[cfg(target_os = "windows")]
+mod win_hook {
+    //! Low-level keyboard hook for the clip keys. Watch-only: every key goes on to the game.
+    use super::HotkeyAction;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
+    use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
+        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+
+    /// A press the hook saw also comes in as `WM_HOTKEY` when no game blocks hotkeys; that
+    /// copy is ignored within this window.
+    const SAME_PRESS: Duration = Duration::from_millis(750);
+
+    struct State {
+        /// (modifier bits as in `RegisterHotKey`, virtual key, action)
+        bindings: Vec<(u32, u32, HotkeyAction)>,
+        tx: Option<mpsc::Sender<HotkeyAction>>,
+        /// The key of a combo that is held down, so holding it fires once.
+        held: Option<u32>,
+        fired: Vec<(HotkeyAction, Instant)>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        bindings: Vec::new(),
+        tx: None,
+        held: None,
+        fired: Vec::new(),
+    });
+
+    pub fn set(bindings: Vec<(u32, u32, HotkeyAction)>, tx: mpsc::Sender<HotkeyAction>) {
+        if let Ok(mut st) = STATE.lock() {
+            st.bindings = bindings;
+            st.tx = Some(tx);
+            st.held = None;
+        }
+    }
+
+    pub fn fired_recently(action: HotkeyAction) -> bool {
+        STATE.lock().is_ok_and(|st| {
+            st.fired
+                .iter()
+                .any(|&(a, at)| a == action && at.elapsed() < SAME_PRESS)
+        })
+    }
+
+    pub fn install() -> Option<HHOOK> {
+        let module = unsafe { GetModuleHandleW(None) }.ok().map(HINSTANCE::from);
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0) }.ok()
+    }
+
+    pub fn uninstall(hook: Option<HHOOK>) {
+        if let Some(h) = hook {
+            let _ = unsafe { UnhookWindowsHookEx(h) };
+        }
+        if let Ok(mut st) = STATE.lock() {
+            st.bindings.clear();
+            st.tx = None;
+            st.held = None;
+        }
+    }
+
+    fn is_down(vk: i32) -> bool {
+        (unsafe { GetAsyncKeyState(vk) }) < 0
+    }
+
+    /// Modifier keys held right now, as `MOD_ALT` 1, `MOD_CONTROL` 2, `MOD_SHIFT` 4, `MOD_WIN` 8.
+    fn modifiers_down() -> u32 {
+        let mut mods = 0;
+        if is_down(0x12) {
+            mods |= 1;
+        }
+        if is_down(0x11) {
+            mods |= 2;
+        }
+        if is_down(0x10) {
+            mods |= 4;
+        }
+        if is_down(0x5B) || is_down(0x5C) {
+            mods |= 8;
+        }
+        mods
+    }
+
+    unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32 && lparam.0 != 0 {
+            // SAFETY: for `WH_KEYBOARD_LL`, `lparam` points to a `KBDLLHOOKSTRUCT` for this call.
+            let vk = unsafe { (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode };
+            let msg = wparam.0 as u32;
+            // Never wait here: every key press on the PC waits for this function.
+            if let Ok(mut st) = STATE.try_lock() {
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    if st.held != Some(vk) {
+                        let mods = modifiers_down();
+                        let hit = st
+                            .bindings
+                            .iter()
+                            .find(|&&(m, v, _)| v == vk && m == mods)
+                            .map(|&(_, _, a)| a);
+                        if let Some(action) = hit {
+                            st.held = Some(vk);
+                            let now = Instant::now();
+                            st.fired
+                                .retain(|&(_, at)| now.duration_since(at) < SAME_PRESS);
+                            st.fired.push((action, now));
+                            if let Some(tx) = st.tx.as_ref() {
+                                let _ = tx.try_send(action);
+                            }
+                        }
+                    }
+                } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && st.held == Some(vk) {
+                    st.held = None;
+                }
+            }
+        }
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
 }
 
 #[cfg(target_os = "macos")]
