@@ -619,11 +619,8 @@ pub fn run() {
                     _ => {}
                 });
             if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
-                #[cfg(target_os = "macos")]
-                {
-                    tray_builder = tray_builder.icon_as_template(true);
-                }
+                // A template image on macOS (drawn to match the menu bar), a plain icon elsewhere.
+                tray_builder = tray_builder.icon_templated(icon.clone());
             }
             let _ = tray_builder.build(app)?;
 
