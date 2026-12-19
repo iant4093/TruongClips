@@ -5083,6 +5083,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -5096,7 +5098,6 @@ dependencies = [
  "socket2",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "truongclips-ai-local",
  "truongclips-capture-traits",
  "truongclips-core",

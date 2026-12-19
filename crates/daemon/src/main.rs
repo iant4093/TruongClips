@@ -3,7 +3,6 @@
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
 use truongclips_core::default_ipc_endpoint;
 use truongclips_daemon::ipc_server::run_ipc_server;
 
@@ -233,11 +232,18 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     enable_per_monitor_dpi_awareness();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    truongclips_core::error_log::init_tracing("recorder", "info");
+    truongclips_core::error_log::install_panic_hook("recorder");
+
+    // Older versions kept everything in a folder named after the app id. Move it to the
+    // standard TruongClips folder before anything opens the library or reads settings.
+    match truongclips_core::layout::move_to_standard() {
+        truongclips_core::layout::MoveOutcome::Failed(why) => {
+            tracing::error!("Couldn't move data to the new folder, still using the old one: {why}")
+        }
+        truongclips_core::layout::MoveOutcome::Moved => info!("Moved data to the new folder"),
+        _ => {}
+    }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {

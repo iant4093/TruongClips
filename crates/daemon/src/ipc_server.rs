@@ -17,7 +17,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch, RwLock, Semaphore};
 use tracing::{info, warn};
 use truongclips_capture_traits::{AppDetector, ForegroundApp, MonitorInfo, VolumeInfo};
-use truongclips_core::config::{default_config_path, default_data_dir, default_db_path};
+use truongclips_core::config::{
+    default_cache_dir, default_config_path, default_data_dir, default_db_path,
+};
 use truongclips_core::{
     normalize_clip_path, read_frame, render_clip_path, write_frame, AppConfig, AudioDeviceSummary,
     BufferMode, BufferStatus, CaptureTarget, CompetingRecorderSummary, DaemonStatus, Database,
@@ -115,6 +117,8 @@ struct WatcherSideEffects {
 pub struct DaemonState {
     started_at: Instant,
     data_dir: PathBuf,
+    /// Replay buffer, live snapshots and voice-check scratch files (rebuilt on demand).
+    cache_dir: PathBuf,
     config_path: PathBuf,
     config: AppConfig,
     recorder_state: RecorderState,
@@ -183,21 +187,21 @@ fn persist_config_change(path: &std::path::Path, change: impl FnOnce(&mut AppCon
     }
 }
 
-fn effective_ring_dir(data_dir: &std::path::Path, config: &AppConfig) -> PathBuf {
+fn effective_ring_dir(cache_dir: &std::path::Path, config: &AppConfig) -> PathBuf {
     config
         .buffer
         .cache_dir
         .clone()
-        .unwrap_or_else(|| data_dir.join("ring_segments"))
+        .unwrap_or_else(|| cache_dir.join("ring_segments"))
 }
 
-fn sweep_stale_daemon_temps(data_dir: &std::path::Path) {
+fn sweep_stale_daemon_temps(cache_dir: &std::path::Path) {
     let stale_after = Duration::from_secs(60);
     for (sub, prefix, suffix) in [
         ("live_snapshots", "live_buffer_latest.tmp.", ".mp4"),
         ("voice_work", "wake_", ".wav"),
     ] {
-        let dir = data_dir.join(sub);
+        let dir = cache_dir.join(sub);
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -231,7 +235,8 @@ fn sweep_stale_daemon_temps(data_dir: &std::path::Path) {
 impl DaemonState {
     pub fn new(config_path: PathBuf) -> Self {
         let data_dir = default_data_dir();
-        sweep_stale_daemon_temps(&data_dir);
+        let cache_dir = default_cache_dir();
+        sweep_stale_daemon_temps(&cache_dir);
         let config = AppConfig::load_or_default(&config_path).unwrap_or_default();
         let gpu = probe_platform_gpu();
         let monitors_cached = platform_detector().list_monitors().unwrap_or_default();
@@ -241,7 +246,7 @@ impl DaemonState {
         crate::audio_feed::set_mic_device_id(config.audio.mic_device_id.clone());
         crate::audio_feed::set_voice_apps(config.audio.voice_apps.clone());
         let capture_target = config.recording.capture_target.clone();
-        let ring_dir = effective_ring_dir(&data_dir, &config);
+        let ring_dir = effective_ring_dir(&cache_dir, &config);
         let mut capture = LiveCaptureSupervisor::new(ring_dir, &config, &gpu, &monitors_cached);
         if !replay_enabled {
             let _ = capture.set_paused(true);
@@ -251,6 +256,7 @@ impl DaemonState {
         Self {
             started_at: Instant::now(),
             data_dir,
+            cache_dir,
             config_path,
             config,
             recorder_state: if replay_enabled {
@@ -331,7 +337,7 @@ impl DaemonState {
         };
         // Stop the old one before the new one takes the microphone copy.
         self.wake_listener = None;
-        let work_dir = self.data_dir.join("voice_work");
+        let work_dir = self.cache_dir.join("voice_work");
         if let Err(e) = std::fs::create_dir_all(&work_dir) {
             self.voice_trigger_note = Some(format!("Couldn't start listening: {e}"));
             return;
@@ -451,7 +457,7 @@ impl DaemonState {
                 // so we never spawn `ffmpeg -f avfoundation -list_devices` every 10s on-lock.
                 let should_reconfigure = cfg!(target_os = "windows") || monitors_changed;
                 if should_reconfigure {
-                    let ring_dir = effective_ring_dir(&self.data_dir, &self.config);
+                    let ring_dir = effective_ring_dir(&self.cache_dir, &self.config);
                     let cfg = self.config.clone();
                     let gpu = self.gpu.clone();
                     let mons = self.monitors_cached.clone();
@@ -1405,7 +1411,7 @@ async fn dispatch_request(
                 }
                 let gpu = guard.gpu.clone();
                 let mons_cached = guard.monitors_cached.clone();
-                let ring_dir = effective_ring_dir(&guard.data_dir, &cfg);
+                let ring_dir = effective_ring_dir(&guard.cache_dir, &cfg);
                 let prev =
                     guard
                         .capture
@@ -1596,7 +1602,7 @@ async fn dispatch_request(
                 let cfg = guard.config.clone();
                 let gpu = guard.gpu.clone();
                 let cached = guard.monitors_cached.clone();
-                let ring_dir = effective_ring_dir(&guard.data_dir, &cfg);
+                let ring_dir = effective_ring_dir(&guard.cache_dir, &cfg);
                 let prev = guard
                     .capture
                     .reconfigure(ring_dir, &cfg, &gpu, &cached, &preprobed);
@@ -1686,7 +1692,7 @@ async fn dispatch_request(
                     );
                 }
                 (
-                    guard.data_dir.join("live_snapshots"),
+                    guard.cache_dir.join("live_snapshots"),
                     guard.capture.remux_snapshot(),
                     guard.capture.ring_stats(),
                     JobGuard::acquire(&guard.in_flight_jobs),

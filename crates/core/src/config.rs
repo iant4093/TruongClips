@@ -1,5 +1,5 @@
 use crate::types::{AudioCodec, BufferMode, CaptureTarget, PlatformKind, VideoCodec};
-use directories::{ProjectDirs, UserDirs};
+use directories::UserDirs;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
@@ -271,6 +271,12 @@ pub struct AppConfig {
     pub daemon: DaemonConfig,
     pub export: ExportConfig,
     pub ai: AiConfig,
+    /// The screen the window showed when it was last closed (not Settings), to open on it again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_page: Option<String>,
+    /// Settings › Theme (a theme id such as `nord`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -288,6 +294,8 @@ impl Default for AppConfig {
             daemon: DaemonConfig::default(),
             export: ExportConfig::default(),
             ai: AiConfig::default(),
+            last_page: None,
+            theme: None,
         }
     }
 }
@@ -839,6 +847,7 @@ impl AppConfig {
         portable.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         portable.audio.mic_device_id = None;
         portable.daemon.autostart = DaemonConfig::default().autostart;
+        portable.last_page = None;
         Ok(serde_json::to_string_pretty(&portable)?)
     }
 
@@ -852,6 +861,7 @@ impl AppConfig {
         cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         cfg.audio.mic_device_id = None;
         cfg.daemon.autostart = DaemonConfig::default().autostart;
+        cfg.last_page = None;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -894,19 +904,31 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Files that can't be rebuilt: the clip library, fonts and caption models.
 pub fn default_data_dir() -> PathBuf {
-    if let Some(dirs) = ProjectDirs::from("com", "truong", "TruongClips") {
-        return dirs.data_local_dir().to_path_buf();
-    }
-    std::env::temp_dir().join("TruongClips")
+    crate::layout::active().data_dir.clone()
+}
+
+/// Files rebuilt on demand: the replay buffer, previews, chimes and temporary files.
+pub fn default_cache_dir() -> PathBuf {
+    crate::layout::active().cache_dir.clone()
+}
+
+/// The app's own folder (settings, data, cache and logs), shown by "Open data folder".
+pub fn default_home_dir() -> PathBuf {
+    crate::layout::active().home.clone()
+}
+
+pub fn default_logs_dir() -> PathBuf {
+    crate::layout::active().logs_dir.clone()
 }
 
 pub fn default_config_path() -> PathBuf {
-    default_data_dir().join("config.json")
+    crate::layout::active().settings_file.clone()
 }
 
 pub fn default_db_path() -> PathBuf {
-    default_data_dir().join("library.db")
+    crate::layout::active().db_path()
 }
 
 pub fn default_videos_dir() -> PathBuf {

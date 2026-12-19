@@ -13,6 +13,20 @@ use truongclips_capture_traits::{
 };
 use truongclips_core::{EncoderBackend, GpuCapabilities, VideoCodec};
 
+/// True while Windows is signing out, restarting or shutting down, so a quit then shouldn't stop
+/// to ask anything.
+pub fn system_is_ending() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Makes Windows close every program this process starts (FFmpeg, the voice checker) when this
 /// process ends for any reason, even a crash or a forced stop. Without this, a capture could keep
 /// running with nothing left to stop it, and each one holds the GPU and fills the disk.

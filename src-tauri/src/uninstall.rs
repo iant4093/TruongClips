@@ -270,32 +270,61 @@ pub fn run(cleanup: Cleanup) {
 /// The replay buffer and live snapshots: temporary recordings, often several GB, that start
 /// over on the next launch. Previews and models stay.
 fn clear_replay_buffer() {
-    use truongclips_core::config::{default_config_path, default_data_dir};
-    let data_dir = default_data_dir();
-    remove_dir_keeping(&data_dir.join("ring_segments"), &[]);
-    remove_dir_keeping(&data_dir.join("live_snapshots"), &[]);
+    use truongclips_core::config::{default_cache_dir, default_config_path};
+    let cache = default_cache_dir();
+    remove_dir_keeping(&cache.join("ring_segments"), &[]);
+    remove_dir_keeping(&cache.join("live_snapshots"), &[]);
     // A buffer moved to another drive: only its segment files.
     let config = truongclips_core::AppConfig::load_or_default(&default_config_path()).ok();
     if let Some(cache_dir) = config.as_ref().and_then(|c| c.buffer.cache_dir.as_deref()) {
-        if !cache_dir.starts_with(&data_dir) {
+        if !cache_dir.starts_with(&cache) {
             remove_ring_segments(cache_dir);
         }
     }
 }
 
-/// Settings, the clip library database, previews and models. Saved clips
+/// Settings, the clip library database, previews, models and logs. Saved clips
 /// (`~/Videos/TruongClips` or the folder picked in Settings) are the user's own and stay.
 fn delete_data() {
-    use std::path::Path;
-    use truongclips_core::config::{default_config_path, default_data_dir};
-    let data_dir = default_data_dir();
+    use truongclips_core::config::{default_config_path, default_home_dir};
     let config = truongclips_core::AppConfig::load_or_default(&default_config_path()).ok();
+    let output = config.as_ref().map(|c| c.output_dir.clone());
+    let home = default_home_dir();
+    if truongclips_core::layout::active().legacy {
+        delete_folder_except_clips(&home, output.as_deref());
+    } else {
+        // On Windows this folder is also where the app is installed, so only TruongClips's own
+        // entries go; the uninstaller removes the program files itself.
+        for name in ["settings.json", "data", "cache", "logs"] {
+            let path = home.join(name);
+            if output.as_deref().is_some_and(|o| o.starts_with(&path)) {
+                continue;
+            }
+            if path.is_dir() {
+                remove_dir_keeping(&path, &[]);
+                let _ = std::fs::remove_dir(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        truongclips_core::layout::forget_markers(&home);
+        let _ = std::fs::remove_dir(&home);
+    }
+    // An older version's folder, left for a while after its data moved to the new one.
+    if let Some(old) = truongclips_core::layout::legacy_home() {
+        if old != home {
+            delete_folder_except_clips(&old, output.as_deref());
+        }
+    }
+}
 
+fn delete_folder_except_clips(data_dir: &std::path::Path, output: Option<&std::path::Path>) {
+    use std::path::Path;
     // Never the clips folder, should it have been set inside the data folder.
     let mut keep = Vec::new();
-    if let Some(output) = config.as_ref().map(|c| c.output_dir.as_path()) {
+    if let Some(output) = output {
         let rest_first = output
-            .strip_prefix(&data_dir)
+            .strip_prefix(data_dir)
             .ok()
             .and_then(|r| r.components().next())
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -322,9 +351,10 @@ fn delete_data() {
         }
     }
     let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
-    remove_dir_keeping(&data_dir, &keep);
+    remove_dir_keeping(data_dir, &keep);
 
-    // Windows keeps it at `%LOCALAPPDATA%\truong\TruongClips\data`; drop the empty parents.
+    // Older Windows versions kept it at `%LOCALAPPDATA%\truong\TruongClips\data`; drop the
+    // empty parents.
     let mut parent: Option<&Path> = data_dir.parent();
     for _ in 0..2 {
         let Some(dir) = parent else { break };

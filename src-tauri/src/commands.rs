@@ -72,7 +72,7 @@ pub fn get_app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
         whisper_available: truongclips_media::locate_binary("whisper-cli").is_some(),
         parakeet_available: truongclips_media::locate_binary("sherpa-onnx-offline").is_some(),
         default_cache_dir: state
-            .data_dir()
+            .cache_dir()
             .join("ring_segments")
             .to_string_lossy()
             .into_owned(),
@@ -162,10 +162,20 @@ pub(crate) fn resolve_path_with_existing_ancestor(path: &Path) -> Result<PathBuf
     ))
 }
 
-fn canonical_data_dir(state: &AppState) -> PathBuf {
-    fs::canonicalize(state.data_dir())
+fn canonical_dir(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir)
         .map(|p| strip_win_verbatim_prefix(&p))
-        .unwrap_or_else(|_| strip_win_verbatim_prefix(state.data_dir()))
+        .unwrap_or_else(|_| strip_win_verbatim_prefix(dir))
+}
+
+/// TruongClips's own folder (settings, library, cache, logs): nothing outside the app writes here.
+fn canonical_data_dir(state: &AppState) -> PathBuf {
+    canonical_dir(state.home_dir())
+}
+
+/// Where stills, audio previews and buffer snapshots go.
+fn canonical_cache_dir(state: &AppState) -> PathBuf {
+    canonical_dir(state.cache_dir())
 }
 
 fn validate_capture_target(target: &CaptureTarget) -> Result<(), String> {
@@ -821,6 +831,26 @@ pub fn dismiss_post_update_marker(state: State<'_, AppState>) -> Result<(), Stri
     Ok(())
 }
 
+/// Remembers the screen the window is on, so the next launch opens there. Saves only this one
+/// choice and doesn't disturb the recorder.
+#[tauri::command]
+pub fn set_last_page(state: State<'_, AppState>, page: Option<String>) -> Result<(), String> {
+    let page = page
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && p.len() <= 200 && !p.chars().any(char::is_control));
+    let _lock = state
+        .config_lock()
+        .lock()
+        .map_err(|_| "Config mutex poisoned".to_string())?;
+    let mut cfg = AppConfig::load_or_default(state.config_path()).map_err(|e| e.to_string())?;
+    if cfg.last_page == page {
+        return Ok(());
+    }
+    cfg.last_page = page;
+    cfg.save_atomic(state.config_path())
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     let _lock = state
@@ -960,8 +990,9 @@ fn write_file_atomic_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String>
 /// `output_dir`, `cache_dir`, or `data_dir/live_snapshots` (while rejecting `data_dir` internals).
 fn is_allowed_user_artifact_path(state: &AppState, canonical: &Path) -> Result<bool, String> {
     let canon_data = canonical_data_dir(state);
-    let snap_dir = canon_data.join("live_snapshots");
-    let ring_dir = canon_data.join("ring_buffer");
+    let canon_cache = canonical_cache_dir(state);
+    let snap_dir = canon_cache.join("live_snapshots");
+    let ring_dir = canon_cache.join("ring_buffer");
     if path_is_within_dir(canonical, &snap_dir) || path_is_within_dir(canonical, &ring_dir) {
         return Ok(true);
     }
@@ -1055,6 +1086,8 @@ pub async fn update_config(
                 cfg_to_save.audio.privacy_mode_active = current.audio.privacy_mode_active;
                 cfg_to_save.recording.capture_target = current.recording.capture_target;
                 cfg_to_save.buffer.enabled = current.buffer.enabled;
+                cfg_to_save.last_page = current.last_page;
+                cfg_to_save.theme = current.theme;
             }
             cfg_to_save
                 .save_atomic(st.config_path())
@@ -1130,6 +1163,10 @@ pub async fn import_portable_config(
             cfg.audio.privacy_mode_active = existing.audio.privacy_mode_active;
             cfg.ai.wake_word_enabled = existing.ai.wake_word_enabled;
             cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
+            cfg.last_page = existing.last_page;
+            if cfg.theme.is_none() {
+                cfg.theme = existing.theme;
+            }
             cfg.validate().map_err(|e| e.to_string())?;
             cfg.save_atomic(st.config_path())
                 .map_err(|e| e.to_string())?;
@@ -1179,7 +1216,7 @@ pub async fn save_portable_config_file(
     state: State<'_, AppState>,
     output_path: String,
 ) -> Result<String, String> {
-    let data_dir = state.data_dir().to_path_buf();
+    let data_dir = state.home_dir().to_path_buf();
     let out_pb = tokio::task::spawn_blocking(move || {
         let out_pb = validate_output_path(&output_path, &["json"], &data_dir)?;
         let st = app.state::<AppState>();
@@ -2041,7 +2078,7 @@ pub async fn clip_thumbnail(
     let cached = tokio::task::spawn_blocking(move || -> Option<String> {
         let st = lookup_app.state::<AppState>();
         let clip = st.db().lock().ok()?.get_clip(&lookup_id).ok()??;
-        let out = clip_thumb_dir(&canonical_data_dir(&st), &clip.id)?.join(clip_thumb_name(&clip));
+        let out = clip_thumb_dir(&canonical_cache_dir(&st), &clip.id)?.join(clip_thumb_name(&clip));
         fs::metadata(&out)
             .is_ok_and(|m| m.is_file() && m.len() > 0)
             .then(|| out.to_string_lossy().into_owned())
@@ -2070,7 +2107,7 @@ pub async fn clip_thumbnail(
             }
         };
         // The canonical folder, because that is the one the viewer is allowed to load from.
-        let Some(dir) = clip_thumb_dir(&canonical_data_dir(&st), &clip.id) else {
+        let Some(dir) = clip_thumb_dir(&canonical_cache_dir(&st), &clip.id) else {
             return Ok(None);
         };
         let cover = clip.cover_frame_ms.filter(|ms| *ms > 0);
@@ -2132,7 +2169,7 @@ pub async fn permanently_delete_clip(
         let Some((clip, safe_to_unlink)) = deleted else {
             return Ok(false);
         };
-        remove_clip_thumbnails(st.data_dir(), &clip.id);
+        remove_clip_thumbnails(st.cache_dir(), &clip.id);
         if delete_disk && safe_to_unlink {
             remove_regular_file_if_exists(Path::new(&clip.file_path))?;
         }
@@ -2176,7 +2213,7 @@ pub async fn empty_trash(
             };
             if let Some((row, safe_to_unlink)) = deleted {
                 removed += 1;
-                remove_clip_thumbnails(st.data_dir(), &row.id);
+                remove_clip_thumbnails(st.cache_dir(), &row.id);
                 if delete_disk && safe_to_unlink {
                     if let Err(err) = remove_regular_file_if_exists(Path::new(&row.file_path)) {
                         errors.push(err);
@@ -2432,7 +2469,7 @@ pub fn delete_bookmark(state: State<'_, AppState>, bookmark_id: String) -> Resul
 
 fn ensure_known_media_path(state: &AppState, canonical: &Path) -> Result<(), String> {
     // Allow live buffer snapshots inside `data_dir/live_snapshots`
-    let snap_dir = state.data_dir().join("live_snapshots");
+    let snap_dir = state.cache_dir().join("live_snapshots");
     if let Ok(canon_snap) = fs::canonicalize(&snap_dir) {
         if path_is_within_dir(canonical, &canon_snap) {
             return Ok(());
@@ -2497,7 +2534,7 @@ pub async fn grab_frame(
         let input = validate_media_input_path(&file_path)?;
         ensure_known_media_path(&st, &input)?;
         let output =
-            validate_output_path(&output_path, &["png", "webp", "jpg", "jpeg"], st.data_dir())?;
+            validate_output_path(&output_path, &["png", "webp", "jpg", "jpeg"], st.home_dir())?;
         truongclips_media::extract_frame_grab_cancellable(
             &input,
             timestamp_ms,
@@ -2616,7 +2653,7 @@ pub async fn prepare_audio_preview_tracks(
                 .ok_or_else(|| "Clip not found.".to_string())?
         };
         let orig = validate_media_input_path(&clip.file_path)?;
-        let Some(dir) = clip_audio_stems_dir(&canonical_data_dir(&st), &clip.id) else {
+        let Some(dir) = clip_audio_stems_dir(&canonical_cache_dir(&st), &clip.id) else {
             return Err("Invalid clip ID.".into());
         };
         Ok::<(ClipRecord, PathBuf, PathBuf), String>((clip, orig, dir))
@@ -2643,7 +2680,7 @@ pub async fn prepare_audio_preview_tracks(
         return Ok(Vec::new());
     }
     let cache_prefix = format!("s{}_{}", clip.file_size_bytes, clip.duration_ms);
-    let stems_root = canonical_data_dir(&state)
+    let stems_root = canonical_cache_dir(&state)
         .join("previews")
         .join("audio_stems");
     let _permit = state
@@ -2851,7 +2888,7 @@ pub async fn replace_original_lossless_trim(
     }
     tokio::task::spawn_blocking(move || {
         let st = app.state::<AppState>();
-        if let Some(stems_dir) = clip_audio_stems_dir(&canonical_data_dir(&st), &clip_id) {
+        if let Some(stems_dir) = clip_audio_stems_dir(&canonical_cache_dir(&st), &clip_id) {
             if fs::symlink_metadata(&stems_dir)
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
             {
@@ -3047,7 +3084,7 @@ pub async fn enqueue_and_run_export(
     let (out_path, cfg, clip, job) = tokio::task::spawn_blocking(move || {
         let st = prep_app.state::<AppState>();
         let out_path =
-            validate_output_path(&output_path, allowed_exts_for_preset(preset), st.data_dir())?;
+            validate_output_path(&output_path, allowed_exts_for_preset(preset), st.home_dir())?;
         let now = Utc::now().timestamp();
         let cfg = {
             let _cfg_lock = st
@@ -3471,7 +3508,7 @@ pub async fn preview_export_sample(
                 .ok_or_else(|| "Clip not found.".to_string())?
         };
         let input_path = validate_media_input_path(&clip.file_path)?;
-        let preview_dir = st.data_dir().join("previews");
+        let preview_dir = st.cache_dir().join("previews");
         let _ = fs::create_dir_all(&preview_dir);
         Ok::<(ClipRecord, PathBuf, PathBuf), String>((clip, input_path, preview_dir))
     })
@@ -3618,7 +3655,7 @@ pub async fn stitch_montage(
     let prep_app = app.clone();
     let (out_pb, input_specs) = tokio::task::spawn_blocking(move || {
         let st = prep_app.state::<AppState>();
-        let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"], st.data_dir())?;
+        let out_pb = validate_output_path(&output_path, &["mp4", "mkv", "mov"], st.home_dir())?;
         let (raw_entries, existing_out_clip) = {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             let existing = db

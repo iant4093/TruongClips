@@ -356,7 +356,7 @@ pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
                     use std::io::Write;
                     use std::os::unix::fs::OpenOptionsExt;
 
-                    let dir = truongclips_core::config::default_data_dir().join("chimes");
+                    let dir = truongclips_core::config::default_cache_dir().join("chimes");
                     if std::fs::create_dir_all(&dir).is_err() {
                         continue;
                     }
@@ -1296,6 +1296,72 @@ impl AppDetector for MacAppDetector {
         {
             let _ = path;
             Ok(None)
+        }
+    }
+}
+
+static SYSTEM_ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once macOS has said it's logging out, restarting or shutting down, so a quit then
+/// shouldn't stop to ask anything.
+pub fn system_is_ending() -> bool {
+    SYSTEM_ENDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Starts listening for macOS logging out, restarting or shutting down (see
+/// [`system_is_ending`]). Call once, on the main thread.
+pub fn watch_for_system_ending() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void};
+        type Id = *mut c_void;
+        type Sel = *const c_void;
+
+        #[link(name = "objc")]
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> Id;
+            fn sel_registerName(name: *const c_char) -> Sel;
+            fn objc_msgSend();
+        }
+        unsafe {
+            let ws_cls = objc_getClass(c"NSWorkspace".as_ptr());
+            let str_cls = objc_getClass(c"NSString".as_ptr());
+            if ws_cls.is_null() || str_cls.is_null() {
+                return;
+            }
+            let send0: unsafe extern "C" fn(Id, Sel) -> Id =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let make_str: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let workspace = send0(ws_cls, sel_registerName(c"sharedWorkspace".as_ptr()));
+            if workspace.is_null() {
+                return;
+            }
+            let center = send0(workspace, sel_registerName(c"notificationCenter".as_ptr()));
+            let name = make_str(
+                str_cls,
+                sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                c"NSWorkspaceWillPowerOffNotification".as_ptr(),
+            );
+            if center.is_null() || name.is_null() {
+                return;
+            }
+            let block = block2::RcBlock::new(|_note: *mut objc2::runtime::AnyObject| {
+                SYSTEM_ENDING.store(true, std::sync::atomic::Ordering::Release);
+            });
+            let block_ptr: *const c_void = (&*block as *const block2::Block<_>).cast();
+            let add: unsafe extern "C" fn(Id, Sel, Id, Id, Id, *const c_void) -> Id =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            // The center copies the block and keeps the observer for the life of the app.
+            let _ = add(
+                center,
+                sel_registerName(c"addObserverForName:object:queue:usingBlock:".as_ptr()),
+                name,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                block_ptr,
+            );
+            drop(block);
         }
     }
 }

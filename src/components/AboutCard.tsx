@@ -13,7 +13,14 @@ interface AboutInfo {
   version: string;
   system: string;
   data_folder: string;
+  recent_errors?: string[];
 }
+
+const detailsText = (info: AboutInfo) => {
+  const base = `${info.name} v${info.version}\n${info.system}\nData folder: ${info.data_folder}`;
+  const errors = info.recent_errors ?? [];
+  return errors.length ? `${base}\n\nRecent errors:\n${errors.join('\n')}` : base;
+};
 
 export const AboutCard: React.FC<{ onError?: (err: unknown, title: string) => void }> = ({
   onError,
@@ -27,7 +34,6 @@ export const AboutCard: React.FC<{ onError?: (err: unknown, title: string) => vo
       .catch(() => {});
   }, []);
   if (!info) return null;
-  const details = `${info.name} v${info.version}\n${info.system}\nData folder: ${info.data_folder}`;
   return (
     <div className="card about-card">
       <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -62,7 +68,7 @@ export const AboutCard: React.FC<{ onError?: (err: unknown, title: string) => vo
               type="button"
               className="button"
               onClick={() =>
-                void copyText(details).then((ok) => {
+                void copyText(detailsText(info)).then((ok) => {
                   if (ok) flashCopied();
                 })
               }

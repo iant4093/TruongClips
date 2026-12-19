@@ -375,6 +375,7 @@ export interface WhisperModelSpec {
 
 export interface AppConfig {
   schema_version: number;
+  last_page?: string | null;
   output_dir: string;
   naming_template: string;
   nvidia_folder_structure: boolean;
