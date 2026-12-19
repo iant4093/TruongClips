@@ -1,3 +1,4 @@
+mod about;
 mod auto_update;
 mod clip_toast;
 mod commands;
@@ -567,6 +568,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             theme::get_theme,
             theme::set_theme,
+            about::about_info,
+            about::open_data_folder,
+            about::open_release_notes,
+            about::take_version_change,
             show_main_window_cmd,
             quit_app_cmd,
             clip_toast::get_latest_toast_clip,

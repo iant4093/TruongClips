@@ -5,8 +5,10 @@ import { ClipToastApp } from './ClipToastApp';
 import '../styles/theme.css';
 import '../styles/motion.css';
 import { installMotion } from '../lib/motion';
+import { installAppShell } from '../lib/appShell';
 
 installMotion();
+installAppShell({ appName: 'TruongClips' });
 
 document.addEventListener('contextmenu', (event) => event.preventDefault());
 

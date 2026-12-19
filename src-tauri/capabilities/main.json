@@ -11,6 +11,7 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-set-fullscreen",
     "core:window:allow-close",
+    "core:window:allow-set-title",
     "dialog:allow-open",
     "dialog:allow-save",
     "shell:allow-open",
@@ -99,6 +100,10 @@
     "allow-discord-copy-path",
     "allow-copy-file-to-clipboard",
     "allow-get-theme",
-    "allow-set-theme"
+    "allow-set-theme",
+    "allow-about-info",
+    "allow-open-data-folder",
+    "allow-open-release-notes",
+    "allow-take-version-change"
   ]
 }

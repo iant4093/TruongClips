@@ -1247,14 +1247,42 @@ export const LibraryView: React.FC = () => {
               }}
             />
             <input
-              type="text"
+              type="search"
               aria-label="Search clips, bookmarks, and captions"
               className="text-input"
-              style={{ paddingLeft: 30 }}
+              style={{ paddingLeft: 30, paddingRight: query ? 34 : undefined }}
               placeholder="Search clips"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && query) {
+                  e.stopPropagation();
+                  setQuery('');
+                }
+              }}
             />
+            {query && (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Clear search"
+                style={{
+                  position: 'absolute',
+                  right: 4,
+                  top: 0,
+                  bottom: 0,
+                  margin: 'auto 0',
+                  width: 24,
+                  height: 24,
+                }}
+                onClick={(e) => {
+                  setQuery('');
+                  (e.currentTarget.previousElementSibling as HTMLInputElement | null)?.focus();
+                }}
+              >
+                <X size={13} />
+              </button>
+            )}
           </div>
         </div>
 
