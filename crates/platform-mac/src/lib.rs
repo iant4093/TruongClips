@@ -566,6 +566,91 @@ pub fn configure_launch_agent_autostart(
     daemon_binary: &Path,
     delay_secs: u32,
 ) -> Result<(), CaptureError> {
+    let content = if enabled {
+        let bin = agent_binary_path(daemon_binary, |n| n == "truongclips-daemon")?;
+        Some(render_launch_agent_plist(&bin, delay_secs))
+    } else {
+        None
+    };
+    write_launch_agent("com.truong.clips.daemon", content, true)
+}
+
+/// `launchd` plist that opens the TruongClips app at login, hidden in the menu bar.
+pub fn render_app_login_plist(app_binary: &Path) -> String {
+    let bin = xml_escape(&app_binary.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.truong.clips.app</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>com.truong.clips</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin}</string>
+    <string>--autostart</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Opens the TruongClips app (menu bar icon) at login with `--autostart`, or stops doing so.
+pub fn configure_app_login_item(enabled: bool, app_binary: &Path) -> Result<(), CaptureError> {
+    let content = if enabled {
+        let bin = agent_binary_path(app_binary, |n| n.eq_ignore_ascii_case("truongclips"))?;
+        Some(render_app_login_plist(&bin))
+    } else {
+        None
+    };
+    // Never stop the running app: turning this off in Settings must not quit the window.
+    write_launch_agent("com.truong.clips.app", content, false)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn agent_binary_path(
+    binary: &Path,
+    name_ok: impl Fn(&str) -> bool,
+) -> Result<std::path::PathBuf, CaptureError> {
+    let canonical = std::fs::canonicalize(binary)
+        .map_err(|e| CaptureError::Backend(format!("Program missing for LaunchAgent: {e}")))?;
+    if !canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(name_ok)
+    {
+        return Err(CaptureError::Backend(
+            "Refusing to register unexpected binary name in LaunchAgent".into(),
+        ));
+    }
+    let Some(canon_str) = canonical.to_str() else {
+        return Err(CaptureError::Backend(
+            "Program path is not valid UTF-8 for LaunchAgent plist".into(),
+        ));
+    };
+    if canon_str.chars().any(|c| c.is_control()) {
+        return Err(CaptureError::Backend(
+            "Program path contains invalid control characters".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Writes `~/Library/LaunchAgents/<label>.plist` atomically (`Some`), or stops and removes it
+/// (`None`). Writing never restarts a running copy; it takes effect at the next login. When
+/// removing, `stop_running` also stops a copy that launchd started.
+fn write_launch_agent(
+    label: &str,
+    content: Option<String>,
+    stop_running: bool,
+) -> Result<(), CaptureError> {
     #[cfg(target_os = "macos")]
     {
         use std::io::Write;
@@ -580,7 +665,7 @@ pub fn configure_launch_agent_autostart(
             std::env::var_os("HOME").ok_or_else(|| CaptureError::Backend("HOME not set".into()))?;
         let home_path = Path::new(&home);
         let uid = unsafe { geteuid() };
-        let service_target = format!("gui/{uid}/com.truong.clips.daemon");
+        let service_target = format!("gui/{uid}/{label}");
 
         let library_dir = home_path.join("Library");
         let agents_dir = library_dir.join("LaunchAgents");
@@ -594,7 +679,7 @@ pub fn configure_launch_agent_autostart(
                 }
             }
         }
-        let plist_path = agents_dir.join("com.truong.clips.daemon.plist");
+        let plist_path = agents_dir.join(format!("{label}.plist"));
         if let Ok(meta) = std::fs::symlink_metadata(&plist_path) {
             if meta.file_type().is_symlink() {
                 return Err(CaptureError::Backend(
@@ -603,27 +688,7 @@ pub fn configure_launch_agent_autostart(
             }
         }
 
-        if enabled {
-            let canonical = std::fs::canonicalize(daemon_binary).map_err(|e| {
-                CaptureError::Backend(format!("Daemon binary missing for LaunchAgent: {e}"))
-            })?;
-            if canonical.file_name().and_then(|n| n.to_str()) != Some("truongclips-daemon") {
-                return Err(CaptureError::Backend(
-                    "Refusing to register unexpected binary name in LaunchAgent".into(),
-                ));
-            }
-            let Some(canon_str) = canonical.to_str() else {
-                return Err(CaptureError::Backend(
-                    "Daemon binary path is not valid UTF-8 for LaunchAgent plist".into(),
-                ));
-            };
-            if canon_str.chars().any(|c| c.is_control()) {
-                return Err(CaptureError::Backend(
-                    "Daemon binary path contains invalid control characters".into(),
-                ));
-            }
-
-            let content = render_launch_agent_plist(&canonical, delay_secs);
+        if let Some(content) = content {
             if let Ok(existing) = std::fs::read_to_string(&plist_path) {
                 if existing == content {
                     return Ok(());
@@ -643,11 +708,7 @@ pub fn configure_launch_agent_autostart(
             use std::sync::atomic::{AtomicU64, Ordering};
             static PLIST_SEQ: AtomicU64 = AtomicU64::new(1);
             let seq = PLIST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = agents_dir.join(format!(
-                ".com.truong.clips.daemon.{}.{}.tmp",
-                std::process::id(),
-                seq
-            ));
+            let tmp_path = agents_dir.join(format!(".{label}.{}.{}.tmp", std::process::id(), seq));
             let write_res = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -667,12 +728,17 @@ pub fn configure_launch_agent_autostart(
                 )));
             }
         } else {
-            let _ = std::process::Command::new("/bin/launchctl")
-                .args(["bootout", &service_target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if std::fs::symlink_metadata(&plist_path).is_err() {
+                return Ok(());
+            }
+            if stop_running {
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["bootout", &service_target])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             match std::fs::remove_file(&plist_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -687,7 +753,7 @@ pub fn configure_launch_agent_autostart(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (enabled, daemon_binary, delay_secs);
+        let _ = (label, content, stop_running);
         Ok(())
     }
 }
@@ -1247,6 +1313,17 @@ mod tests {
         assert!(plist.contains("com.truong.clips.daemon"));
         assert!(plist.contains("--delay-secs"));
         assert!(plist.contains("<string>20</string>"));
+    }
+
+    #[test]
+    fn app_login_plist_opens_the_app_in_the_menu_bar_only_once() {
+        let plist = render_app_login_plist(Path::new(
+            "/Applications/TruongClips.app/Contents/MacOS/TruongClips",
+        ));
+        assert!(plist.contains("<string>com.truong.clips.app</string>"));
+        assert!(plist.contains("<string>--autostart</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
+        assert!(!plist.contains("KeepAlive"));
     }
 
     #[test]

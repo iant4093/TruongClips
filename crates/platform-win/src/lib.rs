@@ -1278,13 +1278,90 @@ pub fn configure_hkcu_daemon_autostart(
     daemon_exe_path: &Path,
     delay_secs: u32,
 ) -> Result<(), CaptureError> {
+    let cmd = if enabled {
+        let exe = run_key_exe_path(daemon_exe_path, |name| {
+            name.eq_ignore_ascii_case("truongclips-daemon.exe")
+        })?;
+        Some(format!("\"{exe}\" --delay-secs {}", delay_secs.min(120)))
+    } else {
+        None
+    };
+    set_hkcu_run_value("TruongClipsDaemon", cmd.as_deref())
+}
+
+/// Starts the TruongClips window app at sign-in, hidden in the tray (`--autostart`), so the tray
+/// icon is there whenever the recorder is.
+pub fn configure_hkcu_app_autostart(
+    enabled: bool,
+    app_exe_path: &Path,
+) -> Result<(), CaptureError> {
+    let cmd = if enabled {
+        let exe = run_key_exe_path(app_exe_path, |name| {
+            Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("truongclips"))
+                && name.to_ascii_lowercase().ends_with(".exe")
+        })?;
+        Some(format!("\"{exe}\" --autostart"))
+    } else {
+        None
+    };
+    set_hkcu_run_value("TruongClips", cmd.as_deref())
+}
+
+/// Checks a program path for a Run key entry: it must exist, have the expected file name, sit on
+/// a local drive and be safe to quote. Returns the plain path (without `\\?\`).
+fn run_key_exe_path(exe: &Path, name_ok: impl Fn(&str) -> bool) -> Result<String, CaptureError> {
+    let canonical = std::fs::canonicalize(exe).map_err(|e| {
+        CaptureError::Backend(format!(
+            "Program path is invalid or missing ({}): {e}",
+            exe.display()
+        ))
+    })?;
+    let fname = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !name_ok(fname) {
+        return Err(CaptureError::Backend(format!(
+            "Refusing to register unexpected autostart binary: {fname}"
+        )));
+    }
+    let display = canonical.to_string_lossy().into_owned();
+    if display.starts_with(r"\\?\UNC\")
+        || display.starts_with(r"\\") && !display.starts_with(r"\\?\")
+    {
+        return Err(CaptureError::Backend(
+            "Refusing to register a network/UNC program for autostart".into(),
+        ));
+    }
+    let cleaned = if let Some(rest) = display.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            rest.to_string()
+        } else {
+            return Err(CaptureError::Backend(
+                "Program path must be on a local drive".into(),
+            ));
+        }
+    } else {
+        display
+    };
+    if cleaned.contains('"') || cleaned.ends_with('\\') || cleaned.chars().any(|c| c.is_control()) {
+        return Err(CaptureError::Backend(
+            "Program path contains unsafe characters for Run key".into(),
+        ));
+    }
+    Ok(cleaned)
+}
+
+/// Writes (`Some`) or removes (`None`) a value under `HKCU\...\CurrentVersion\Run`.
+fn set_hkcu_run_value(name: &str, cmd: Option<&str>) -> Result<(), CaptureError> {
     #[cfg(target_os = "windows")]
     {
-        use windows::core::w;
+        use windows::core::{w, HSTRING};
         use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
         use windows::Win32::System::Registry::{
-            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-            KEY_SET_VALUE, REG_SZ,
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
         };
 
         struct OwnedHkey(HKEY);
@@ -1294,61 +1371,8 @@ pub fn configure_hkcu_daemon_autostart(
             }
         }
 
-        let wide_cmd = if enabled {
-            let canonical = std::fs::canonicalize(daemon_exe_path).map_err(|e| {
-                CaptureError::Backend(format!(
-                    "Daemon executable path is invalid or missing ({}): {e}",
-                    daemon_exe_path.display()
-                ))
-            })?;
-            let fname = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !fname.eq_ignore_ascii_case("truongclips-daemon.exe") {
-                return Err(CaptureError::Backend(format!(
-                    "Refusing to register unexpected autostart binary: {fname}"
-                )));
-            }
-            let display = canonical.to_string_lossy();
-            if display.starts_with(r"\\?\UNC\")
-                || display.starts_with(r"\\") && !display.starts_with(r"\\?\")
-            {
-                return Err(CaptureError::Backend(
-                    "Refusing to register network/UNC daemon binary for autostart".into(),
-                ));
-            }
-            let cleaned = if let Some(rest) = display.strip_prefix(r"\\?\") {
-                let b = rest.as_bytes();
-                if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-                    rest
-                } else {
-                    return Err(CaptureError::Backend(
-                        "Daemon executable path must be on a local drive".into(),
-                    ));
-                }
-            } else {
-                &display
-            };
-            if cleaned.contains('"')
-                || cleaned.ends_with('\\')
-                || cleaned.chars().any(|c| c.is_control())
-            {
-                return Err(CaptureError::Backend(
-                    "Daemon executable path contains unsafe characters for Run key".into(),
-                ));
-            }
-            let safe_delay = delay_secs.min(120);
-            let cmd = format!("\"{cleaned}\" --delay-secs {safe_delay}");
-            Some(
-                cmd.encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect::<Vec<u16>>(),
-            )
-        } else {
-            None
-        };
-
         let mut hkey = HKEY::default();
-        let status = if enabled {
-            use windows::Win32::System::Registry::{RegCreateKeyExW, REG_OPTION_NON_VOLATILE};
+        let status = if cmd.is_some() {
             unsafe {
                 RegCreateKeyExW(
                     HKEY_CURRENT_USER,
@@ -1374,7 +1398,7 @@ pub fn configure_hkcu_daemon_autostart(
             }
         };
         if status.is_err() {
-            if !enabled && status == ERROR_FILE_NOT_FOUND {
+            if cmd.is_none() && status == ERROR_FILE_NOT_FOUND {
                 return Ok(());
             }
             return Err(CaptureError::Backend(format!(
@@ -1383,14 +1407,16 @@ pub fn configure_hkcu_daemon_autostart(
         }
         let _hkey_guard = OwnedHkey(hkey);
 
-        let res = if let Some(wide) = wide_cmd {
+        let value_name = HSTRING::from(name);
+        let res = if let Some(cmd) = cmd {
+            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes =
                 unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
-            unsafe { RegSetValueExW(hkey, w!("TruongClipsDaemon"), Some(0), REG_SZ, Some(bytes)) }
+            unsafe { RegSetValueExW(hkey, &value_name, Some(0), REG_SZ, Some(bytes)) }
         } else {
-            unsafe { RegDeleteValueW(hkey, w!("TruongClipsDaemon")) }
+            unsafe { RegDeleteValueW(hkey, &value_name) }
         };
-        if res.is_err() && (enabled || res != ERROR_FILE_NOT_FOUND) {
+        if res.is_err() && (cmd.is_some() || res != ERROR_FILE_NOT_FOUND) {
             return Err(CaptureError::Backend(format!(
                 "Failed to update HKCU Run key: {res:?}"
             )));
@@ -1399,7 +1425,7 @@ pub fn configure_hkcu_daemon_autostart(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (enabled, daemon_exe_path, delay_secs);
+        let _ = (name, cmd);
         Ok(())
     }
 }
