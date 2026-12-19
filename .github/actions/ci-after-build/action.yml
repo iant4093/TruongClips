@@ -1,0 +1,9 @@
+name: "TruongClips: Check the app's code signature"
+description: "Check the app's code signature, run by the shared CI workflow (ci-after-build)."
+runs:
+  using: composite
+  steps:
+    - name: Verify the macOS app signature
+      if: runner.os == 'macOS'
+      shell: bash
+      run: codesign --verify --deep --strict --verbose=2 "$BUNDLE_DIR/macos/TruongClips.app"

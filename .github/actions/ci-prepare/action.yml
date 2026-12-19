@@ -1,0 +1,45 @@
+name: "TruongClips: Sidecars and offline captions"
+description: "Sidecars and offline captions, run by the shared CI workflow (ci-prepare)."
+runs:
+  using: composite
+  steps:
+    - name: Stage bundled FFmpeg, FFprobe & Parakeet (sherpa-onnx) sidecars
+      shell: bash
+      run: node scripts/fetch-sidecars.mjs
+    - name: Cache whisper-cli build
+      id: whisper-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          src-tauri/resources/bin/whisper-cli
+          src-tauri/resources/bin/whisper-cli.exe
+          target/whisper-cli-version
+        # Rebuilt when the pinned whisper.cpp release or this file (Vulkan version) changes.
+        key: whisper-cli-${{ runner.os }}-${{ hashFiles('scripts/build-whisper.mjs', '.github/actions/ci-prepare/action.yml') }}
+    - name: Install Vulkan SDK (Windows GPU captions)
+      if: runner.os == 'Windows' && steps.whisper-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        VULKAN_VERSION: "1.4.357.0"
+      run: |
+        $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-Installer.exe"
+        curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$($env:VULKAN_VERSION)/windows/vulkansdk-windows-X64-$($env:VULKAN_VERSION).exe"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $installer --accept-licenses --default-answer --confirm-command install
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $sdkDir = "C:\VulkanSDK\$($env:VULKAN_VERSION)"
+        if (-not (Test-Path (Join-Path $sdkDir "Bin\glslc.exe"))) {
+          throw "Vulkan SDK installation missing Bin\glslc.exe at $sdkDir"
+        }
+        Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdkDir"
+        Add-Content $env:GITHUB_PATH (Join-Path $sdkDir "Bin")
+    - name: Build bundled whisper-cli (offline captions)
+      if: steps.whisper-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: node scripts/build-whisper.mjs --required
+    - name: Template copies
+      # Lists shared files edited here or changed in TruongTemplate since they were copied, as
+      # warnings; never fails the build. Once per run is enough.
+      if: runner.os == 'macOS'
+      shell: bash
+      run: node scripts/template-sync.mjs check --ci

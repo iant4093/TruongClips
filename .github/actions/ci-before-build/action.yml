@@ -1,0 +1,18 @@
+name: "TruongClips: Build and stage the recorder daemon"
+description: "Build and stage the recorder daemon, run by the shared CI workflow (ci-before-build)."
+runs:
+  using: composite
+  steps:
+    - name: Build & stage daemon binary
+      shell: bash
+      run: |
+        cargo build --release --locked -p truongclips-daemon
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          cp target/release/truongclips-daemon.exe src-tauri/resources/bin/truongclips-daemon.exe
+        else
+          cp target/release/truongclips-daemon src-tauri/resources/bin/truongclips-daemon
+          chmod +x src-tauri/resources/bin/truongclips-daemon
+          xattr -cr src-tauri/resources/bin/truongclips-daemon || true
+          codesign --force --sign - --entitlements src-tauri/Entitlements.plist src-tauri/resources/bin/truongclips-daemon
+        fi
+        ls -lh src-tauri/resources/bin/
