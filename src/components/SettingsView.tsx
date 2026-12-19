@@ -19,6 +19,7 @@ import { UpdateCard } from './UpdateCard';
 import { Dropdown } from './Dropdown';
 import { RelinkModal } from './RelinkModal';
 import { ThemePicker } from '../theme/ThemePicker';
+import { AboutCard } from './AboutCard';
 
 const INPUT_MONITORING_SETTINGS_URL =
   'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent';
@@ -1197,6 +1198,9 @@ export const SettingsView: React.FC = () => {
         releasesUrl={appInfo?.releases_url ?? 'https://github.com/iant4093/TruongClips/releases'}
         onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)}
       />
+      <div style={{ marginTop: 10 }}>
+        <AboutCard onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)} />
+      </div>
 
       {unsaved && draft && (
         <div className="settings-sticky-save" role="region" aria-label="Unsaved settings">

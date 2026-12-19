@@ -2,6 +2,10 @@ fn main() {
     let app_manifest = tauri_build::AppManifest::new().commands(&[
         "get_theme",
         "set_theme",
+        "about_info",
+        "open_data_folder",
+        "open_release_notes",
+        "take_version_change",
         "check_update_feed",
         "install_native_update",
         "get_auto_update",

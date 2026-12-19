@@ -31,7 +31,9 @@ import { displayHotkey, formatSeconds } from './lib/format';
 import * as api from './lib/tauri';
 import { isTauriRuntime } from './lib/tauri';
 import { useStudioStore, type StudioView } from './store/useStudioStore';
-import { useLeaving } from './lib/motion';
+import { useDoneFlash, useLeaving } from './lib/motion';
+import { copyText } from './lib/clipboard';
+import { WhatsNewNotice } from './components/WhatsNewNotice';
 
 const OTHER_NAV: Array<{
   id: StudioView;
@@ -68,6 +70,24 @@ function formatStateLabel(state: string | undefined): string {
     default:
       return 'Off';
   }
+}
+
+/** Copies an error's text, so it can be pasted into a bug report. */
+function CopyToastText({ text }: { text: string }) {
+  const [copied, flashCopied] = useDoneFlash();
+  return (
+    <button
+      type="button"
+      className="button toast-undo toast-copy"
+      onClick={() =>
+        void copyText(text).then((ok) => {
+          if (ok) flashCopied();
+        })
+      }
+    >
+      {copied ? 'Copied' : 'Copy'}
+    </button>
+  );
 }
 
 export const App: React.FC = () => {
@@ -623,6 +643,7 @@ export const App: React.FC = () => {
               }${leaving ? ' is-leaving' : ''}`}
             >
               <span className="toast-text">{t.message}</span>
+              {t.kind === 'error' && <CopyToastText text={t.message} />}
               <button
                 type="button"
                 className="icon-button toast-close"
@@ -635,6 +656,7 @@ export const App: React.FC = () => {
           ))}
         </div>
       )}
+      <WhatsNewNotice appName="TruongClips" />
       <UpdateNotice
         appName="TruongClips"
         enabled={isTauriRuntime()}
