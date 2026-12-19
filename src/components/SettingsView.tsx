@@ -630,7 +630,7 @@ export const SettingsView: React.FC = () => {
           </div>
           {!isMac && (
             <div className="muted" style={{ fontSize: 12 }}>
-              For Windows HDR displays. Tone-mapping uses extra memory at 1440p/4K.
+              For HDR displays. Uses more memory.
             </div>
           )}
 
@@ -661,9 +661,6 @@ export const SettingsView: React.FC = () => {
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
               <div>Show corner popup after clipping</div>
-              <div className="toggle-description">
-                Quick buttons to edit, rename, favorite, or copy for Discord without taking focus from games
-              </div>
             </div>
             <input
               type="checkbox"
@@ -818,9 +815,6 @@ export const SettingsView: React.FC = () => {
                 setVoiceAppsText((draft.audio.voice_apps ?? []).join(', '));
               }}
             />
-            <span className="muted" style={{ fontSize: 11.5 }}>
-              Split onto a separate Voice Chat track for mixing &amp; captions.
-            </span>
           </label>
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
@@ -1041,9 +1035,6 @@ export const SettingsView: React.FC = () => {
           <div className="folder-row">
             <div className="stack" style={{ minWidth: 0, flex: 1 }}>
               <strong>Moved clips or external drive</strong>
-              <span className="muted" style={{ fontSize: 12 }}>
-                Reconnect clips if a drive letter changed or you moved your clips folder
-              </span>
             </div>
             <button
               type="button"
@@ -1142,8 +1133,8 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
         <div className="card-body muted" style={{ fontSize: 12 }}>
-          Click any shortcut to set your own. Shortcuts save automatically and survive app updates.
-          {isMac ? ' Allow Input Monitoring when macOS asks; hold Fn for F-keys on laptops.' : ''}
+          Click a shortcut to change it.
+          {isMac ? ' Hold Fn for F-keys on laptops.' : ''}
         </div>
       </div>
 
@@ -1160,7 +1151,7 @@ export const SettingsView: React.FC = () => {
       <div className="card">
         <div className="card-body stack-md">
           <span className="muted" style={{ fontSize: 13 }}>
-            Settings, hotkeys, and preferences in one JSON file. Video clips and local folder paths are not included.
+            Settings and hotkeys in one file. Clips aren't included.
           </span>
           <div className="row-wrap" style={{ gap: 8 }}>
             <button
@@ -1364,9 +1355,6 @@ const VoiceSettings: React.FC<{
                 })
               }
             />
-            <span className="muted" style={{ fontSize: 11.5 }}>
-              The confirmation sound plays as soon as the phrase is recognized. Extra seconds keep reactions after you say it.
-            </span>
           </div>
           {!installed && (
             <div className="row-between" style={{ gap: 10 }}>
