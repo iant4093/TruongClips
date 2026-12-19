@@ -228,6 +228,14 @@ const MAX_AHEAD_FRAMES: u64 = RATE as u64 / 10;
 /// generous enough that brief static-screen or loading-screen stalls never drop raw PCM frames
 /// and permanently shift audio behind video).
 const MAX_PENDING_BYTES: usize = RATE as usize * BYTES_PER_FRAME * 30;
+/// Socket buffer on each side of an audio feed. Kept small (about 40 ms of audio each) so that
+/// before FFmpeg starts reading, only a little audio piles up in the connection, and the writes
+/// stall quickly, which is how the start of the video is detected. Longer FFmpeg pauses are
+/// held in the feed's own queue instead (`MAX_PENDING_BYTES`).
+const SOCKET_BUFFER_BYTES: usize = 16_384;
+/// How long after FFmpeg connects its first read can still mark the start of the video (GPU
+/// and encoder start-up can take several seconds).
+const STARTUP_WINDOW: Duration = Duration::from_secs(15);
 
 /// How the `System Audio` feed captures non-game, non-voice desktop audio without overlap.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -586,7 +594,7 @@ impl AudioFeeds {
                 "-ac".into(),
                 "2".into(),
                 "-i".into(),
-                format!("tcp://127.0.0.1:{port}?recv_buffer_size=262144"),
+                format!("tcp://127.0.0.1:{port}?recv_buffer_size={SOCKET_BUFFER_BYTES}"),
             ]);
         }
         args
@@ -681,7 +689,7 @@ fn run_feed(
     // returns `WouldBlock` and resumes intact as soon as FFmpeg reads again.
     let _ = stream.set_nonblocking(true);
     let _ = stream.set_nodelay(true);
-    let _ = socket2::SockRef::from(&stream).set_send_buffer_size(262_144);
+    let _ = socket2::SockRef::from(&stream).set_send_buffer_size(SOCKET_BUFFER_BYTES);
 
     // The device is opened and read on its own thread, so a slow or stuck open (a permission
     // prompt, a device that is switching) can never stop the paced silence FFmpeg needs.
@@ -715,6 +723,8 @@ fn run_feed(
     let mut stream_bytes: u64 = 0;
     let mut blocked_since: Option<Instant> = None;
     let mut did_startup_reanchor = false;
+    // Silence to add, or captured audio to skip, right after lining up with the video's start.
+    let mut align = StartupAlign::default();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -726,15 +736,18 @@ fn run_feed(
         // phase-locked. Once the 3 s startup window elapses, close the check permanently so we
         // never lock `shared_clock` at 400 Hz for the rest of a multi-hour session.
         if !did_startup_reanchor && anchor == AudioAnchor::FfmpegStart {
-            if now.saturating_duration_since(accepted_at) >= Duration::from_secs(3) {
+            if now.saturating_duration_since(accepted_at) >= STARTUP_WINDOW {
                 did_startup_reanchor = true;
             } else if let Ok(clock) = shared_clock.lock() {
                 if let Some(reanchored) = clock.reanchored_at {
                     did_startup_reanchor = true;
-                    anchor_at = reanchored;
-                    produced = 0;
-                    empty_ticks = 0;
                     drop_unsent(&mut pending, &mut sent, stream_bytes, usize::MAX);
+                    let stale = stale_frames(stream_bytes, pending.len() - sent);
+                    let elapsed = frames_between(reanchored, now);
+                    align = StartupAlign::new(stale, elapsed);
+                    anchor_at = reanchored;
+                    produced = stale;
+                    empty_ticks = 0;
                 }
             }
         }
@@ -743,6 +756,7 @@ fn run_feed(
         if let Ok(mut buf) = captured.lock() {
             std::mem::swap(&mut *buf, &mut stereo);
         }
+        align.apply(&mut stereo);
         if matches!(source, Source::Mic) {
             send_to_voice_tap(&stereo);
         }
@@ -770,7 +784,7 @@ fn run_feed(
                     if let Some(since) = blocked_since.take() {
                         let restarted = !did_startup_reanchor
                             && anchor == AudioAnchor::FfmpegStart
-                            && since.duration_since(accepted_at) < Duration::from_secs(3)
+                            && since.duration_since(accepted_at) < STARTUP_WINDOW
                             && since.elapsed() >= Duration::from_millis(50);
                         if restarted {
                             // FFmpeg just started reading after opening its inputs: that moment
@@ -781,10 +795,15 @@ fn run_feed(
                                 .map(|mut c| *c.reanchored_at.get_or_insert_with(Instant::now))
                                 .unwrap_or_else(|_| Instant::now());
                             did_startup_reanchor = true;
-                            anchor_at = reanchored;
-                            produced = 0;
-                            empty_ticks = 0;
                             drop_unsent(&mut pending, &mut sent, stream_bytes, usize::MAX);
+                            // The audio already in the connection was captured before the video
+                            // started, and FFmpeg reads it first. Count it, and skip as much of
+                            // the newly captured audio, so the sound lines up with the picture.
+                            let stale = stale_frames(stream_bytes, pending.len() - sent);
+                            align = StartupAlign::new(stale, frames_between(reanchored, now));
+                            anchor_at = reanchored;
+                            produced = stale;
+                            empty_ticks = 0;
                         }
                     }
                 }
@@ -816,6 +835,49 @@ fn run_feed(
         }
 
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whole audio frames FFmpeg will read before any audio captured from now on: what was already
+/// written into the connection plus what is still queued (rounded up to whole frames).
+fn stale_frames(stream_bytes: u64, unsent_bytes: usize) -> u64 {
+    (stream_bytes + unsent_bytes as u64).div_ceil(BYTES_PER_FRAME as u64)
+}
+
+fn frames_between(from: Instant, to: Instant) -> u64 {
+    (to.saturating_duration_since(from).as_secs_f64() * f64::from(RATE)) as u64
+}
+
+/// Lines a feed up with the start of the video once. FFmpeg gives the audio frame at position
+/// `p` the time `p / RATE` and the video starts at 0 when it first reads, so the next audio
+/// captured (about `elapsed` frames after the video started) must land at position `elapsed`.
+/// `stale` frames already sit ahead of it: skip the difference, or add silence if short.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct StartupAlign {
+    skip: u64,
+    pad: u64,
+}
+
+impl StartupAlign {
+    fn new(stale: u64, elapsed: u64) -> Self {
+        Self {
+            skip: stale.saturating_sub(elapsed),
+            pad: elapsed.saturating_sub(stale),
+        }
+    }
+
+    /// Applies what is left to this batch of captured audio (interleaved stereo).
+    fn apply(&mut self, stereo: &mut Vec<f32>) {
+        if self.pad > 0 {
+            let pad = self.pad.min(MAX_PAD_FRAMES_PER_TICK as u64) as usize;
+            stereo.splice(0..0, std::iter::repeat_n(0.0, pad * 2));
+            self.pad -= pad as u64;
+        }
+        if self.skip > 0 {
+            let skip = (self.skip as usize).min(stereo.len() / 2);
+            stereo.drain(..skip * 2);
+            self.skip -= skip as u64;
+        }
     }
 }
 
@@ -1612,6 +1674,36 @@ mod tests {
         // Ramps back up smoothly from near 0.0 to 0.5.
         assert!(buf2[0] < 0.05);
         assert!((*buf2.last().unwrap() - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn startup_alignment_skips_audio_that_was_waiting_before_the_video_started() {
+        // 0.05 s of audio waited in the connection; the video started just now.
+        let mut align = StartupAlign::new(2_400, 0);
+        assert_eq!(
+            align,
+            StartupAlign {
+                skip: 2_400,
+                pad: 0
+            }
+        );
+        let mut batch = vec![0.5f32; 2_000 * 2];
+        align.apply(&mut batch);
+        assert!(batch.is_empty());
+        let mut batch = vec![0.5f32; 1_000 * 2];
+        align.apply(&mut batch);
+        assert_eq!(batch.len(), 600 * 2);
+        assert_eq!(align, StartupAlign::default());
+
+        // A feed that joins late has already missed some of the video: it adds silence.
+        let mut late = StartupAlign::new(1_000, 1_480);
+        let mut batch = vec![0.5f32; 10];
+        late.apply(&mut batch);
+        assert_eq!(batch.len(), 10 + 480 * 2);
+        assert!(batch[..480 * 2].iter().all(|&v| v == 0.0));
+
+        assert_eq!(stale_frames(16, 0), 2);
+        assert_eq!(stale_frames(17, 3), 3);
     }
 
     #[test]
