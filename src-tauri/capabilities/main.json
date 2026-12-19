@@ -42,6 +42,7 @@
     "allow-request-mac-permission",
     "allow-dismiss-post-update-marker",
     "allow-get-config",
+    "allow-set-last-page",
     "allow-update-config",
     "allow-export-portable-config",
     "allow-import-portable-config",
@@ -104,6 +105,8 @@
     "allow-about-info",
     "allow-open-data-folder",
     "allow-open-release-notes",
-    "allow-take-version-change"
+    "allow-take-version-change",
+    "allow-request-quit",
+    "allow-log-error"
   ]
 }

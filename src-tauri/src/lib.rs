@@ -28,24 +28,127 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// Guard so `Cmd+Q` / `ExitRequested` triggers `quit_app` once and lets `ah.exit(0)` finish.
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Stops the recorder cleanly, then exits (tray menu, mini view's Quit button, or macOS Cmd+Q).
+/// True when the computer is signing out, restarting or shutting down: quit without asking.
+fn system_is_ending() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        truongclips_platform_mac::system_is_ending()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        truongclips_platform_win::system_is_ending()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Quits from the tray menu, the mini view's Quit button, Cmd+Q or Ctrl+Q. While something is
+/// running (a recording, a clip save, an export, an update) it asks first; never while the
+/// computer is shutting down.
 fn quit_app(app: &tauri::AppHandle) {
     if QUITTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
     let ah = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Some(st) = ah.try_state::<AppState>() {
-            st.begin_shutdown();
-            let _ = ipc_client::send_request_with_timeout(
-                st.ipc_endpoint(),
-                &truongclips_core::IpcRequest::Shutdown,
+        if !system_is_ending() {
+            let updating = ah
+                .try_state::<AppState>()
+                .is_some_and(|st| st.is_updating());
+            let reason = if updating {
+                Some("An update is installing".to_string())
+            } else {
+                clips_busy_reason(ah.clone()).await
+            };
+            if let Some(reason) = reason {
+                if !system_is_ending() && !confirm_quit(&ah, &reason).await {
+                    QUITTING.store(false, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+            }
+        }
+        finish_quit(ah).await;
+    });
+}
+
+/// Asks "Quit anyway?" with what's running. True to quit.
+async fn confirm_quit(app: &tauri::AppHandle, reason: &str) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(format!("{reason}. Quitting now stops it."))
+        .title("TruongClips is working. Quit anyway?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Quit anyway".into(),
+            "Keep running".into(),
+        ))
+        .show(move |quit| {
+            let _ = tx.send(quit);
+        });
+    rx.await.unwrap_or(false)
+}
+
+/// Stops the recorder cleanly, then exits.
+async fn finish_quit(ah: tauri::AppHandle) {
+    if let Some(st) = ah.try_state::<AppState>() {
+        st.begin_shutdown();
+        let _ = ipc_client::send_request_with_timeout(
+            st.ipc_endpoint(),
+            &truongclips_core::IpcRequest::Shutdown,
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+    }
+    ah.exit(0);
+}
+
+/// Older versions kept everything in a folder named after the app id. Moves it to the standard
+/// TruongClips folder once, before anything opens the library. The recorder has the library open,
+/// so a running one (usually the previous version, still going after an update) is stopped first;
+/// it's started again from the new folder right after.
+fn move_data_to_new_folder() {
+    use truongclips_core::layout::{self, MoveOutcome};
+    if !layout::needs_move() {
+        return;
+    }
+    let endpoint = truongclips_core::default_ipc_endpoint();
+    tauri::async_runtime::block_on(async {
+        let ping = truongclips_core::IpcRequest::Ping {
+            client_version: env!("CARGO_PKG_VERSION").into(),
+        };
+        if let Ok(truongclips_core::IpcResponse::Pong { pid, .. }) =
+            ipc_client::send_request_with_timeout(
+                &endpoint,
+                &ping,
                 std::time::Duration::from_secs(2),
             )
+            .await
+        {
+            let _ = ipc_client::send_request_with_timeout(
+                &endpoint,
+                &truongclips_core::IpcRequest::Shutdown,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            let _ = tokio::task::spawn_blocking(move || {
+                updater::wait_for_process_exit_pub(pid, std::time::Duration::from_secs(8))
+            })
             .await;
         }
-        ah.exit(0);
     });
+    match layout::move_to_standard() {
+        MoveOutcome::Moved => tracing::info!("Moved data to the new folder"),
+        MoveOutcome::Failed(why) => {
+            tracing::error!("Couldn't move data to the new folder, still using the old one: {why}");
+        }
+        MoveOutcome::Busy => {
+            tracing::warn!("The recorder was still moving data; using the old folder for now");
+        }
+        MoveOutcome::NothingToMove => {}
+    }
 }
 
 #[tauri::command]
@@ -56,6 +159,24 @@ fn show_main_window_cmd(app: tauri::AppHandle) {
 #[tauri::command]
 fn quit_app_cmd(app: tauri::AppHandle) {
     quit_app(&app);
+}
+
+/// Ctrl+Q on Windows (the shared app shell's name for quitting).
+#[tauri::command]
+fn request_quit(app: tauri::AppHandle) {
+    quit_app(&app);
+}
+
+/// A front-end error (an uncaught error or a crashed page) for `logs/errors.log`.
+#[tauri::command]
+fn log_error(source: String, message: String) {
+    let source: String = source
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(24)
+        .collect();
+    let message: String = message.chars().take(2000).collect();
+    truongclips_core::error_log::record(&format!("window {source}"), &message);
 }
 
 /// What the main window keeps between launches: size, position, maximized and full screen.
@@ -87,6 +208,11 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            truongclips_core::error_log::init_tracing("app", "info");
+            truongclips_core::error_log::install_panic_hook("app");
+            move_data_to_new_folder();
+            #[cfg(target_os = "macos")]
+            truongclips_platform_mac::watch_for_system_ending();
             // How this copy opens if an in-app update started it.
             let relaunch = post_update::take(app.handle());
             // Started by the login entry: open in the tray only, and give the recorder its usual
@@ -100,10 +226,10 @@ pub fn run() {
             // Scope asset protocol strictly to verified preview/snapshot subdirectories (never
             // exposing config.json or library.db), plus validated clip output_dir and indexed clip files.
             let state = app.state::<AppState>();
-            let canon_data = std::fs::canonicalize(state.data_dir())
-                .unwrap_or_else(|_| state.data_dir().to_path_buf());
-            let previews_dir = state.data_dir().join("previews");
-            let snapshots_dir = state.data_dir().join("live_snapshots");
+            let canon_data = std::fs::canonicalize(state.home_dir())
+                .unwrap_or_else(|_| state.home_dir().to_path_buf());
+            let previews_dir = state.cache_dir().join("previews");
+            let snapshots_dir = state.cache_dir().join("live_snapshots");
             let fonts_dir = state.data_dir().join("fonts");
             let _ = std::fs::create_dir_all(&previews_dir);
             let _ = std::fs::create_dir_all(&snapshots_dir);
@@ -308,11 +434,19 @@ pub fn run() {
                 }
             });
 
-            let auto_updater = auto_update::AutoUpdater::load(
-                &app.path()
-                    .app_local_data_dir()
-                    .unwrap_or_else(|_| state.data_dir().to_path_buf()),
-            );
+            // The auto-update switch lives in the TruongClips folder's root, where
+            // TruongLauncher looks for it. Older versions kept it in the app id folder.
+            let update_home = truongclips_core::layout::standard_home();
+            let _ = std::fs::create_dir_all(&update_home);
+            if !update_home.join("auto_update.json").exists() {
+                if let Ok(old_dir) = app.path().app_local_data_dir() {
+                    let _ = std::fs::copy(
+                        old_dir.join("auto_update.json"),
+                        update_home.join("auto_update.json"),
+                    );
+                }
+            }
+            let auto_updater = auto_update::AutoUpdater::load(&update_home);
             app.manage(std::sync::Arc::clone(&auto_updater));
             auto_update::start(
                 app.handle(),
@@ -574,6 +708,8 @@ pub fn run() {
             about::take_version_change,
             show_main_window_cmd,
             quit_app_cmd,
+            request_quit,
+            log_error,
             clip_toast::get_latest_toast_clip,
             clip_toast::dismiss_clip_toast,
             clip_toast::set_toast_paused,
@@ -609,6 +745,7 @@ pub fn run() {
             commands::request_mac_permission,
             commands::dismiss_post_update_marker,
             commands::get_config,
+            commands::set_last_page,
             commands::update_config,
             commands::export_portable_config,
             commands::import_portable_config,

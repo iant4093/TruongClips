@@ -21,6 +21,8 @@ pub struct AboutInfo {
     version: String,
     system: String,
     data_folder: String,
+    /// The latest lines of `logs/errors.log`, for "Copy details".
+    recent_errors: Vec<String>,
 }
 
 fn product_name(app: &AppHandle) -> String {
@@ -58,23 +60,22 @@ fn open_with_system(target: &str) -> Result<(), String> {
 /// Name, version, system and the app's data folder, for Settings › About and "Copy details".
 #[tauri::command]
 pub fn about_info(app: AppHandle) -> AboutInfo {
-    let data_folder = app
-        .path()
-        .app_data_dir()
-        .map(|dir| dir.display().to_string())
-        .unwrap_or_default();
+    let data_folder = truongclips_core::config::default_home_dir()
+        .display()
+        .to_string();
     AboutInfo {
         name: product_name(&app),
         version: app.package_info().version.to_string(),
         system: system(),
         data_folder,
+        recent_errors: truongclips_core::error_log::recent(20),
     }
 }
 
-/// Shows the app's data folder (settings, caches and any logs) in Finder or File Explorer.
+/// Shows the app's data folder (settings, library, cache and logs) in Finder or File Explorer.
 #[tauri::command]
-pub fn open_data_folder(app: AppHandle) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+pub fn open_data_folder() -> Result<(), String> {
+    let dir = truongclips_core::config::default_home_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     open_with_system(&dir.display().to_string())
 }

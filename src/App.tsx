@@ -34,6 +34,7 @@ import { useStudioStore, type StudioView } from './store/useStudioStore';
 import { useDoneFlash, useLeaving } from './lib/motion';
 import { copyText } from './lib/clipboard';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
+import { pageKey, pageTarget } from './lib/lastPage';
 
 const OTHER_NAV: Array<{
   id: StudioView;
@@ -90,6 +91,34 @@ function CopyToastText({ text }: { text: string }) {
   );
 }
 
+let lastPageRestored = false;
+
+/** Opens the screen the window was on last time, then keeps track of where it is. */
+function restoreLastPage() {
+  if (lastPageRestored || !isTauriRuntime()) return;
+  lastPageRestored = true;
+  const s = useStudioStore.getState();
+  // Only if nothing has moved the window yet (a clip notice can open the editor first).
+  if (s.config && s.activeView === 'library' && s.libraryScope === 'all') {
+    const target = pageTarget(s.config.last_page, {
+      clip: (id) => s.clips.some((c) => c.id === id),
+      collection: (id) => s.collections.some((c) => c.id === id),
+    });
+    if (target?.kind === 'library') s.showLibrary(target.scope);
+    else if (target?.kind === 'editor') s.openClipInEditor(target.clipId);
+    else if (target?.kind === 'view') s.setActiveView(target.view);
+  }
+  let saved = pageKey(useStudioStore.getState());
+  let timer: number | undefined;
+  useStudioStore.subscribe((state) => {
+    const key = pageKey(state);
+    if (key === saved) return;
+    saved = key;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => void api.setLastPage(key).catch(() => {}), 500);
+  });
+}
+
 export const App: React.FC = () => {
   const {
     activeView,
@@ -125,7 +154,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     ensureWindowStateWatcher();
-    void hydrate();
+    void hydrate().then(restoreLastPage);
   }, [hydrate]);
 
   useEffect(() => {

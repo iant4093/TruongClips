@@ -1,6 +1,8 @@
 pub mod config;
 pub mod db;
+pub mod error_log;
 pub mod ipc;
+pub mod layout;
 pub mod naming;
 pub mod types;
 

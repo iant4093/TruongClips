@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use truongclips_core::config::{default_config_path, default_data_dir, default_db_path};
+use truongclips_core::config::{
+    default_cache_dir, default_config_path, default_data_dir, default_db_path, default_home_dir,
+};
 use truongclips_core::{default_ipc_endpoint, AppConfig, Database, GpuCapabilities};
 
 fn probe_local_gpu_caps() -> GpuCapabilities {
@@ -49,6 +51,8 @@ impl Drop for BgOpGuard {
 
 pub struct AppState {
     data_dir: PathBuf,
+    cache_dir: PathBuf,
+    home_dir: PathBuf,
     config_path: PathBuf,
     ipc_endpoint: String,
     gpu_caps: GpuCapabilities,
@@ -259,6 +263,9 @@ fn sweep_stale_temp_artifacts(data_dir: &Path) {
 impl AppState {
     pub fn initialize() -> Result<Self, String> {
         let data_dir = default_data_dir();
+        let cache_dir = default_cache_dir();
+        let home_dir = default_home_dir();
+        let _ = fs::create_dir_all(&cache_dir);
         let config_path = default_config_path();
         let db_path = default_db_path();
         let db = Database::open(&db_path).map_err(|err| {
@@ -277,7 +284,7 @@ impl AppState {
         let _ = db.reset_stuck_export_jobs(now);
         if let Ok(expired) = db.purge_expired_trash(now - retention_days * 86_400) {
             for (clip, _) in &expired {
-                crate::commands::remove_clip_thumbnails(&data_dir, &clip.id);
+                crate::commands::remove_clip_thumbnails(&cache_dir, &clip.id);
             }
             if let Ok(canonical_out) = fs::canonicalize(&cfg.output_dir) {
                 if !truongclips_core::config::is_unc_or_network_path(&canonical_out) {
@@ -319,10 +326,15 @@ impl AppState {
             }
         }
         sweep_stale_temp_artifacts(&data_dir);
+        if cache_dir != data_dir {
+            sweep_stale_temp_artifacts(&cache_dir);
+        }
         let gpu_caps = probe_local_gpu_caps();
 
         Ok(Self {
             data_dir,
+            cache_dir,
+            home_dir,
             config_path,
             ipc_endpoint: default_ipc_endpoint(),
             gpu_caps,
@@ -339,6 +351,16 @@ impl AppState {
             shutting_down: Arc::new(AtomicBool::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Stills, audio previews, buffer snapshots: anything that can be rebuilt.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// TruongClips's own folder, holding settings, data, cache and logs.
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
     }
 
     pub fn config_path(&self) -> &Path {
@@ -419,6 +441,11 @@ impl AppState {
         })
     }
     /// What an automatic update must not cut short in this window's process, or `None`.
+    /// True while an update is downloading or installing.
+    pub fn is_updating(&self) -> bool {
+        self.update_lock.load(Ordering::Acquire)
+    }
+
     pub fn busy_reason(&self) -> Option<String> {
         let busy =
             |set: &Mutex<HashSet<String>>| set.lock().map(|s| !s.is_empty()).unwrap_or(false);

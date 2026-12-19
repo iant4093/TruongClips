@@ -139,6 +139,8 @@ export const dismissPostUpdateMarker = () => invoke<void>('dismiss_post_update_m
 
 export const getConfig = () =>
   isTauriRuntime() ? invoke<AppConfig>('get_config') : Promise.resolve(null);
+export const setLastPage = (page: string | null) =>
+  isTauriRuntime() ? invoke<void>('set_last_page', { page }) : Promise.resolve();
 export const updateConfig = (config: AppConfig) =>
   invoke<AppConfig>('update_config', { config });
 export const exportPortableConfig = () => invoke<string>('export_portable_config');
