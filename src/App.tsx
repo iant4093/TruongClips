@@ -31,6 +31,7 @@ import { displayHotkey, formatSeconds } from './lib/format';
 import * as api from './lib/tauri';
 import { isTauriRuntime } from './lib/tauri';
 import { useStudioStore, type StudioView } from './store/useStudioStore';
+import { useLeaving } from './lib/motion';
 
 const OTHER_NAV: Array<{
   id: StudioView;
@@ -98,6 +99,7 @@ export const App: React.FC = () => {
     triggerSaveReplay,
     config,
   } = useStudioStore();
+  const shownToasts = useLeaving(toasts, (t) => t.id);
 
   const isWin = isTauriRuntime() && (appInfo ? appInfo.platform === 'windows' : isWindowsPlatform());
 
@@ -607,9 +609,9 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {toasts.length > 0 && (
+      {shownToasts.length > 0 && (
         <div className="toast-stack" role="status" aria-live="polite">
-          {toasts.map((t) => (
+          {shownToasts.map(({ item: t, leaving }) => (
             <div
               key={t.id}
               className={`toast ${
@@ -618,12 +620,12 @@ export const App: React.FC = () => {
                   : t.kind === 'error'
                     ? 'toast-error'
                     : ''
-              }`}
+              }${leaving ? ' is-leaving' : ''}`}
             >
-              <span style={{ flex: 1 }}>{t.message}</span>
+              <span className="toast-text">{t.message}</span>
               <button
                 type="button"
-                className="icon-button"
+                className="icon-button toast-close"
                 aria-label="Dismiss notification"
                 onClick={() => dismissToast(t.id)}
               >
