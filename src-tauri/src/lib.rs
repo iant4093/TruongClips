@@ -4,6 +4,7 @@ mod commands;
 mod ipc_client;
 mod post_update;
 mod state;
+mod theme;
 mod tray_popover;
 mod updater;
 
@@ -564,6 +565,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            theme::get_theme,
+            theme::set_theme,
             show_main_window_cmd,
             quit_app_cmd,
             clip_toast::get_latest_toast_clip,

@@ -13,6 +13,7 @@
     "allow-toggle-recording",
     "allow-set-replay-enabled",
     "allow-show-main-window-cmd",
-    "allow-quit-app-cmd"
+    "allow-quit-app-cmd",
+    "allow-get-theme"
   ]
 }
