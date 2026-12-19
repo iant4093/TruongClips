@@ -169,6 +169,12 @@ fn request_quit(app: tauri::AppHandle) {
     quit_app(&app);
 }
 
+/// The newest lines of `logs/errors.log` (up to 50), for Settings › About's "Copy details".
+#[tauri::command]
+fn recent_errors(limit: Option<usize>) -> Vec<String> {
+    truongclips_core::error_log::recent(limit.unwrap_or(20).min(50))
+}
+
 /// A front-end error (an uncaught error or a crashed page) for `logs/errors.log`.
 #[tauri::command]
 fn log_error(source: String, message: String) {
@@ -709,6 +715,7 @@ pub fn run() {
             quit_app_cmd,
             request_quit,
             log_error,
+            recent_errors,
             clip_toast::get_latest_toast_clip,
             clip_toast::dismiss_clip_toast,
             clip_toast::set_toast_paused,
