@@ -830,7 +830,21 @@ pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     AppConfig::load_or_default(state.config_path()).map_err(|e| e.to_string())
 }
 
-fn sync_daemon_autostart(config: &AppConfig) {
+pub(crate) fn sync_daemon_autostart(config: &AppConfig) {
+    // The window app (tray icon) starts at login too, so the tray is there whenever the
+    // recorder is.
+    if let Ok(app_exe) = std::env::current_exe() {
+        #[cfg(target_os = "windows")]
+        let _ = truongclips_platform_win::configure_hkcu_app_autostart(
+            config.daemon.autostart,
+            &app_exe,
+        );
+        #[cfg(target_os = "macos")]
+        let _ =
+            truongclips_platform_mac::configure_app_login_item(config.daemon.autostart, &app_exe);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = app_exe;
+    }
     let daemon_bin = if config.daemon.autostart {
         let Some(bin) = truongclips_media::locate_bundled_daemon() else {
             return;

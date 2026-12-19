@@ -87,6 +87,9 @@ pub fn run() {
         .setup(|app| {
             // How this copy opens if an in-app update started it.
             let relaunch = post_update::take(app.handle());
+            // Started by the login entry: open in the tray only, and give the recorder its usual
+            // login delay before starting it (the recorder's own login entry normally has by then).
+            let started_at_login = std::env::args_os().skip(1).any(|a| a == "--autostart");
             // Created here, after the single-instance check, because start-up housekeeping marks
             // running exports as failed and sweeps temp files.
             let app_state = AppState::initialize()
@@ -203,6 +206,29 @@ pub fn run() {
                 let Some(st) = startup_app.try_state::<AppState>() else {
                     return;
                 };
+                // Make sure both login entries match the setting (on by default), so the tray
+                // and the recorder start with the computer.
+                {
+                    let config_path = st.config_path().to_path_buf();
+                    let sync_app = startup_app.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let Some(st) = sync_app.try_state::<AppState>() else {
+                            return;
+                        };
+                        let Ok(_lock) = st.autostart_lock().lock() else {
+                            return;
+                        };
+                        if let Ok(cfg) = AppConfig::load_or_default(&config_path) {
+                            commands::sync_daemon_autostart(&cfg);
+                        }
+                    })
+                    .await;
+                }
+                if started_at_login {
+                    let delay = AppConfig::load_or_default(st.config_path())
+                        .map_or(20, |c| c.daemon.startup_delay_secs.min(120));
+                    tokio::time::sleep(std::time::Duration::from_secs(u64::from(delay) + 5)).await;
+                }
                 if st.is_quiescing_or_shutting_down() {
                     return;
                 }
@@ -296,7 +322,11 @@ pub fn run() {
             #[allow(unused_mut)]
             let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 // An automatic update that ran while the window sat in the tray keeps it there.
-                .visible(relaunch != Some(post_update::Relaunch::Hidden))
+                .visible(match relaunch {
+                    Some(post_update::Relaunch::Hidden) => false,
+                    Some(_) => true,
+                    None => !started_at_login,
+                })
                 .title("TruongClips")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(960.0, 640.0)

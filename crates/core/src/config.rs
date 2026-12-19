@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 4;
+pub const CONFIG_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -193,7 +193,7 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            autostart: false,
+            autostart: true,
             startup_delay_secs: 20,
             idle_afk_pause_mins: 10,
             sensitive_window_auto_pause: true,
@@ -786,6 +786,12 @@ impl AppConfig {
             }
             self.schema_version = 4;
         }
+        if self.schema_version == 4 {
+            // Start at login used to be off by default, so a recorder could be off when a game
+            // started. It is now on unless turned off again in Settings.
+            self.daemon.autostart = true;
+            self.schema_version = 5;
+        }
     }
 
     /// Writes configuration durably and atomically (unique temp file + `sync_all` + atomic replace).
@@ -832,7 +838,7 @@ impl AppConfig {
         portable.buffer.cache_dir = None;
         portable.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         portable.audio.mic_device_id = None;
-        portable.daemon.autostart = false;
+        portable.daemon.autostart = DaemonConfig::default().autostart;
         Ok(serde_json::to_string_pretty(&portable)?)
     }
 
@@ -845,7 +851,7 @@ impl AppConfig {
         cfg.buffer.cache_dir = None;
         cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         cfg.audio.mic_device_id = None;
-        cfg.daemon.autostart = false;
+        cfg.daemon.autostart = DaemonConfig::default().autostart;
         cfg.validate()?;
         Ok(cfg)
     }

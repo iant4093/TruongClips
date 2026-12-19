@@ -714,14 +714,14 @@ export const SettingsView: React.FC = () => {
             <div>
               <div>Start when I log in</div>
               <div className="toggle-description">
-                Runs in the background, {draft?.daemon.startup_delay_secs ?? 20}s after login
+                Opens in the tray and starts recording {draft?.daemon.startup_delay_secs ?? 20}s after login
               </div>
             </div>
             <input
               type="checkbox"
               className="toggle-switch"
               disabled={!draft}
-              checked={draft?.daemon.autostart ?? false}
+              checked={draft?.daemon.autostart ?? true}
               onChange={(e) =>
                 draft &&
                 setDraft({

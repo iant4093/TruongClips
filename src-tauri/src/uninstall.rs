@@ -250,11 +250,13 @@ pub fn run(cleanup: Cleanup) {
     #[cfg(target_os = "windows")]
     {
         remove_run_value("TruongClipsDaemon");
+        remove_run_value("TruongClips");
         end_helpers("truongclips-daemon.exe");
     }
     #[cfg(target_os = "macos")]
     {
         remove_launch_agent("com.truong.clips.daemon");
+        remove_launch_agent("com.truong.clips.app");
         end_helpers("truongclips-daemon");
     }
 
