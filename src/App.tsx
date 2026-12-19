@@ -73,7 +73,6 @@ function formatStateLabel(state: string | undefined): string {
   }
 }
 
-
 /** Background check for the update notice; returns the newer version or null. */
 async function checkUpdateInBackground(): Promise<string | null> {
   const res = await invoke<UpdateFeedStatus>('check_update_feed');
@@ -136,7 +135,8 @@ export const App: React.FC = () => {
     config,
   } = useStudioStore();
 
-  const isWin = isTauriRuntime() && (appInfo ? appInfo.platform === 'windows' : isWindowsPlatform());
+  const isWin =
+    isTauriRuntime() && (appInfo ? appInfo.platform === 'windows' : isWindowsPlatform());
 
   useEffect(() => {
     ensureWindowStateWatcher();
@@ -333,7 +333,11 @@ export const App: React.FC = () => {
     >
       {icon}
       <span className="nav-label">{label}</span>
-      {count !== undefined && count > 0 && <span className="nav-count tabular" aria-hidden="true">{count}</span>}
+      {count !== undefined && count > 0 && (
+        <span className="nav-count tabular" aria-hidden="true">
+          {count}
+        </span>
+      )}
     </button>
   );
 
@@ -559,7 +563,9 @@ export const App: React.FC = () => {
         </header>
 
         <div className="workspace-body">
-          <main className={`content-viewport ${activeView === 'editor' ? 'is-editor-viewport' : ''}`}>
+          <main
+            className={`content-viewport ${activeView === 'editor' ? 'is-editor-viewport' : ''}`}
+          >
             {activeView === 'library' && <LibraryView />}
             {activeView === 'editor' && <EditorView />}
             {activeView === 'live' && <LiveBufferView />}
@@ -587,9 +593,24 @@ export const App: React.FC = () => {
             <div className="stack" style={{ gap: 8 }}>
               {(
                 [
-                  ['screen', 'Screen Recording', macPermissions.screen_recording, macPermissions.screen_settings_url],
-                  ['audio', 'System Audio', macPermissions.system_audio, macPermissions.audio_settings_url],
-                  ['microphone', 'Microphone', macPermissions.microphone, macPermissions.mic_settings_url],
+                  [
+                    'screen',
+                    'Screen Recording',
+                    macPermissions.screen_recording,
+                    macPermissions.screen_settings_url,
+                  ],
+                  [
+                    'audio',
+                    'System Audio',
+                    macPermissions.system_audio,
+                    macPermissions.audio_settings_url,
+                  ],
+                  [
+                    'microphone',
+                    'Microphone',
+                    macPermissions.microphone,
+                    macPermissions.mic_settings_url,
+                  ],
                   [
                     'input_monitoring',
                     'Input Monitoring (Hotkeys)',

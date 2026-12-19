@@ -75,7 +75,9 @@ const explicitBundles = extractFlag(args, '--bundles', '-b', false);
 const isMac = targetTriple ? targetTriple.includes('darwin') : process.platform === 'darwin';
 const isWin = targetTriple ? targetTriple.includes('windows') : process.platform === 'win32';
 if (!isMac && !isWin) {
-  console.error(`[release] Unsupported release target platform: ${targetTriple || process.platform}`);
+  console.error(
+    `[release] Unsupported release target platform: ${targetTriple || process.platform}`,
+  );
   process.exit(1);
 }
 
@@ -83,10 +85,16 @@ if (!isMac && !isWin) {
 // or unsupported arches (e.g. i686, win32 arm64) never misbundle host-arch sidecars or mislabel latest.json.
 const hostIsMac = process.platform === 'darwin';
 const hostIsWin = process.platform === 'win32';
-const hostArch = process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch;
+const hostArch =
+  process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch;
 const targetArch = targetTriple ? targetTriple.split('-')[0] : hostArch;
 const expectedArch = isMac ? 'aarch64' : 'x86_64';
-if (isMac !== hostIsMac || isWin !== hostIsWin || targetArch !== hostArch || targetArch !== expectedArch) {
+if (
+  isMac !== hostIsMac ||
+  isWin !== hostIsWin ||
+  targetArch !== hostArch ||
+  targetArch !== expectedArch
+) {
   console.error(
     `[release] Unsupported or cross-target build (${targetTriple || `${process.platform}-${process.arch}`}). Build natively on ${isMac ? 'macOS arm64 (aarch64)' : 'Windows x64 (x86_64)'}.`,
   );
@@ -118,7 +126,9 @@ if (!unsigned) {
       );
       process.exit(1);
     }
-    signEnv.TAURI_SIGNING_PRIVATE_KEY = readFileSync(keyFile, 'utf8').replace(/^\uFEFF/, '').trim();
+    signEnv.TAURI_SIGNING_PRIVATE_KEY = readFileSync(keyFile, 'utf8')
+      .replace(/^\uFEFF/, '')
+      .trim();
   }
   signEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= '';
 }
@@ -156,7 +166,14 @@ if (isMac) {
   }
   execFileSync(
     'codesign',
-    ['--force', '--sign', '-', '--entitlements', join(root, 'src-tauri', 'Entitlements.plist'), stagedDaemon],
+    [
+      '--force',
+      '--sign',
+      '-',
+      '--entitlements',
+      join(root, 'src-tauri', 'Entitlements.plist'),
+      stagedDaemon,
+    ],
     { stdio: 'inherit' },
   );
 }
@@ -195,7 +212,10 @@ const buildArgs = [
   'build',
   ...(explicitBundles ? [] : ['--bundles', isMac ? 'app,dmg' : 'nsis']),
   '--config',
-  JSON.stringify({ build: { beforeBuildCommand: '' }, bundle: { createUpdaterArtifacts: !unsigned } }),
+  JSON.stringify({
+    build: { beforeBuildCommand: '' },
+    bundle: { createUpdaterArtifacts: !unsigned },
+  }),
   ...forwardedArgs,
 ];
 const build = spawnSync(process.execPath, buildArgs, { cwd: root, env: signEnv, stdio: 'inherit' });
@@ -206,7 +226,10 @@ const bundleCandidates = targetTriple
       join(root, 'target', targetTriple, 'release', 'bundle'),
       join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle'),
     ]
-  : [join(root, 'target', 'release', 'bundle'), join(root, 'src-tauri', 'target', 'release', 'bundle')];
+  : [
+      join(root, 'target', 'release', 'bundle'),
+      join(root, 'src-tauri', 'target', 'release', 'bundle'),
+    ];
 const bundleDir = bundleCandidates.find((dir) => existsSync(dir)) ?? bundleCandidates[0];
 
 if (isMac) {
@@ -230,7 +253,9 @@ const suffix = isMac ? '.app.tar.gz' : '-setup.exe';
 const file = existsSync(artifactDir)
   ? readdirSync(artifactDir)
       .filter((f) => f.endsWith(suffix))
-      .sort((a, b) => statSync(join(artifactDir, b)).mtimeMs - statSync(join(artifactDir, a)).mtimeMs)[0]
+      .sort(
+        (a, b) => statSync(join(artifactDir, b)).mtimeMs - statSync(join(artifactDir, a)).mtimeMs,
+      )[0]
   : null;
 
 if (!file || !existsSync(join(artifactDir, `${file}.sig`))) {
@@ -273,7 +298,9 @@ const baseUrl = endpoint
   .replace(/\/latest\.json$/, '')
   .replace(/\/latest\/download$/, `/download/v${version}`);
 if (!baseUrl.startsWith('https://')) {
-  console.error(`[release] Invalid updater endpoint '${endpoint}' (must resolve to an https:// base URL).`);
+  console.error(
+    `[release] Invalid updater endpoint '${endpoint}' (must resolve to an https:// base URL).`,
+  );
   process.exit(1);
 }
 const manifest = {
@@ -283,4 +310,6 @@ const manifest = {
   platforms: { [platKey]: { signature, url: `${baseUrl}/${releaseAssetName}` } },
 };
 writeFileSync(join(outDir, 'latest.json'), JSON.stringify(manifest, null, 2));
-console.log(`\n[release] Staged release assets & latest.json for v${version} (${platKey}) in ${outDir}`);
+console.log(
+  `\n[release] Staged release assets & latest.json for v${version} (${platKey}) in ${outDir}`,
+);

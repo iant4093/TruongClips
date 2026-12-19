@@ -77,13 +77,62 @@ function engineForModelId(id: string): CaptionEngine {
 const FALLBACK_CAPTION_MODELS: Array<
   Pick<WhisperModelSpec, 'id' | 'engine' | 'label' | 'size_mb' | 'multilingual' | 'installed'>
 > = [
-  { id: 'tiny.en', engine: 'whisper', label: 'Fastest', size_mb: 75, multilingual: false, installed: false },
-  { id: 'base', engine: 'whisper', label: 'Fast', size_mb: 142, multilingual: true, installed: false },
-  { id: 'small.en', engine: 'whisper', label: 'Balanced', size_mb: 466, multilingual: false, installed: false },
-  { id: 'large-v3-turbo-q5_0', engine: 'whisper', label: 'Most accurate', size_mb: 547, multilingual: true, installed: false },
-  { id: 'parakeet-tdt-110m-en', engine: 'parakeet', label: 'Fast', size_mb: 103, multilingual: false, installed: false },
-  { id: 'parakeet-tdt-0.6b-v2', engine: 'parakeet', label: 'Balanced', size_mb: 460, multilingual: false, installed: false },
-  { id: 'parakeet-tdt-0.6b-v3', engine: 'parakeet', label: 'Most accurate', size_mb: 465, multilingual: true, installed: false },
+  {
+    id: 'tiny.en',
+    engine: 'whisper',
+    label: 'Fastest',
+    size_mb: 75,
+    multilingual: false,
+    installed: false,
+  },
+  {
+    id: 'base',
+    engine: 'whisper',
+    label: 'Fast',
+    size_mb: 142,
+    multilingual: true,
+    installed: false,
+  },
+  {
+    id: 'small.en',
+    engine: 'whisper',
+    label: 'Balanced',
+    size_mb: 466,
+    multilingual: false,
+    installed: false,
+  },
+  {
+    id: 'large-v3-turbo-q5_0',
+    engine: 'whisper',
+    label: 'Most accurate',
+    size_mb: 547,
+    multilingual: true,
+    installed: false,
+  },
+  {
+    id: 'parakeet-tdt-110m-en',
+    engine: 'parakeet',
+    label: 'Fast',
+    size_mb: 103,
+    multilingual: false,
+    installed: false,
+  },
+  {
+    id: 'parakeet-tdt-0.6b-v2',
+    engine: 'parakeet',
+    label: 'Balanced',
+    size_mb: 460,
+    multilingual: false,
+    installed: false,
+  },
+  {
+    id: 'parakeet-tdt-0.6b-v3',
+    engine: 'parakeet',
+    label: 'Most accurate',
+    size_mb: 465,
+    multilingual: true,
+    installed: false,
+  },
 ];
 
 function friendlyWhisperTitle(m: Pick<WhisperModelSpec, 'id' | 'label' | 'installed'>): string {
@@ -113,32 +162,38 @@ function whisperModelDetails(
     base: {
       title: 'Whisper · Fast',
       lang: 'Any language',
-      description: 'Fast GPU-accelerated Whisper model that also understands non-English languages.',
+      description:
+        'Fast GPU-accelerated Whisper model that also understands non-English languages.',
     },
     'small.en': {
       title: 'Whisper · Balanced',
       lang: 'English only',
-      description: 'Solid everyday balance of speed and accuracy for English clips (GPU-accelerated).',
+      description:
+        'Solid everyday balance of speed and accuracy for English clips (GPU-accelerated).',
     },
     'large-v3-turbo-q5_0': {
       title: 'Whisper · Most accurate',
       lang: 'Any language',
-      description: 'Highest-accuracy Whisper model for noisy games, fast speech, or other languages (GPU-accelerated).',
+      description:
+        'Highest-accuracy Whisper model for noisy games, fast speech, or other languages (GPU-accelerated).',
     },
     'parakeet-tdt-110m-en': {
       title: 'NVIDIA Parakeet · Fast',
       lang: 'English only',
-      description: 'Ultra-fast lightweight NVIDIA Parakeet 110M model with tight native word-level timing.',
+      description:
+        'Ultra-fast lightweight NVIDIA Parakeet 110M model with tight native word-level timing.',
     },
     'parakeet-tdt-0.6b-v2': {
       title: 'NVIDIA Parakeet · Balanced',
       lang: 'English only',
-      description: 'NVIDIA Parakeet TDT 0.6B v2 — top open-source English accuracy with punctuation and crisp timestamps.',
+      description:
+        'NVIDIA Parakeet TDT 0.6B v2 — top open-source English accuracy with punctuation and crisp timestamps.',
     },
     'parakeet-tdt-0.6b-v3': {
       title: 'NVIDIA Parakeet · Most accurate',
       lang: '25 languages',
-      description: 'NVIDIA Parakeet TDT 0.6B v3 — top accuracy across 25 languages with fast native timing.',
+      description:
+        'NVIDIA Parakeet TDT 0.6B v3 — top accuracy across 25 languages with fast native timing.',
     },
   };
   const info = map[id] ?? {
@@ -304,10 +359,7 @@ export const EditorView: React.FC = () => {
     thumbKey ? getCachedThumbnail(thumbKey) : null,
   );
 
-  const tracks = useMemo<ClipTrackMeta[]>(
-    () => parseClipTracks(clipTracksJson),
-    [clipTracksJson],
-  );
+  const tracks = useMemo<ClipTrackMeta[]>(() => parseClipTracks(clipTracksJson), [clipTracksJson]);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fullscreenControlRef = useRef<(() => void) | null>(null);
@@ -326,9 +378,7 @@ export const EditorView: React.FC = () => {
   const pendingResumeSecRef = useRef<number | null>(null);
   const [abLoop, setAbLoop] = useState(false);
   const [confirmReplace, setConfirmReplace] = useState(false);
-  const [edit, setEdit] = useState<ClipEditPayload>(() =>
-    defaultEdit(clipDurationMs, tracks),
-  );
+  const [edit, setEdit] = useState<ClipEditPayload>(() => defaultEdit(clipDurationMs, tracks));
   const [bookmarks, setBookmarks] = useState<BookmarkRecord[]>([]);
   const [bookmarkNote, setBookmarkNote] = useState('');
   const [captions, setCaptions] = useState<CaptionSegment[]>([]);
@@ -428,9 +478,9 @@ export const EditorView: React.FC = () => {
       pushToast('error', String(err));
     }
   };
-  const [collapsedSections, setCollapsedSections] = useState<
-    Record<InspectorSectionKey, boolean>
-  >(() => loadCollapsedSections());
+  const [collapsedSections, setCollapsedSections] = useState<Record<InspectorSectionKey, boolean>>(
+    () => loadCollapsedSections(),
+  );
   const toggleSection = (section: InspectorSectionKey) => {
     setCollapsedSections((prev) => {
       const next = { ...prev, [section]: !prev[section] };
@@ -1333,8 +1383,7 @@ export const EditorView: React.FC = () => {
     const candidates = allCaptionModels.filter(
       (m) => (m.engine ?? engineForModelId(m.id)) === nextEngine,
     );
-    const preferredDefault =
-      nextEngine === 'parakeet' ? 'parakeet-tdt-0.6b-v2' : 'small.en';
+    const preferredDefault = nextEngine === 'parakeet' ? 'parakeet-tdt-0.6b-v2' : 'small.en';
     const nextModel =
       candidates.find((m) => m.installed)?.id ??
       candidates.find((m) => m.id === preferredDefault)?.id ??
@@ -1422,8 +1471,7 @@ export const EditorView: React.FC = () => {
             : exportPreset === 'audio_wav'
               ? 'wav'
               : 'mp4';
-    const filterExts =
-      ext === 'mp4' ? ['mp4', 'mkv', 'mov'] : [ext];
+    const filterExts = ext === 'mp4' ? ['mp4', 'mkv', 'mov'] : [ext];
     setBusyAction('export');
     let startedExport = false;
     try {
@@ -1606,32 +1654,34 @@ export const EditorView: React.FC = () => {
           </button>
         </div>
       )}
-      {edit.crop.preset === 'zoom16x9' && edit.crop.zoom > 1 && (() => {
-        const zoom = Math.min(4, Math.max(1, edit.crop.zoom));
-        const baseW = Math.min(1, Math.max(0.05, edit.crop.width || 1));
-        const baseH = Math.min(1, Math.max(0.05, edit.crop.height || 1));
-        const baseX = Math.min(1 - baseW, Math.max(0, edit.crop.x || 0));
-        const baseY = Math.min(1 - baseH, Math.max(0, edit.crop.y || 0));
-        const w = baseW / zoom;
-        const h = baseH / zoom;
-        const left = baseX + (baseW - w) * 0.5;
-        const top = baseY + (baseH - h) * 0.5;
-        return (
-          <div
-            style={{
-              position: 'absolute',
-              zIndex: 2,
-              left: `${(left * 100).toFixed(2)}%`,
-              top: `${(top * 100).toFixed(2)}%`,
-              width: `${(w * 100).toFixed(2)}%`,
-              height: `${(h * 100).toFixed(2)}%`,
-              border: '2px dashed #ededed',
-              boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.38)',
-              pointerEvents: 'none',
-            }}
-          />
-        );
-      })()}
+      {edit.crop.preset === 'zoom16x9' &&
+        edit.crop.zoom > 1 &&
+        (() => {
+          const zoom = Math.min(4, Math.max(1, edit.crop.zoom));
+          const baseW = Math.min(1, Math.max(0.05, edit.crop.width || 1));
+          const baseH = Math.min(1, Math.max(0.05, edit.crop.height || 1));
+          const baseX = Math.min(1 - baseW, Math.max(0, edit.crop.x || 0));
+          const baseY = Math.min(1 - baseH, Math.max(0, edit.crop.y || 0));
+          const w = baseW / zoom;
+          const h = baseH / zoom;
+          const left = baseX + (baseW - w) * 0.5;
+          const top = baseY + (baseH - h) * 0.5;
+          return (
+            <div
+              style={{
+                position: 'absolute',
+                zIndex: 2,
+                left: `${(left * 100).toFixed(2)}%`,
+                top: `${(top * 100).toFixed(2)}%`,
+                width: `${(w * 100).toFixed(2)}%`,
+                height: `${(h * 100).toFixed(2)}%`,
+                border: '2px dashed #ededed',
+                boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.38)',
+                pointerEvents: 'none',
+              }}
+            />
+          );
+        })()}
       {edit.crop.preset.startsWith('vertical9x16') && (
         <div
           style={{
@@ -1724,7 +1774,9 @@ export const EditorView: React.FC = () => {
             <div className="editor-title-row">
               {(() => {
                 const displayTitle = clip.title?.trim() || clip.game_name;
-                const isRenamed = Boolean(clip.title?.trim() && clip.title.trim() !== clip.game_name);
+                const isRenamed = Boolean(
+                  clip.title?.trim() && clip.title.trim() !== clip.game_name,
+                );
                 const commitTitle = () => {
                   const trimmed = clipTitleDraft.trim();
                   const next = trimmed.length === 0 || trimmed === clip.game_name ? null : trimmed;
@@ -1820,7 +1872,10 @@ export const EditorView: React.FC = () => {
                           No collections yet.
                         </div>
                       ) : (
-                        <div className="stack" style={{ gap: 2, maxHeight: 170, overflowY: 'auto' }}>
+                        <div
+                          className="stack"
+                          style={{ gap: 2, maxHeight: 170, overflowY: 'auto' }}
+                        >
                           {collections.map((col) => {
                             const checked = clipCollectionIds.includes(col.id);
                             return (
@@ -1846,7 +1901,12 @@ export const EditorView: React.FC = () => {
                       )}
                       <form
                         className="row"
-                        style={{ gap: 4, marginTop: 6, paddingTop: 6, borderTop: '1px solid var(--border)' }}
+                        style={{
+                          gap: 4,
+                          marginTop: 6,
+                          paddingTop: 6,
+                          borderTop: '1px solid var(--border)',
+                        }}
                         onSubmit={(e) => {
                           e.preventDefault();
                           void handleCreateAndAssignCollection();
@@ -1984,7 +2044,7 @@ export const EditorView: React.FC = () => {
                           ? "This clip is H.265, which can't play here. Export still works, and new clips use H.264."
                           : `${clip.codec.toUpperCase()} can't play here. Export still works.`
                         : code === 3
-                          ? "The video player hit a decoding snag. Click Retry Playback to reload it."
+                          ? 'The video player hit a decoding snag. Click Retry Playback to reload it.'
                           : "Can't open this file. It may have been moved or deleted.",
                     );
                   }}
@@ -2027,12 +2087,8 @@ export const EditorView: React.FC = () => {
                 onToggleFullscreen={() => fullscreenControlRef.current?.()}
                 onToggleAbLoop={() => setAbLoop((v) => !v)}
                 onSeek={seekTo}
-                onChangeTrimStart={(val) =>
-                  setEdit((prev) => ({ ...prev, trim_start_ms: val }))
-                }
-                onChangeTrimEnd={(val) =>
-                  setEdit((prev) => ({ ...prev, trim_end_ms: val }))
-                }
+                onChangeTrimStart={(val) => setEdit((prev) => ({ ...prev, trim_start_ms: val }))}
+                onChangeTrimEnd={(val) => setEdit((prev) => ({ ...prev, trim_end_ms: val }))}
                 onResetTrim={() =>
                   setEdit((prev) => ({
                     ...prev,
@@ -2084,265 +2140,273 @@ export const EditorView: React.FC = () => {
               )}
             </div>
             {!collapsedSections.audio && (
-            <div id="inspector-section-audio" className="card-body stack-md">
-              {tracks.length === 0 && (
-                <div className="audio-track-card muted" style={{ fontSize: 12 }}>
-                  No sound in this clip.
-                </div>
-              )}
+              <div id="inspector-section-audio" className="card-body stack-md">
+                {tracks.length === 0 && (
+                  <div className="audio-track-card muted" style={{ fontSize: 12 }}>
+                    No sound in this clip.
+                  </div>
+                )}
 
-              {(() => {
-                // Recordings store Track 1 (`mix`) only for basic players and keep individual
-                // source tracks on subsequent streams for clean mixing; hide the muted
-                // compatibility mix track when separate source tracks exist.
-                const hasSeparateSources = tracks.some((t) => t.role !== 'mix');
-                const visibleTracks = edit.tracks.filter((trk) => {
-                  const meta = tracks.find((t) => t.index === trk.track_index);
-                  if (meta?.role === 'mix' && hasSeparateSources && trk.muted) {
-                    return false;
-                  }
-                  return true;
-                });
-                const hasDedicatedVoiceTrack = tracks.some((t) => t.role === 'voice');
-                const hasDedicatedSystemTrack = tracks.some((t) => t.role === 'system_other');
-                const trackHint = (role: ClipTrackMeta['role'] | undefined): string => {
-                  switch (role) {
-                    case 'game':
-                      return hasDedicatedVoiceTrack && hasDedicatedSystemTrack
-                        ? 'Game audio'
-                        : 'Game & desktop';
-                    case 'voice':
-                      return 'Discord & voice apps';
-                    case 'system_other':
-                      return 'Desktop & browser';
-                    case 'mic':
-                      return 'Your mic';
-                    case 'music':
-                      return 'Music';
-                    case 'mix':
-                      return 'Combined mix';
-                    default:
-                      return 'Audio track';
-                  }
-                };
-                const trackIcon = (role: ClipTrackMeta['role'] | undefined) => {
-                  switch (role) {
-                    case 'game':
-                      return <Gamepad2 size={13} />;
-                    case 'voice':
-                      return <Headphones size={13} />;
-                    case 'system_other':
-                      return <Monitor size={13} />;
-                    case 'mic':
-                      return <Mic size={13} />;
-                    default:
-                      return <Volume2 size={13} />;
-                  }
-                };
-                return visibleTracks.map((trk) => {
-                  const meta = tracks.find((t) => t.index === trk.track_index);
-                  const trackLabel = meta?.label ?? `Track ${trk.track_index + 1}`;
-                  const isModified = Math.abs(trk.volume - 1) > 0.01 || trk.sync_offset_ms !== 0;
-                  return (
-                    <div
-                      key={trk.track_index}
-                      className={`audio-track-card ${trk.muted ? 'is-muted' : ''}`}
-                    >
-                      <div className="row-between" style={{ marginBottom: 10 }}>
-                        <div className="row" style={{ gap: 9, minWidth: 0 }}>
-                          <span className="audio-track-icon" aria-hidden="true">
-                            {trackIcon(meta?.role)}
-                          </span>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 500, lineHeight: 1.25 }}>{trackLabel}</div>
-                            <div className="muted" style={{ fontSize: 11 }}>
-                              {trackHint(meta?.role)}
+                {(() => {
+                  // Recordings store Track 1 (`mix`) only for basic players and keep individual
+                  // source tracks on subsequent streams for clean mixing; hide the muted
+                  // compatibility mix track when separate source tracks exist.
+                  const hasSeparateSources = tracks.some((t) => t.role !== 'mix');
+                  const visibleTracks = edit.tracks.filter((trk) => {
+                    const meta = tracks.find((t) => t.index === trk.track_index);
+                    if (meta?.role === 'mix' && hasSeparateSources && trk.muted) {
+                      return false;
+                    }
+                    return true;
+                  });
+                  const hasDedicatedVoiceTrack = tracks.some((t) => t.role === 'voice');
+                  const hasDedicatedSystemTrack = tracks.some((t) => t.role === 'system_other');
+                  const trackHint = (role: ClipTrackMeta['role'] | undefined): string => {
+                    switch (role) {
+                      case 'game':
+                        return hasDedicatedVoiceTrack && hasDedicatedSystemTrack
+                          ? 'Game audio'
+                          : 'Game & desktop';
+                      case 'voice':
+                        return 'Discord & voice apps';
+                      case 'system_other':
+                        return 'Desktop & browser';
+                      case 'mic':
+                        return 'Your mic';
+                      case 'music':
+                        return 'Music';
+                      case 'mix':
+                        return 'Combined mix';
+                      default:
+                        return 'Audio track';
+                    }
+                  };
+                  const trackIcon = (role: ClipTrackMeta['role'] | undefined) => {
+                    switch (role) {
+                      case 'game':
+                        return <Gamepad2 size={13} />;
+                      case 'voice':
+                        return <Headphones size={13} />;
+                      case 'system_other':
+                        return <Monitor size={13} />;
+                      case 'mic':
+                        return <Mic size={13} />;
+                      default:
+                        return <Volume2 size={13} />;
+                    }
+                  };
+                  return visibleTracks.map((trk) => {
+                    const meta = tracks.find((t) => t.index === trk.track_index);
+                    const trackLabel = meta?.label ?? `Track ${trk.track_index + 1}`;
+                    const isModified = Math.abs(trk.volume - 1) > 0.01 || trk.sync_offset_ms !== 0;
+                    return (
+                      <div
+                        key={trk.track_index}
+                        className={`audio-track-card ${trk.muted ? 'is-muted' : ''}`}
+                      >
+                        <div className="row-between" style={{ marginBottom: 10 }}>
+                          <div className="row" style={{ gap: 9, minWidth: 0 }}>
+                            <span className="audio-track-icon" aria-hidden="true">
+                              {trackIcon(meta?.role)}
+                            </span>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 500, lineHeight: 1.25 }}>{trackLabel}</div>
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                {trackHint(meta?.role)}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                        <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-                          <span className="badge tabular">
-                            {trk.muted ? 'Muted' : `${Math.round(trk.volume * 100)}%`}
-                          </span>
-                          {isModified && (
+                          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                            <span className="badge tabular">
+                              {trk.muted ? 'Muted' : `${Math.round(trk.volume * 100)}%`}
+                            </span>
+                            {isModified && (
+                              <button
+                                type="button"
+                                className="icon-button"
+                                style={{ width: 24, height: 24 }}
+                                title="Reset track volume and sync offset"
+                                aria-label={`Reset ${trackLabel}`}
+                                onClick={() => {
+                                  updateTrack(trk.track_index, { volume: 1.0, sync_offset_ms: 0 });
+                                  setSyncDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[trk.track_index];
+                                    return next;
+                                  });
+                                }}
+                              >
+                                <RotateCcw size={11} />
+                              </button>
+                            )}
                             <button
                               type="button"
-                              className="icon-button"
-                              style={{ width: 24, height: 24 }}
-                              title="Reset track volume and sync offset"
-                              aria-label={`Reset ${trackLabel}`}
-                              onClick={() => {
-                                updateTrack(trk.track_index, { volume: 1.0, sync_offset_ms: 0 });
+                              className={`button timeline-mini-btn ${trk.muted ? 'button-danger' : ''}`}
+                              onClick={() => updateTrack(trk.track_index, { muted: !trk.muted })}
+                              aria-label={`Mute ${trackLabel}`}
+                              aria-pressed={trk.muted}
+                            >
+                              {trk.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                              {trk.muted ? 'Muted' : 'Mute'}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="audio-slider-wrap">
+                          <input
+                            type="range"
+                            className="studio-range"
+                            aria-label={`${trackLabel} volume`}
+                            min={0}
+                            max={2}
+                            step={0.05}
+                            disabled={trk.muted}
+                            value={trk.volume}
+                            onChange={(e) =>
+                              updateTrack(trk.track_index, { volume: Number(e.target.value) })
+                            }
+                          />
+                          <div className="audio-slider-scale muted tabular" aria-hidden="true">
+                            <span>0%</span>
+                            <span>100%</span>
+                            <span>200%</span>
+                          </div>
+                        </div>
+
+                        <div className="audio-track-footer">
+                          <button
+                            type="button"
+                            className="button button-quiet timeline-mini-btn"
+                            title="Silence 1.5 seconds of this track starting at the current playhead"
+                            onClick={() =>
+                              updateTrack(trk.track_index, {
+                                spot_mutes: [
+                                  ...trk.spot_mutes,
+                                  { start_ms: currentMs, end_ms: currentMs + 1500 },
+                                ],
+                              })
+                            }
+                          >
+                            <VolumeX size={11} /> Bleep 1.5s Here
+                          </button>
+                          <label
+                            className="row muted"
+                            style={{ gap: 5, fontSize: 11 }}
+                            title="Shift this track earlier (negative) or later (positive) if audio is out of sync"
+                          >
+                            Sync (ms)
+                            <input
+                              type="number"
+                              step={1}
+                              min={-5000}
+                              max={5000}
+                              className="text-input"
+                              style={{ width: 66, minHeight: 24, padding: '2px 6px', fontSize: 11 }}
+                              value={syncDrafts[trk.track_index] ?? String(trk.sync_offset_ms)}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setSyncDrafts((prev) => ({ ...prev, [trk.track_index]: raw }));
+                                if (/^-?\d+$/.test(raw.trim())) {
+                                  const clamped = Math.max(
+                                    -5000,
+                                    Math.min(5000, Math.trunc(Number(raw))),
+                                  );
+                                  updateTrack(trk.track_index, { sync_offset_ms: clamped });
+                                }
+                              }}
+                              onBlur={(e) => {
+                                const raw = e.target.value.trim();
+                                const n = Math.trunc(Number(raw));
+                                const clamped =
+                                  raw === '' || !Number.isFinite(n)
+                                    ? 0
+                                    : Math.max(-5000, Math.min(5000, n));
+                                updateTrack(trk.track_index, { sync_offset_ms: clamped });
                                 setSyncDrafts((prev) => {
                                   const next = { ...prev };
                                   delete next[trk.track_index];
                                   return next;
                                 });
                               }}
-                            >
-                              <RotateCcw size={11} />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className={`button timeline-mini-btn ${trk.muted ? 'button-danger' : ''}`}
-                            onClick={() => updateTrack(trk.track_index, { muted: !trk.muted })}
-                            aria-label={`Mute ${trackLabel}`}
-                            aria-pressed={trk.muted}
-                          >
-                            {trk.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
-                            {trk.muted ? 'Muted' : 'Mute'}
-                          </button>
+                            />
+                          </label>
                         </div>
+                        {trk.spot_mutes.length > 0 && (
+                          <div className="row-wrap" style={{ marginTop: 8, gap: 4 }}>
+                            {trk.spot_mutes.map((sm, smIdx) => (
+                              <span key={`${sm.start_ms}-${smIdx}`} className="badge tabular">
+                                Bleeped {formatMs(sm.start_ms)}–{formatMs(sm.end_ms)}
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  style={{ width: 14, height: 14 }}
+                                  aria-label={`Remove spot-mute ${smIdx + 1}`}
+                                  onClick={() =>
+                                    updateTrack(trk.track_index, {
+                                      spot_mutes: trk.spot_mutes.filter((_, idx) => idx !== smIdx),
+                                    })
+                                  }
+                                >
+                                  <X size={9} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
+                    );
+                  });
+                })()}
 
-                      <div className="audio-slider-wrap">
-                        <input
-                          type="range"
-                          className="studio-range"
-                          aria-label={`${trackLabel} volume`}
-                          min={0}
-                          max={2}
-                          step={0.05}
-                          disabled={trk.muted}
-                          value={trk.volume}
-                          onChange={(e) =>
-                            updateTrack(trk.track_index, { volume: Number(e.target.value) })
-                          }
-                        />
-                        <div className="audio-slider-scale muted tabular" aria-hidden="true">
-                          <span>0%</span>
-                          <span>100%</span>
-                          <span>200%</span>
-                        </div>
-                      </div>
-
-                      <div className="audio-track-footer">
-                        <button
-                          type="button"
-                          className="button button-quiet timeline-mini-btn"
-                          title="Silence 1.5 seconds of this track starting at the current playhead"
-                          onClick={() =>
-                            updateTrack(trk.track_index, {
-                              spot_mutes: [
-                                ...trk.spot_mutes,
-                                { start_ms: currentMs, end_ms: currentMs + 1500 },
-                              ],
-                            })
-                          }
-                        >
-                          <VolumeX size={11} /> Bleep 1.5s Here
-                        </button>
-                        <label
-                          className="row muted"
-                          style={{ gap: 5, fontSize: 11 }}
-                          title="Shift this track earlier (negative) or later (positive) if audio is out of sync"
-                        >
-                          Sync (ms)
-                          <input
-                            type="number"
-                            step={1}
-                            min={-5000}
-                            max={5000}
-                            className="text-input"
-                            style={{ width: 66, minHeight: 24, padding: '2px 6px', fontSize: 11 }}
-                            value={syncDrafts[trk.track_index] ?? String(trk.sync_offset_ms)}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              setSyncDrafts((prev) => ({ ...prev, [trk.track_index]: raw }));
-                              if (/^-?\d+$/.test(raw.trim())) {
-                                const clamped = Math.max(-5000, Math.min(5000, Math.trunc(Number(raw))));
-                                updateTrack(trk.track_index, { sync_offset_ms: clamped });
-                              }
-                            }}
-                            onBlur={(e) => {
-                              const raw = e.target.value.trim();
-                              const n = Math.trunc(Number(raw));
-                              const clamped =
-                                raw === '' || !Number.isFinite(n)
-                                  ? 0
-                                  : Math.max(-5000, Math.min(5000, n));
-                              updateTrack(trk.track_index, { sync_offset_ms: clamped });
-                              setSyncDrafts((prev) => {
-                                const next = { ...prev };
-                                delete next[trk.track_index];
-                                return next;
-                              });
-                            }}
-                          />
-                        </label>
-                      </div>
-                      {trk.spot_mutes.length > 0 && (
-                        <div className="row-wrap" style={{ marginTop: 8, gap: 4 }}>
-                          {trk.spot_mutes.map((sm, smIdx) => (
-                            <span key={`${sm.start_ms}-${smIdx}`} className="badge tabular">
-                              Bleeped {formatMs(sm.start_ms)}–{formatMs(sm.end_ms)}
-                              <button
-                                type="button"
-                                className="icon-button"
-                                style={{ width: 14, height: 14 }}
-                                aria-label={`Remove spot-mute ${smIdx + 1}`}
-                                onClick={() =>
-                                  updateTrack(trk.track_index, {
-                                    spot_mutes: trk.spot_mutes.filter((_, idx) => idx !== smIdx),
-                                  })
-                                }
-                              >
-                                <X size={9} />
-                              </button>
-                            </span>
-                          ))}
+                <div className="editor-audio-toggles">
+                  <label className="toggle-row" style={{ marginBottom: 0 }}>
+                    <div>
+                      <div>Lower game volume when speaking</div>
+                      {!canDuck && (
+                        <div className="toggle-description">
+                          Needs separate game &amp; mic tracks
                         </div>
                       )}
                     </div>
-                  );
-                });
-              })()}
+                    <input
+                      type="checkbox"
+                      className="toggle-switch"
+                      disabled={!canDuck}
+                      checked={canDuck && edit.ducking.enabled}
+                      onChange={(e) =>
+                        setEdit((prev) => ({
+                          ...prev,
+                          ducking: { ...prev.ducking, enabled: e.target.checked },
+                        }))
+                      }
+                    />
+                  </label>
 
-              <div className="editor-audio-toggles">
-                <label className="toggle-row" style={{ marginBottom: 0 }}>
-                  <div>
-                    <div>Lower game volume when speaking</div>
-                    {!canDuck && (
-                      <div className="toggle-description">Needs separate game &amp; mic tracks</div>
-                    )}
-                  </div>
-                  <input
-                    type="checkbox"
-                    className="toggle-switch"
-                    disabled={!canDuck}
-                    checked={canDuck && edit.ducking.enabled}
-                    onChange={(e) =>
-                      setEdit((prev) => ({
-                        ...prev,
-                        ducking: { ...prev.ducking, enabled: e.target.checked },
-                      }))
-                    }
-                  />
-                </label>
-
-                <label
-                  className="toggle-row"
-                  style={{ marginBottom: 0, cursor: tracks.length > 0 ? 'pointer' : 'not-allowed' }}
-                >
-                  <div>
-                    <div>Normalize audio</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    className="toggle-switch"
-                    disabled={tracks.length === 0}
-                    checked={tracks.length > 0 && edit.auto_normalize_lufs !== null}
-                    onChange={(e) =>
-                      setEdit((prev) => ({
-                        ...prev,
-                        auto_normalize_lufs: e.target.checked ? -14.0 : null,
-                      }))
-                    }
-                  />
-                </label>
+                  <label
+                    className="toggle-row"
+                    style={{
+                      marginBottom: 0,
+                      cursor: tracks.length > 0 ? 'pointer' : 'not-allowed',
+                    }}
+                  >
+                    <div>
+                      <div>Normalize audio</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="toggle-switch"
+                      disabled={tracks.length === 0}
+                      checked={tracks.length > 0 && edit.auto_normalize_lufs !== null}
+                      onChange={(e) =>
+                        setEdit((prev) => ({
+                          ...prev,
+                          auto_normalize_lufs: e.target.checked ? -14.0 : null,
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
               </div>
-            </div>
             )}
           </div>
 
@@ -2377,54 +2441,54 @@ export const EditorView: React.FC = () => {
               )}
             </div>
             {!collapsedSections.crop && (
-            <div id="inspector-section-crop" className="card-body stack-md">
-              <div className="segmented-control">
-                {cropPresets.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className="button"
-                    aria-pressed={edit.crop.preset === p.id}
-                    onClick={() =>
-                      setEdit((prev) => ({
-                        ...prev,
-                        crop: {
-                          ...prev.crop,
-                          preset: p.id,
-                          zoom: p.id === 'zoom16x9' ? Math.max(prev.crop.zoom, 1.35) : 1,
-                        },
-                      }))
-                    }
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
+              <div id="inspector-section-crop" className="card-body stack-md">
+                <div className="segmented-control">
+                  {cropPresets.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className="button"
+                      aria-pressed={edit.crop.preset === p.id}
+                      onClick={() =>
+                        setEdit((prev) => ({
+                          ...prev,
+                          crop: {
+                            ...prev.crop,
+                            preset: p.id,
+                            zoom: p.id === 'zoom16x9' ? Math.max(prev.crop.zoom, 1.35) : 1,
+                          },
+                        }))
+                      }
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
 
-              {edit.crop.preset === 'zoom16x9' && (
-                <label className="settings-field" style={{ marginBottom: 0 }}>
-                  <span>Zoom Level ({edit.crop.zoom.toFixed(2)}×)</span>
-                  <input
-                    type="range"
-                    className="studio-range"
-                    min={1.1}
-                    max={3.0}
-                    step={0.05}
-                    value={edit.crop.zoom}
-                    onChange={(e) =>
-                      setEdit((prev) => ({
-                        ...prev,
-                        crop: { ...prev.crop, zoom: Number(e.target.value) },
-                      }))
-                    }
-                  />
-                </label>
-              )}
+                {edit.crop.preset === 'zoom16x9' && (
+                  <label className="settings-field" style={{ marginBottom: 0 }}>
+                    <span>Zoom Level ({edit.crop.zoom.toFixed(2)}×)</span>
+                    <input
+                      type="range"
+                      className="studio-range"
+                      min={1.1}
+                      max={3.0}
+                      step={0.05}
+                      value={edit.crop.zoom}
+                      onChange={(e) =>
+                        setEdit((prev) => ({
+                          ...prev,
+                          crop: { ...prev.crop, zoom: Number(e.target.value) },
+                        }))
+                      }
+                    />
+                  </label>
+                )}
 
-              <div className="muted" style={{ fontSize: 11.5 }}>
-                9:16 presets frame for TikTok, Reels &amp; Shorts.
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  9:16 presets frame for TikTok, Reels &amp; Shorts.
+                </div>
               </div>
-            </div>
             )}
           </div>
           {/* Captions Card */}
@@ -2450,9 +2514,7 @@ export const EditorView: React.FC = () => {
                 )}
                 <Subtitles size={14} />
                 <strong>Captions</strong>
-                {captions.length > 0 && (
-                  <span className="editor-tab-count">{captions.length}</span>
-                )}
+                {captions.length > 0 && <span className="editor-tab-count">{captions.length}</span>}
               </button>
               {collapsedSections.captions && (
                 <span className="editor-card-summary">
@@ -2462,227 +2524,227 @@ export const EditorView: React.FC = () => {
               )}
             </div>
             {!collapsedSections.captions && (
-            <div id="inspector-section-captions" className="card-body stack-md">
-              <div className="row-wrap" style={{ gap: 6, alignItems: 'center' }}>
-                <Dropdown
-                  label="Caption style"
-                  className="dropdown-compact"
-                  value={activeCaptionStyle}
-                  options={CAPTION_STYLES}
-                  onChange={(style) => {
-                    saveCaptionStyle(style);
-                    setEdit((prev) => ({ ...prev, caption_style: style }));
-                  }}
-                />
-                <Dropdown
-                  label="Caption font"
-                  className="dropdown-compact"
-                  value={activeFontId}
-                  options={fontDropdownOptions}
-                  onChange={(fontId) => {
-                    saveCaptionFont(fontId);
-                    setEdit((prev) => ({ ...prev, caption_font: fontId }));
-                  }}
-                />
-                {activeCustomFont && api.isTauriRuntime() && (
-                  <button
-                    type="button"
-                    className="icon-button"
-                    style={{ width: 28, height: 28, flexShrink: 0 }}
-                    title={`Remove imported font "${activeCustomFont.family}"`}
-                    aria-label="Remove imported font"
-                    onClick={() => void handleDeleteCustomFont(activeCustomFont.id)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="button timeline-mini-btn"
-                  style={{ height: 28, whiteSpace: 'nowrap', flexShrink: 0 }}
-                  disabled={!api.isTauriRuntime() || busyAction !== null}
-                  title="Import a .ttf or .otf font file for captions"
-                  onClick={() => void handleImportCaptionFont()}
-                >
-                  <Upload size={11} /> Import Font
-                </button>
-              </div>
-              <div className="stack" style={{ gap: 8 }}>
-                <div className="row-wrap" style={{ gap: 8 }}>
-                  {tracks.length > 1 && (
-                    <Dropdown
-                      label="Audio track for captions"
-                      className="dropdown-compact"
-                      value={whisperTrackIdx}
-                      options={tracks.map((t) => [t.index, t.label] as const)}
-                      onChange={setWhisperTrackIdx}
-                    />
-                  )}
+              <div id="inspector-section-captions" className="card-body stack-md">
+                <div className="row-wrap" style={{ gap: 6, alignItems: 'center' }}>
                   <Dropdown
-                    label="Caption engine"
+                    label="Caption style"
                     className="dropdown-compact"
-                    disabled={busyAction === 'whisper-dl' || busyAction === 'whisper'}
-                    value={selectedEngine}
-                    options={[
-                      ['whisper', 'Whisper'] as const,
-                      ['parakeet', 'NVIDIA Parakeet'] as const,
-                    ]}
-                    onChange={handleSelectCaptionEngine}
+                    value={activeCaptionStyle}
+                    options={CAPTION_STYLES}
+                    onChange={(style) => {
+                      saveCaptionStyle(style);
+                      setEdit((prev) => ({ ...prev, caption_style: style }));
+                    }}
                   />
                   <Dropdown
-                    label="Caption accuracy tier"
+                    label="Caption font"
                     className="dropdown-compact"
-                    disabled={busyAction === 'whisper-dl' || busyAction === 'whisper'}
-                    value={selectedWhisperModel}
-                    options={engineModels.map((m) => [m.id, friendlyWhisperTitle(m)] as const)}
-                    onChange={handleSelectWhisperModel}
+                    value={activeFontId}
+                    options={fontDropdownOptions}
+                    onChange={(fontId) => {
+                      saveCaptionFont(fontId);
+                      setEdit((prev) => ({ ...prev, caption_font: fontId }));
+                    }}
                   />
-                  {!selectedModelSpec?.installed && (
+                  {activeCustomFont && api.isTauriRuntime() && (
                     <button
                       type="button"
-                      className="button"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleDownloadWhisperModel()}
+                      className="icon-button"
+                      style={{ width: 28, height: 28, flexShrink: 0 }}
+                      title={`Remove imported font "${activeCustomFont.family}"`}
+                      aria-label="Remove imported font"
+                      onClick={() => void handleDeleteCustomFont(activeCustomFont.id)}
                     >
-                      <Download size={13} />{' '}
-                      {whisperDlText
-                        ? `Downloading ${whisperDlText}`
-                        : `Download${selectedModelSpec ? ` (${selectedModelSpec.size_mb} MB)` : ''}`}
+                      <Trash2 size={12} />
                     </button>
                   )}
                   <button
                     type="button"
-                    className="button button-primary"
-                    disabled={busyAction !== null || tracks.length === 0}
-                    title={tracks.length === 0 ? 'No sound to caption' : undefined}
-                    onClick={() => void handleGenerateCaptions()}
+                    className="button timeline-mini-btn"
+                    style={{ height: 28, whiteSpace: 'nowrap', flexShrink: 0 }}
+                    disabled={!api.isTauriRuntime() || busyAction !== null}
+                    title="Import a .ttf or .otf font file for captions"
+                    onClick={() => void handleImportCaptionFont()}
                   >
-                    <Sparkles size={13} />{' '}
-                    {busyAction === 'whisper' ? 'Transcribing…' : 'Generate'}
+                    <Upload size={11} /> Import Font
                   </button>
                 </div>
-                {(() => {
-                  const details = whisperModelDetails(selectedWhisperModel, selectedModelSpec);
-                  return (
-                    <div className="caption-model-detail">
-                      <div className="row-wrap" style={{ gap: 6 }}>
-                        <strong style={{ fontSize: 12 }}>{details.title}</strong>
-                        <span className="muted" style={{ fontSize: 11 }}>
-                          {details.meta}
+                <div className="stack" style={{ gap: 8 }}>
+                  <div className="row-wrap" style={{ gap: 8 }}>
+                    {tracks.length > 1 && (
+                      <Dropdown
+                        label="Audio track for captions"
+                        className="dropdown-compact"
+                        value={whisperTrackIdx}
+                        options={tracks.map((t) => [t.index, t.label] as const)}
+                        onChange={setWhisperTrackIdx}
+                      />
+                    )}
+                    <Dropdown
+                      label="Caption engine"
+                      className="dropdown-compact"
+                      disabled={busyAction === 'whisper-dl' || busyAction === 'whisper'}
+                      value={selectedEngine}
+                      options={[
+                        ['whisper', 'Whisper'] as const,
+                        ['parakeet', 'NVIDIA Parakeet'] as const,
+                      ]}
+                      onChange={handleSelectCaptionEngine}
+                    />
+                    <Dropdown
+                      label="Caption accuracy tier"
+                      className="dropdown-compact"
+                      disabled={busyAction === 'whisper-dl' || busyAction === 'whisper'}
+                      value={selectedWhisperModel}
+                      options={engineModels.map((m) => [m.id, friendlyWhisperTitle(m)] as const)}
+                      onChange={handleSelectWhisperModel}
+                    />
+                    {!selectedModelSpec?.installed && (
+                      <button
+                        type="button"
+                        className="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleDownloadWhisperModel()}
+                      >
+                        <Download size={13} />{' '}
+                        {whisperDlText
+                          ? `Downloading ${whisperDlText}`
+                          : `Download${selectedModelSpec ? ` (${selectedModelSpec.size_mb} MB)` : ''}`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      disabled={busyAction !== null || tracks.length === 0}
+                      title={tracks.length === 0 ? 'No sound to caption' : undefined}
+                      onClick={() => void handleGenerateCaptions()}
+                    >
+                      <Sparkles size={13} />{' '}
+                      {busyAction === 'whisper' ? 'Transcribing…' : 'Generate'}
+                    </button>
+                  </div>
+                  {(() => {
+                    const details = whisperModelDetails(selectedWhisperModel, selectedModelSpec);
+                    return (
+                      <div className="caption-model-detail">
+                        <div className="row-wrap" style={{ gap: 6 }}>
+                          <strong style={{ fontSize: 12 }}>{details.title}</strong>
+                          <span className="muted" style={{ fontSize: 11 }}>
+                            {details.meta}
+                          </span>
+                        </div>
+                        <div className="muted" style={{ fontSize: 11.5 }}>
+                          {details.description}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  {busyAction === 'whisper-dl' && (
+                    <div className="caption-progress-box" role="status" aria-live="polite">
+                      <div className="row-between" style={{ fontSize: 12 }}>
+                        <span>Downloading captions model…</span>
+                        <span className="muted tabular">{whisperDlText ?? 'Starting…'}</span>
+                      </div>
+                      <div className="caption-progress-track">
+                        <div
+                          className={`caption-progress-fill ${whisperDlPct === null ? 'is-indeterminate' : ''}`}
+                          style={whisperDlPct !== null ? { width: `${whisperDlPct}%` } : undefined}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  {busyAction === 'whisper' && transcribeProgress && (
+                    <div className="caption-progress-box" role="status" aria-live="polite">
+                      <div className="row-between" style={{ fontSize: 12 }}>
+                        <span>{transcribeProgress.detail}</span>
+                        <span className="muted tabular">
+                          {transcribeProgress.pct}% · {transcribeProgress.elapsedSec}s
                         </span>
                       </div>
-                      <div className="muted" style={{ fontSize: 11.5 }}>
-                        {details.description}
+                      <div
+                        className="caption-progress-track"
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={transcribeProgress.pct}
+                      >
+                        <div
+                          className="caption-progress-fill is-active"
+                          style={{ width: `${Math.max(4, transcribeProgress.pct)}%` }}
+                        />
                       </div>
                     </div>
-                  );
-                })()}
-                {busyAction === 'whisper-dl' && (
-                  <div className="caption-progress-box" role="status" aria-live="polite">
-                    <div className="row-between" style={{ fontSize: 12 }}>
-                      <span>Downloading captions model…</span>
-                      <span className="muted tabular">{whisperDlText ?? 'Starting…'}</span>
-                    </div>
-                    <div className="caption-progress-track">
-                      <div
-                        className={`caption-progress-fill ${whisperDlPct === null ? 'is-indeterminate' : ''}`}
-                        style={whisperDlPct !== null ? { width: `${whisperDlPct}%` } : undefined}
-                      />
-                    </div>
+                  )}
+                </div>
+
+                {tracks.length === 0 && (
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    Captions need a clip with sound.
                   </div>
                 )}
-                {busyAction === 'whisper' && transcribeProgress && (
-                  <div className="caption-progress-box" role="status" aria-live="polite">
-                    <div className="row-between" style={{ fontSize: 12 }}>
-                      <span>{transcribeProgress.detail}</span>
-                      <span className="muted tabular">
-                        {transcribeProgress.pct}% · {transcribeProgress.elapsedSec}s
-                      </span>
+
+                {selectedEngineUnavailable && (
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    {selectedEngine === 'parakeet'
+                      ? "NVIDIA Parakeet runtime isn't available. Reinstall TruongClips or switch to Whisper."
+                      : "Whisper runtime isn't available. Reinstall TruongClips to fix this."}
+                  </div>
+                )}
+
+                {captions.length === 0 ? (
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    Click Generate to transcribe speech offline.
+                  </div>
+                ) : (
+                  <div className="stack" style={{ gap: 6 }}>
+                    <div className="row-between muted" style={{ fontSize: 11.5 }}>
+                      <span>Click a time to jump · auto-saves</span>
+                      <span className="tabular">{captions.length} lines</span>
                     </div>
-                    <div
-                      className="caption-progress-track"
-                      role="progressbar"
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={transcribeProgress.pct}
-                    >
-                      <div
-                        className="caption-progress-fill is-active"
-                        style={{ width: `${Math.max(4, transcribeProgress.pct)}%` }}
-                      />
+                    <div className="editor-captions-list">
+                      {captions.map((seg, i) => (
+                        <div key={`${seg.id}-${i}`} className="row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="badge tabular"
+                            style={{ cursor: 'pointer', flexShrink: 0 }}
+                            title="Jump video to this caption"
+                            onClick={() => seekTo(seg.start_ms)}
+                          >
+                            {formatMs(seg.start_ms)}
+                          </button>
+                          <input
+                            type="text"
+                            aria-label={`Caption at ${formatMs(seg.start_ms)}`}
+                            className="text-input"
+                            value={seg.text}
+                            onChange={(e) => {
+                              const text = e.target.value;
+                              setCaptions((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === i ? { ...item, text, words: undefined } : item,
+                                ),
+                              );
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="icon-button"
+                            style={{ width: 26, height: 26, flexShrink: 0 }}
+                            title="Remove caption line"
+                            aria-label={`Remove caption ${i + 1}`}
+                            onClick={() =>
+                              setCaptions((prev) => prev.filter((_, idx) => idx !== i))
+                            }
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 )}
               </div>
-
-              {tracks.length === 0 && (
-                <div className="muted" style={{ fontSize: 11 }}>
-                  Captions need a clip with sound.
-                </div>
-              )}
-
-              {selectedEngineUnavailable && (
-                <div className="muted" style={{ fontSize: 11 }}>
-                  {selectedEngine === 'parakeet'
-                    ? "NVIDIA Parakeet runtime isn't available. Reinstall TruongClips or switch to Whisper."
-                    : "Whisper runtime isn't available. Reinstall TruongClips to fix this."}
-                </div>
-              )}
-
-              {captions.length === 0 ? (
-                <div className="muted" style={{ fontSize: 12 }}>
-                  Click Generate to transcribe speech offline.
-                </div>
-              ) : (
-                <div className="stack" style={{ gap: 6 }}>
-                  <div className="row-between muted" style={{ fontSize: 11.5 }}>
-                    <span>Click a time to jump · auto-saves</span>
-                    <span className="tabular">{captions.length} lines</span>
-                  </div>
-                  <div className="editor-captions-list">
-                    {captions.map((seg, i) => (
-                      <div key={`${seg.id}-${i}`} className="row" style={{ gap: 6 }}>
-                        <button
-                          type="button"
-                          className="badge tabular"
-                          style={{ cursor: 'pointer', flexShrink: 0 }}
-                          title="Jump video to this caption"
-                          onClick={() => seekTo(seg.start_ms)}
-                        >
-                          {formatMs(seg.start_ms)}
-                        </button>
-                        <input
-                          type="text"
-                          aria-label={`Caption at ${formatMs(seg.start_ms)}`}
-                          className="text-input"
-                          value={seg.text}
-                          onChange={(e) => {
-                            const text = e.target.value;
-                            setCaptions((prev) =>
-                              prev.map((item, idx) =>
-                                idx === i ? { ...item, text, words: undefined } : item,
-                              ),
-                            );
-                          }}
-                        />
-                        <button
-                          type="button"
-                          className="icon-button"
-                          style={{ width: 26, height: 26, flexShrink: 0 }}
-                          title="Remove caption line"
-                          aria-label={`Remove caption ${i + 1}`}
-                          onClick={() =>
-                            setCaptions((prev) => prev.filter((_, idx) => idx !== i))
-                          }
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
             )}
           </div>
 
@@ -2720,207 +2782,207 @@ export const EditorView: React.FC = () => {
               )}
             </div>
             {!collapsedSections.bookmarks && (
-            <div id="inspector-section-bookmarks" className="card-body stack-md">
-              <div className="row" style={{ gap: 6 }}>
-                <input
-                  type="text"
-                  aria-label="Bookmark note"
-                  className="text-input"
-                  placeholder={`Add note at ${formatMs(currentMs)}…`}
-                  value={bookmarkNote}
-                  onChange={(e) => setBookmarkNote(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void handleAddBookmark();
-                    }
-                  }}
-                />
-                <button type="button" className="button" onClick={() => void handleAddBookmark()}>
-                  Add
-                </button>
+              <div id="inspector-section-bookmarks" className="card-body stack-md">
+                <div className="row" style={{ gap: 6 }}>
+                  <input
+                    type="text"
+                    aria-label="Bookmark note"
+                    className="text-input"
+                    placeholder={`Add note at ${formatMs(currentMs)}…`}
+                    value={bookmarkNote}
+                    onChange={(e) => setBookmarkNote(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleAddBookmark();
+                      }
+                    }}
+                  />
+                  <button type="button" className="button" onClick={() => void handleAddBookmark()}>
+                    Add
+                  </button>
+                </div>
+                {bookmarks.length === 0 ? (
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    No bookmarks yet.
+                  </div>
+                ) : (
+                  <div className="editor-bookmarks-list">
+                    {bookmarks.map((bm) => (
+                      <div key={bm.id} className="row-between" style={{ padding: '2px 0' }}>
+                        <button
+                          type="button"
+                          className="button button-quiet"
+                          onClick={() => seekTo(bm.timestamp_ms)}
+                        >
+                          <span className="badge tabular">{formatMs(bm.timestamp_ms)}</span>
+                          <span>{bm.note}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          title="Delete bookmark"
+                          aria-label={`Delete bookmark ${bm.note}`}
+                          onClick={() => void handleDeleteBookmark(bm.id)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-              {bookmarks.length === 0 ? (
-                <div className="muted" style={{ fontSize: 12 }}>
-                  No bookmarks yet.
-                </div>
-              ) : (
-                <div className="editor-bookmarks-list">
-                  {bookmarks.map((bm) => (
-                    <div key={bm.id} className="row-between" style={{ padding: '2px 0' }}>
-                      <button
-                        type="button"
-                        className="button button-quiet"
-                        onClick={() => seekTo(bm.timestamp_ms)}
-                      >
-                        <span className="badge tabular">{formatMs(bm.timestamp_ms)}</span>
-                        <span>{bm.note}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-button"
-                        title="Delete bookmark"
-                        aria-label={`Delete bookmark ${bm.note}`}
-                        onClick={() => void handleDeleteBookmark(bm.id)}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
+            )}
+          </div>
+          {/* Export Card at the Bottom of the Inspector */}
+          <div className="card editor-export-card">
+            <div
+              className={`editor-card-header is-collapsible ${collapsedSections.export ? 'is-collapsed' : ''}`}
+              onClick={() => toggleSection('export')}
+            >
+              <button
+                type="button"
+                className="editor-card-toggle"
+                aria-expanded={!collapsedSections.export}
+                aria-controls="inspector-section-export"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleSection('export');
+                }}
+              >
+                {collapsedSections.export ? (
+                  <ChevronRight size={14} className="editor-card-chevron" />
+                ) : (
+                  <ChevronDown size={14} className="editor-card-chevron" />
+                )}
+                <Download size={14} />
+                <strong>Export</strong>
+              </button>
+              {!trimEndUnbounded && (
+                <span className="badge tabular" title="Length of exported clip">
+                  Final {formatMs(keptDurationMs)}
+                </span>
               )}
             </div>
-            )}
-          </div>
-      {/* Export Card at the Bottom of the Inspector */}
-      <div className="card editor-export-card">
-        <div
-          className={`editor-card-header is-collapsible ${collapsedSections.export ? 'is-collapsed' : ''}`}
-          onClick={() => toggleSection('export')}
-        >
-          <button
-            type="button"
-            className="editor-card-toggle"
-            aria-expanded={!collapsedSections.export}
-            aria-controls="inspector-section-export"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleSection('export');
-            }}
-          >
-            {collapsedSections.export ? (
-              <ChevronRight size={14} className="editor-card-chevron" />
-            ) : (
-              <ChevronDown size={14} className="editor-card-chevron" />
-            )}
-            <Download size={14} />
-            <strong>Export</strong>
-          </button>
-          {!trimEndUnbounded && (
-            <span className="badge tabular" title="Length of exported clip">
-              Final {formatMs(keptDurationMs)}
-            </span>
-          )}
-        </div>
-        {!collapsedSections.export && (
-        <div id="inspector-section-export" className="card-body stack-md">
-          <div className="export-preset-section">
-            <div className="export-preset-group-label">Video</div>
-            <div className="export-preset-grid is-video">
-              {(
-                [
-                  ['original_quality', 'Full Quality', 'MP4'],
-                  ['discord10_mb', 'Discord 10 MB', 'Free'],
-                  ['discord25_mb', 'Discord 25 MB', 'Nitro Basic'],
-                  ['discord50_mb', 'Discord 50 MB', 'Nitro'],
-                ] as Array<[ExportPreset, string, string]>
-              ).map(([id, label, sub]) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={`export-preset-btn ${exportPreset === id ? 'is-selected' : ''}`}
-                  aria-pressed={exportPreset === id}
-                  onClick={() => setExportPreset(id)}
-                >
-                  <span className="export-preset-title">{label}</span>
-                  <span className="export-preset-sub">{sub}</span>
-                </button>
-              ))}
-            </div>
-          </div>
+            {!collapsedSections.export && (
+              <div id="inspector-section-export" className="card-body stack-md">
+                <div className="export-preset-section">
+                  <div className="export-preset-group-label">Video</div>
+                  <div className="export-preset-grid is-video">
+                    {(
+                      [
+                        ['original_quality', 'Full Quality', 'MP4'],
+                        ['discord10_mb', 'Discord 10 MB', 'Free'],
+                        ['discord25_mb', 'Discord 25 MB', 'Nitro Basic'],
+                        ['discord50_mb', 'Discord 50 MB', 'Nitro'],
+                      ] as Array<[ExportPreset, string, string]>
+                    ).map(([id, label, sub]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`export-preset-btn ${exportPreset === id ? 'is-selected' : ''}`}
+                        aria-pressed={exportPreset === id}
+                        onClick={() => setExportPreset(id)}
+                      >
+                        <span className="export-preset-title">{label}</span>
+                        <span className="export-preset-sub">{sub}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
-          <div className="export-preset-section">
-            <div className="export-preset-group-label">Loop &amp; Audio Only</div>
-            <div className="export-preset-grid is-compact">
-              {(
-                [
-                  ['gif', 'GIF'],
-                  ['animated_webp', 'WebP'],
-                  ['audio_mp3', 'MP3'],
-                  ['audio_wav', 'WAV'],
-                ] as Array<[ExportPreset, string]>
-              ).map(([id, label]) => {
-                const audioOnly = id === 'audio_mp3' || id === 'audio_wav';
-                const presetDisabled = audioOnly && tracks.length === 0;
-                return (
+                <div className="export-preset-section">
+                  <div className="export-preset-group-label">Loop &amp; Audio Only</div>
+                  <div className="export-preset-grid is-compact">
+                    {(
+                      [
+                        ['gif', 'GIF'],
+                        ['animated_webp', 'WebP'],
+                        ['audio_mp3', 'MP3'],
+                        ['audio_wav', 'WAV'],
+                      ] as Array<[ExportPreset, string]>
+                    ).map(([id, label]) => {
+                      const audioOnly = id === 'audio_mp3' || id === 'audio_wav';
+                      const presetDisabled = audioOnly && tracks.length === 0;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          className={`export-preset-btn is-compact ${exportPreset === id ? 'is-selected' : ''}`}
+                          disabled={presetDisabled}
+                          title={presetDisabled ? 'Needs sound' : undefined}
+                          aria-pressed={exportPreset === id}
+                          onClick={() => setExportPreset(id)}
+                        >
+                          <span className="export-preset-title">{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="export-preset-note muted">{exportPresetSummary[exportPreset]}</div>
+
+                <div className="export-options-divider" />
+
+                {(clip.is_hdr || edit.hdr_to_sdr) && (
+                  <label className="toggle-row" style={{ marginBottom: 0 }}>
+                    <div>
+                      <div>Convert HDR to standard color</div>
+                      <div className="toggle-description">Looks right on Discord and phones</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="toggle-switch"
+                      checked={edit.hdr_to_sdr}
+                      onChange={(e) =>
+                        setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))
+                      }
+                    />
+                  </label>
+                )}
+
+                <label className="toggle-row" style={{ marginBottom: 0 }}>
+                  <div>
+                    <div>Burn captions into export</div>
+                    <div className="toggle-description">
+                      {captions.length > 0
+                        ? `Draws captions onto the video using ${getCaptionFontOption(activeFontId, customFonts).label}`
+                        : 'Generate captions first'}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="toggle-switch"
+                    checked={edit.burn_captions}
+                    onChange={(e) =>
+                      setEdit((prev) => ({ ...prev, burn_captions: e.target.checked }))
+                    }
+                  />
+                </label>
+
+                <div className="stack" style={{ gap: 8 }}>
                   <button
-                    key={id}
                     type="button"
-                    className={`export-preset-btn is-compact ${exportPreset === id ? 'is-selected' : ''}`}
-                    disabled={presetDisabled}
-                    title={presetDisabled ? 'Needs sound' : undefined}
-                    aria-pressed={exportPreset === id}
-                    onClick={() => setExportPreset(id)}
+                    className="button button-primary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleExport()}
                   >
-                    <span className="export-preset-title">{label}</span>
+                    <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
                   </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="export-preset-note muted">{exportPresetSummary[exportPreset]}</div>
-
-          <div className="export-options-divider" />
-
-          {(clip.is_hdr || edit.hdr_to_sdr) && (
-            <label className="toggle-row" style={{ marginBottom: 0 }}>
-              <div>
-                <div>Convert HDR to standard color</div>
-                <div className="toggle-description">
-                  Looks right on Discord and phones
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={busyAction !== null || !api.isTauriRuntime()}
+                    title="Makes a Discord-size copy and puts it on your clipboard"
+                    onClick={() => void handleCopyForDiscord()}
+                  >
+                    <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
+                  </button>
                 </div>
               </div>
-              <input
-                type="checkbox"
-                className="toggle-switch"
-                checked={edit.hdr_to_sdr}
-                onChange={(e) => setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))}
-              />
-            </label>
-          )}
-
-          <label className="toggle-row" style={{ marginBottom: 0 }}>
-            <div>
-              <div>Burn captions into export</div>
-              <div className="toggle-description">
-                {captions.length > 0
-                  ? `Draws captions onto the video using ${getCaptionFontOption(activeFontId, customFonts).label}`
-                  : 'Generate captions first'}
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              className="toggle-switch"
-              checked={edit.burn_captions}
-              onChange={(e) =>
-                setEdit((prev) => ({ ...prev, burn_captions: e.target.checked }))
-              }
-            />
-          </label>
-
-          <div className="stack" style={{ gap: 8 }}>
-            <button
-              type="button"
-              className="button button-primary"
-              disabled={busyAction !== null}
-              onClick={() => void handleExport()}
-            >
-              <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
-            </button>
-            <button
-              type="button"
-              className="button"
-              disabled={busyAction !== null || !api.isTauriRuntime()}
-              title="Makes a Discord-size copy and puts it on your clipboard"
-              onClick={() => void handleCopyForDiscord()}
-            >
-              <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
-            </button>
+            )}
           </div>
-        </div>
-        )}
-      </div>
         </div>
       </div>
 

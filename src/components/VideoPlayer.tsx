@@ -1,6 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Maximize, Minimize, Pause, Play, Subtitles, Volume1, Volume2, VolumeX } from 'lucide-react';
+import {
+  Maximize,
+  Minimize,
+  Pause,
+  Play,
+  Subtitles,
+  Volume1,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { isTauriRuntime } from '../lib/tauri';
 import {
   getCaptionFontOption,
@@ -154,7 +163,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const setRefs = useCallback(
     (el: HTMLVideoElement | null) => {
       innerRef.current = el;
-      if (externalRef) (externalRef as React.MutableRefObject<HTMLVideoElement | null>).current = el;
+      if (externalRef)
+        (externalRef as React.MutableRefObject<HTMLVideoElement | null>).current = el;
     },
     [externalRef],
   );
@@ -182,7 +192,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         // Use half-open [start_ms, end_ms) so adjacent cues sharing a boundary millisecond never
         // briefly stack/flash two captions on the transition frame.
         const activeSegs = segs.filter(
-          (s) => ms >= s.start_ms && (ms < s.end_ms || (s.end_ms <= s.start_ms && ms === s.start_ms)),
+          (s) =>
+            ms >= s.start_ms && (ms < s.end_ms || (s.end_ms <= s.start_ms && ms === s.start_ms)),
         );
         if (activeSegs.length === 0) {
           if (lastCaptionRenderKeyRef.current !== '') {
@@ -328,7 +339,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (enteredNativeFsRef.current && isTauriRuntime()) {
       enteredNativeFsRef.current = false;
       try {
-        void getCurrentWindow().setFullscreen(false).catch(() => {});
+        void getCurrentWindow()
+          .setFullscreen(false)
+          .catch(() => {});
       } catch {
         // ignore
       }
@@ -417,7 +430,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (enteredNativeFsRef.current && isTauriRuntime()) {
         enteredNativeFsRef.current = false;
         try {
-          void getCurrentWindow().setFullscreen(false).catch(() => {});
+          void getCurrentWindow()
+            .setFullscreen(false)
+            .catch(() => {});
         } catch {
           // ignore
         }
@@ -454,11 +469,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const effectiveMuted = externalMuted ?? muted;
   const effectiveVolume = externalVolume ?? volume;
   const VolumeIcon =
-    effectiveMuted || effectiveVolume === 0
-      ? VolumeX
-      : effectiveVolume < 0.5
-        ? Volume1
-        : Volume2;
+    effectiveMuted || effectiveVolume === 0 ? VolumeX : effectiveVolume < 0.5 ? Volume1 : Volume2;
   const isFull = fullscreen || filled;
   const showOverlayControls = !hideInlineControls || isFull;
   const hideControls = showOverlayControls && idle && !paused;
@@ -472,12 +483,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       onPointerLeave={showOverlayControls ? () => !paused && setIdle(true) : undefined}
     >
       {poster && !frameReady && (
-        <img
-          src={poster}
-          alt=""
-          aria-hidden="true"
-          className="player-poster"
-        />
+        <img src={poster} alt="" aria-hidden="true" className="player-poster" />
       )}
       <video
         {...videoProps}
@@ -545,94 +551,94 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       />
       {showOverlayControls && (
         <div className="player-controls" onClick={(e) => e.stopPropagation()}>
-        <div
-          className="player-scrub"
-          role="slider"
-          aria-label="Seek"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(duration)}
-          tabIndex={-1}
-          onPointerDown={onScrubDown}
-          onPointerMove={onScrubMove}
-          onPointerUp={onScrubUp}
-          onPointerCancel={onScrubUp}
-        >
-          <div className="player-scrub-track">
-            <div ref={fillRef} className="player-scrub-fill" />
+          <div
+            className="player-scrub"
+            role="slider"
+            aria-label="Seek"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(duration)}
+            tabIndex={-1}
+            onPointerDown={onScrubDown}
+            onPointerMove={onScrubMove}
+            onPointerUp={onScrubUp}
+            onPointerCancel={onScrubUp}
+          >
+            <div className="player-scrub-track">
+              <div ref={fillRef} className="player-scrub-fill" />
+            </div>
           </div>
-        </div>
-        <div className="player-row">
-          <button
-            type="button"
-            className="player-button"
-            onMouseDown={(e) => e.preventDefault()}
-            aria-label={paused ? 'Play' : 'Pause'}
-            title={paused ? 'Play' : 'Pause'}
-            onClick={togglePlay}
-          >
-            {paused ? <Play size={15} /> : <Pause size={15} />}
-          </button>
-          <button
-            type="button"
-            className="player-button"
-            onMouseDown={(e) => e.preventDefault()}
-            aria-label={effectiveMuted ? 'Unmute' : 'Mute'}
-            title={effectiveMuted ? 'Unmute' : 'Mute'}
-            onClick={toggleMute}
-          >
-            <VolumeIcon size={15} />
-          </button>
-          <input
-            type="range"
-            className="player-volume"
-            aria-label="Volume"
-            min={0}
-            max={1}
-            step={0.05}
-            value={effectiveMuted ? 0 : effectiveVolume}
-            onChange={(e) => {
-              const next = Number(e.target.value);
-              if (onExternalChangeVolume) {
-                onExternalChangeVolume(next);
-                return;
-              }
-              const v = innerRef.current;
-              if (!v) return;
-              v.volume = next;
-              v.muted = next === 0;
-              savePreviewVolume(next);
-              savePreviewMuted(next === 0);
-            }}
-          />
-          <span ref={timeRef} className="player-time">
-            0:00 / 0:00
-          </span>
-          <span style={{ flex: 1 }} />
-          {captions && captions.length > 0 && (
+          <div className="player-row">
             <button
               type="button"
-              className={`player-button ${showCaptions ? 'is-active' : ''}`}
+              className="player-button"
               onMouseDown={(e) => e.preventDefault()}
-              aria-label={showCaptions ? 'Hide captions' : 'Show captions'}
-              aria-pressed={showCaptions}
-              title={showCaptions ? 'Hide captions' : 'Show captions'}
-              onClick={handleToggleCaptions}
+              aria-label={paused ? 'Play' : 'Pause'}
+              title={paused ? 'Play' : 'Pause'}
+              onClick={togglePlay}
             >
-              <Subtitles size={15} />
+              {paused ? <Play size={15} /> : <Pause size={15} />}
             </button>
-          )}
-          <button
-            type="button"
-            className="player-button"
-            onMouseDown={(e) => e.preventDefault()}
-            aria-label={isFull ? 'Exit full screen' : 'Full screen'}
-            title={isFull ? 'Exit full screen' : 'Full screen'}
-            onClick={toggleFullscreen}
-          >
-            {isFull ? <Minimize size={15} /> : <Maximize size={15} />}
-          </button>
+            <button
+              type="button"
+              className="player-button"
+              onMouseDown={(e) => e.preventDefault()}
+              aria-label={effectiveMuted ? 'Unmute' : 'Mute'}
+              title={effectiveMuted ? 'Unmute' : 'Mute'}
+              onClick={toggleMute}
+            >
+              <VolumeIcon size={15} />
+            </button>
+            <input
+              type="range"
+              className="player-volume"
+              aria-label="Volume"
+              min={0}
+              max={1}
+              step={0.05}
+              value={effectiveMuted ? 0 : effectiveVolume}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                if (onExternalChangeVolume) {
+                  onExternalChangeVolume(next);
+                  return;
+                }
+                const v = innerRef.current;
+                if (!v) return;
+                v.volume = next;
+                v.muted = next === 0;
+                savePreviewVolume(next);
+                savePreviewMuted(next === 0);
+              }}
+            />
+            <span ref={timeRef} className="player-time">
+              0:00 / 0:00
+            </span>
+            <span style={{ flex: 1 }} />
+            {captions && captions.length > 0 && (
+              <button
+                type="button"
+                className={`player-button ${showCaptions ? 'is-active' : ''}`}
+                onMouseDown={(e) => e.preventDefault()}
+                aria-label={showCaptions ? 'Hide captions' : 'Show captions'}
+                aria-pressed={showCaptions}
+                title={showCaptions ? 'Hide captions' : 'Show captions'}
+                onClick={handleToggleCaptions}
+              >
+                <Subtitles size={15} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="player-button"
+              onMouseDown={(e) => e.preventDefault()}
+              aria-label={isFull ? 'Exit full screen' : 'Full screen'}
+              title={isFull ? 'Exit full screen' : 'Full screen'}
+              onClick={toggleFullscreen}
+            >
+              {isFull ? <Minimize size={15} /> : <Maximize size={15} />}
+            </button>
+          </div>
         </div>
-      </div>
       )}
     </div>
   );

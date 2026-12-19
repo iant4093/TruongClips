@@ -79,9 +79,7 @@ export const ExportsAndStorageView: React.FC = () => {
         <div className="empty-state">
           <Download size={26} />
           <div className="empty-state-title">No exports yet</div>
-          <div className="empty-state-description">
-            Open a clip and press Export.
-          </div>
+          <div className="empty-state-description">Open a clip and press Export.</div>
         </div>
       ) : (
         <div className="data-table-wrap">
@@ -129,9 +127,7 @@ export const ExportsAndStorageView: React.FC = () => {
         </div>
       )}
 
-      <div className="section-title">
-        Disk Space ({formatBytes(totalBytes)})
-      </div>
+      <div className="section-title">Disk Space ({formatBytes(totalBytes)})</div>
       <div className="card">
         {storage.length === 0 ? (
           <div className="card-body muted row" style={{ gap: 8 }}>
@@ -180,9 +176,7 @@ export const ExportsAndStorageView: React.FC = () => {
 
       <div className="card">
         {candidates.length === 0 ? (
-          <div className="card-body muted">
-            None older than {cleanupDays} days.
-          </div>
+          <div className="card-body muted">None older than {cleanupDays} days.</div>
         ) : (
           candidates.map((clip) => (
             <div key={clip.id} className="folder-row">

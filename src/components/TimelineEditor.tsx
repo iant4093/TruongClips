@@ -76,11 +76,7 @@ function formatRulerTick(ms: number, subSecond: boolean): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-function computeKeptDurationMs(
-  trimStart: number,
-  trimEnd: number,
-  cuts: TimeRangeMs[],
-): number {
+function computeKeptDurationMs(trimStart: number, trimEnd: number, cuts: TimeRangeMs[]): number {
   if (trimEnd <= trimStart) return 0;
   const clamped = cuts
     .map((c) => ({
@@ -400,7 +396,10 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
   const stepZoom = (delta: -1 | 1) => {
     const curIdx = ZOOM_LEVELS.indexOf(zoom as (typeof ZOOM_LEVELS)[number]);
-    const nextIdx = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, (curIdx < 0 ? 0 : curIdx) + delta));
+    const nextIdx = Math.max(
+      0,
+      Math.min(ZOOM_LEVELS.length - 1, (curIdx < 0 ? 0 : curIdx) + delta),
+    );
     applyZoom(ZOOM_LEVELS[nextIdx]);
   };
 
@@ -620,10 +619,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         className={`timeline-shell ${zoom > 1 ? 'is-zoomed' : ''}`}
         onWheel={handleWheelZoom}
       >
-        <div
-          className="timeline-viewport"
-          style={{ width: zoom > 1 ? `${zoom * 100}%` : '100%' }}
-        >
+        <div className="timeline-viewport" style={{ width: zoom > 1 ? `${zoom * 100}%` : '100%' }}>
           <div
             ref={trackRef}
             className={`timeline-canvas ${drag ? 'is-dragging' : ''}`}
@@ -644,11 +640,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 // Avoid colliding intermediate tick labels with the right-edge end tick.
                 if (t > 0 && t < safeDur && distRight < 46) {
                   return (
-                    <div
-                      key={t}
-                      className="timeline-tick"
-                      style={{ left: toPct(t) }}
-                    >
+                    <div key={t} className="timeline-tick" style={{ left: toPct(t) }}>
                       <span className="timeline-tick-line" />
                     </div>
                   );
@@ -688,23 +680,13 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
               className="timeline-track"
               onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
             >
-              <canvas
-                ref={waveCanvasRef}
-                className="timeline-wave-canvas"
-                aria-hidden="true"
-              />
+              <canvas ref={waveCanvasRef} className="timeline-wave-canvas" aria-hidden="true" />
 
               {trimStartMs > 0 && (
-                <div
-                  className="timeline-shade"
-                  style={{ left: 0, width: toPct(trimStartMs) }}
-                />
+                <div className="timeline-shade" style={{ left: 0, width: toPct(trimStartMs) }} />
               )}
               {trimEndMs < safeDur && (
-                <div
-                  className="timeline-shade"
-                  style={{ left: toPct(trimEndMs), right: 0 }}
-                />
+                <div className="timeline-shade" style={{ left: toPct(trimEndMs), right: 0 }} />
               )}
 
               <div
@@ -871,9 +853,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       </div>
 
       <div className="row-between muted" style={{ fontSize: 11 }}>
-        <span>
-          Drag the handles to trim · Space to play
-        </span>
+        <span>Drag the handles to trim · Space to play</span>
         {middleCuts.length > 0 && (
           <span className="tabular">
             {middleCuts.length} {middleCuts.length === 1 ? 'cut' : 'cuts'} removed

@@ -86,7 +86,6 @@ interface StudioState {
   dismissMacPostUpdateModal: () => Promise<void>;
 }
 
-
 let daemonReqSeq = 0;
 let libraryReqSeq = 0;
 let configReqSeq = 0;
@@ -166,9 +165,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   syncHighlightedNewClips: () =>
     set((s) => ({
-      highlightedNewClipIds: s.highlightedNewClipIds.filter((id) =>
-        s.unseenClipIds.includes(id),
-      ),
+      highlightedNewClipIds: s.highlightedNewClipIds.filter((id) => s.unseenClipIds.includes(id)),
     })),
 
   // Toasts are the shared ones (store/feedback.ts, shown by <FeedbackHost /> in App).
@@ -283,10 +280,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const unseen = computeUnseenClipIds(loadedClips, watermark);
       const validIds = new Set(loadedClips.map((c) => c.id));
       const mergedHighlights = Array.from(
-        new Set([
-          ...get().highlightedNewClipIds.filter((id) => validIds.has(id)),
-          ...unseen,
-        ]),
+        new Set([...get().highlightedNewClipIds.filter((id) => validIds.has(id)), ...unseen]),
       );
       patch.unseenClipIds = unseen;
       patch.highlightedNewClipIds = mergedHighlights;
@@ -363,10 +357,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (prevSaved !== undefined && nextSaved !== undefined && nextSaved > prevSaved) {
         if (uiTriggerSavesInFlight === 0) {
           const added = nextSaved - prevSaved;
-          get().pushToast(
-            'success',
-            added === 1 ? 'Replay saved!' : `${added} replays saved!`,
-          );
+          get().pushToast('success', added === 1 ? 'Replay saved!' : `${added} replays saved!`);
         }
         void get().refreshLibrary();
       }
@@ -446,7 +437,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
                   : 'idle',
           }
         : prevStatus,
-      config: prevConfig ? { ...prevConfig, buffer: { ...prevConfig.buffer, enabled: next } } : prevConfig,
+      config: prevConfig
+        ? { ...prevConfig, buffer: { ...prevConfig.buffer, enabled: next } }
+        : prevConfig,
     });
     try {
       const msg = await api.setReplayEnabled(next);
@@ -525,9 +518,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const next = await api.getMacPermissions();
       if (!next) return null;
-      const merged = macModalDismissed
-        ? { ...next, post_update_regrant_recommended: false }
-        : next;
+      const merged = macModalDismissed ? { ...next, post_update_regrant_recommended: false } : next;
       set({ macPermissions: merged });
       return merged;
     } catch {
@@ -539,9 +530,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const next = await api.requestMacPermission(kind);
       if (!next) return null;
-      const merged = macModalDismissed
-        ? { ...next, post_update_regrant_recommended: false }
-        : next;
+      const merged = macModalDismissed ? { ...next, post_update_regrant_recommended: false } : next;
       set({ macPermissions: merged });
       return merged;
     } catch (err) {

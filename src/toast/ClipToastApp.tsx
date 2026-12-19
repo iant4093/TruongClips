@@ -241,7 +241,9 @@ export const ClipToastApp: React.FC = () => {
           )}
           <div className="clip-toast-sub tabular">
             {clip.game_name}
-            {clip.height > 0 ? ` · ${clip.height > clip.width ? `${clip.width}p` : `${clip.height}p`}` : ''}
+            {clip.height > 0
+              ? ` · ${clip.height > clip.width ? `${clip.width}p` : `${clip.height}p`}`
+              : ''}
           </div>
         </div>
         <button
@@ -256,7 +258,11 @@ export const ClipToastApp: React.FC = () => {
       </div>
 
       <div className="clip-toast-actions">
-        <button type="button" className="button button-primary clip-toast-btn" onClick={handleOpenEditor}>
+        <button
+          type="button"
+          className="button button-primary clip-toast-btn"
+          onClick={handleOpenEditor}
+        >
           <Scissors size={12} /> Edit
         </button>
         <button type="button" className="button clip-toast-btn" onClick={handleStartRename}>
