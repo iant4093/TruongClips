@@ -1,7 +1,7 @@
 fn main() {
     let app_manifest = tauri_build::AppManifest::new().commands(&[
-    "get_theme",
-    "set_theme",
+        "get_theme",
+        "set_theme",
         "check_update_feed",
         "install_native_update",
         "get_auto_update",
