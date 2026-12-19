@@ -1,10 +1,10 @@
-mod theme;
 mod auto_update;
 mod clip_toast;
 mod commands;
 mod ipc_client;
 mod post_update;
 mod state;
+mod theme;
 mod tray_popover;
 mod updater;
 
