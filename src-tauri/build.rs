@@ -96,6 +96,7 @@ const APP_COMMANDS: &[&str] = &[
     "quit_app_cmd",
     "request_quit",
     "log_error",
+    "recent_errors",
     "get_latest_toast_clip",
     "dismiss_clip_toast",
     "set_toast_paused",

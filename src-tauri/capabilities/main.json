@@ -107,6 +107,7 @@
     "allow-open-release-notes",
     "allow-take-version-change",
     "allow-request-quit",
-    "allow-log-error"
+    "allow-log-error",
+    "allow-recent-errors"
   ]
 }
