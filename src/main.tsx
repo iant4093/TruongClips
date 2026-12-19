@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import './styles/theme.css';
 import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import './blockPrint';
 
 // Keep the web view's own right-click menu (Reload, Back, Print) out of the app.
 // Text boxes keep theirs for copy and paste.
