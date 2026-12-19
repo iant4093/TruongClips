@@ -872,7 +872,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
       <div className="row-between muted" style={{ fontSize: 11 }}>
         <span>
-          Drag handles to trim · Click waveform to scrub · Ctrl+scroll to zoom · Space play · J/L skip · I/O set in/out
+          Drag the handles to trim · Space to play
         </span>
         {middleCuts.length > 0 && (
           <span className="tabular">

@@ -427,10 +427,6 @@ export const LiveBufferView: React.FC = () => {
                   Game &amp; desktop audio:{' '}
                   <strong>{defaultOutput ? defaultOutput.name : 'Automatic'}</strong>
                 </div>
-                <div className="muted" style={{ fontSize: 11.5 }}>
-                  Game, Discord/voice chat, and system audio are captured automatically on separate
-                  tracks from your active playback device.
-                </div>
               </div>
             </div>
           </div>
