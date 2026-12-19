@@ -516,6 +516,24 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   box-sizing: border-box;
   padding-right: 10px;
 }
+/* Save Frame, Thumbnail and Trim File share one size whatever their labels: equal width, one
+   line, the standard button height. The Saved pill keeps its own width. */
+.editor-header-actions > .button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 31px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.editor-header-actions > .button svg {
+  flex: none;
+}
+.editor-header-actions > .editor-autosave-pill {
+  flex: none;
+  height: 31px;
+  white-space: nowrap;
+}
 /* Viewport-Locked Studio Split Editor (Always-Visible Monitor + Scrollable Side Inspector) */
 .editor-studio-shell {
   display: flex;
@@ -711,6 +729,9 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
     justify-content: flex-start;
     padding-right: 0;
     flex-wrap: wrap;
+  }
+  .editor-header-actions > .button {
+    flex: 1 1 120px;
   }
   .editor-monitor-card {
     aspect-ratio: 16 / 9;
