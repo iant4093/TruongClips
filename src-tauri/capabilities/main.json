@@ -97,6 +97,8 @@
     "allow-save-transcript",
     "allow-generate-captions",
     "allow-discord-copy-path",
-    "allow-copy-file-to-clipboard"
+    "allow-copy-file-to-clipboard",
+    "allow-get-theme",
+    "allow-set-theme"
   ]
 }
