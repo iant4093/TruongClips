@@ -3,6 +3,10 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { ClipToastApp } from './ClipToastApp';
 import '../styles/theme.css';
+import '../styles/motion.css';
+import { installMotion } from '../lib/motion';
+
+installMotion();
 
 document.addEventListener('contextmenu', (event) => event.preventDefault());
 

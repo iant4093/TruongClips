@@ -96,7 +96,7 @@ export const ExportsAndStorageView: React.FC = () => {
             </thead>
             <tbody>
               {exportJobs.map((job) => (
-                <tr key={job.id}>
+                <tr key={job.id} className="row-enter">
                   <td>{PRESET_NAMES[job.preset] ?? job.preset}</td>
                   <td>
                     <span
