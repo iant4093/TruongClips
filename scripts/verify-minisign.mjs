@@ -83,14 +83,18 @@ export async function verifyArtifactSignature(artifactPath, signatureText, pubke
   }
   const globalMsg = Buffer.concat([sigBytes, Buffer.from(trustedComment, 'utf8')]);
   if (!cryptoVerify(null, globalMsg, publicKey, globalSig)) {
-    throw new Error(`Ed25519 global trusted-comment signature verification failed for ${artifactPath}`);
+    throw new Error(
+      `Ed25519 global trusted-comment signature verification failed for ${artifactPath}`,
+    );
   }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [artifactPath, sigPath, confPath] = process.argv.slice(2);
   if (!artifactPath || !sigPath || !confPath) {
-    console.error('Usage: node scripts/verify-minisign.mjs <artifact> <sig-file> <tauri.conf.json>');
+    console.error(
+      'Usage: node scripts/verify-minisign.mjs <artifact> <sig-file> <tauri.conf.json>',
+    );
     process.exit(2);
   }
   const conf = JSON.parse(readFileSync(confPath, 'utf8'));

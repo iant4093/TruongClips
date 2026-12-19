@@ -50,12 +50,7 @@ function defaultMontageTitle(clips: ClipRecord[]): string {
   return 'Highlights';
 }
 
-export const StitchModal: React.FC<StitchModalProps> = ({
-  clips,
-  onClose,
-  onSuccess,
-  onError,
-}) => {
+export const StitchModal: React.FC<StitchModalProps> = ({ clips, onClose, onSuccess, onError }) => {
   const [rows, setRows] = useState<StitchRow[]>(() =>
     clips.map((clip) => {
       const maxSec = Math.max(0.2, Math.round((clip.duration_ms / 1000) * 10) / 10);
@@ -574,10 +569,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                   setDraggingHandle('playhead');
                 }}
               >
-                <div
-                  className="stitch-trim-dim"
-                  style={{ left: 0, width: `${activeStartPct}%` }}
-                />
+                <div className="stitch-trim-dim" style={{ left: 0, width: `${activeStartPct}%` }} />
                 <div
                   className="stitch-trim-keep"
                   style={{
@@ -585,14 +577,8 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                     width: `${Math.max(1, activeEndPct - activeStartPct)}%`,
                   }}
                 />
-                <div
-                  className="stitch-trim-dim"
-                  style={{ left: `${activeEndPct}%`, right: 0 }}
-                />
-                <div
-                  className="stitch-trim-playhead"
-                  style={{ left: `${activePlayheadPct}%` }}
-                />
+                <div className="stitch-trim-dim" style={{ left: `${activeEndPct}%`, right: 0 }} />
+                <div className="stitch-trim-playhead" style={{ left: `${activePlayheadPct}%` }} />
                 <button
                   type="button"
                   className="stitch-trim-handle is-start"
@@ -662,10 +648,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
             const isActive = activeRow?.clip.id === row.clip.id;
             const fillPct =
               isActive && playAllMode
-                ? Math.max(
-                    0,
-                    Math.min(100, ((playheadSec - row.startSec) / dur) * 100),
-                  )
+                ? Math.max(0, Math.min(100, ((playheadSec - row.startSec) / dur) * 100))
                 : idx < activeIdx && playAllMode
                   ? 100
                   : 0;
@@ -739,7 +722,10 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                   >
                     <GripVertical size={14} />
                   </button>
-                  <span className="badge tabular" style={{ minWidth: 22, justifyContent: 'center' }}>
+                  <span
+                    className="badge tabular"
+                    style={{ minWidth: 22, justifyContent: 'center' }}
+                  >
                     {idx + 1}
                   </span>
                   <div className="stitch-thumb">
@@ -764,7 +750,9 @@ export const StitchModal: React.FC<StitchModalProps> = ({
                     </div>
                     <div className="muted tabular" style={{ fontSize: 11.5 }}>
                       {fmtShort(row.endSec - row.startSec)}
-                      {trimmed ? ` · Trimmed ${fmtClock(row.startSec)}–${fmtClock(row.endSec)}` : ''}
+                      {trimmed
+                        ? ` · Trimmed ${fmtClock(row.startSec)}–${fmtClock(row.endSec)}`
+                        : ''}
                     </div>
                   </div>
                   <div

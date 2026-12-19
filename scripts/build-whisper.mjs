@@ -51,7 +51,9 @@ if (
   readFileSync(marker, 'utf8').trim() === markerValue &&
   !process.argv.includes('--force')
 ) {
-  console.log(`[whisper] Already staged: ${dest} (${WHISPER_TAG}${useVulkan ? ', Vulkan GPU' : ''})`);
+  console.log(
+    `[whisper] Already staged: ${dest} (${WHISPER_TAG}${useVulkan ? ', Vulkan GPU' : ''})`,
+  );
   process.exit(0);
 }
 
@@ -86,7 +88,17 @@ function findFile(dir, name) {
 try {
   const src = join(work, 'src');
   const build = join(work, 'build');
-  run('git', ['-c', 'advice.detachedHead=false', 'clone', '--depth', '1', '--branch', WHISPER_TAG, WHISPER_REPO, src]);
+  run('git', [
+    '-c',
+    'advice.detachedHead=false',
+    'clone',
+    '--depth',
+    '1',
+    '--branch',
+    WHISPER_TAG,
+    WHISPER_REPO,
+    src,
+  ]);
   const head = execFileSync('git', ['-C', src, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   if (head !== WHISPER_COMMIT) {
     throw new Error(`whisper.cpp ${WHISPER_TAG} is at ${head}, expected ${WHISPER_COMMIT}`);
@@ -109,9 +121,7 @@ try {
         '-DGGML_AVX2=ON',
         '-DGGML_FMA=ON',
         '-DGGML_F16C=ON',
-        ...(useVulkan
-          ? ['-DGGML_VULKAN=ON', '-DCMAKE_C_FLAGS=/FS', '-DCMAKE_CXX_FLAGS=/FS']
-          : []),
+        ...(useVulkan ? ['-DGGML_VULKAN=ON', '-DCMAKE_C_FLAGS=/FS', '-DCMAKE_CXX_FLAGS=/FS'] : []),
         '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
         '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
       ]

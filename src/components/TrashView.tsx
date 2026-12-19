@@ -6,9 +6,7 @@ import { useStudioStore } from '../store/useStudioStore';
 export const TrashView: React.FC = () => {
   const { trashedClips, config, refreshLibrary, pushToast } = useStudioStore();
   const [confirmAction, setConfirmAction] = useState<
-    | { kind: 'single'; clipId: string; name: string }
-    | { kind: 'all'; count: number }
-    | null
+    { kind: 'single'; clipId: string; name: string } | { kind: 'all'; count: number } | null
   >(null);
   const [deleteFilesOnDisk, setDeleteFilesOnDisk] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -50,9 +48,7 @@ export const TrashView: React.FC = () => {
         if (deleted) {
           pushToast(
             'info',
-            removeDisk
-              ? 'Clip deleted.'
-              : 'Removed from TruongClips. The file is still on disk.',
+            removeDisk ? 'Clip deleted.' : 'Removed from TruongClips. The file is still on disk.',
           );
         } else {
           pushToast('info', 'That clip is already gone.');
@@ -157,9 +153,7 @@ export const TrashView: React.FC = () => {
                 ? `Delete ${confirmAction.count} ${confirmAction.count === 1 ? 'clip' : 'clips'} for good?`
                 : `Delete "${confirmAction.name}" for good?`}
             </h3>
-            <p>
-              You can&apos;t undo this.
-            </p>
+            <p>You can&apos;t undo this.</p>
             <label className="row" style={{ gap: 8, cursor: 'pointer', marginBottom: 8 }}>
               <input
                 type="checkbox"

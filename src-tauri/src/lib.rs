@@ -1,6 +1,8 @@
 mod about;
 mod auto_update;
 mod clip_toast;
+#[cfg(test)]
+mod command_check;
 mod commands;
 mod ipc_client;
 mod post_update;
@@ -858,5 +860,21 @@ async fn clips_busy_reason(app: tauri::AppHandle) -> Option<String> {
         }
         // The recorder isn't running, so there is nothing to interrupt.
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_command_is_registered_listed_and_allowed() {
+        crate::command_check::check(
+            include_str!("lib.rs"),
+            include_str!("../build.rs"),
+            &[
+                include_str!("../capabilities/main.json"),
+                include_str!("../capabilities/tray.json"),
+                include_str!("../capabilities/toast.json"),
+            ],
+        );
     }
 }

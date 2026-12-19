@@ -1,5 +1,11 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// The shared update card listens for download progress; there is no app backend in these tests.
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn().mockResolvedValue(() => {}),
+  emit: vi.fn().mockResolvedValue(undefined),
+}));
 import App from '../src/App';
 import { useStudioStore } from '../src/store/useStudioStore';
 
@@ -52,7 +58,6 @@ describe('TruongClips Studio Shell', () => {
       competingRecorders: [],
       macPermissions: null,
       whisperModels: [],
-      toasts: [],
       hydrate: vi.fn().mockResolvedValue(undefined),
     });
   });
@@ -163,9 +168,12 @@ describe('TruongClips Studio Shell', () => {
         system_audio: 'denied_or_stale',
         microphone: 'granted',
         post_update_regrant_recommended: true,
-        screen_settings_url: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
-        audio_settings_url: 'x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture',
-        mic_settings_url: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
+        screen_settings_url:
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+        audio_settings_url:
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture',
+        mic_settings_url:
+          'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
       },
     });
     render(<App />);
@@ -293,11 +301,46 @@ describe('TruongClips Studio Shell', () => {
       ...sampleClip,
       id: 'clip-5tracks',
       tracks_json: JSON.stringify([
-        { index: 0, role: 'mix', label: 'All Audio', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
-        { index: 1, role: 'game', label: 'Game Audio', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
-        { index: 2, role: 'voice', label: 'Voice Chat', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
-        { index: 3, role: 'system_other', label: 'System Audio', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
-        { index: 4, role: 'mic', label: 'Microphone', codec: 'aac', sample_rate_hz: 48000, channels: 2 },
+        {
+          index: 0,
+          role: 'mix',
+          label: 'All Audio',
+          codec: 'aac',
+          sample_rate_hz: 48000,
+          channels: 2,
+        },
+        {
+          index: 1,
+          role: 'game',
+          label: 'Game Audio',
+          codec: 'aac',
+          sample_rate_hz: 48000,
+          channels: 2,
+        },
+        {
+          index: 2,
+          role: 'voice',
+          label: 'Voice Chat',
+          codec: 'aac',
+          sample_rate_hz: 48000,
+          channels: 2,
+        },
+        {
+          index: 3,
+          role: 'system_other',
+          label: 'System Audio',
+          codec: 'aac',
+          sample_rate_hz: 48000,
+          channels: 2,
+        },
+        {
+          index: 4,
+          role: 'mic',
+          label: 'Microphone',
+          codec: 'aac',
+          sample_rate_hz: 48000,
+          channels: 2,
+        },
       ]),
     };
     useStudioStore.setState({
@@ -393,7 +436,9 @@ describe('TruongClips Studio Shell', () => {
       container.querySelectorAll('.sidebar-resources .resource-row > span:first-child'),
     ).map((el) => el.textContent?.trim());
     expect(leftLabels).toEqual(['Recorder', 'Replay', 'Mic']);
-    expect(container.querySelectorAll('.sidebar-resources .resource-status .ws-dot').length).toBe(2);
+    expect(container.querySelectorAll('.sidebar-resources .resource-status .ws-dot').length).toBe(
+      2,
+    );
   });
 
   it('uses simplified audio labels, omits Live Preview badge, and tracks New clip badges until seen', async () => {

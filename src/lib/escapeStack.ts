@@ -14,5 +14,4 @@ export const popEscapeLayer = (token: symbol): void => {
   if (index >= 0) layers.splice(index, 1);
 };
 
-export const isTopEscapeLayer = (token: symbol): boolean =>
-  layers[layers.length - 1] === token;
+export const isTopEscapeLayer = (token: symbol): boolean => layers[layers.length - 1] === token;

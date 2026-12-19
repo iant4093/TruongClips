@@ -147,7 +147,13 @@ export function useMultiTrackAudioPreview({
       if (dk.enabled && isPlaying && dk.trigger_track_index !== dk.target_track_index) {
         const trigNode = nodes.find((n) => n.trackIndex === dk.trigger_track_index);
         const trigCfg = getTrackSetting(dk.trigger_track_index);
-        if (trigNode?.analyser && trigNode.analyserBuf && trigCfg && !trigCfg.muted && trigCfg.volume > 0.01) {
+        if (
+          trigNode?.analyser &&
+          trigNode.analyserBuf &&
+          trigCfg &&
+          !trigCfg.muted &&
+          trigCfg.volume > 0.01
+        ) {
           trigNode.analyser.getFloatTimeDomainData(trigNode.analyserBuf);
           let sumSq = 0;
           for (let i = 0; i < trigNode.analyserBuf.length; i += 1) {
@@ -251,8 +257,7 @@ export function useMultiTrackAudioPreview({
         if (node.audio.playbackRate !== rate) {
           node.audio.playbackRate = rate;
         }
-        const pastStemEnd =
-          videoAtEnd || (Number.isFinite(dur) && dur > 0 && target >= dur - 0.04);
+        const pastStemEnd = videoAtEnd || (Number.isFinite(dur) && dur > 0 && target >= dur - 0.04);
         if (target < 0 || pastStemEnd) {
           if (!node.audio.paused) node.audio.pause();
           if (

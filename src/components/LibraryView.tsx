@@ -213,10 +213,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
       {isScrubbing ? (
         <div className="thumb-scrub-hud" aria-hidden="true">
           <div className="thumb-scrub-line" style={{ left: `${scrubPct.toFixed(2)}%` }} />
-          <span
-            className="thumb-scrub-pill tabular"
-            style={{ left: `${tipLeftPct.toFixed(2)}%` }}
-          >
+          <span className="thumb-scrub-pill tabular" style={{ left: `${tipLeftPct.toFixed(2)}%` }}>
             {formatDuration(scrubMs)} / {formatDuration(totalMs)}
           </span>
           <div className="thumb-scrub-track">
@@ -250,7 +247,12 @@ function sessionTitle(key: string): string {
   const m = /^session-(\d{4})(\d{2})(\d{2})$/.exec(key);
   if (!m) return key;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+  return d.toLocaleDateString(undefined, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
 }
 
 function formatClipDate(unixSecs: number): string {
@@ -300,7 +302,13 @@ const NewClipSeenSentinel: React.FC<{
     return () => observer.disconnect();
   }, [clipId, enabled, onSeen]);
 
-  return <span ref={ref} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} aria-hidden="true" />;
+  return (
+    <span
+      ref={ref}
+      style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}
+      aria-hidden="true"
+    />
+  );
 };
 
 export const LibraryView: React.FC = () => {
@@ -349,10 +357,7 @@ export const LibraryView: React.FC = () => {
   );
 
   const unseenSet = useMemo(() => new Set(unseenClipIds), [unseenClipIds]);
-  const highlightedNewSet = useMemo(
-    () => new Set(highlightedNewClipIds),
-    [highlightedNewClipIds],
-  );
+  const highlightedNewSet = useMemo(() => new Set(highlightedNewClipIds), [highlightedNewClipIds]);
   const [windowVisible, setWindowVisible] = useState(() => !document.hidden);
   useEffect(() => {
     const onVis = () => setWindowVisible(!document.hidden);
@@ -593,9 +598,7 @@ export const LibraryView: React.FC = () => {
 
   const selectedClipsOrdered = useMemo(() => {
     const byId = new Map(clips.map((c) => [c.id, c]));
-    return selectedIds
-      .map((id) => byId.get(id))
-      .filter((c): c is ClipRecord => Boolean(c));
+    return selectedIds.map((id) => byId.get(id)).filter((c): c is ClipRecord => Boolean(c));
   }, [clips, selectedIds]);
 
   const saveHint = config
@@ -622,7 +625,8 @@ export const LibraryView: React.FC = () => {
       chips.push({ id: 'game', label: `Game: ${activeGame}`, clear: () => setSelectedGame('ALL') });
     }
     if (activeFilterCollectionId !== 'ALL') {
-      const colName = collections.find((c) => c.id === activeFilterCollectionId)?.name ?? 'Collection';
+      const colName =
+        collections.find((c) => c.id === activeFilterCollectionId)?.name ?? 'Collection';
       chips.push({
         id: 'collection',
         label: `Collection: ${colName}`,
@@ -764,7 +768,10 @@ export const LibraryView: React.FC = () => {
       unwatchedOnly: filterUnwatched,
       query: query.trim(),
     };
-    const next = [nextPreset, ...smartFilters.filter((p) => p.name.toLowerCase() !== clean.toLowerCase())].slice(0, 20);
+    const next = [
+      nextPreset,
+      ...smartFilters.filter((p) => p.name.toLowerCase() !== clean.toLowerCase()),
+    ].slice(0, 20);
     setSmartFilters(next);
     saveSmartFilters(next);
     setSavingSmartFilterName(null);
@@ -790,7 +797,8 @@ export const LibraryView: React.FC = () => {
       if ((favoritesOnly || filterFavorites) && !clip.is_favorite) return false;
       if (filterUnwatched && clip.watched_at !== null) return false;
       if (activeCollection && !collectionIds?.has(clip.id)) return false;
-      if (activeFilterCollectionId !== 'ALL' && !filterCollectionClipIds?.has(clip.id)) return false;
+      if (activeFilterCollectionId !== 'ALL' && !filterCollectionClipIds?.has(clip.id))
+        return false;
 
       if (dateFilter === 'today' && clip.created_at < todaySec) return false;
       if (dateFilter === '7d' && clip.created_at < nowSec - 7 * 86400) return false;
@@ -963,10 +971,7 @@ export const LibraryView: React.FC = () => {
       removeClipsLocally(idsToDelete);
       setSelectedIds([]);
       setNewCollectionForSelection(null);
-      pushToast(
-        'info',
-        `Moved ${count} ${count === 1 ? 'clip' : 'clips'} to Recently Deleted.`,
-      );
+      pushToast('info', `Moved ${count} ${count === 1 ? 'clip' : 'clips'} to Recently Deleted.`);
       void refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
@@ -1018,7 +1023,9 @@ export const LibraryView: React.FC = () => {
               />
             </form>
           ) : (
-            <h2>{activeCollection ? activeCollection.name : favoritesOnly ? 'Favorites' : 'Clips'}</h2>
+            <h2>
+              {activeCollection ? activeCollection.name : favoritesOnly ? 'Favorites' : 'Clips'}
+            </h2>
           )}
           <div className="view-subtitle tabular">
             {filteredCountLabel}
@@ -1069,7 +1076,11 @@ export const LibraryView: React.FC = () => {
             >
               Delete Collection
             </button>
-            <button type="button" className="button" onClick={() => setConfirmDeleteCollection(false)}>
+            <button
+              type="button"
+              className="button"
+              onClick={() => setConfirmDeleteCollection(false)}
+            >
               Keep It
             </button>
           </div>
@@ -1080,7 +1091,11 @@ export const LibraryView: React.FC = () => {
         <div className="warn-banner">
           <span>The recorder is off. Replays and hotkeys won&apos;t work until it starts.</span>
           <div className="row" style={{ gap: 6 }}>
-            <button type="button" className="button button-primary" onClick={() => void startDaemon()}>
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => void startDaemon()}
+            >
               Start Recorder
             </button>
             <button type="button" className="button" onClick={() => void pingDaemon()}>
@@ -1094,8 +1109,7 @@ export const LibraryView: React.FC = () => {
         <div className="warn-banner">
           <span>
             <strong>
-              {missingReport.missing_count}{' '}
-              {missingReport.missing_count === 1 ? 'clip' : 'clips'}
+              {missingReport.missing_count} {missingReport.missing_count === 1 ? 'clip' : 'clips'}
             </strong>{' '}
             couldn&apos;t be found on disk (moved folder or external drive changed).
           </span>
@@ -1312,12 +1326,15 @@ export const LibraryView: React.FC = () => {
                   label="Filter by game"
                   className="dropdown-compact"
                   value={activeGame}
-                  options={games.map((g) => [
-                    g,
-                    g === 'ALL'
-                      ? `All Games (${clips.length})`
-                      : `${g} (${gameCounts.get(g) ?? 0})`,
-                  ] as const)}
+                  options={games.map(
+                    (g) =>
+                      [
+                        g,
+                        g === 'ALL'
+                          ? `All Games (${clips.length})`
+                          : `${g} (${gameCounts.get(g) ?? 0})`,
+                      ] as const,
+                  )}
                   onChange={setSelectedGame}
                 />
               </div>
@@ -1563,7 +1580,9 @@ export const LibraryView: React.FC = () => {
           </div>
           <div className="empty-state-description">
             {clips.length === 0
-              ? (saveHint ? `${saveHint}.` : 'Press Save Replay to save what just happened.')
+              ? saveHint
+                ? `${saveHint}.`
+                : 'Press Save Replay to save what just happened.'
               : activeCollection && collectionIds?.size === 0
                 ? 'Tick clips in Clips, then choose Add to collection.'
                 : favoritesOnly && !clips.some((c) => c.is_favorite)
@@ -1593,7 +1612,9 @@ export const LibraryView: React.FC = () => {
               <div className="grid-3">
                 {list.map((clip) => {
                   const displayTitle = clip.title?.trim() || clip.game_name;
-                  const isRenamed = Boolean(clip.title?.trim() && clip.title.trim() !== clip.game_name);
+                  const isRenamed = Boolean(
+                    clip.title?.trim() && clip.title.trim() !== clip.game_name,
+                  );
                   const isVertical = clip.height > clip.width && clip.width > 0;
                   const resLabel = isVertical
                     ? `${clip.width}p Vertical`
@@ -1603,195 +1624,200 @@ export const LibraryView: React.FC = () => {
                   const fpsLabel = clip.fps > 0 ? `${Math.round(clip.fps)}fps` : '';
                   const isRenamingThis = renamingClipId === clip.id;
                   return (
-                  <div
-                    key={clip.id}
-                    className={`selectable-card ${selectedSet.has(clip.id) ? 'is-selected' : ''} ${inSelectMode ? 'is-select-mode' : ''}`}
-                    role="button"
-                    tabIndex={0}
-                    onClick={(e) => {
-                      if (isRenamingThis) return;
-                      if (inSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
-                        toggleSelectClip(clip.id, e.shiftKey);
-                      } else {
-                        openClipInEditor(clip.id);
-                      }
-                    }}
-                    onKeyDown={(e) => {
-                      if (isRenamingThis || e.target !== e.currentTarget) return;
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        if (inSelectMode) {
+                    <div
+                      key={clip.id}
+                      className={`selectable-card ${selectedSet.has(clip.id) ? 'is-selected' : ''} ${inSelectMode ? 'is-select-mode' : ''}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={(e) => {
+                        if (isRenamingThis) return;
+                        if (inSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
                           toggleSelectClip(clip.id, e.shiftKey);
                         } else {
                           openClipInEditor(clip.id);
                         }
-                      }
-                    }}
-                  >
-                    <div
-                      style={{
-                        position: 'relative',
-                        aspectRatio: '16 / 9',
-                        background: 'var(--surface-stage)',
-                        borderRadius: 6,
-                        overflow: 'hidden',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
+                      }}
+                      onKeyDown={(e) => {
+                        if (isRenamingThis || e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          if (inSelectMode) {
+                            toggleSelectClip(clip.id, e.shiftKey);
+                          } else {
+                            openClipInEditor(clip.id);
+                          }
+                        }
                       }}
                     >
-                      <ClipThumb clip={clip} />
-                      {unseenSet.has(clip.id) && (
-                        <NewClipSeenSentinel
-                          clipId={clip.id}
-                          enabled={windowVisible}
-                          onSeen={handleMarkClipSeen}
-                        />
-                      )}
-                      {(highlightedNewSet.has(clip.id) || clip.is_hdr) && (
-                        <div className="clip-thumb-badges">
-                          {highlightedNewSet.has(clip.id) && (
-                            <span className="badge clip-new-badge">New</span>
-                          )}
-                          {clip.is_hdr && <span className="badge badge-info">HDR</span>}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="row-between" style={{ gap: 6 }}>
-                      <div className="row" style={{ gap: 6, minWidth: 0, flex: 1 }}>
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${displayTitle}`}
-                          title="Select"
-                          checked={selectedSet.has(clip.id)}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={() => toggleSelectClip(clip.id)}
-                        />
-                        {isRenamingThis ? (
-                          <input
-                            autoFocus
-                            type="text"
-                            className="clip-rename-input"
-                            aria-label="Clip name"
-                            maxLength={120}
-                            placeholder={clip.game_name}
-                            value={renameClipDraft}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => setRenameClipDraft(e.target.value)}
-                            onBlur={() => void commitClipRename(clip)}
-                            onKeyDown={(e) => {
-                              e.stopPropagation();
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                void commitClipRename(clip);
-                              } else if (e.key === 'Escape') {
-                                e.preventDefault();
-                                setRenamingClipId(null);
-                              }
-                            }}
+                      <div
+                        style={{
+                          position: 'relative',
+                          aspectRatio: '16 / 9',
+                          background: 'var(--surface-stage)',
+                          borderRadius: 6,
+                          overflow: 'hidden',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <ClipThumb clip={clip} />
+                        {unseenSet.has(clip.id) && (
+                          <NewClipSeenSentinel
+                            clipId={clip.id}
+                            enabled={windowVisible}
+                            onSeen={handleMarkClipSeen}
                           />
-                        ) : (
-                          <strong
-                            style={{
-                              fontSize: 13,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                            title={displayTitle}
-                          >
-                            {displayTitle}
-                          </strong>
+                        )}
+                        {(highlightedNewSet.has(clip.id) || clip.is_hdr) && (
+                          <div className="clip-thumb-badges">
+                            {highlightedNewSet.has(clip.id) && (
+                              <span className="badge clip-new-badge">New</span>
+                            )}
+                            {clip.is_hdr && <span className="badge badge-info">HDR</span>}
+                          </div>
                         )}
                       </div>
-                      <div className="row" style={{ gap: 2, flexShrink: 0 }}>
-                        <button
-                          type="button"
-                          className="icon-button"
-                          aria-label={`Rename ${displayTitle}`}
-                          title="Rename clip"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setRenamingClipId(clip.id);
-                            setRenameClipDraft(clip.title?.trim() || clip.game_name);
-                          }}
-                        >
-                          <Pencil size={12} />
-                        </button>
-                        {api.isTauriRuntime() && (
-                          <button
-                            type="button"
-                            className="icon-button"
-                            aria-label="Open file location"
-                            title="Open file location"
-                            onClick={(e) => void handleRevealFile(e, clip.file_path)}
-                          >
-                            <FolderOpen size={13} />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="icon-button"
-                          aria-label="Favorite clip"
-                          aria-pressed={clip.is_favorite}
-                          onClick={(e) => void handleToggleFav(e, clip.id)}
-                        >
-                          <Star
-                            size={13}
-                            fill={clip.is_favorite ? '#ededed' : 'none'}
-                            color={clip.is_favorite ? '#ededed' : 'currentColor'}
+
+                      <div className="row-between" style={{ gap: 6 }}>
+                        <div className="row" style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${displayTitle}`}
+                            title="Select"
+                            checked={selectedSet.has(clip.id)}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => toggleSelectClip(clip.id)}
                           />
-                        </button>
-                        {activeCollection && (
+                          {isRenamingThis ? (
+                            <input
+                              autoFocus
+                              type="text"
+                              className="clip-rename-input"
+                              aria-label="Clip name"
+                              maxLength={120}
+                              placeholder={clip.game_name}
+                              value={renameClipDraft}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => setRenameClipDraft(e.target.value)}
+                              onBlur={() => void commitClipRename(clip)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void commitClipRename(clip);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setRenamingClipId(null);
+                                }
+                              }}
+                            />
+                          ) : (
+                            <strong
+                              style={{
+                                fontSize: 13,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                              title={displayTitle}
+                            >
+                              {displayTitle}
+                            </strong>
+                          )}
+                        </div>
+                        <div className="row" style={{ gap: 2, flexShrink: 0 }}>
                           <button
                             type="button"
                             className="icon-button"
-                            aria-label="Remove from collection"
-                            title="Remove from collection"
+                            aria-label={`Rename ${displayTitle}`}
+                            title="Rename clip"
                             onClick={(e) => {
                               e.stopPropagation();
-                              void handleRemoveFromCollection([clip.id]);
+                              setRenamingClipId(clip.id);
+                              setRenameClipDraft(clip.title?.trim() || clip.game_name);
                             }}
                           >
-                            <FolderMinus size={13} />
+                            <Pencil size={12} />
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="icon-button"
-                          aria-label="Move to Recently Deleted"
-                          title="Delete"
-                          onClick={(e) => void handleDelete(e, clip.id)}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="clip-card-meta-row tabular">
-                      {isRenamed && (
-                        <span className="clip-card-app-pill" title={`Recorded from ${clip.game_name}`}>
-                          {clip.game_name}
-                        </span>
-                      )}
-                      <span>
-                        {[resLabel, fpsLabel, formatBytes(clip.file_size_bytes)]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </span>
-                      <span style={{ marginLeft: 'auto' }}>{formatClipDate(clip.created_at)}</span>
-                    </div>
-
-                    {(() => {
-                      const drops = droppedFrames(clip.health_json);
-                      return drops > 0 ? (
-                        <div className="row-wrap" style={{ gap: 4 }}>
-                          <span className="badge badge-warn">{drops} dropped frames</span>
+                          {api.isTauriRuntime() && (
+                            <button
+                              type="button"
+                              className="icon-button"
+                              aria-label="Open file location"
+                              title="Open file location"
+                              onClick={(e) => void handleRevealFile(e, clip.file_path)}
+                            >
+                              <FolderOpen size={13} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-button"
+                            aria-label="Favorite clip"
+                            aria-pressed={clip.is_favorite}
+                            onClick={(e) => void handleToggleFav(e, clip.id)}
+                          >
+                            <Star
+                              size={13}
+                              fill={clip.is_favorite ? '#ededed' : 'none'}
+                              color={clip.is_favorite ? '#ededed' : 'currentColor'}
+                            />
+                          </button>
+                          {activeCollection && (
+                            <button
+                              type="button"
+                              className="icon-button"
+                              aria-label="Remove from collection"
+                              title="Remove from collection"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleRemoveFromCollection([clip.id]);
+                              }}
+                            >
+                              <FolderMinus size={13} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-button"
+                            aria-label="Move to Recently Deleted"
+                            title="Delete"
+                            onClick={(e) => void handleDelete(e, clip.id)}
+                          >
+                            <Trash2 size={13} />
+                          </button>
                         </div>
-                      ) : null;
-                    })()}
-                  </div>
+                      </div>
+
+                      <div className="clip-card-meta-row tabular">
+                        {isRenamed && (
+                          <span
+                            className="clip-card-app-pill"
+                            title={`Recorded from ${clip.game_name}`}
+                          >
+                            {clip.game_name}
+                          </span>
+                        )}
+                        <span>
+                          {[resLabel, fpsLabel, formatBytes(clip.file_size_bytes)]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </span>
+                        <span style={{ marginLeft: 'auto' }}>
+                          {formatClipDate(clip.created_at)}
+                        </span>
+                      </div>
+
+                      {(() => {
+                        const drops = droppedFrames(clip.health_json);
+                        return drops > 0 ? (
+                          <div className="row-wrap" style={{ gap: 4 }}>
+                            <span className="badge badge-warn">{drops} dropped frames</span>
+                          </div>
+                        ) : null;
+                      })()}
+                    </div>
                   );
                 })}
               </div>

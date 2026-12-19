@@ -7,6 +7,7 @@ import {
   saveSeenWatermark,
 } from '../lib/newClips';
 import * as api from '../lib/tauri';
+import { useFeedback } from './feedback';
 import type {
   AppConfig,
   AppInfo,
@@ -57,7 +58,6 @@ interface StudioState {
   exportJobs: ExportJobRecord[];
   whisperModels: WhisperModelSpec[];
   loading: boolean;
-  toasts: ToastItem[];
 
   setActiveView: (view: StudioView) => void;
   showLibrary: (scope: LibraryScope) => void;
@@ -65,7 +65,6 @@ interface StudioState {
   markClipsSeen: (clipIds: string[]) => void;
   syncHighlightedNewClips: () => void;
   pushToast: (kind: ToastItem['kind'], message: string) => void;
-  dismissToast: (id: number) => void;
   hydrate: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
   removeClipsLocally: (clipIds: string[]) => void;
@@ -86,9 +85,6 @@ interface StudioState {
   requestMacPermission: (kind: api.MacPermissionKind) => Promise<MacPermissionStatus | null>;
   dismissMacPostUpdateModal: () => Promise<void>;
 }
-
-let nextToastId = 1;
-const toastTimers = new Map<number, number>();
 
 let daemonReqSeq = 0;
 let libraryReqSeq = 0;
@@ -119,7 +115,6 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   exportJobs: [],
   whisperModels: [],
   loading: false,
-  toasts: [],
 
   setActiveView: (view) =>
     set((s) => ({
@@ -170,39 +165,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   syncHighlightedNewClips: () =>
     set((s) => ({
-      highlightedNewClipIds: s.highlightedNewClipIds.filter((id) =>
-        s.unseenClipIds.includes(id),
-      ),
+      highlightedNewClipIds: s.highlightedNewClipIds.filter((id) => s.unseenClipIds.includes(id)),
     })),
 
+  // Toasts are the shared ones (store/feedback.ts, shown by <FeedbackHost /> in App).
   pushToast: (kind, message) => {
-    const id = nextToastId++;
-    set((s) => {
-      const evicted = s.toasts.length >= 4 ? s.toasts.slice(0, s.toasts.length - 3) : [];
-      for (const item of evicted) {
-        const t = toastTimers.get(item.id);
-        if (t !== undefined) {
-          window.clearTimeout(t);
-          toastTimers.delete(item.id);
-        }
-      }
-      return { toasts: [...s.toasts.slice(-3), { id, kind, message }] };
-    });
-    const duration = kind === 'error' ? 6500 : 3800;
-    const timer = window.setTimeout(() => {
-      toastTimers.delete(id);
-      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, duration);
-    toastTimers.set(id, timer);
-  },
-
-  dismissToast: (id) => {
-    const t = toastTimers.get(id);
-    if (t !== undefined) {
-      window.clearTimeout(t);
-      toastTimers.delete(id);
-    }
-    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+    useFeedback.getState().push({ tone: kind, message });
   },
 
   hydrate: async () => {
@@ -312,10 +280,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const unseen = computeUnseenClipIds(loadedClips, watermark);
       const validIds = new Set(loadedClips.map((c) => c.id));
       const mergedHighlights = Array.from(
-        new Set([
-          ...get().highlightedNewClipIds.filter((id) => validIds.has(id)),
-          ...unseen,
-        ]),
+        new Set([...get().highlightedNewClipIds.filter((id) => validIds.has(id)), ...unseen]),
       );
       patch.unseenClipIds = unseen;
       patch.highlightedNewClipIds = mergedHighlights;
@@ -392,10 +357,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (prevSaved !== undefined && nextSaved !== undefined && nextSaved > prevSaved) {
         if (uiTriggerSavesInFlight === 0) {
           const added = nextSaved - prevSaved;
-          get().pushToast(
-            'success',
-            added === 1 ? 'Replay saved!' : `${added} replays saved!`,
-          );
+          get().pushToast('success', added === 1 ? 'Replay saved!' : `${added} replays saved!`);
         }
         void get().refreshLibrary();
       }
@@ -475,7 +437,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
                   : 'idle',
           }
         : prevStatus,
-      config: prevConfig ? { ...prevConfig, buffer: { ...prevConfig.buffer, enabled: next } } : prevConfig,
+      config: prevConfig
+        ? { ...prevConfig, buffer: { ...prevConfig.buffer, enabled: next } }
+        : prevConfig,
     });
     try {
       const msg = await api.setReplayEnabled(next);
@@ -554,9 +518,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const next = await api.getMacPermissions();
       if (!next) return null;
-      const merged = macModalDismissed
-        ? { ...next, post_update_regrant_recommended: false }
-        : next;
+      const merged = macModalDismissed ? { ...next, post_update_regrant_recommended: false } : next;
       set({ macPermissions: merged });
       return merged;
     } catch {
@@ -568,9 +530,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const next = await api.requestMacPermission(kind);
       if (!next) return null;
-      const merged = macModalDismissed
-        ? { ...next, post_update_regrant_recommended: false }
-        : next;
+      const merged = macModalDismissed ? { ...next, post_update_regrant_recommended: false } : next;
       set({ macPermissions: merged });
       return merged;
     } catch (err) {

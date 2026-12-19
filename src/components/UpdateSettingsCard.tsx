@@ -9,18 +9,7 @@ import {
   describeAutoUpdate,
   useAutoUpdate,
 } from '../lib/autoUpdate';
-import { isTauriRuntime } from '../lib/tauri';
-
-/** The update the background check found, so Settings opens with its Install button ready. */
-let backgroundUpdate: UpdateFeedStatus | null = null;
-
-/** Background check for the update notice; returns the newer version or null. */
-export async function checkUpdateInBackground(): Promise<string | null> {
-  const res = await invoke<UpdateFeedStatus>('check_update_feed');
-  if (!res.available || !res.version) return null;
-  backgroundUpdate = res;
-  return res.version;
-}
+import { formatBytes } from '../lib/format';
 
 export interface UpdateFeedStatus {
   available: boolean;
@@ -34,85 +23,93 @@ interface UpdateProgressPayload {
   finished: boolean;
 }
 
-interface UpdateCardProps {
+interface UpdateSettingsCardProps {
   appName: string;
   currentVersion: string;
   releasesUrl: string;
   onError?: (err: unknown, context: string) => void;
+  /** Show the "Install updates automatically" toggle. Only for apps that wired up `auto_update.rs`. */
+  autoUpdate?: boolean;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
-}
+/** The optional automatic-update toggle and its status line. */
+const AutoUpdateRow: React.FC<{
+  appName: string;
+  onError?: (err: unknown, context: string) => void;
+}> = ({ appName, onError }) => {
+  const autoUpdate = useAutoUpdate(onError);
+  const autoUpdateLine = describeAutoUpdate(autoUpdate.status);
+  return (
+    <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+      <label className="toggle-row" style={{ marginBottom: 0 }}>
+        <div>
+          <div>{AUTO_UPDATE_LABEL}</div>
+          <div className="toggle-description">{autoUpdateDescription(appName)}</div>
+        </div>
+        <input
+          type="checkbox"
+          className="toggle-switch"
+          disabled={!autoUpdate.status}
+          checked={autoUpdate.status?.enabled ?? false}
+          onChange={(e) => void autoUpdate.setEnabled(e.target.checked)}
+        />
+      </label>
+      {autoUpdateLine && (
+        <div className="muted" style={{ fontSize: 12, marginTop: 4 }} role="status">
+          {autoUpdateLine}
+        </div>
+      )}
+    </div>
+  );
+};
 
-export const UpdateCard: React.FC<UpdateCardProps> = ({
+/**
+ * Drop-in Codex Dark settings card for checking and installing signed GitHub Releases updates.
+ */
+export const UpdateSettingsCard: React.FC<UpdateSettingsCardProps> = ({
   appName,
   currentVersion,
   releasesUrl,
   onError,
+  autoUpdate = false,
 }) => {
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
-  const [status, setStatus] = useState<UpdateFeedStatus | null>(backgroundUpdate);
+  const [status, setStatus] = useState<UpdateFeedStatus | null>(null);
   const [progress, setProgress] = useState<UpdateProgressPayload | null>(null);
-  const autoUpdate = useAutoUpdate(onError);
-  const autoUpdateLine = describeAutoUpdate(autoUpdate.status);
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let active = true;
     let unlisten: (() => void) | undefined;
     void listen<UpdateProgressPayload>('desktop-update-progress', (ev) => {
-      if (active) setProgress(ev.payload);
-    })
-      .then((fn) => {
-        if (!active) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
+      setProgress(ev.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
     return () => {
-      active = false;
       unlisten?.();
     };
   }, []);
 
   const checkForUpdates = async () => {
-    if (!isTauriRuntime()) {
-      setStatus({
-        available: false,
-        version: null,
-        notes: 'Updates work in the desktop app.',
-      });
-      return;
-    }
     setChecking(true);
     try {
       const res = await invoke<UpdateFeedStatus>('check_update_feed');
       setStatus(res);
     } catch (err) {
-      onError?.(err, "Couldn't check for updates");
+      onError?.(err, 'Could not check for updates');
     } finally {
       setChecking(false);
     }
   };
 
-  const installingRef = React.useRef(false);
-
   const installUpdate = async () => {
-    if (installingRef.current) return;
-    installingRef.current = true;
     setInstalling(true);
     setProgress(null);
     try {
       await invoke<void>('install_native_update');
     } catch (err) {
-      onError?.(err, 'Update failed');
-      installingRef.current = false;
+      onError?.(err, 'Update installation failed');
       setInstalling(false);
-      setProgress(null);
     }
   };
 
@@ -124,25 +121,18 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
             <div style={{ fontWeight: 500, fontSize: 13 }}>
               {appName} v{currentVersion}
             </div>
-            <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-              Updates download from GitHub and install safely.
-            </div>
           </div>
           <div className="row" style={{ gap: 8 }}>
             <button
               type="button"
               className="button"
-              onClick={() => {
-                if (!isTauriRuntime()) {
-                  window.open(releasesUrl, '_blank', 'noopener,noreferrer');
-                  return;
-                }
+              onClick={() =>
                 void openShellUrl(releasesUrl).catch((err) =>
-                  onError?.(err, "Couldn't open GitHub"),
-                );
-              }}
+                  onError?.(err, 'Could not open GitHub Releases'),
+                )
+              }
             >
-              <ExternalLink size={14} /> Release Notes
+              <ExternalLink size={14} /> GitHub Releases
             </button>
             <button
               type="button"
@@ -155,28 +145,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
           </div>
         </div>
 
-        {isTauriRuntime() && (
-          <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-            <label className="toggle-row" style={{ marginBottom: 0 }}>
-              <div>
-                <div>{AUTO_UPDATE_LABEL}</div>
-                <div className="toggle-description">{autoUpdateDescription(appName)}</div>
-              </div>
-              <input
-                type="checkbox"
-                className="toggle-switch"
-                disabled={!autoUpdate.status}
-                checked={autoUpdate.status?.enabled ?? false}
-                onChange={(e) => void autoUpdate.setEnabled(e.target.checked)}
-              />
-            </label>
-            {autoUpdateLine && (
-              <div className="muted" style={{ fontSize: 12, marginTop: 4 }} role="status">
-                {autoUpdateLine}
-              </div>
-            )}
-          </div>
-        )}
+        {autoUpdate && <AutoUpdateRow appName={appName} onError={onError} />}
 
         {status && (
           <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
@@ -184,7 +153,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
               <div className="stack" style={{ gap: 10 }}>
                 <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
                   <div className="row" style={{ gap: 8 }}>
-                    <span className="badge badge-ok">Update ready</span>
+                    <span className="badge badge-ok">Update Available</span>
                     <strong style={{ fontSize: 13 }}>v{status.version}</strong>
                   </div>
                   <button
@@ -196,11 +165,11 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
                     <Download size={14} />{' '}
                     {installing
                       ? progress?.finished
-                        ? 'Restarting…'
+                        ? 'Installing & Restarting…'
                         : progress?.total
                           ? `Downloading ${Math.min(100, Math.round((progress.downloaded / progress.total) * 100))}%`
                           : `Downloading (${formatBytes(progress?.downloaded ?? 0)})…`
-                      : 'Install Update'}
+                      : 'Download & Install Update'}
                   </button>
                 </div>
                 {status.notes && (
@@ -221,7 +190,7 @@ export const UpdateCard: React.FC<UpdateCardProps> = ({
               </div>
             ) : (
               <div className="muted" style={{ fontSize: 12 }}>
-                {status.notes ?? "You're up to date."}
+                {status.notes ?? `You are running the latest version (v${currentVersion}).`}
               </div>
             )}
           </div>
