@@ -44,6 +44,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - name: Shared template files
+        # Lists copies of TruongTemplate files changed here or updated there, as warnings.
+        run: node scripts/template-sync.mjs check --ci
       - name: Rust format
         # Fails a formatting slip in a minute, before the Mac and Windows builds.
         working-directory: .

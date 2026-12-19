@@ -12,7 +12,6 @@ import {
   Settings,
   Star,
   Trash2,
-  X,
 } from 'lucide-react';
 import { EditorView } from './components/EditorView';
 import { ExportsAndStorageView } from './components/ExportsAndStorageView';
@@ -20,7 +19,8 @@ import { LibraryView } from './components/LibraryView';
 import { LiveBufferView } from './components/LiveBufferView';
 import { SettingsView } from './components/SettingsView';
 import { TrashView } from './components/TrashView';
-import { checkUpdateInBackground } from './components/UpdateCard';
+import type { UpdateFeedStatus } from './components/UpdateSettingsCard';
+import { invoke } from '@tauri-apps/api/core';
 import { UpdateNotice } from './components/UpdateNotice';
 import {
   ensureWindowStateWatcher,
@@ -31,9 +31,9 @@ import { displayHotkey, formatSeconds } from './lib/format';
 import * as api from './lib/tauri';
 import { isTauriRuntime } from './lib/tauri';
 import { useStudioStore, type StudioView } from './store/useStudioStore';
-import { useDoneFlash, useLeaving } from './lib/motion';
-import { copyText } from './lib/clipboard';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
+import { FeedbackHost } from './components/Feedback';
+import { ContextMenuHost } from './components/ContextMenu';
 import { pageKey, pageTarget } from './lib/lastPage';
 
 const OTHER_NAV: Array<{
@@ -73,22 +73,11 @@ function formatStateLabel(state: string | undefined): string {
   }
 }
 
-/** Copies an error's text, so it can be pasted into a bug report. */
-function CopyToastText({ text }: { text: string }) {
-  const [copied, flashCopied] = useDoneFlash();
-  return (
-    <button
-      type="button"
-      className="button toast-undo toast-copy"
-      onClick={() =>
-        void copyText(text).then((ok) => {
-          if (ok) flashCopied();
-        })
-      }
-    >
-      {copied ? 'Copied' : 'Copy'}
-    </button>
-  );
+
+/** Background check for the update notice; returns the newer version or null. */
+async function checkUpdateInBackground(): Promise<string | null> {
+  const res = await invoke<UpdateFeedStatus>('check_update_feed');
+  return res.available && res.version ? res.version : null;
 }
 
 let lastPageRestored = false;
@@ -134,13 +123,11 @@ export const App: React.FC = () => {
     daemonConnected,
     daemonStatus,
     macPermissions,
-    toasts,
     setActiveView,
     hydrate,
     refreshDaemon,
     refreshLibrary,
     openClipInEditor,
-    dismissToast,
     refreshMacPermissions,
     requestMacPermission,
     dismissMacPostUpdateModal,
@@ -148,7 +135,6 @@ export const App: React.FC = () => {
     triggerSaveReplay,
     config,
   } = useStudioStore();
-  const shownToasts = useLeaving(toasts, (t) => t.id);
 
   const isWin = isTauriRuntime() && (appInfo ? appInfo.platform === 'windows' : isWindowsPlatform());
 
@@ -658,33 +644,8 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {shownToasts.length > 0 && (
-        <div className="toast-stack" role="status" aria-live="polite">
-          {shownToasts.map(({ item: t, leaving }) => (
-            <div
-              key={t.id}
-              className={`toast ${
-                t.kind === 'success'
-                  ? 'toast-success'
-                  : t.kind === 'error'
-                    ? 'toast-error'
-                    : ''
-              }${leaving ? ' is-leaving' : ''}`}
-            >
-              <span className="toast-text">{t.message}</span>
-              {t.kind === 'error' && <CopyToastText text={t.message} />}
-              <button
-                type="button"
-                className="icon-button toast-close"
-                aria-label="Dismiss notification"
-                onClick={() => dismissToast(t.id)}
-              >
-                <X size={12} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      <FeedbackHost />
+      <ContextMenuHost onError={(err, title) => pushToast('error', `${title}: ${String(err)}`)} />
       <WhatsNewNotice appName="TruongClips" />
       <UpdateNotice
         appName="TruongClips"

@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
-const isTauri = (): boolean =>
-  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 export const isWindowsPlatform = (): boolean =>
   typeof navigator !== 'undefined' && /Win/.test(navigator.platform);
@@ -44,10 +43,9 @@ let sharedMaximized = false;
 const listeners = new Set<(m: boolean) => void>();
 let initialized = false;
 let syncSeq = 0;
-let unlistenResized: (() => void) | null = null;
 
 function syncWindowState(): void {
-  if (!isTauri()) return;
+  // Resize events arrive in bursts; only the newest answer may update the classes.
   const seq = ++syncSeq;
   try {
     const win = getCurrentWindow();
@@ -77,31 +75,16 @@ export function ensureWindowStateWatcher(): void {
   try {
     void getCurrentWindow()
       .onResized(syncWindowState)
-      .then((fn) => {
-        if (!initialized) {
-          fn();
-        } else {
-          unlistenResized = fn;
-        }
-      })
       .catch(() => {});
   } catch {
     // ignore
   }
 }
 
-const hotMeta = (import.meta as { hot?: { dispose: (cb: () => void) => void } }).hot;
-if (hotMeta) {
-  hotMeta.dispose(() => {
-    initialized = false;
-    unlistenResized?.();
-    unlistenResized = null;
-  });
-}
-
 /**
  * Custom Windows 11 caption buttons for frameless Tauri windows.
- * Closing terminates the on-demand UI process cleanly while `truongclips-daemon` keeps running.
+ * Close asks the window to close; TruongClips hides it to the tray when Settings › Close to tray is
+ * on, and the recorder keeps running either way.
  */
 export const WindowsCaptionButtons: React.FC = () => {
   const [maximized, setMaximized] = useState(sharedMaximized);
@@ -116,7 +99,13 @@ export const WindowsCaptionButtons: React.FC = () => {
   }, []);
   return (
     <div className="caption-buttons">
-      <button type="button" className="caption-button" aria-label="Minimize window" title="Minimize" onClick={run((w) => w.minimize())}>
+      <button
+        type="button"
+        className="caption-button"
+        aria-label="Minimize window"
+        title="Minimize"
+        onClick={run((w) => w.minimize())}
+      >
         <Glyph kind="minimize" />
       </button>
       <button
@@ -131,7 +120,13 @@ export const WindowsCaptionButtons: React.FC = () => {
       >
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
       </button>
-      <button type="button" className="caption-button caption-close" aria-label="Close window" title="Close" onClick={run((w) => w.close())}>
+      <button
+        type="button"
+        className="caption-button caption-close"
+        aria-label="Close window"
+        title="Close"
+        onClick={run((w) => w.close())}
+      >
         <Glyph kind="close" />
       </button>
     </div>

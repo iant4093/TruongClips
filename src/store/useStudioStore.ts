@@ -7,6 +7,7 @@ import {
   saveSeenWatermark,
 } from '../lib/newClips';
 import * as api from '../lib/tauri';
+import { useFeedback } from './feedback';
 import type {
   AppConfig,
   AppInfo,
@@ -57,7 +58,6 @@ interface StudioState {
   exportJobs: ExportJobRecord[];
   whisperModels: WhisperModelSpec[];
   loading: boolean;
-  toasts: ToastItem[];
 
   setActiveView: (view: StudioView) => void;
   showLibrary: (scope: LibraryScope) => void;
@@ -65,7 +65,6 @@ interface StudioState {
   markClipsSeen: (clipIds: string[]) => void;
   syncHighlightedNewClips: () => void;
   pushToast: (kind: ToastItem['kind'], message: string) => void;
-  dismissToast: (id: number) => void;
   hydrate: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
   removeClipsLocally: (clipIds: string[]) => void;
@@ -87,8 +86,6 @@ interface StudioState {
   dismissMacPostUpdateModal: () => Promise<void>;
 }
 
-let nextToastId = 1;
-const toastTimers = new Map<number, number>();
 
 let daemonReqSeq = 0;
 let libraryReqSeq = 0;
@@ -119,7 +116,6 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   exportJobs: [],
   whisperModels: [],
   loading: false,
-  toasts: [],
 
   setActiveView: (view) =>
     set((s) => ({
@@ -175,34 +171,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ),
     })),
 
+  // Toasts are the shared ones (store/feedback.ts, shown by <FeedbackHost /> in App).
   pushToast: (kind, message) => {
-    const id = nextToastId++;
-    set((s) => {
-      const evicted = s.toasts.length >= 4 ? s.toasts.slice(0, s.toasts.length - 3) : [];
-      for (const item of evicted) {
-        const t = toastTimers.get(item.id);
-        if (t !== undefined) {
-          window.clearTimeout(t);
-          toastTimers.delete(item.id);
-        }
-      }
-      return { toasts: [...s.toasts.slice(-3), { id, kind, message }] };
-    });
-    const duration = kind === 'error' ? 6500 : 3800;
-    const timer = window.setTimeout(() => {
-      toastTimers.delete(id);
-      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, duration);
-    toastTimers.set(id, timer);
-  },
-
-  dismissToast: (id) => {
-    const t = toastTimers.get(id);
-    if (t !== undefined) {
-      window.clearTimeout(t);
-      toastTimers.delete(id);
-    }
-    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+    useFeedback.getState().push({ tone: kind, message });
   },
 
   hydrate: async () => {

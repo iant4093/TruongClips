@@ -1,5 +1,11 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// The shared update card listens for download progress; there is no app backend in these tests.
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn().mockResolvedValue(() => {}),
+  emit: vi.fn().mockResolvedValue(undefined),
+}));
 import App from '../src/App';
 import { useStudioStore } from '../src/store/useStudioStore';
 
@@ -52,7 +58,6 @@ describe('TruongClips Studio Shell', () => {
       competingRecorders: [],
       macPermissions: null,
       whisperModels: [],
-      toasts: [],
       hydrate: vi.fn().mockResolvedValue(undefined),
     });
   });

@@ -15,7 +15,7 @@ import { displayHotkey, formatBytes } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig } from '../types/ipc';
-import { UpdateCard } from './UpdateCard';
+import { UpdateSettingsCard } from './UpdateSettingsCard';
 import { Dropdown } from './Dropdown';
 import { RelinkModal } from './RelinkModal';
 import { ThemePicker } from '../theme/ThemePicker';
@@ -1183,6 +1183,15 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
+      <div className="section-title">Updates</div>
+      <div style={{ marginBottom: 10 }}>
+      <UpdateSettingsCard
+        appName={appInfo?.name ?? 'TruongClips'}
+        currentVersion={appInfo?.version ?? '0.1.0'}
+        releasesUrl={appInfo?.releases_url ?? 'https://github.com/iant4093/TruongClips/releases'}
+        onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)}
+      />
+      </div>
       <div className="section-title">About</div>
       <div className="card" style={{ marginBottom: 10 }}>
         <div className="card-body row" style={{ gap: 10 }}>
@@ -1192,12 +1201,6 @@ export const SettingsView: React.FC = () => {
           </span>
         </div>
       </div>
-      <UpdateCard
-        appName={appInfo?.name ?? 'TruongClips'}
-        currentVersion={appInfo?.version ?? '0.1.0'}
-        releasesUrl={appInfo?.releases_url ?? 'https://github.com/iant4093/TruongClips/releases'}
-        onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)}
-      />
       <div style={{ marginTop: 10 }}>
         <AboutCard onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)} />
       </div>

@@ -222,6 +222,8 @@ function formatMs(ms: number): string {
 
 function sanitizeFilenamePart(name: string): string {
   const cleaned = name
+    // Characters Windows and macOS don't allow in file names, and control characters.
+    // eslint-disable-next-line no-control-regex
     .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '_')
     .replace(/\s+/g, ' ')
     .trim();

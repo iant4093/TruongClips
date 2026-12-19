@@ -92,7 +92,7 @@ mod win_session_shutdown {
                 LRESULT(0)
             }
             WM_SESSION_GUARD_CLOSE => {
-                let _ = DestroyWindow(hwnd);
+                let _ = unsafe { DestroyWindow(hwnd) };
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -106,12 +106,12 @@ mod win_session_shutdown {
                 LRESULT(0)
             }
             WM_DESTROY => {
-                PostQuitMessage(0);
+                unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         });
-        res.unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+        res.unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
     }
 
     pub struct SessionWindowGuard {
