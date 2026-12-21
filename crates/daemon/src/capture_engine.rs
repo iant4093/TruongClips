@@ -168,6 +168,10 @@ pub struct CaptureProfile {
 }
 
 impl CaptureProfile {
+    fn uses_source(&self, filter: &str) -> bool {
+        self.input_args.iter().any(|arg| arg.starts_with(filter))
+    }
+
     /// Identifies the exact encoded stream layout; segments from runs with the same signature
     /// can be joined into one clip.
     fn signature(&self, audio_kbps: u32) -> String {
@@ -224,6 +228,37 @@ impl Drop for DetachedRingChild {
 /// How long a capture method that failed on startup is skipped before it is tried again.
 const FAILED_PROFILE_RETRY: Duration = Duration::from_secs(10 * 60);
 
+// FFmpeg's AVERROR_EXTERNAL, returned by ddagrab when AcquireNextFrame fails
+// during a fullscreen mode change. It can also mean a genuine device failure.
+const AVERROR_EXTERNAL: i32 = -i32::from_le_bytes(*b"EXT ");
+
+#[derive(Default)]
+struct DxgiRecovery {
+    empty_retries: u8,
+}
+
+impl DxgiRecovery {
+    fn retry(&mut self, dxgi: bool, code: Option<i32>, produced: bool) -> bool {
+        if !dxgi || code != Some(AVERROR_EXTERNAL) {
+            self.empty_retries = 0;
+            return false;
+        }
+        // A completed segment proves this method worked, even if the user
+        // switched straight back to the game within the startup window.
+        if produced {
+            self.empty_retries = 0;
+            return true;
+        }
+        // Give Windows a short window to finish switching display modes.
+        // Never loop indefinitely on a device that cannot open.
+        if self.empty_retries >= 2 {
+            return false;
+        }
+        self.empty_retries += 1;
+        true
+    }
+}
+
 pub struct LiveCaptureSupervisor {
     ring_dir: PathBuf,
     segment_secs: u32,
@@ -249,6 +284,7 @@ pub struct LiveCaptureSupervisor {
     profiles: Vec<CaptureProfile>,
     active_profile_idx: usize,
     failed_profiles: HashMap<String, Instant>,
+    dxgi_recovery: DxgiRecovery,
     consecutive_failures: u32,
     next_retry_at: Option<Instant>,
     paused: bool,
@@ -294,6 +330,7 @@ impl LiveCaptureSupervisor {
             profiles,
             active_profile_idx: 0,
             failed_profiles: HashMap::new(),
+            dxgi_recovery: DxgiRecovery::default(),
             consecutive_failures: 0,
             next_retry_at: None,
             paused: false,
@@ -307,6 +344,19 @@ impl LiveCaptureSupervisor {
 
     pub fn active_profile(&self) -> Option<&CaptureProfile> {
         self.profiles.get(self.active_profile_idx)
+    }
+
+    /// Only poll the process handle between watcher cycles. Once a worker exits,
+    /// the regular watcher re-checks foreground privacy and pause rules before
+    /// starting another capture. Child::try_wait caches the exit status.
+    #[cfg(target_os = "windows")]
+    pub fn ring_worker_exited(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+            && self
+                .active_profile()
+                .is_some_and(|p| p.uses_source("ddagrab="))
     }
 
     /// Detaches the active ring-capture child so callers can stop it off-lock in `spawn_blocking`.
@@ -409,6 +459,7 @@ impl LiveCaptureSupervisor {
         self.segment_secs = segment_secs;
         self.audio_kbps = audio_kbps;
         self.profiles = profiles;
+        self.dxgi_recovery = DxgiRecovery::default();
         self.active_profile_idx = 0;
         self.failed_profiles.clear();
         self.consecutive_failures = 0;
@@ -421,6 +472,7 @@ impl LiveCaptureSupervisor {
             return None;
         }
         self.paused = paused;
+        self.dxgi_recovery = DxgiRecovery::default();
         if paused {
             self.take_ring_child()
         } else {
@@ -432,11 +484,16 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    fn record_profile_failure(&mut self, reason: &str) {
+    fn cool_down_active_profile(&mut self, reason: &str) {
+        self.dxgi_recovery = DxgiRecovery::default();
         if let Some(p) = self.active_profile() {
             warn!("Marking capture profile '{}' failed ({reason})", p.label);
             self.failed_profiles.insert(p.label.clone(), Instant::now());
         }
+    }
+
+    fn record_profile_failure(&mut self, reason: &str) {
+        self.cool_down_active_profile(reason);
         if self.active_profile_idx + 1 < self.profiles.len() {
             self.active_profile_idx += 1;
             info!(
@@ -451,6 +508,23 @@ impl LiveCaptureSupervisor {
             let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
             self.next_retry_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
             warn!("All capture profiles failed ({reason}); retrying in {backoff_secs}s");
+        }
+    }
+
+    fn handle_capture_exit(&mut self, code: Option<i32>, ran_for: Duration, produced: bool) {
+        let dxgi = self
+            .active_profile()
+            .is_some_and(|p| p.uses_source("ddagrab="));
+        if self.dxgi_recovery.retry(dxgi, code, produced) {
+            // Keep the same stream signature and replay history. The next
+            // worker recreates duplication against the new desktop.
+            info!("Reacquiring DXGI capture after external device error");
+            self.next_retry_at = None;
+        } else if ran_for < Duration::from_secs(6) || !produced {
+            self.record_profile_failure("capture exited during startup");
+        } else {
+            self.consecutive_failures = 0;
+            self.next_retry_at = None;
         }
     }
 
@@ -474,7 +548,10 @@ impl LiveCaptureSupervisor {
                         .started_at
                         .map(|t| t.elapsed())
                         .unwrap_or(Duration::ZERO);
-                    let produced = self.produced_finalized_segment;
+                    // A short-lived worker may have rotated a segment since the
+                    // last scan, before the watcher ever saw it running.
+                    let produced =
+                        self.produced_finalized_segment || has_completed_segment(&current_gen_segs);
                     warn!(
                         "Capture worker exited ({status}) after {:.1}s (produced_segment={produced}) on profile '{}'",
                         ran_for.as_secs_f32(),
@@ -493,12 +570,7 @@ impl LiveCaptureSupervisor {
                         stop.store(true, Ordering::Relaxed);
                     }
 
-                    if ran_for < Duration::from_secs(6) || !produced {
-                        self.record_profile_failure("exited before producing segments");
-                    } else {
-                        self.consecutive_failures = 0;
-                        self.next_retry_at = None;
-                    }
+                    self.handle_capture_exit(status.code(), ran_for, produced);
                 }
                 Ok(None) => {
                     // Capture the first segment's initial PTS once per generation so voice cutoff
@@ -511,12 +583,7 @@ impl LiveCaptureSupervisor {
                     // rotating segments rather than silently hung on D3D11/WGC/AVFoundation/audio.
                     // Track the newest segment's monotonic sequence number and byte size (NOT
                     // total ring count/bytes, which stay flat or drop once pruning caps the ring).
-                    let seg_count = current_gen_segs.len();
-                    if seg_count >= 2
-                        && current_gen_segs[..seg_count - 1]
-                            .iter()
-                            .any(|s| s.bytes > 1024)
-                    {
+                    if has_completed_segment(&current_gen_segs) {
                         self.produced_finalized_segment = true;
                     }
                     if update_segment_progress(
@@ -541,6 +608,14 @@ impl LiveCaptureSupervisor {
                                     >= Duration::from_secs(u64::from(self.segment_secs * 5).max(16))
                             });
 
+                    // WGC can stop delivering frames for several seconds, then
+                    // advance several segments at once with CFR duplicates. This
+                    // evades the normal 16s hang timeout. Only intervene in a
+                    // foreground game when we have a DXGI alternative.
+                    if self.recover_stalled_game_fallback(game_in_foreground) {
+                        orphaned_child = self.take_ring_child();
+                        return orphaned_child;
+                    }
                     if startup_stall || runtime_stall {
                         let reason = if startup_stall {
                             "startup stall (no finalized segments)"
@@ -572,6 +647,7 @@ impl LiveCaptureSupervisor {
                                 self.profiles[0].label
                             );
                             orphaned_child = self.take_ring_child();
+                            self.dxgi_recovery = DxgiRecovery::default();
                             self.active_profile_idx = 0;
                             self.consecutive_failures = 0;
                             self.next_retry_at = None;
@@ -606,6 +682,29 @@ impl LiveCaptureSupervisor {
 
         self.spawn_ring_capture();
         orphaned_child
+    }
+
+    fn recover_stalled_game_fallback(&mut self, game_in_foreground: bool) -> bool {
+        let stalled = game_in_foreground
+            && self.active_profile_idx > 0
+            && self.produced_finalized_segment
+            && self
+                .last_segment_progress_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+            && self
+                .profiles
+                .first()
+                .is_some_and(|p| p.uses_source("ddagrab="))
+            && self
+                .active_profile()
+                .is_some_and(|p| p.uses_source("gfxcapture="));
+        if stalled {
+            self.cool_down_active_profile("WGC stopped advancing during gameplay");
+            self.failed_profiles.remove(&self.profiles[0].label);
+            self.active_profile_idx = 0;
+            self.next_retry_at = None;
+        }
+        stalled
     }
 
     fn spawn_ring_capture(&mut self) {
@@ -1033,6 +1132,12 @@ struct RingSegment {
     path: PathBuf,
     bytes: u64,
     modified: Option<std::time::SystemTime>,
+}
+
+fn has_completed_segment(segments: &[RingSegment]) -> bool {
+    segments
+        .split_last()
+        .is_some_and(|(_, closed)| closed.iter().any(|s| s.bytes > 1024))
 }
 
 /// Checks whether the active capture generation has advanced by looking at its newest segment's
@@ -2690,6 +2795,65 @@ fn build_capture_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_tab_reopens_dxgi_and_bounds_retries_when_the_display_stays_unavailable() {
+        let dir = std::env::temp_dir().join(format!("tc_dxgi_{}", std::process::id()));
+        let gpu = GpuCapabilities {
+            adapter_name: "test".into(),
+            available_backends: vec![],
+            supported_codecs: vec![],
+            software_fallback_only: true,
+        };
+        let mut capture = LiveCaptureSupervisor::new(dir.clone(), &AppConfig::default(), &gpu, &[]);
+        capture.profiles = ["ddagrab", "gfxcapture"]
+            .map(|source| CaptureProfile {
+                label: source.into(),
+                input_args: vec!["-filter_complex".into(), format!("{source}=test[v]")],
+                video_inputs: 0,
+                video_map: "[v]".into(),
+                video_args: vec![],
+                anchor: AudioAnchor::FfmpegStart,
+                backend: EncoderBackend::Nvenc,
+                codec: VideoCodec::H264,
+            })
+            .into();
+        // The two exits in the PUBG log, plus a quick switch while the
+        // desktop is still unavailable, must not blacklist the working source.
+        let external = Some(0xdfab_a7bbu32 as i32);
+        for (ms, produced) in [(477_600, true), (5_999, true), (250, false), (2_500, true)] {
+            capture.handle_capture_exit(external, Duration::from_millis(ms), produced);
+            assert_eq!(capture.active_profile_idx, 0);
+            assert!(capture.failed_profiles.is_empty());
+        }
+        for expected in [0, 0, 1] {
+            capture.handle_capture_exit(external, Duration::from_millis(250), false);
+            assert_eq!(capture.active_profile_idx, expected);
+        }
+        assert!(capture.failed_profiles.contains_key("ddagrab"));
+
+        // Don't interrupt a static desktop or a healthy game. A stalled
+        // foreground fallback gets one fresh attempt at the preferred source.
+        capture.produced_finalized_segment = true;
+        capture.last_segment_progress_at = Some(Instant::now());
+        assert!(!capture.recover_stalled_game_fallback(true));
+        capture.last_segment_progress_at = Some(Instant::now() - Duration::from_secs(5));
+        assert!(!capture.recover_stalled_game_fallback(false));
+        assert!(capture.recover_stalled_game_fallback(true));
+        assert_eq!(capture.active_profile_idx, 0);
+        assert!(!capture.failed_profiles.contains_key("ddagrab"));
+        assert!(capture.failed_profiles.contains_key("gfxcapture"));
+        drop(capture);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn unrelated_capture_errors_do_not_get_dxgi_retries() {
+        let mut recovery = DxgiRecovery::default();
+        assert!(!recovery.retry(false, Some(AVERROR_EXTERNAL), true));
+        assert!(!recovery.retry(true, Some(1), false));
+        assert!(!recovery.retry(true, None, true));
+    }
 
     #[test]
     fn nvenc_game_capture_bypasses_fp16_but_keeps_explicit_hdr() {

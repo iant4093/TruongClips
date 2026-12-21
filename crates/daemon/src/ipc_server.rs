@@ -2565,6 +2565,20 @@ async fn init_daemon_runtime(
                 _ = interval.tick() => {
                     run_watcher_cycle(&watcher_state).await;
                 }
+                // A fullscreen transition can invalidate DXGI twice within a
+                // second. Poll only the process handle, leaving disk scans and
+                // OS probes on their usual schedule while capture is healthy.
+                _ = tokio::time::sleep(Duration::from_millis(250)), if cfg!(target_os = "windows") => {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let exited = watcher_state.try_write()
+                            .is_ok_and(|mut guard| guard.capture.ring_worker_exited());
+                        if exited {
+                            run_watcher_cycle(&watcher_state).await;
+                            interval.reset();
+                        }
+                    }
+                }
             }
         }
     });
