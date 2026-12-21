@@ -645,7 +645,9 @@ export const SettingsView: React.FC = () => {
           </div>
           {!isMac && (
             <div className="muted" style={{ fontSize: 12 }}>
-              For HDR displays. Uses more memory.
+              {hdrMode === 'auto_sdr'
+                ? 'On NVIDIA, fullscreen games use direct capture for smoother video. Bright highlights may look different.'
+                : 'For HDR displays. Uses more memory.'}
             </div>
           )}
 

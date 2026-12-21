@@ -94,7 +94,7 @@ pub fn spawn_session_recording_off_lock(
         return Err("FFmpeg binary not found for full-session recording.".into());
     };
     let Some(profile) = profile.or_else(|| {
-        build_capture_profiles(config, gpu, monitors, preprobed)
+        build_capture_profiles(config, gpu, monitors, preprobed, false)
             .into_iter()
             .next()
     }) else {
@@ -265,7 +265,7 @@ impl LiveCaptureSupervisor {
         let _ = fs::create_dir_all(&ring_dir);
         sweep_ring_dir(&ring_dir);
         let preprobed = probe_capture_devices(&config.recording.capture_target, None);
-        let profiles = build_capture_profiles(config, gpu, monitors, &preprobed);
+        let profiles = build_capture_profiles(config, gpu, monitors, &preprobed, false);
         Self {
             ring_dir,
             segment_secs: config.buffer.disk_segment_secs.clamp(2, 5),
@@ -378,10 +378,11 @@ impl LiveCaptureSupervisor {
         gpu: &GpuCapabilities,
         monitors: &[MonitorInfo],
         preprobed: &PreprobedCaptureDevices,
+        game_active: bool,
     ) -> Option<DetachedRingChild> {
         let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         let audio_kbps = config.audio.bitrate_kbps;
-        let profiles = build_capture_profiles(config, gpu, monitors, preprobed);
+        let profiles = build_capture_profiles(config, gpu, monitors, preprobed, game_active);
         self.max_duration_secs = config.buffer.duration_secs.max(15);
         self.max_disk_cache_bytes = u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024;
         let dir_changed = ring_dir != self.ring_dir;
@@ -1393,7 +1394,7 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         segments,
         dest_mp4,
         active_codec,
-        RemuxMode::Save,
+        false,
         None,
         2.0,
         cancel,
@@ -1403,7 +1404,6 @@ pub fn remux_staged_segments_to_mp4_with_codec(
 /// Remuxes staged segments with an optional tail trim (`trim_tail_secs`) so voice-triggered clips
 /// end right at the user's chosen cutoff (`phrase_ended_at + wake_word_post_secs`) instead of
 /// including 1–3 seconds of segment-boundary rollover past the phrase.
-#[allow(clippy::too_many_arguments)]
 pub fn remux_staged_segments_to_mp4_with_tail_trim(
     stage_dir: &Path,
     segments: &[PathBuf],
@@ -1411,7 +1411,6 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
     active_codec: Option<VideoCodec>,
     trim_tail_secs: Option<f64>,
     fallback_segment_secs: f64,
-    game_in_foreground: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
     remux_staged_segments_internal(
@@ -1419,11 +1418,7 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
         segments,
         dest_mp4,
         active_codec,
-        if game_in_foreground {
-            RemuxMode::InGame
-        } else {
-            RemuxMode::Save
-        },
+        false,
         trim_tail_secs,
         fallback_segment_secs,
         cancel,
@@ -1444,7 +1439,7 @@ pub fn remux_preview_segments_to_mp4(
         segments,
         dest_mp4,
         active_codec,
-        RemuxMode::Preview,
+        true,
         None,
         2.0,
         cancel,
@@ -1469,27 +1464,13 @@ fn compute_tail_trimmed_duration(
     Some(total_secs - clamped)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum RemuxMode {
-    Preview,
-    Save,
-    InGame,
-}
-
-/// FFmpeg readrate is media seconds per wall second. Aim for 64 MiB/s on average,
-/// leaving room in the 15s shutdown drain for drive latency and indexing.
-fn replay_readrate(bytes: u64, duration_secs: f64) -> Option<f64> {
-    let paced_secs = (bytes as f64 / (64.0 * 1024.0 * 1024.0)).min(10.0);
-    (paced_secs > 0.0 && duration_secs > 0.0).then(|| (duration_secs / paced_secs).max(1.0))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn remux_staged_segments_internal(
     stage_dir: &Path,
     segments: &[PathBuf],
     dest_mp4: &Path,
     active_codec: Option<VideoCodec>,
-    mode: RemuxMode,
+    mix_audio_only: bool,
     trim_tail_secs: Option<f64>,
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -1540,16 +1521,9 @@ fn remux_staged_segments_internal(
     let tmp_mp4 = make_sibling_temp_mp4(dest_mp4);
     let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
 
-    let seg_fb = fallback_segment_secs.clamp(1.0, 10.0);
-    let total_secs: f64 = segments
-        .iter()
-        .map(|seg| {
-            seg.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|name| seg_durations.get(name).copied())
-                .unwrap_or(seg_fb)
-        })
-        .sum();
+    // Serialize saves at background priority, but never throttle the demuxer by media
+    // timestamps. With many short MKVs and five audio tracks that can stall for tens of
+    // seconds even when a single-file stream copy with the same readrate looks fast.
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-v".into(),
@@ -1558,23 +1532,6 @@ fn remux_staged_segments_internal(
         "32768".into(),
         "-analyzeduration".into(),
         "0".into(),
-    ];
-    if mode == RemuxMode::InGame {
-        let bytes = segments
-            .iter()
-            .filter_map(|p| fs::metadata(p).ok())
-            .map(|m| m.len())
-            .sum();
-        if let Some(rate) = replay_readrate(bytes, total_secs) {
-            args.extend([
-                "-readrate".into(),
-                format!("{rate:.4}"),
-                "-readrate_initial_burst".into(),
-                "0.1".into(),
-            ]);
-        }
-    }
-    args.extend([
         "-f".into(),
         "concat".into(),
         "-safe".into(),
@@ -1584,7 +1541,7 @@ fn remux_staged_segments_internal(
         "-map".into(),
         "0:v?".into(),
         "-map".into(),
-        if mode == RemuxMode::Preview {
+        if mix_audio_only {
             "0:a:0?".into()
         } else {
             "0:a?".into()
@@ -1593,7 +1550,7 @@ fn remux_staged_segments_internal(
         "copy".into(),
         "-avoid_negative_ts".into(),
         "make_zero".into(),
-    ]);
+    ];
     match active_codec {
         Some(VideoCodec::Hevc) => {
             args.push("-tag:v".into());
@@ -1610,6 +1567,16 @@ fn remux_staged_segments_internal(
     // disk I/O in half; local range-based players seek trailing `moov` atoms instantly, and share
     // exports apply `+faststart` when encoding for upload.
     if trim_tail_secs.is_some() {
+        let seg_fb = fallback_segment_secs.clamp(1.0, 10.0);
+        let total_secs: f64 = segments
+            .iter()
+            .map(|seg| {
+                seg.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|name| seg_durations.get(name).copied())
+                    .unwrap_or(seg_fb)
+            })
+            .sum();
         let max_trim = seg_fb * 2.5 + 1.5;
         if let Some(target_dur) =
             compute_tail_trimmed_duration(total_secs, trim_tail_secs, max_trim)
@@ -2085,12 +2052,43 @@ fn hdr_sources(
     }
 }
 
+/// Direct NVENC consumes the D3D11 texture. Avoid both the full-frame FP16
+/// download / Vulkan upload and the optional D3D11 video processor (unsupported
+/// for some desktop textures). Explicit 10-bit capture must keep its PQ conversion.
+#[cfg(any(target_os = "windows", test))]
+fn prefer_direct_nvenc(config: &AppConfig, hdr_display: bool, game_active: bool) -> bool {
+    !hdr_display
+        || (!config.recording.hdr_enabled && (!config.recording.hdr_auto_tonemap || game_active))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn direct_nvenc_sources(
+    dxgi: &str,
+    wgc: &str,
+    scaled: Option<(u32, u32)>,
+    rotated: bool,
+) -> Vec<(&'static str, String)> {
+    let mut sources = Vec::with_capacity(2);
+    if !rotated && scaled.is_none() {
+        sources.push(("DXGI", dxgi.to_string()));
+    }
+    // WGC handles rotation itself and can resize inside its D3D11 capture pass.
+    let resize = scaled
+        .map(|(w, h)| format!(":width={w}:height={h}:resize_mode=scale"))
+        .unwrap_or_default();
+    sources.push(("WGC", format!("{wgc}{resize}")));
+    sources
+}
+
 fn build_capture_profiles(
     config: &AppConfig,
     gpu: &GpuCapabilities,
     monitors: &[MonitorInfo],
     preprobed: &PreprobedCaptureDevices,
+    game_active: bool,
 ) -> Vec<CaptureProfile> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = game_active;
     #[cfg(not(target_os = "macos"))]
     let _ = preprobed;
     let fps = config.recording.fps.clamp(15, 240);
@@ -2244,6 +2242,42 @@ fn build_capture_profiles(
                 );
                 let scaled_dims = selected_mon
                     .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h));
+                if adapter_idx == 0
+                    && backend == EncoderBackend::Nvenc
+                    && prefer_direct_nvenc(config, hdr_info.is_hdr, game_active)
+                {
+                    for (kind, source) in direct_nvenc_sources(
+                        &grab,
+                        &grab_wgc_sdr,
+                        scaled_dims,
+                        unrotate_vf.is_some(),
+                    ) {
+                        // NVENC converts RGB to YUV420 internally. Tag each frame before
+                        // encoding, since output flags alone can leave the RGB metadata
+                        // in the MKV. setparams never copies or converts the texture.
+                        let filter = format!(
+                            "{source},setparams=range=limited:colorspace=bt709:color_trc=bt709:color_primaries=bt709[v]"
+                        );
+                        let mut input_args = dda_args.clone();
+                        input_args.extend(["-filter_complex".into(), filter]);
+                        let video_args = video_encode_args(
+                            None,
+                            fps,
+                            enc,
+                            encoder_quality_args(backend, codec, cqp, true),
+                        );
+                        profiles.push(CaptureProfile {
+                            label: format!("Windows {kind} direct (monitor {output_idx}) + {enc}"),
+                            input_args,
+                            video_inputs: 0,
+                            video_map: "[v]".into(),
+                            video_args,
+                            anchor: AudioAnchor::FfmpegStart,
+                            backend,
+                            codec,
+                        });
+                    }
+                }
                 let hdr_scaled_dims = selected_mon.and_then(|(_, m)| {
                     fit_within(
                         m.width,
@@ -2256,9 +2290,8 @@ fn build_capture_profiles(
                     .map(|(w, h)| format!("w={w}:h={h}:"))
                     .unwrap_or_default();
 
-                // When Windows HDR is active on the captured display, capturing 8-bit BGRA clips
-                // linear scRGB highlights > 1.0 and blows out SDR windows & games. Capture 16-bit
-                // float scRGB and either encode 10-bit PQ HDR or tone-map to BT.709 SDR.
+                // FP16 preserves scRGB highlights that can clip with direct 8-bit capture.
+                // Keep these color-managed paths as fallbacks when direct capture fails.
                 // Leave CFR to the encoder output. libplacebo's fps option would render
                 // every missing frame through the GPU again when capture falls behind.
                 if hdr_info.is_hdr {
@@ -2659,6 +2692,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nvenc_game_capture_bypasses_fp16_but_keeps_explicit_hdr() {
+        let mut config = AppConfig::default();
+        assert!(prefer_direct_nvenc(&config, true, false));
+        config.recording.hdr_auto_tonemap = true;
+        assert!(!prefer_direct_nvenc(&config, true, false));
+        assert!(prefer_direct_nvenc(&config, true, true));
+        assert!(prefer_direct_nvenc(&config, false, false));
+        config.recording.hdr_enabled = true;
+        assert!(!prefer_direct_nvenc(&config, true, true));
+        assert!(!prefer_direct_nvenc(&config, true, false));
+    }
+
+    #[test]
+    fn direct_sources_keep_frames_on_the_gpu_and_respect_size_and_rotation() {
+        let native = direct_nvenc_sources("ddagrab", "gfxcapture", None, false);
+        assert_eq!(
+            native,
+            [("DXGI", "ddagrab".into()), ("WGC", "gfxcapture".into())]
+        );
+        let scaled = direct_nvenc_sources("ddagrab", "gfxcapture", Some((1920, 1080)), false);
+        assert_eq!(
+            scaled,
+            [(
+                "WGC",
+                "gfxcapture:width=1920:height=1080:resize_mode=scale".into()
+            )]
+        );
+        let portrait = direct_nvenc_sources("ddagrab", "gfxcapture", None, true);
+        assert_eq!(portrait, [("WGC", "gfxcapture".into())]);
+    }
+
+    #[test]
     fn hdr_prefers_paced_dxgi_unless_windows_rotates_the_screen() {
         let [(first, grab), (_, fallback)] = hdr_sources(2, 1, 60, Some((1920, 1080)), None);
         assert_eq!(first, "DXGI");
@@ -2679,15 +2744,6 @@ mod tests {
         assert!(args.contains("-tune ll -multipass disabled -rc-lookahead 0"));
         let software = video_encode_args(None, 60, "libx264", vec![]);
         assert!(!software.iter().any(|a| a == "-multipass"));
-    }
-
-    #[test]
-    fn in_game_save_spreads_disk_writes_within_the_request_timeout() {
-        let mib = 1024 * 1024;
-        assert_eq!(replay_readrate(320 * mib, 60.0), Some(12.0));
-        assert_eq!(replay_readrate(4096 * mib, 300.0), Some(30.0));
-        assert_eq!(replay_readrate(256 * mib, 2.0), Some(1.0));
-        assert_eq!(replay_readrate(0, 60.0), None);
     }
 
     #[test]
@@ -2849,7 +2905,6 @@ mod tests {
             snap.active_codec,
             None,
             2.0,
-            true,
             None,
         )
         .unwrap();
