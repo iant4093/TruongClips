@@ -38,10 +38,21 @@ fn apply_low_cpu_priority(cmd: &mut Command) {
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// The recorder runs in the background next to games: it waits its turn for the CPU so it can
-/// never make the PC itself slow to respond. The video work happens on the GPU either way.
 #[cfg(target_os = "windows")]
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+#[cfg(target_os = "windows")]
+fn capture_creation_flags(profile: &CaptureProfile) -> u32 {
+    // D3D capture has a deadline every frame, even with a hardware encoder. Starving its
+    // submission thread leaves CFR filling the timeline with duplicates. Keep CPU-heavy
+    // GDI and software capture below normal, and never elevate a worker above the game.
+    if profile.video_inputs == 0 && is_hardware_encoder_backend(profile.backend) {
+        const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS
+    } else {
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    }
+}
 
 static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -99,7 +110,7 @@ pub fn spawn_session_recording_off_lock(
     let mut args = vec!["-y".to_string()];
     args.extend(assemble_capture_args(
         &profile,
-        &feeds,
+        feeds.input_args(),
         config.audio.bitrate_kbps,
     ));
     args.push(temp_mkv.to_string_lossy().into_owned());
@@ -110,7 +121,7 @@ pub fn spawn_session_recording_off_lock(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    cmd.creation_flags(capture_creation_flags(&profile));
     #[cfg(target_os = "macos")]
     apply_low_cpu_priority(&mut cmd);
 
@@ -146,7 +157,7 @@ pub struct CaptureProfile {
     pub label: String,
     /// Global options and video input(s), plus `-filter_complex` for filter-source capture.
     pub input_args: Vec<String>,
-    /// Number of `-i` inputs in `input_args`; the two audio feeds are the next inputs.
+    /// Number of `-i` inputs in `input_args`; the four audio feeds are the next inputs.
     pub video_inputs: usize,
     /// What `-map` selects for video (`[v]` for a filter-graph output, else `0:v`).
     pub video_map: String,
@@ -382,10 +393,8 @@ impl LiveCaptureSupervisor {
                 .zip(&self.profiles)
                 .all(|(a, b)| a.signature(audio_kbps) == b.signature(self.audio_kbps));
         if same_stream {
-            if self.child.is_none() || self.active_profile_idx > 0 {
-                self.failed_profiles.clear();
-                self.next_retry_at = None;
-            }
+            // The Windows watcher probes every 10s. Unchanged settings must not erase
+            // a failed capture method's cooldown or bypass the restart backoff.
             return None;
         }
         let prev = self.take_ring_child();
@@ -444,7 +453,7 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    pub fn tick(&mut self) -> Option<DetachedRingChild> {
+    pub fn tick(&mut self, game_in_foreground: bool) -> Option<DetachedRingChild> {
         let current_gen_segs = self.prune_and_scan_segments();
 
         if self.paused || capture_disabled_by_env() {
@@ -545,7 +554,7 @@ impl LiveCaptureSupervisor {
                     // If we fell back to a lower-priority profile (e.g. CPU libx264 after a sleep
                     // or transient GPU TDR), promote back to the preferred GPU profile once its
                     // cooldown has expired so the daemon doesn't stay stuck on CPU forever.
-                    if self.active_profile_idx > 0 {
+                    if self.active_profile_idx > 0 && !game_in_foreground {
                         self.failed_profiles
                             .retain(|_, at| at.elapsed() < FAILED_PROFILE_RETRY);
                         let preferred_ready = self
@@ -636,7 +645,7 @@ impl LiveCaptureSupervisor {
             }
         };
         let list_size = ((self.max_duration_secs / self.segment_secs.max(1)) + 16).max(64);
-        let mut args = assemble_capture_args(profile, &feeds, self.audio_kbps);
+        let mut args = assemble_capture_args(profile, feeds.input_args(), self.audio_kbps);
         args.extend(segment_output_args(
             self.segment_secs,
             &list_name,
@@ -652,7 +661,7 @@ impl LiveCaptureSupervisor {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        cmd.creation_flags(capture_creation_flags(profile));
         #[cfg(target_os = "macos")]
         apply_low_cpu_priority(&mut cmd);
 
@@ -1384,7 +1393,7 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         segments,
         dest_mp4,
         active_codec,
-        false,
+        RemuxMode::Save,
         None,
         2.0,
         cancel,
@@ -1394,6 +1403,7 @@ pub fn remux_staged_segments_to_mp4_with_codec(
 /// Remuxes staged segments with an optional tail trim (`trim_tail_secs`) so voice-triggered clips
 /// end right at the user's chosen cutoff (`phrase_ended_at + wake_word_post_secs`) instead of
 /// including 1–3 seconds of segment-boundary rollover past the phrase.
+#[allow(clippy::too_many_arguments)]
 pub fn remux_staged_segments_to_mp4_with_tail_trim(
     stage_dir: &Path,
     segments: &[PathBuf],
@@ -1401,6 +1411,7 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
     active_codec: Option<VideoCodec>,
     trim_tail_secs: Option<f64>,
     fallback_segment_secs: f64,
+    game_in_foreground: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
     remux_staged_segments_internal(
@@ -1408,7 +1419,11 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
         segments,
         dest_mp4,
         active_codec,
-        false,
+        if game_in_foreground {
+            RemuxMode::InGame
+        } else {
+            RemuxMode::Save
+        },
         trim_tail_secs,
         fallback_segment_secs,
         cancel,
@@ -1429,7 +1444,7 @@ pub fn remux_preview_segments_to_mp4(
         segments,
         dest_mp4,
         active_codec,
-        true,
+        RemuxMode::Preview,
         None,
         2.0,
         cancel,
@@ -1454,13 +1469,27 @@ fn compute_tail_trimmed_duration(
     Some(total_secs - clamped)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RemuxMode {
+    Preview,
+    Save,
+    InGame,
+}
+
+/// FFmpeg readrate is media seconds per wall second. Aim for 64 MiB/s on average,
+/// leaving room in the 15s shutdown drain for drive latency and indexing.
+fn replay_readrate(bytes: u64, duration_secs: f64) -> Option<f64> {
+    let paced_secs = (bytes as f64 / (64.0 * 1024.0 * 1024.0)).min(10.0);
+    (paced_secs > 0.0 && duration_secs > 0.0).then(|| (duration_secs / paced_secs).max(1.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn remux_staged_segments_internal(
     stage_dir: &Path,
     segments: &[PathBuf],
     dest_mp4: &Path,
     active_codec: Option<VideoCodec>,
-    mix_audio_only: bool,
+    mode: RemuxMode,
     trim_tail_secs: Option<f64>,
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -1511,6 +1540,16 @@ fn remux_staged_segments_internal(
     let tmp_mp4 = make_sibling_temp_mp4(dest_mp4);
     let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
 
+    let seg_fb = fallback_segment_secs.clamp(1.0, 10.0);
+    let total_secs: f64 = segments
+        .iter()
+        .map(|seg| {
+            seg.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|name| seg_durations.get(name).copied())
+                .unwrap_or(seg_fb)
+        })
+        .sum();
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-v".into(),
@@ -1519,6 +1558,23 @@ fn remux_staged_segments_internal(
         "32768".into(),
         "-analyzeduration".into(),
         "0".into(),
+    ];
+    if mode == RemuxMode::InGame {
+        let bytes = segments
+            .iter()
+            .filter_map(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum();
+        if let Some(rate) = replay_readrate(bytes, total_secs) {
+            args.extend([
+                "-readrate".into(),
+                format!("{rate:.4}"),
+                "-readrate_initial_burst".into(),
+                "0.1".into(),
+            ]);
+        }
+    }
+    args.extend([
         "-f".into(),
         "concat".into(),
         "-safe".into(),
@@ -1528,7 +1584,7 @@ fn remux_staged_segments_internal(
         "-map".into(),
         "0:v?".into(),
         "-map".into(),
-        if mix_audio_only {
+        if mode == RemuxMode::Preview {
             "0:a:0?".into()
         } else {
             "0:a?".into()
@@ -1537,7 +1593,7 @@ fn remux_staged_segments_internal(
         "copy".into(),
         "-avoid_negative_ts".into(),
         "make_zero".into(),
-    ];
+    ]);
     match active_codec {
         Some(VideoCodec::Hevc) => {
             args.push("-tag:v".into());
@@ -1554,16 +1610,6 @@ fn remux_staged_segments_internal(
     // disk I/O in half; local range-based players seek trailing `moov` atoms instantly, and share
     // exports apply `+faststart` when encoding for upload.
     if trim_tail_secs.is_some() {
-        let seg_fb = fallback_segment_secs.clamp(1.0, 10.0);
-        let total_secs: f64 = segments
-            .iter()
-            .map(|seg| {
-                seg.file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|fname| seg_durations.get(fname).copied())
-                    .unwrap_or(seg_fb)
-            })
-            .sum();
         let max_trim = seg_fb * 2.5 + 1.5;
         if let Some(target_dur) =
             compute_tail_trimmed_duration(total_secs, trim_tail_secs, max_trim)
@@ -1574,7 +1620,7 @@ fn remux_staged_segments_internal(
     }
     args.push(tmp_mp4.to_string_lossy().into_owned());
 
-    truongclips_media::run_ffmpeg_cancellable(&args, Duration::from_secs(30 * 60), cancel)
+    truongclips_media::ffmpeg::run_ffmpeg_background(&args, Duration::from_secs(30 * 60), cancel)
         .map_err(|e| e.to_string())?;
     commit_temp_mp4(&tmp_mp4, dest_mp4)?;
     tmp_guard.disarm();
@@ -1821,6 +1867,19 @@ fn video_encode_args(
         encoder.into(),
     ]);
     args.extend(quality);
+    if encoder.ends_with("_nvenc") {
+        // Keep live capture single-pass with no lookahead queue. Exports use their own settings.
+        args.extend([
+            "-preset".into(),
+            "p3".into(),
+            "-tune".into(),
+            "ll".into(),
+            "-multipass".into(),
+            "disabled".into(),
+            "-rc-lookahead".into(),
+            "0".into(),
+        ]);
+    }
     args.extend(["-g".into(), fps.to_string(), "-bf".into(), "0".into()]);
     args
 }
@@ -1859,11 +1918,11 @@ fn segment_output_args(segment_secs: u32, list_name: &str, list_size: u32) -> Ve
 /// tracks (All Audio mix + 4 isolated source tracks) so segments from any capture run stitch.
 fn assemble_capture_args(
     profile: &CaptureProfile,
-    feeds: &AudioFeeds,
+    audio_inputs: Vec<String>,
     audio_kbps: u32,
 ) -> Vec<String> {
     let mut args = profile.input_args.clone();
-    args.extend(feeds.input_args());
+    args.extend(audio_inputs);
     let game = profile.video_inputs;
     let voice = game + 1;
     let system = game + 2;
@@ -1993,6 +2052,37 @@ fn shrink_to_fit_vf(max_w: u32, max_h: u32, pix_fmt: &str) -> String {
     format!(
         "scale=w='min({max_w},iw)':h='min({max_h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format={pix_fmt}"
     )
+}
+
+/// DXGI paces capture independently of WGC's frame delivery, which can stall under
+/// fullscreen load. WGC still takes precedence when the desktop needs rotation.
+#[cfg(any(target_os = "windows", test))]
+fn hdr_sources(
+    monitor: u32,
+    output: u32,
+    fps: u32,
+    scaled: Option<(u32, u32)>,
+    rotation: Option<&str>,
+) -> [(&'static str, String); 2] {
+    // Scale in WGC before downloading FP16 pixels. At native resolution each 1440p
+    // frame is 28 MiB. DXGI scales in the tone mapper instead.
+    let resize = scaled
+        .map(|(w, h)| format!(":width={w}:height={h}:resize_mode=scale"))
+        .unwrap_or_default();
+    let wgc = format!(
+        "gfxcapture=monitor_idx={monitor}:max_framerate={fps}:capture_cursor=1:display_border=0:output_fmt=16bit{resize},hwdownload,format=rgbaf16le"
+    );
+    // FFmpeg's FP16 DXGI pointer shader draws a black rectangle. Games draw their own reticle.
+    let mut dxgi = format!(
+        "ddagrab=output_idx={output}:framerate={fps}:draw_mouse=0:output_fmt=16bit,hwdownload,format=rgbaf16le"
+    );
+    if let Some(filter) = rotation {
+        dxgi.push(',');
+        dxgi.push_str(filter);
+        [("WGC", wgc), ("DXGI", dxgi)]
+    } else {
+        [("DXGI", dxgi), ("WGC", wgc)]
+    }
 }
 
 fn build_capture_profiles(
@@ -2152,14 +2242,6 @@ fn build_capture_profiles(
                 let grab_wgc_sdr = format!(
                     "gfxcapture=monitor_idx={wgc_mon_idx}:max_framerate={fps}:capture_cursor=1:display_border=0"
                 );
-                let grab_wgc_hdr = format!(
-                    "gfxcapture=monitor_idx={wgc_mon_idx}:max_framerate={fps}:capture_cursor=1:display_border=0:output_fmt=16bit"
-                );
-                // Fallback for older Windows builds without WGC: disable `ddagrab`'s broken FP16
-                // cursor shader (`draw_mouse=0`) so no black box appears.
-                let grab_dda_hdr = format!(
-                    "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=0:output_fmt=16bit"
-                );
                 let scaled_dims = selected_mon
                     .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h));
                 let hdr_scaled_dims = selected_mon.and_then(|(_, m)| {
@@ -2176,10 +2258,12 @@ fn build_capture_profiles(
 
                 // When Windows HDR is active on the captured display, capturing 8-bit BGRA clips
                 // linear scRGB highlights > 1.0 and blows out SDR windows & games. Capture 16-bit
-                // float scRGB (preferring WGC `gfxcapture` for native cursor rendering, with
-                // `ddagrab` fallback) and either encode true 10-bit PQ HDR or GPU tone-map to
-                // BT.709 SDR using Windows' exact SDR white level.
+                // float scRGB and either encode 10-bit PQ HDR or tone-map to BT.709 SDR.
+                // Leave CFR to the encoder output. libplacebo's fps option would render
+                // every missing frame through the GPU again when capture falls behind.
                 if hdr_info.is_hdr {
+                    let sources =
+                        hdr_sources(wgc_mon_idx, output_idx, fps, hdr_scaled_dims, unrotate_vf);
                     if config.recording.hdr_enabled {
                         let hdr_codec = if gpu.supported_codecs.contains(&VideoCodec::Hevc) {
                             VideoCodec::Hevc
@@ -2189,13 +2273,9 @@ fn build_capture_profiles(
                             codec
                         };
                         let hdr_enc = ffmpeg_video_encoder_name(backend, hdr_codec);
-                        for (kind_label, grab_src) in [
-                            ("Windows WGC HDR10", &grab_wgc_hdr),
-                            ("Windows DXGI HDR10", &grab_dda_hdr),
-                        ] {
+                        for (kind, grab_src) in &sources {
                             let filter = format!(
-                                "{grab_src},hwdownload,format=rgbaf16le,\
-                                 libplacebo=fps={fps}:{placebo_size}format=p010le:colorspace=bt2020nc:\
+                                "{grab_src},libplacebo={placebo_size}format=p010le:colorspace=bt2020nc:\
                                  color_primaries=bt2020:color_trc=smpte2084:range=tv:\
                                  dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
                             );
@@ -2218,7 +2298,9 @@ fn build_capture_profiles(
                                 "tv".into(),
                             ]);
                             profiles.push(CaptureProfile {
-                                label: format!("{kind_label} (monitor {output_idx}) + {hdr_enc}"),
+                                label: format!(
+                                    "Windows {kind} HDR10 (monitor {output_idx}) + {hdr_enc}"
+                                ),
                                 input_args,
                                 video_inputs: 0,
                                 video_map: "[v]".into(),
@@ -2232,13 +2314,9 @@ fn build_capture_profiles(
 
                     if config.recording.hdr_auto_tonemap || config.recording.hdr_enabled {
                         let sdr_scale = (80.0 / hdr_info.sdr_white_nits).clamp(0.10, 1.0);
-                        for (kind_label, grab_src) in [
-                            ("Windows WGC HDR->SDR GPU", &grab_wgc_hdr),
-                            ("Windows DXGI HDR->SDR GPU", &grab_dda_hdr),
-                        ] {
+                        for (kind, grab_src) in &sources {
                             let filter = format!(
-                                "{grab_src},hwdownload,format=rgbaf16le,\
-                                 libplacebo=fps={fps}:{placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
+                                "{grab_src},libplacebo={placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
                                  color_primaries=bt709:color_trc=bt709:range=tv:\
                                  tonemapping=bt.2390:contrast={sdr_scale:.4}:peak_detect=false:\
                                  dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
@@ -2263,7 +2341,7 @@ fn build_capture_profiles(
                             ]);
                             profiles.push(CaptureProfile {
                                 label: format!(
-                                    "{kind_label} (monitor {output_idx}, {:.0} nits) + {enc}",
+                                    "Windows {kind} HDR->SDR GPU (monitor {output_idx}, {:.0} nits) + {enc}",
                                     hdr_info.sdr_white_nits
                                 ),
                                 input_args,
@@ -2288,7 +2366,7 @@ fn build_capture_profiles(
                         .unwrap_or_default();
                     let wgc_gpu_filter = format!(
                         "{grab_wgc_sdr},hwdownload,format=bgra,\
-                         libplacebo=fps={fps}:{sdr_placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
+                         libplacebo={sdr_placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
                          color_primaries=bt709:color_trc=bt709:range=tv:\
                          dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
                     );
@@ -2581,6 +2659,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hdr_prefers_paced_dxgi_unless_windows_rotates_the_screen() {
+        let [(first, grab), (_, fallback)] = hdr_sources(2, 1, 60, Some((1920, 1080)), None);
+        assert_eq!(first, "DXGI");
+        assert!(grab.starts_with("ddagrab=output_idx=1:framerate=60:"));
+        assert!(grab.contains("output_fmt=16bit,hwdownload,format=rgbaf16le"));
+        assert!(fallback.starts_with("gfxcapture=monitor_idx=2:max_framerate=60:"));
+        assert!(fallback.contains("width=1920:height=1080:resize_mode=scale,hwdownload"));
+        let [(first, grab), (_, fallback)] = hdr_sources(0, 0, 120, None, Some("transpose=2"));
+        assert_eq!(first, "WGC");
+        assert!(!grab.contains("resize_mode"));
+        assert!(fallback.ends_with(",transpose=2"));
+    }
+
+    #[test]
+    fn live_nvenc_uses_low_latency_single_pass_with_output_cfr() {
+        let args = video_encode_args(None, 60, "h264_nvenc", vec![]).join(" ");
+        assert!(args.contains("-fps_mode cfr -r 60"));
+        assert!(args.contains("-tune ll -multipass disabled -rc-lookahead 0"));
+        let software = video_encode_args(None, 60, "libx264", vec![]);
+        assert!(!software.iter().any(|a| a == "-multipass"));
+    }
+
+    #[test]
+    fn in_game_save_spreads_disk_writes_within_the_request_timeout() {
+        let mib = 1024 * 1024;
+        assert_eq!(replay_readrate(320 * mib, 60.0), Some(12.0));
+        assert_eq!(replay_readrate(4096 * mib, 300.0), Some(30.0));
+        assert_eq!(replay_readrate(256 * mib, 2.0), Some(1.0));
+        assert_eq!(replay_readrate(0, 60.0), None);
+    }
+
+    #[test]
     fn recording_keeps_screen_size_unless_user_picks_smaller() {
         let mut cfg = AppConfig::default();
         assert_eq!(recording_box(&cfg), (NATIVE_MAX_W, NATIVE_MAX_H));
@@ -2660,7 +2770,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// End-to-end check with a real FFmpeg: synthetic video plus the two audio feeds, saved
+    /// End-to-end check with a real FFmpeg: synthetic video plus four synthetic audio feeds, saved
     /// across two capture runs. Run with `cargo test -- --ignored` on a machine with FFmpeg.
     #[test]
     #[ignore]
@@ -2673,7 +2783,6 @@ mod tests {
             label: "test".into(),
             input_args: vec![
                 "-hide_banner".into(),
-                "-re".into(),
                 "-f".into(),
                 "lavfi".into(),
                 "-i".into(),
@@ -2692,20 +2801,33 @@ mod tests {
             codec: VideoCodec::H264,
         };
         for generation in 1..=2u64 {
-            let feeds = AudioFeeds::start(profile.anchor).unwrap();
-            let mut args = assemble_capture_args(&profile, &feeds, 128);
-            args.extend(segment_output_args(2, "segments_g000001.csv", 64));
+            let audio_inputs = (1..=4)
+                .flat_map(|i| {
+                    [
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
+                        format!("sine=frequency={}:sample_rate=48000", 220 * i),
+                    ]
+                })
+                .collect();
+            let mut args = assemble_capture_args(&profile, audio_inputs, 128);
+            args.extend(["-t".into(), "5".into()]);
+            args.extend(segment_output_args(
+                2,
+                &format!("segments_g{generation:06}.csv"),
+                64,
+            ));
             args.push(format!("seg_g{generation:06}_%06d.mkv"));
-            let mut child = Command::new(&ffmpeg)
+            let status = Command::new(&ffmpeg)
                 .current_dir(&dir)
                 .args(&args)
-                .stdin(Stdio::piped())
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
-                .spawn()
+                .status()
                 .unwrap();
-            std::thread::sleep(Duration::from_secs(5));
-            graceful_stop_ffmpeg(&mut child);
+            assert!(status.success());
         }
         let snap = RemuxSnapshot {
             ring_dir: dir.clone(),
@@ -2720,13 +2842,23 @@ mod tests {
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         let out = dir.join("clip.mp4");
-        remux_staged_segments_to_mp4(&stage, &staged, &out, None).unwrap();
+        remux_staged_segments_to_mp4_with_tail_trim(
+            &stage,
+            &staged,
+            &out,
+            snap.active_codec,
+            None,
+            2.0,
+            true,
+            None,
+        )
+        .unwrap();
         let probe = Command::new(locate_binary("ffprobe").expect("ffprobe"))
             .args([
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_type,duration:stream_tags=handler_name",
+                "stream=codec_type,duration,nb_frames:stream_tags=handler_name",
                 "-of",
                 "compact",
             ])
@@ -2735,11 +2867,21 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&probe.stdout);
         println!("{text}");
-        assert_eq!(text.matches("codec_type=audio").count(), 3, "{text}");
-        assert!(text.contains("handler_name=Game + Microphone"), "{text}");
-        assert!(text.contains("handler_name=Microphone"), "{text}");
-        // Two 5-second runs: nearly all of both made it into the clip.
-        assert!(text.contains("codec_type=video|duration=9."), "{text}");
+        assert_eq!(text.matches("codec_type=audio").count(), 5, "{text}");
+        for name in [
+            "All Audio",
+            "Game Audio",
+            "Voice Chat",
+            "System Audio",
+            "Microphone",
+        ] {
+            assert!(text.contains(&format!("handler_name={name}")), "{text}");
+        }
+        assert!(
+            text.lines()
+                .any(|line| line.contains("codec_type=video") && line.contains("nb_frames=300")),
+            "{text}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

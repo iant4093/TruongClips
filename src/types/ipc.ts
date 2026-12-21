@@ -95,6 +95,7 @@ export interface DaemonStatus {
   uptime_secs: number;
   state: RecorderState;
   active_game: string | null;
+  game_in_foreground?: boolean;
   capture_target: CaptureTarget;
   privacy_mode_active: boolean;
   buffer: BufferStatus;

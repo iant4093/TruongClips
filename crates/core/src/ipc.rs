@@ -103,6 +103,9 @@ pub struct DaemonStatus {
     pub uptime_secs: u64,
     pub state: RecorderState,
     pub active_game: Option<String>,
+    /// Unlike active_game, this does not include the post-exit naming grace period.
+    #[serde(default)]
+    pub game_in_foreground: bool,
     pub capture_target: CaptureTarget,
     pub privacy_mode_active: bool,
     pub buffer: BufferStatus,

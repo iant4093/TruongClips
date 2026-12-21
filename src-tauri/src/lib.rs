@@ -30,6 +30,21 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// Guard so `Cmd+Q` / `ExitRequested` triggers `quit_app` once and lets `ah.exit(0)` finish.
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Consume the save counter only when the library and popup can do work. During
+/// a game, multiple saves coalesce into one refresh and the latest clip's popup.
+fn take_save_notification(last: &mut Option<u64>, current: u64, in_game: bool) -> bool {
+    let previous = last.get_or_insert(current);
+    if current < *previous {
+        // The daemon restarted.
+        *previous = current;
+    }
+    if in_game || current == *previous {
+        return false;
+    }
+    *previous = current;
+    true
+}
+
 /// True when the computer is signing out, restarting or shutting down: quit without asking.
 fn system_is_ending() -> bool {
     #[cfg(target_os = "macos")]
@@ -630,9 +645,8 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
-            // Background watcher: detects newly saved clips even while the main window is closed to
-            // tray, updates the main window immediately, and pops up the optional quick-edit corner
-            // toast without stealing focus from fullscreen games.
+            // Keep the latest save pending during gameplay. Building a topmost WebView and
+            // decoding its thumbnail can interrupt fullscreen presentation even without focus.
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_clips_saved: Option<u64> = None;
@@ -658,20 +672,16 @@ pub fn run() {
                     else {
                         continue;
                     };
-                    let cur = status.clips_saved;
-                    let Some(prev) = last_clips_saved else {
-                        last_clips_saved = Some(cur);
-                        continue;
-                    };
-                    if cur <= prev {
-                        if cur < prev {
-                            // Daemon restarted and counter reset.
-                            last_clips_saved = Some(cur);
-                        }
+                    if !take_save_notification(
+                        &mut last_clips_saved,
+                        status.clips_saved,
+                        status.game_in_foreground,
+                    ) {
                         continue;
                     }
-                    last_clips_saved = Some(cur);
-                    if let Some(main) = watcher_app.get_webview_window("main") {
+                    if let Some(main) = watcher_app.get_webview_window("main").filter(|w| {
+                        w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+                    }) {
                         let _ = main.emit("clips-updated", ());
                     }
                     let (toast_enabled, toast_secs) =
@@ -872,6 +882,18 @@ async fn clips_busy_reason(app: tauri::AppHandle) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn game_saves_notify_once_after_switching_away() {
+        let mut last = None;
+        assert!(!super::take_save_notification(&mut last, 3, false));
+        assert!(!super::take_save_notification(&mut last, 4, true));
+        assert!(!super::take_save_notification(&mut last, 5, true));
+        assert!(super::take_save_notification(&mut last, 5, false));
+        assert!(!super::take_save_notification(&mut last, 5, false));
+        assert!(!super::take_save_notification(&mut last, 0, true));
+        assert!(super::take_save_notification(&mut last, 1, false));
+    }
+
     #[test]
     fn every_command_is_registered_listed_and_allowed() {
         crate::command_check::check(

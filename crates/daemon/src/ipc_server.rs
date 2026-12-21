@@ -136,6 +136,7 @@ pub struct DaemonState {
     last_slow_poll: Option<Instant>,
     monitors_cached: Vec<MonitorInfo>,
     active_game: Option<String>,
+    game_in_foreground: bool,
     last_game_seen_at: Option<Instant>,
     capture_target: CaptureTarget,
     privacy_mode: bool,
@@ -278,6 +279,7 @@ impl DaemonState {
             last_slow_poll: None,
             monitors_cached,
             active_game: None,
+            game_in_foreground: false,
             last_game_seen_at: None,
             capture_target,
             privacy_mode,
@@ -376,6 +378,7 @@ impl DaemonState {
         }
 
         // 1. Foreground app & Sensitive-Window Auto-Pause + Post-Exit Buffer Grace Period
+        self.game_in_foreground = false;
         if let Some(fg) = probe.fg {
             let blacklisted = fg.is_lock_screen
                 || self.config.daemon.sensitive_window_auto_pause
@@ -404,6 +407,7 @@ impl DaemonState {
                 let is_voice_app = crate::audio_feed::is_voice_app_exe(&fg.executable_or_bundle_id)
                     || crate::audio_feed::is_voice_app_exe(&fg.display_name);
                 if fg.is_fullscreen && !own_app && !is_voice_app {
+                    self.game_in_foreground = true;
                     self.active_game = Some(fg.display_name);
                     self.last_game_seen_at = Some(Instant::now());
                     crate::audio_feed::set_active_game_pid(fg.pid);
@@ -533,9 +537,13 @@ impl DaemonState {
             .retain(|b| b.dropped_at.elapsed() <= max_bm_age);
 
         // 7. Advance live capture supervisor & prune rolling ring segments
-        effects.orphaned_ring_child = self.capture.tick();
+        effects.orphaned_ring_child = self.tick_capture();
 
         effects
+    }
+
+    fn tick_capture(&mut self) -> Option<DetachedRingChild> {
+        self.capture.tick(self.game_in_foreground)
     }
 
     fn should_pause_ring(&self) -> bool {
@@ -587,6 +595,7 @@ impl DaemonState {
             uptime_secs: self.started_at.elapsed().as_secs(),
             state: self.recorder_state,
             active_game: self.active_game.clone(),
+            game_in_foreground: self.game_in_foreground,
             capture_target: self.capture_target.clone(),
             privacy_mode_active: self.privacy_mode,
             buffer: BufferStatus {
@@ -1049,7 +1058,7 @@ async fn save_replay_inner(
         }
     };
 
-    let (raw_dest, reserved, game, w, h, fps, dropped, target_fps, bookmarks) = {
+    let (raw_dest, reserved, game, in_game, w, h, fps, dropped, target_fps, bookmarks) = {
         let mut guard = state.write().await;
         if guard.shutting_down {
             let _ = std::fs::remove_dir_all(&stage_dir);
@@ -1080,6 +1089,7 @@ async fn save_replay_inner(
             raw_dest,
             reserved,
             game,
+            guard.game_in_foreground,
             guard.config.recording.width,
             guard.config.recording.height,
             guard.config.recording.fps,
@@ -1091,6 +1101,10 @@ async fn save_replay_inner(
 
     let game_for_task = game.clone();
     let bookmarks_backup = bookmarks.clone();
+    // Pin each replay's segments before waiting. Concurrent voice, shortcut and UI
+    // saves must not multiply the disk bandwidth or move a queued replay's cutoff.
+    static REPLAY_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _writer = REPLAY_WRITER.lock().await;
     let res = tokio::task::spawn_blocking(move || {
         let dest_reservation = reserve_unique_dest_path(raw_dest, &reserved);
         let dest = dest_reservation.path.clone();
@@ -1101,6 +1115,7 @@ async fn save_replay_inner(
             active_codec,
             trim_tail_secs,
             fallback_seg_secs,
+            in_game,
             Some(&cancel_remux),
         )?;
         index_saved_clip_detached(
@@ -1442,7 +1457,7 @@ async fn dispatch_request(
                 .await;
                 let mut guard = state.write().await;
                 if !guard.shutting_down {
-                    let _ = guard.capture.tick();
+                    let _ = guard.tick_capture();
                 }
             }
             (
@@ -1498,7 +1513,7 @@ async fn dispatch_request(
             if enabled {
                 let mut guard = state.write().await;
                 if !guard.shutting_down {
-                    let _ = guard.capture.tick();
+                    let _ = guard.tick_capture();
                 }
             }
             (
@@ -1622,7 +1637,7 @@ async fn dispatch_request(
             {
                 let mut guard = state.write().await;
                 if !guard.shutting_down {
-                    let _ = guard.capture.tick();
+                    let _ = guard.tick_capture();
                 }
             }
             (
@@ -2155,7 +2170,7 @@ async fn dispatch_request(
                         if !guard.shutting_down {
                             let should_pause = guard.should_pause_ring();
                             let _ = guard.capture.set_paused(should_pause);
-                            let _ = guard.capture.tick();
+                            let _ = guard.tick_capture();
                         }
                     }
                     (resp, false)
@@ -2425,6 +2440,7 @@ async fn init_daemon_runtime(
     let hk_state = Arc::clone(&state);
     let mut hk_shutdown = shutdown_tx.subscribe();
     let hk_task = tokio::spawn(async move {
+        let save_slots = Arc::new(Semaphore::new(4));
         loop {
             tokio::select! {
                 _ = hk_shutdown.changed() => {
@@ -2476,7 +2492,21 @@ async fn init_daemon_runtime(
                         continue;
                     }
                     let req = match action {
-                        HotkeyAction::SaveReplay => IpcRequest::TriggerSaveReplay { tag: None },
+                        HotkeyAction::SaveReplay => {
+                            // Keep bookmarks and the privacy hotkey responsive while the
+                            // previous save is writing. Bound pending snapshots on key spam.
+                            let Ok(slot) = Arc::clone(&save_slots).try_acquire_owned() else {
+                                hk_state.read().await.play_chime(ChimeKind::Warning);
+                                continue;
+                            };
+                            let task_state = Arc::clone(&hk_state);
+                            tokio::spawn(async move {
+                                let _slot = slot;
+                                let (resp, _) = save_replay_inner(&task_state, None, true, None).await;
+                                info!("SaveReplay handled -> {resp:?}");
+                            });
+                            continue;
+                        }
                         HotkeyAction::VoiceSaveReplay { .. } => unreachable!(),
                         HotkeyAction::ToggleRecording => IpcRequest::ToggleRecording,
                         HotkeyAction::DropBookmark => IpcRequest::DropBookmark {
@@ -3156,10 +3186,19 @@ mod tests {
     #[tokio::test]
     async fn daemon_ipc_end_to_end_round_trip() {
         let unique = std::process::id();
+        // The supervisor sweeps its ring on startup. Never point a test daemon at
+        // the installed recorder's active replay buffer, even with capture disabled.
+        let test_dir = std::env::temp_dir().join(format!("tc-test-{unique}"));
+        let config_path = test_dir.join("settings.json");
+        let mut config = AppConfig {
+            output_dir: test_dir.join("clips"),
+            ..AppConfig::default()
+        };
+        config.buffer.cache_dir = Some(test_dir.join("ring"));
+        config.ai.wake_word_enabled = false;
+        config.save_atomic(&config_path).unwrap();
         #[cfg(target_os = "windows")]
         let endpoint = format!(r"\\.\pipe\truongclips-daemon-test-{unique}");
-        #[cfg(not(target_os = "windows"))]
-        let test_dir = std::env::temp_dir().join(format!("tc-test-{unique}"));
         #[cfg(not(target_os = "windows"))]
         let endpoint = test_dir.join("v1.sock").to_string_lossy().into_owned();
 
@@ -3167,7 +3206,7 @@ mod tests {
         let server_ep = endpoint.clone();
         let server_tx = shutdown_tx.clone();
         let handle = tokio::spawn(async move {
-            run_ipc_server(server_ep, None, server_tx)
+            run_ipc_server(server_ep, Some(config_path), server_tx)
                 .await
                 .expect("ipc server");
         });
@@ -3200,7 +3239,6 @@ mod tests {
         let bye = send_once(&endpoint, &IpcRequest::Shutdown).await;
         assert!(matches!(bye, IpcResponse::Ack { .. }));
         let _ = handle.await;
-        #[cfg(not(target_os = "windows"))]
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

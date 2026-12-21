@@ -354,7 +354,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         competingRecorders,
       });
       // A voice ("Clip that") or hotkey save bumps clips_saved; pull the new clip into Clips right away.
-      if (prevSaved !== undefined && nextSaved !== undefined && nextSaved > prevSaved) {
+      if (
+        !daemon.status?.game_in_foreground &&
+        prevSaved !== undefined &&
+        nextSaved !== undefined &&
+        nextSaved > prevSaved
+      ) {
         if (uiTriggerSavesInFlight === 0) {
           const added = nextSaved - prevSaved;
           get().pushToast('success', added === 1 ? 'Replay saved!' : `${added} replays saved!`);

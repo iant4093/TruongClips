@@ -2473,10 +2473,32 @@ pub fn run_ffmpeg_cancellable(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), MediaError> {
+    run_ffmpeg_with_priority(args, timeout, cancel, false)
+}
+
+/// Run a save job at lower priority than live capture and the foreground game.
+pub fn run_ffmpeg_background(
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MediaError> {
+    run_ffmpeg_with_priority(args, timeout, cancel, true)
+}
+
+fn run_ffmpeg_with_priority(
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    background: bool,
+) -> Result<(), MediaError> {
     let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let (status, _stdout, stderr) =
-        run_binary_cancellable(&ffmpeg, &os_args, timeout, cancel, 0, 64 * 1024)?;
+    let run = if background {
+        run_binary_cancellable_background
+    } else {
+        run_binary_cancellable
+    };
+    let (status, _stdout, stderr) = run(&ffmpeg, &os_args, timeout, cancel, 0, 64 * 1024)?;
     if !status.success() {
         return Err(MediaError::CommandFailed {
             status: status.code().unwrap_or(-1),

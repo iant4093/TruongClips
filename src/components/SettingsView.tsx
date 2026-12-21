@@ -680,6 +680,9 @@ export const SettingsView: React.FC = () => {
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
               <div>Show corner popup after clipping</div>
+              <div className="toggle-description">
+                In fullscreen games, the latest popup waits until you switch away.
+              </div>
             </div>
             <input
               type="checkbox"
