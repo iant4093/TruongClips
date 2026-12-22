@@ -94,7 +94,7 @@ pub fn spawn_session_recording_off_lock(
         return Err("FFmpeg binary not found for full-session recording.".into());
     };
     let Some(profile) = profile.or_else(|| {
-        build_capture_profiles(config, gpu, monitors, preprobed, false)
+        build_capture_profiles(config, gpu, monitors, preprobed)
             .into_iter()
             .next()
     }) else {
@@ -118,17 +118,24 @@ pub fn spawn_session_recording_off_lock(
     let mut cmd = Command::new(ffmpeg);
     cmd.args(&args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(if profile.anchor == AudioAnchor::FfmpegStart {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::null());
     #[cfg(target_os = "windows")]
     cmd.creation_flags(capture_creation_flags(&profile));
     #[cfg(target_os = "macos")]
     apply_low_cpu_priority(&mut cmd);
 
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         feeds.stop();
         format!("Couldn't start recording: {e}")
     })?;
+    if let Some(pipe) = child.stdout.take() {
+        feeds.watch_video_start(pipe);
+    }
     Ok((child, temp_mkv, dest_mp4, game_name))
 }
 
@@ -301,7 +308,7 @@ impl LiveCaptureSupervisor {
         let _ = fs::create_dir_all(&ring_dir);
         sweep_ring_dir(&ring_dir);
         let preprobed = probe_capture_devices(&config.recording.capture_target, None);
-        let profiles = build_capture_profiles(config, gpu, monitors, &preprobed, false);
+        let profiles = build_capture_profiles(config, gpu, monitors, &preprobed);
         Self {
             ring_dir,
             segment_secs: config.buffer.disk_segment_secs.clamp(2, 5),
@@ -428,11 +435,10 @@ impl LiveCaptureSupervisor {
         gpu: &GpuCapabilities,
         monitors: &[MonitorInfo],
         preprobed: &PreprobedCaptureDevices,
-        game_active: bool,
     ) -> Option<DetachedRingChild> {
         let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         let audio_kbps = config.audio.bitrate_kbps;
-        let profiles = build_capture_profiles(config, gpu, monitors, preprobed, game_active);
+        let profiles = build_capture_profiles(config, gpu, monitors, preprobed);
         self.max_duration_secs = config.buffer.duration_secs.max(15);
         self.max_disk_cache_bytes = u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024;
         let dir_changed = ring_dir != self.ring_dir;
@@ -758,7 +764,11 @@ impl LiveCaptureSupervisor {
         cmd.current_dir(&self.ring_dir)
             .args(&args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(if profile.anchor == AudioAnchor::FfmpegStart {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::null());
         #[cfg(target_os = "windows")]
         cmd.creation_flags(capture_creation_flags(profile));
@@ -766,7 +776,10 @@ impl LiveCaptureSupervisor {
         apply_low_cpu_priority(&mut cmd);
 
         match cmd.spawn() {
-            Ok(child) => {
+            Ok(mut child) => {
+                if let Some(pipe) = child.stdout.take() {
+                    feeds.watch_video_start(pipe);
+                }
                 // Keep earlier segments only if this run produces the exact same stream layout, so
                 // a saved clip can join them with stream copy; commit only after spawn succeeds.
                 if self.last_spawn_sig.as_deref() == Some(sig.as_str()) {
@@ -1994,6 +2007,21 @@ fn assemble_capture_args(
     audio_kbps: u32,
 ) -> Vec<String> {
     let mut args = profile.input_args.clone();
+    if profile.anchor == AudioAnchor::FfmpegStart {
+        // Signal PTS zero immediately after the D3D source, before HDR conversion
+        // and encoder queues. Only the first frame emits a record. This does not
+        // read back any pixels or change the capture profile signature.
+        const FIRST_FRAME: &str = concat!(
+            "metadata=mode=add:key=tc:value=start:enable='eq(n,0)',",
+            r"metadata=mode=print:key=tc:file='pipe\:1':direct=1:enable='eq(n,0)',",
+        );
+        if let Some(index) = args.iter().position(|arg| arg == "-filter_complex") {
+            let graph = &mut args[index + 1];
+            if let Some(pos) = graph.find(',') {
+                graph.insert_str(pos + 1, FIRST_FRAME);
+            }
+        }
+    }
     args.extend(audio_inputs);
     let game = profile.video_inputs;
     let voice = game + 1;
@@ -2159,11 +2187,11 @@ fn hdr_sources(
 
 /// Direct NVENC consumes the D3D11 texture. Avoid both the full-frame FP16
 /// download / Vulkan upload and the optional D3D11 video processor (unsupported
-/// for some desktop textures). Explicit 10-bit capture must keep its PQ conversion.
+/// for some desktop textures). On an HDR display the 8-bit texture has already
+/// clipped highlights, so never take this shortcut when conversion is requested.
 #[cfg(any(target_os = "windows", test))]
-fn prefer_direct_nvenc(config: &AppConfig, hdr_display: bool, game_active: bool) -> bool {
-    !hdr_display
-        || (!config.recording.hdr_enabled && (!config.recording.hdr_auto_tonemap || game_active))
+fn prefer_direct_nvenc(config: &AppConfig, hdr_display: bool) -> bool {
+    !hdr_display || (!config.recording.hdr_enabled && !config.recording.hdr_auto_tonemap)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -2190,10 +2218,7 @@ fn build_capture_profiles(
     gpu: &GpuCapabilities,
     monitors: &[MonitorInfo],
     preprobed: &PreprobedCaptureDevices,
-    game_active: bool,
 ) -> Vec<CaptureProfile> {
-    #[cfg(not(target_os = "windows"))]
-    let _ = game_active;
     #[cfg(not(target_os = "macos"))]
     let _ = preprobed;
     let fps = config.recording.fps.clamp(15, 240);
@@ -2349,7 +2374,7 @@ fn build_capture_profiles(
                     .and_then(|(_, m)| fit_within(m.width, m.height, target_w, target_h));
                 if adapter_idx == 0
                     && backend == EncoderBackend::Nvenc
-                    && prefer_direct_nvenc(config, hdr_info.is_hdr, game_active)
+                    && prefer_direct_nvenc(config, hdr_info.is_hdr)
                 {
                     for (kind, source) in direct_nvenc_sources(
                         &grab,
@@ -2396,7 +2421,7 @@ fn build_capture_profiles(
                     .unwrap_or_default();
 
                 // FP16 preserves scRGB highlights that can clip with direct 8-bit capture.
-                // Keep these color-managed paths as fallbacks when direct capture fails.
+                // Use the same conversion in and out of games to avoid restarting the ring.
                 // Leave CFR to the encoder output. libplacebo's fps option would render
                 // every missing frame through the GPU again when capture falls behind.
                 if hdr_info.is_hdr {
@@ -2856,16 +2881,16 @@ mod tests {
     }
 
     #[test]
-    fn nvenc_game_capture_bypasses_fp16_but_keeps_explicit_hdr() {
+    fn direct_nvenc_never_bypasses_hdr_conversion_on_an_hdr_screen() {
         let mut config = AppConfig::default();
-        assert!(prefer_direct_nvenc(&config, true, false));
+        assert!(prefer_direct_nvenc(&config, true));
         config.recording.hdr_auto_tonemap = true;
-        assert!(!prefer_direct_nvenc(&config, true, false));
-        assert!(prefer_direct_nvenc(&config, true, true));
-        assert!(prefer_direct_nvenc(&config, false, false));
+        assert!(!prefer_direct_nvenc(&config, true));
+        assert!(prefer_direct_nvenc(&config, false));
         config.recording.hdr_enabled = true;
-        assert!(!prefer_direct_nvenc(&config, true, true));
-        assert!(!prefer_direct_nvenc(&config, true, false));
+        assert!(!prefer_direct_nvenc(&config, true));
+        config.recording.hdr_auto_tonemap = false;
+        assert!(!prefer_direct_nvenc(&config, true));
     }
 
     #[test]
@@ -2988,6 +3013,49 @@ mod tests {
         assert_eq!(staged.len(), 3);
         let _ = fs::remove_dir_all(stage);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Verify real FFmpeg can open all four PCM inputs and signal the first
+    /// filter frame without waiting for the audio startup timeout.
+    #[test]
+    #[ignore]
+    fn ffmpeg_first_frame_releases_all_four_audio_feeds() {
+        let profile = CaptureProfile {
+            label: "synthetic filter source".into(),
+            input_args: vec![
+                "-loglevel".into(),
+                "error".into(),
+                "-filter_complex".into(),
+                "testsrc2=size=320x180:rate=60,format=yuv420p[v]".into(),
+            ],
+            video_inputs: 0,
+            video_map: "[v]".into(),
+            video_args: video_encode_args(
+                None,
+                60,
+                "libx264",
+                vec!["-preset".into(), "ultrafast".into()],
+            ),
+            anchor: AudioAnchor::FfmpegStart,
+            backend: EncoderBackend::X264,
+            codec: VideoCodec::H264,
+        };
+        let feeds = AudioFeeds::start(profile.anchor).unwrap();
+        let args = assemble_capture_args(&profile, feeds.input_args(), 128);
+        let started = Instant::now();
+        let mut child = Command::new(locate_binary("ffmpeg").expect("ffmpeg"))
+            .args(args)
+            .args(["-t", "0.5", "-f", "null", "-"])
+            .stdout(Stdio::piped())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        feeds.watch_video_start(child.stdout.take().unwrap());
+        let status = child.wait().unwrap();
+        feeds.stop();
+        assert!(status.success());
+        let first = feeds.media_clock().origin().expect("first frame signal");
+        assert!(first.duration_since(started) < Duration::from_secs(4));
     }
 
     /// End-to-end check with a real FFmpeg: synthetic video plus four synthetic audio feeds, saved

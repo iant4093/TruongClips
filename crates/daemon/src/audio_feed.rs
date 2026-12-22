@@ -228,14 +228,12 @@ const MAX_AHEAD_FRAMES: u64 = RATE as u64 / 10;
 /// generous enough that brief static-screen or loading-screen stalls never drop raw PCM frames
 /// and permanently shift audio behind video).
 const MAX_PENDING_BYTES: usize = RATE as usize * BYTES_PER_FRAME * 30;
-/// Socket buffer on each side of an audio feed. Kept small (about 40 ms of audio each) so that
-/// before FFmpeg starts reading, only a little audio piles up in the connection, and the writes
-/// stall quickly, which is how the start of the video is detected. Longer FFmpeg pauses are
-/// held in the feed's own queue instead (`MAX_PENDING_BYTES`).
+/// Hold extended backpressure in the feed queue to keep the socket small.
 const SOCKET_BUFFER_BYTES: usize = 16_384;
-/// How long after FFmpeg connects its first read can still mark the start of the video (GPU
-/// and encoder start-up can take several seconds).
-const STARTUP_WINDOW: Duration = Duration::from_secs(15);
+/// Enough silence to probe a raw stereo f32 input before FFmpeg requests
+/// the first video frame. All four feeds account for these same 21.3 ms.
+const PROBE_FRAMES: usize = 1024;
+const STARTUP_WINDOW: Duration = Duration::from_secs(5);
 
 /// How the `System Audio` feed captures non-game, non-voice desktop audio without overlap.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -479,8 +477,7 @@ fn current_routing_snapshot() -> Arc<RoutingSnapshot> {
 /// How the video input's timestamps start, which decides how the audio is lined up with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioAnchor {
-    /// The video clock starts when FFmpeg starts processing (ddagrab/gfxcapture filter source), so
-    /// the audio clock restarts when FFmpeg first starts reading after opening its inputs.
+    /// D3D filter sources signal the first frame after FFmpeg opens all four PCM inputs.
     FfmpegStart,
     /// The video input is a demuxer whose first frame is taken while FFmpeg opens it
     /// (gdigrab, AVFoundation), so audio simply starts when FFmpeg connects.
@@ -506,26 +503,17 @@ impl Source {
     }
 }
 
-/// Shared timeline anchor across all 4 feeds of one capture session so `Game`, `Voice`, `System`,
-/// and `Microphone` start from the exact same `t = 0` and re-anchor together on `FfmpegStart`.
-#[derive(Default)]
-struct SharedClock {
-    base_anchor: Option<Instant>,
-    reanchored_at: Option<Instant>,
-}
-
-/// Read-only handle to the active capture session's wall-clock `t = 0` (`media PTS 0.000s`).
-#[derive(Clone)]
-pub struct MediaClock {
-    inner: Arc<Mutex<SharedClock>>,
-}
+/// Shared origin of media PTS zero, published just once per capture worker.
+#[derive(Clone, Default)]
+pub struct MediaClock(Arc<OnceLock<Instant>>);
 
 impl MediaClock {
     pub fn origin(&self) -> Option<Instant> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|c| c.reanchored_at.or(c.base_anchor))
+        self.0.get().copied()
+    }
+
+    fn start(&self) -> Instant {
+        *self.0.get_or_init(Instant::now)
     }
 }
 
@@ -541,7 +529,7 @@ pub struct AudioFeeds {
 impl AudioFeeds {
     pub fn start(anchor: AudioAnchor) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let shared_clock = Arc::new(Mutex::new(SharedClock::default()));
+        let shared_clock = MediaClock::default();
         let mut ports = [0u16; 4];
         for (i, source) in [Source::Game, Source::Voice, Source::System, Source::Mic]
             .into_iter()
@@ -550,7 +538,7 @@ impl AudioFeeds {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
             ports[i] = listener.local_addr()?.port();
             let thread_stop = Arc::clone(&stop);
-            let thread_clock = Arc::clone(&shared_clock);
+            let thread_clock = shared_clock.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("audio-feed-{i}"))
                 .spawn(move || run_feed(listener, source, anchor, &thread_clock, &thread_stop));
@@ -562,14 +550,30 @@ impl AudioFeeds {
         Ok(Self {
             ports,
             stop,
-            clock: MediaClock {
-                inner: shared_clock,
-            },
+            clock: shared_clock,
         })
     }
 
     pub fn media_clock(&self) -> MediaClock {
         self.clock.clone()
+    }
+
+    /// The first video frame writes a single metadata record to the worker's stdout.
+    /// Keep this off the supervisor thread even when a display takes seconds to open.
+    pub fn watch_video_start(&self, mut pipe: std::process::ChildStdout) {
+        let clock = self.clock.clone();
+        let result = std::thread::Builder::new()
+            .name("video-clock".into())
+            .spawn(move || {
+                use std::io::Read;
+                if pipe.read_exact(&mut [0u8; 1]).is_ok() {
+                    clock.start();
+                }
+            });
+        if let Err(err) = result {
+            warn!("Cannot watch first video frame: {err}");
+            self.clock.start();
+        }
     }
 
     /// FFmpeg input arguments for the four streams in order:
@@ -675,7 +679,7 @@ fn run_feed(
     listener: TcpListener,
     source: Source,
     anchor: AudioAnchor,
-    shared_clock: &Mutex<SharedClock>,
+    shared_clock: &MediaClock,
     stop: &AtomicBool,
 ) {
     let Some(mut stream) = accept_ffmpeg(&listener, stop) else {
@@ -687,7 +691,6 @@ fn run_feed(
     // Vulkan/`libplacebo` or pauses briefly), Winsock leaves the TCP stream in an aborted state
     // and permanently kills audio for the rest of the session. Non-blocking `write()` cleanly
     // returns `WouldBlock` and resumes intact as soon as FFmpeg reads again.
-    let _ = stream.set_nonblocking(true);
     let _ = stream.set_nodelay(true);
     let _ = socket2::SockRef::from(&stream).set_send_buffer_size(SOCKET_BUFFER_BYTES);
 
@@ -695,7 +698,7 @@ fn run_feed(
     // prompt, a device that is switching) can never stop the paced silence FFmpeg needs.
     let captured = Arc::new(Mutex::new(Vec::<f32>::new()));
     let feed_done = Arc::new(AtomicBool::new(false));
-    {
+    if !cfg!(test) {
         let captured = Arc::clone(&captured);
         let feed_done = Arc::clone(&feed_done);
         let spawned = std::thread::Builder::new()
@@ -710,53 +713,58 @@ fn run_feed(
     }
     let _done_guard = SetOnDrop(Arc::clone(&feed_done));
 
-    let accepted_at = Instant::now();
-    let mut anchor_at = shared_clock
-        .lock()
-        .map(|mut c| *c.base_anchor.get_or_insert(accepted_at))
-        .unwrap_or(accepted_at);
-    let mut produced: u64 = 0;
+    let (mut anchor_at, mut produced) = match anchor {
+        AudioAnchor::InputOpen => (shared_clock.start(), 0),
+        AudioAnchor::FfmpegStart => {
+            // FFmpeg probes PCM before starting the video source. Sending real
+            // audio here would queue the entire GPU startup delay in each track.
+            let _ = stream.set_nonblocking(false);
+            if stream
+                .write_all(&[0; PROBE_FRAMES * BYTES_PER_FRAME])
+                .is_err()
+            {
+                return;
+            }
+            let deadline = Instant::now() + STARTUP_WINDOW;
+            let start = loop {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(start) = shared_clock.origin() {
+                    break start;
+                }
+                if Instant::now() >= deadline {
+                    warn!("First video frame signal timed out, starting audio clock");
+                    break shared_clock.start();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            // The primer occupies the start of the track. Discard device
+            // samples from initialization and that same brief interval.
+            let probe = Duration::from_secs_f64(PROBE_FRAMES as f64 / f64::from(RATE));
+            std::thread::sleep(probe.saturating_sub(start.elapsed()));
+            if let Ok(mut buf) = captured.lock() {
+                buf.clear();
+            }
+            (start, PROBE_FRAMES as u64)
+        }
+    };
+    let _ = stream.set_nonblocking(true);
     let mut empty_ticks: u32 = 0;
     let mut stereo: Vec<f32> = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
     let mut sent = 0usize;
     let mut stream_bytes: u64 = 0;
-    let mut blocked_since: Option<Instant> = None;
-    let mut did_startup_reanchor = false;
-    // Silence to add, or captured audio to skip, right after lining up with the video's start.
-    let mut align = StartupAlign::default();
 
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
         let now = Instant::now();
-        // If a sibling feed already observed FFmpeg start reading after filtergraph startup,
-        // snap this feed to the exact same shared `reanchored_at` instant so all 4 tracks stay
-        // phase-locked. Once the 3 s startup window elapses, close the check permanently so we
-        // never lock `shared_clock` at 400 Hz for the rest of a multi-hour session.
-        if !did_startup_reanchor && anchor == AudioAnchor::FfmpegStart {
-            if now.saturating_duration_since(accepted_at) >= STARTUP_WINDOW {
-                did_startup_reanchor = true;
-            } else if let Ok(clock) = shared_clock.lock() {
-                if let Some(reanchored) = clock.reanchored_at {
-                    did_startup_reanchor = true;
-                    drop_unsent(&mut pending, &mut sent, stream_bytes, usize::MAX);
-                    let stale = stale_frames(stream_bytes, pending.len() - sent);
-                    let elapsed = frames_between(reanchored, now);
-                    align = StartupAlign::new(stale, elapsed);
-                    anchor_at = reanchored;
-                    produced = stale;
-                    empty_ticks = 0;
-                }
-            }
-        }
-
         stereo.clear();
         if let Ok(mut buf) = captured.lock() {
             std::mem::swap(&mut *buf, &mut stereo);
         }
-        align.apply(&mut stereo);
         if matches!(source, Source::Mic) {
             send_to_voice_tap(&stereo);
         }
@@ -781,35 +789,9 @@ fn run_feed(
                 Ok(n) => {
                     sent += n;
                     stream_bytes += n as u64;
-                    if let Some(since) = blocked_since.take() {
-                        let restarted = !did_startup_reanchor
-                            && anchor == AudioAnchor::FfmpegStart
-                            && since.duration_since(accepted_at) < STARTUP_WINDOW
-                            && since.elapsed() >= Duration::from_millis(50);
-                        if restarted {
-                            // FFmpeg just started reading after opening its inputs: that moment
-                            // is time zero for the ddagrab/gfxcapture video, so publish a shared
-                            // re-anchor instant so ALL 4 audio feeds snap together cleanly (once).
-                            let reanchored = shared_clock
-                                .lock()
-                                .map(|mut c| *c.reanchored_at.get_or_insert_with(Instant::now))
-                                .unwrap_or_else(|_| Instant::now());
-                            did_startup_reanchor = true;
-                            drop_unsent(&mut pending, &mut sent, stream_bytes, usize::MAX);
-                            // The audio already in the connection was captured before the video
-                            // started, and FFmpeg reads it first. Count it, and skip as much of
-                            // the newly captured audio, so the sound lines up with the picture.
-                            let stale = stale_frames(stream_bytes, pending.len() - sent);
-                            align = StartupAlign::new(stale, frames_between(reanchored, now));
-                            anchor_at = reanchored;
-                            produced = stale;
-                            empty_ticks = 0;
-                        }
-                    }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
-                    blocked_since.get_or_insert(now);
                     break;
                 }
                 // FFmpeg closed the connection: the capture ended.
@@ -835,49 +817,6 @@ fn run_feed(
         }
 
         std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Whole audio frames FFmpeg will read before any audio captured from now on: what was already
-/// written into the connection plus what is still queued (rounded up to whole frames).
-fn stale_frames(stream_bytes: u64, unsent_bytes: usize) -> u64 {
-    (stream_bytes + unsent_bytes as u64).div_ceil(BYTES_PER_FRAME as u64)
-}
-
-fn frames_between(from: Instant, to: Instant) -> u64 {
-    (to.saturating_duration_since(from).as_secs_f64() * f64::from(RATE)) as u64
-}
-
-/// Lines a feed up with the start of the video once. FFmpeg gives the audio frame at position
-/// `p` the time `p / RATE` and the video starts at 0 when it first reads, so the next audio
-/// captured (about `elapsed` frames after the video started) must land at position `elapsed`.
-/// `stale` frames already sit ahead of it: skip the difference, or add silence if short.
-#[derive(Default, Debug, PartialEq, Eq)]
-struct StartupAlign {
-    skip: u64,
-    pad: u64,
-}
-
-impl StartupAlign {
-    fn new(stale: u64, elapsed: u64) -> Self {
-        Self {
-            skip: stale.saturating_sub(elapsed),
-            pad: elapsed.saturating_sub(stale),
-        }
-    }
-
-    /// Applies what is left to this batch of captured audio (interleaved stereo).
-    fn apply(&mut self, stereo: &mut Vec<f32>) {
-        if self.pad > 0 {
-            let pad = self.pad.min(MAX_PAD_FRAMES_PER_TICK as u64) as usize;
-            stereo.splice(0..0, std::iter::repeat_n(0.0, pad * 2));
-            self.pad -= pad as u64;
-        }
-        if self.skip > 0 {
-            let skip = (self.skip as usize).min(stereo.len() / 2);
-            stereo.drain(..skip * 2);
-            self.skip -= skip as u64;
-        }
     }
 }
 
@@ -1568,6 +1507,7 @@ mod tests {
         let _ = socket2::SockRef::from(&conn).set_recv_buffer_size(16_384);
         conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
 
+        feeds.clock.start();
         // Stall reader for 1.5s (> 576 KB of 48kHz stereo f32 PCM, overflowing the TCP buffers).
         std::thread::sleep(Duration::from_millis(1500));
 
@@ -1677,33 +1617,35 @@ mod tests {
     }
 
     #[test]
-    fn startup_alignment_skips_audio_that_was_waiting_before_the_video_started() {
-        // 0.05 s of audio waited in the connection; the video started just now.
-        let mut align = StartupAlign::new(2_400, 0);
-        assert_eq!(
-            align,
-            StartupAlign {
-                skip: 2_400,
-                pad: 0
-            }
-        );
-        let mut batch = vec![0.5f32; 2_000 * 2];
-        align.apply(&mut batch);
-        assert!(batch.is_empty());
-        let mut batch = vec![0.5f32; 1_000 * 2];
-        align.apply(&mut batch);
-        assert_eq!(batch.len(), 600 * 2);
-        assert_eq!(align, StartupAlign::default());
-
-        // A feed that joins late has already missed some of the video: it adds silence.
-        let mut late = StartupAlign::new(1_000, 1_480);
-        let mut batch = vec![0.5f32; 10];
-        late.apply(&mut batch);
-        assert_eq!(batch.len(), 10 + 480 * 2);
-        assert!(batch[..480 * 2].iter().all(|&v| v == 0.0));
-
-        assert_eq!(stale_frames(16, 0), 2);
-        assert_eq!(stale_frames(17, 3), 3);
+    fn four_feeds_only_send_probe_silence_until_the_first_video_frame() {
+        use std::io::Read;
+        let feeds = AudioFeeds::start(AudioAnchor::FfmpegStart).unwrap();
+        let mut inputs = feeds.ports.map(|port| {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut probe = [1; PROBE_FRAMES * BYTES_PER_FRAME];
+            stream.read_exact(&mut probe).unwrap();
+            assert!(probe.iter().all(|&byte| byte == 0));
+            stream
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(feeds.media_clock().origin().is_none());
+        for stream in &mut inputs {
+            stream.set_nonblocking(true).unwrap();
+            assert_eq!(
+                stream.peek(&mut [0]).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            stream.set_nonblocking(false).unwrap();
+        }
+        let start = feeds.clock.start();
+        for stream in &mut inputs {
+            stream.read_exact(&mut [0; 3840]).unwrap();
+        }
+        assert_eq!(feeds.media_clock().origin(), Some(start));
+        feeds.stop();
     }
 
     #[test]

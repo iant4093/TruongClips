@@ -646,7 +646,7 @@ export const SettingsView: React.FC = () => {
           {!isMac && (
             <div className="muted" style={{ fontSize: 12 }}>
               {hdrMode === 'auto_sdr'
-                ? 'On NVIDIA, fullscreen games use direct capture for smoother video. Bright highlights may look different.'
+                ? 'Converts HDR to SDR in games and on the desktop. Uses more GPU resources.'
                 : 'For HDR displays. Uses more memory.'}
             </div>
           )}
@@ -683,7 +683,9 @@ export const SettingsView: React.FC = () => {
             <div>
               <div>Show corner popup after clipping</div>
               <div className="toggle-description">
-                In fullscreen games, the latest popup waits until you switch away.
+                {isMac
+                  ? 'Shows a popup when your clip is saved.'
+                  : 'Shows a compact confirmation in games. Exclusive fullscreen may hide it.'}
               </div>
             </div>
             <input

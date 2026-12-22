@@ -378,7 +378,6 @@ impl DaemonState {
         }
 
         // 1. Foreground app & Sensitive-Window Auto-Pause + Post-Exit Buffer Grace Period
-        let had_game = self.active_game.is_some();
         self.game_in_foreground = false;
         if let Some(fg) = probe.fg {
             let blacklisted = fg.is_lock_screen
@@ -448,10 +447,7 @@ impl DaemonState {
         }
 
         // 3. Slow-poll updates (battery + competing recorders + display geometry/HDR/rotation)
-        // Use the existing post-exit grace so alt-tabbing to save a replay doesn't
-        // change the capture format and discard the gameplay still in the ring.
-        let game_active = self.active_game.is_some();
-        let mut should_reconfigure = cfg!(target_os = "windows") && had_game != game_active;
+        let mut should_reconfigure = false;
         if let Some((on_batt, recorders, monitors)) = probe.slow_poll {
             self.last_slow_poll = Some(Instant::now());
             self.on_battery_cached = on_batt;
@@ -464,7 +460,7 @@ impl DaemonState {
                 // On Windows, HDR state or display rotation can change without altering monitor
                 // rectangles; on macOS, only reconfigure when display geometry actually changed
                 // so we never spawn `ffmpeg -f avfoundation -list_devices` every 10s on-lock.
-                should_reconfigure |= cfg!(target_os = "windows") || monitors_changed;
+                should_reconfigure = cfg!(target_os = "windows") || monitors_changed;
             }
         }
         if should_reconfigure {
@@ -475,7 +471,6 @@ impl DaemonState {
                 &self.gpu,
                 &self.monitors_cached,
                 &PreprobedCaptureDevices::default(),
-                game_active,
             ) {
                 effects.ring_children_to_stop.push(prev);
             }
@@ -1430,15 +1425,10 @@ async fn dispatch_request(
                 let gpu = guard.gpu.clone();
                 let mons_cached = guard.monitors_cached.clone();
                 let ring_dir = effective_ring_dir(&guard.cache_dir, &cfg);
-                let game_active = guard.active_game.is_some();
-                let prev = guard.capture.reconfigure(
-                    ring_dir,
-                    &cfg,
-                    &gpu,
-                    &mons_cached,
-                    &preprobed,
-                    game_active,
-                );
+                let prev =
+                    guard
+                        .capture
+                        .reconfigure(ring_dir, &cfg, &gpu, &mons_cached, &preprobed);
                 let should_pause = guard.should_pause_ring();
                 let paused_child = guard.capture.set_paused(should_pause);
                 if !guard.replay_enabled && guard.recorder_state != RecorderState::RecordingSession
@@ -1626,15 +1616,9 @@ async fn dispatch_request(
                 let gpu = guard.gpu.clone();
                 let cached = guard.monitors_cached.clone();
                 let ring_dir = effective_ring_dir(&guard.cache_dir, &cfg);
-                let game_active = guard.active_game.is_some();
-                let prev = guard.capture.reconfigure(
-                    ring_dir,
-                    &cfg,
-                    &gpu,
-                    &cached,
-                    &preprobed,
-                    game_active,
-                );
+                let prev = guard
+                    .capture
+                    .reconfigure(ring_dir, &cfg, &gpu, &cached, &preprobed);
                 let job = prev
                     .as_ref()
                     .map(|_| JobGuard::acquire(&guard.in_flight_jobs));
