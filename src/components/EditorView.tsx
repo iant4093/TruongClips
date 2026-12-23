@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
+import { useClipExport } from '../lib/useClipExport';
 import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/thumbCache';
 import { useMultiTrackAudioPreview } from '../lib/audioPreview';
 import {
@@ -492,6 +493,7 @@ export const EditorView: React.FC = () => {
       return next;
     });
   };
+  const clipExport = useClipExport();
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
   const [syncDrafts, setSyncDrafts] = useState<Record<number, string>>({});
@@ -1486,26 +1488,26 @@ export const EditorView: React.FC = () => {
       if (normalizedEdit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
         await api.saveTranscript(clip.id, captions);
       }
-      const job = await api.enqueueAndRunExport(clip.id, exportPreset, out, normalizedEdit);
-      if (job.status === 'paused') {
-        pushToast('info', job.error_message ?? 'Export paused while you play. It finishes after.');
-      } else if (exportPreset.startsWith('discord')) {
+      const file = await clipExport.run(clip.id, exportPreset, out, normalizedEdit);
+      if (exportPreset.startsWith('discord')) {
         try {
-          await api.copyFileToClipboard(job.output_path || out);
+          await api.copyFileToClipboard(file);
           pushToast('success', 'Export done and copied. Paste it into Discord.');
         } catch {
-          pushToast('success', 'Export done.');
+          pushToast(
+            'info',
+            `Export saved, but the clipboard was unavailable. File saved to ${file}`,
+          );
         }
       } else {
         pushToast('success', 'Export done.');
       }
     } catch (err) {
-      pushToast('error', `Export failed: ${String(err)}`);
+      if (String(err) === 'Canceled.') pushToast('info', 'Export canceled.');
+      else pushToast('error', `Export failed. ${String(err)}`);
     } finally {
-      if (startedExport) {
-        await refreshLibrary();
-      }
       setBusyAction(null);
+      if (startedExport) void refreshLibrary().catch(() => {});
     }
   };
 
@@ -1521,20 +1523,19 @@ export const EditorView: React.FC = () => {
       if (normalizedEdit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
         await api.saveTranscript(clip.id, captions);
       }
-      const job = await api.enqueueAndRunExport(clip.id, preset, out, normalizedEdit);
-      if (job.status !== 'completed') {
-        pushToast('error', job.error_message ?? "Couldn't make the Discord copy.");
-        return;
+      const file = await clipExport.run(clip.id, preset, out, normalizedEdit);
+      try {
+        await api.copyFileToClipboard(file);
+        pushToast('success', 'Copied. Paste it into Discord.');
+      } catch {
+        pushToast('info', `Clipboard unavailable. Your Discord copy is saved to ${file}`);
       }
-      await api.copyFileToClipboard(job.output_path || out);
-      pushToast('success', 'Copied. Paste it into Discord.');
     } catch (err) {
-      pushToast('error', `Couldn't copy for Discord: ${String(err)}`);
+      if (String(err) === 'Canceled.') pushToast('info', 'Discord copy canceled.');
+      else pushToast('error', `Couldn't copy for Discord. ${String(err)}`);
     } finally {
-      if (startedExport) {
-        await refreshLibrary();
-      }
       setBusyAction(null);
+      if (startedExport) void refreshLibrary().catch(() => {});
     }
   };
 
@@ -2979,6 +2980,16 @@ export const EditorView: React.FC = () => {
                   >
                     <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
                   </button>
+                  {clipExport.running && (
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={clipExport.stopping}
+                      onClick={() => void clipExport.cancel()}
+                    >
+                      <X size={14} /> {clipExport.stopping ? 'Canceling…' : 'Cancel export'}
+                    </button>
+                  )}
                 </div>
               </div>
             )}

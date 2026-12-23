@@ -8,8 +8,11 @@ import type { ClipRecord } from '../types/ipc';
 const PRESET_NAMES: Record<string, string> = {
   original_quality: 'Full quality',
   discord10_mb: 'Discord 10 MB',
+  discord_10mb: 'Discord 10 MB',
   discord25_mb: 'Discord 25 MB',
+  discord_25mb: 'Discord 25 MB',
   discord50_mb: 'Discord 50 MB',
+  discord_50mb: 'Discord 50 MB',
   gif: 'GIF',
   animated_webp: 'WebP',
   audio_mp3: 'MP3 audio',

@@ -247,12 +247,21 @@ export const replaceOriginalLosslessTrim = (
 
 export const listExportJobs = () =>
   isTauriRuntime() ? invoke<ExportJobRecord[]>('list_export_jobs') : Promise.resolve([]);
+export const cancelExport = (requestId: string) => invoke<boolean>('cancel_export', { requestId });
 export const enqueueAndRunExport = (
+  requestId: string,
   clipId: string,
   preset: ExportPreset,
   outputPath: string,
   edit: ClipEditPayload,
-) => invoke<ExportJobRecord>('enqueue_and_run_export', { clipId, preset, outputPath, edit });
+) =>
+  invoke<ExportJobRecord>('enqueue_and_run_export', {
+    requestId,
+    clipId,
+    preset,
+    outputPath,
+    edit,
+  });
 export const previewExportSample = (clipId: string, preset: ExportPreset, edit: ClipEditPayload) =>
   invoke<string>('preview_export_sample', { clipId, preset, edit });
 

@@ -614,9 +614,11 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
             .join("v1.0")
             .join("powershell.exe");
 
-        let mut last_err = String::new();
+        // Bound the entire clipboard operation, including retries. A stalled
+        // clipboard owner must not keep the editor in its Copying state.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         for attempt in 0..3u64 {
-            let out = std::process::Command::new(&ps_exe)
+            let mut child = std::process::Command::new(&ps_exe)
                 .env("TRUONGCLIPS_CLIP_PATH", cleaned)
                 .args([
                     "-NoProfile",
@@ -625,17 +627,30 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
                     "Set-Clipboard -LiteralPath $env:TRUONGCLIPS_CLIP_PATH -ErrorAction Stop",
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
                 .map_err(|e| CaptureError::Backend(format!("Clipboard copy failed: {e}")))?;
-            if out.status.success() {
-                return Ok(());
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) if status.success() => return Ok(()),
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(CaptureError::Backend("Clipboard unavailable.".into()));
+                    }
+                }
             }
-            last_err = String::from_utf8_lossy(&out.stderr).into_owned();
             if attempt < 2 {
                 std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
             }
         }
-        Err(CaptureError::Backend(last_err))
+        Err(CaptureError::Backend("Clipboard unavailable.".into()))
     }
     #[cfg(not(target_os = "windows"))]
     {

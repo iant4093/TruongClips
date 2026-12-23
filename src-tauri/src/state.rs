@@ -1,5 +1,5 @@
 use crate::updater::{UpdateLockGuard, UpdaterAppState};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +49,61 @@ impl Drop for BgOpGuard {
     }
 }
 
+/// Each export owns its cancellation flag. A late Cancel click cannot stop a
+/// subsequent export of the same clip, or affect any other background work.
+#[derive(Default, Clone)]
+pub struct ExportRequests(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
+
+pub struct ExportRequest {
+    registry: ExportRequests,
+    id: String,
+    pub flag: Arc<AtomicBool>,
+}
+
+impl ExportRequests {
+    pub fn register(&self, id: String) -> Result<ExportRequest, String> {
+        let mut requests = self.0.lock().map_err(|_| "Export lock poisoned")?;
+        if id.is_empty() || id.len() > 128 || requests.contains_key(&id) {
+            return Err("Invalid or duplicate export request.".into());
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        requests.insert(id.clone(), Arc::clone(&flag));
+        Ok(ExportRequest {
+            registry: self.clone(),
+            id,
+            flag,
+        })
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        if let Ok(requests) = self.0.lock() {
+            if let Some(flag) = requests.get(id) {
+                flag.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cancel_all(&self) {
+        if let Ok(requests) = self.0.lock() {
+            for flag in requests.values() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl Drop for ExportRequest {
+    fn drop(&mut self) {
+        if let Ok(mut requests) = self.registry.0.lock() {
+            requests.remove(&self.id);
+        }
+    }
+}
+
 pub struct AppState {
+    pub exports: ExportRequests,
     data_dir: PathBuf,
     cache_dir: PathBuf,
     home_dir: PathBuf,
@@ -342,6 +396,7 @@ impl AppState {
             config_lock: Mutex::new(()),
             autostart_lock: Mutex::new(()),
             daemon_start_lock: tokio::sync::Mutex::new(()),
+            exports: ExportRequests::default(),
             active_clip_ops: Arc::new(Mutex::new(HashSet::new())),
             active_model_downloads: Arc::new(Mutex::new(HashSet::new())),
             active_bg_ops: Arc::new(Mutex::new(0)),
@@ -482,16 +537,19 @@ impl UpdaterAppState for AppState {
     }
 
     fn enter_update_quiesce(&self) -> UpdateLockGuard {
-        UpdateLockGuard::set_scoped_with_cancel(
+        let guard = UpdateLockGuard::set_scoped_with_cancel(
             &self.quiescing,
             &self.cancel_flag,
             &self.shutting_down,
-        )
+        );
+        self.exports.cancel_all();
+        guard
     }
 
     fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.cancel_flag.store(true, Ordering::SeqCst);
+        self.exports.cancel_all();
     }
 
     fn cancel_all_and_wait(&self, timeout: std::time::Duration) -> bool {
@@ -526,4 +584,19 @@ impl UpdaterAppState for AppState {
     fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+}
+
+#[test]
+fn export_cancellation_is_scoped_and_drops_on_return() {
+    let requests = ExportRequests::default();
+    let first = requests.register("one".into()).unwrap();
+    let second = requests.register("two".into()).unwrap();
+    assert!(requests.register("one".into()).is_err());
+    assert!(requests.cancel("one"));
+    assert!(first.flag.load(Ordering::Acquire));
+    assert!(!second.flag.load(Ordering::Acquire));
+    drop(first);
+    assert!(!requests.cancel("one"));
+    requests.cancel_all();
+    assert!(second.flag.load(Ordering::Acquire));
 }

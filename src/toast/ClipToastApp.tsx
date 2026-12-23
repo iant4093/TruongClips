@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Check, Copy, Film, Pencil, Scissors, Star, X } from 'lucide-react';
 import * as api from '../lib/tauri';
+import { useClipExport } from '../lib/useClipExport';
 import type { ClipEditPayload, ClipRecord, ClipTrackMeta } from '../types/ipc';
 
 interface ToastPayload {
@@ -58,6 +59,7 @@ export const ClipToastApp: React.FC = () => {
   const [hovered, setHovered] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
+  const clipExport = useClipExport();
   const [discordState, setDiscordState] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
   const [progress, setProgress] = useState(100);
   const remainingRef = useRef(6000);
@@ -169,25 +171,16 @@ export const ClipToastApp: React.FC = () => {
   };
 
   const handleCopyDiscord = async () => {
-    if (!clip || discordState === 'copying') return;
+    if (!clip || discordState === 'copying' || clipExport.running) return;
     setDiscordState('copying');
     try {
       const out = await api.discordCopyPath(clip.game_name);
-      const job = await api.enqueueAndRunExport(
-        clip.id,
-        'discord10_mb',
-        out,
-        defaultExportEdit(clip),
-      );
-      if (job.status !== 'completed') {
-        setDiscordState('error');
-        return;
-      }
-      await api.copyFileToClipboard(job.output_path || out);
+      const file = await clipExport.run(clip.id, 'discord10_mb', out, defaultExportEdit(clip));
+      await api.copyFileToClipboard(file);
       setDiscordState('copied');
       remainingRef.current = 3000;
-    } catch {
-      setDiscordState('error');
+    } catch (err) {
+      setDiscordState(String(err) === 'Canceled.' ? 'idle' : 'error');
     }
   };
 
@@ -284,17 +277,27 @@ export const ClipToastApp: React.FC = () => {
         <button
           type="button"
           className="button clip-toast-btn"
-          disabled={discordState === 'copying'}
-          onClick={() => void handleCopyDiscord()}
+          disabled={clipExport.running ? clipExport.stopping : discordState === 'copying'}
+          onClick={() => void (clipExport.running ? clipExport.cancel() : handleCopyDiscord())}
         >
-          {discordState === 'copied' ? <Check size={12} /> : <Copy size={12} />}
-          {discordState === 'copying'
-            ? 'Copying…'
-            : discordState === 'copied'
-              ? 'Copied!'
-              : discordState === 'error'
-                ? 'Failed'
-                : 'Discord'}
+          {clipExport.running ? (
+            <X size={12} />
+          ) : discordState === 'copied' ? (
+            <Check size={12} />
+          ) : (
+            <Copy size={12} />
+          )}
+          {clipExport.running
+            ? clipExport.stopping
+              ? 'Stopping…'
+              : 'Cancel'
+            : discordState === 'copying'
+              ? 'Copying…'
+              : discordState === 'copied'
+                ? 'Copied!'
+                : discordState === 'error'
+                  ? 'Failed'
+                  : 'Discord'}
         </button>
       </div>
 

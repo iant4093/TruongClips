@@ -83,6 +83,7 @@ const APP_COMMANDS: &[&str] = &[
     "replace_original_lossless_trim",
     "list_export_jobs",
     "enqueue_and_run_export",
+    "cancel_export",
     "preview_export_sample",
     "stitch_montage",
     "list_whisper_models",

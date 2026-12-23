@@ -23,7 +23,7 @@ TruongClips keeps the last few minutes of your screen and audio ready, so a hotk
 - **Audio:** game, voice chat and mic on separate tracks, with per-track volume, mute, sync nudge, ducking, -14 LUFS normalize and a privacy mode.
 - **Library:** SQLite (WAL, FTS5) with sessions, collections, friend tags, drive matching and a Recently Deleted trash.
 - **Editor:** trim, middle cuts, bookmarks, crop presets, lossless Smart Cut and a montage stitcher.
-- **Export:** background queue that pauses while you play, Discord 10 / 25 / 50 MB presets with one-click copy, HDR to SDR.
+- **Export:** cancellable exports, Discord 10 / 25 / 50 MB presets with one-click copy even while a game is open, HDR to SDR.
 - **Voice and captions:** "Clip that" wake word and offline captions with Whisper (`whisper.cpp`), downloaded only if you want them.
 
 ## Install

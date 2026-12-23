@@ -2562,8 +2562,11 @@ fn run_export_plan_with_x264_fallback(
     timeout: std::time::Duration,
     cancel_flag: &std::sync::atomic::AtomicBool,
 ) -> Result<(), truongclips_media::MediaError> {
-    match truongclips_media::run_ffmpeg_cancellable(&primary_plan.args, timeout, Some(cancel_flag))
-    {
+    match truongclips_media::ffmpeg::run_ffmpeg_background(
+        &primary_plan.args,
+        timeout,
+        Some(cancel_flag),
+    ) {
         Ok(()) => Ok(()),
         Err(truongclips_media::MediaError::CommandFailed { .. })
             if !cancel_flag.load(std::sync::atomic::Ordering::Acquire)
@@ -2571,7 +2574,7 @@ fn run_export_plan_with_x264_fallback(
         {
             let _ = fs::remove_file(tmp_output);
             let fallback_plan = build_fallback();
-            truongclips_media::run_ffmpeg_cancellable(
+            truongclips_media::ffmpeg::run_ffmpeg_background(
                 &fallback_plan.args,
                 timeout,
                 Some(cancel_flag),
@@ -3064,9 +3067,33 @@ pub fn delete_custom_caption_font(
 }
 
 #[tauri::command]
+pub fn cancel_export(state: State<'_, AppState>, request_id: String) -> bool {
+    state.exports.cancel(&request_id)
+}
+
+fn respects_game_pause(preset: ExportPreset, pause_enabled: bool) -> bool {
+    pause_enabled && preset.discord_target_mb().is_none()
+}
+
+fn check_export_size(preset: ExportPreset, bytes: u64) -> Result<(), String> {
+    if bytes == 0 {
+        return Err("The encoder produced an empty file.".into());
+    }
+    if let Some(mb) = preset.discord_target_mb() {
+        if bytes > u64::from(mb) * 1_000_000 {
+            return Err(format!(
+                "The clip exceeds {mb} MB. Trim it or choose a larger Discord preset."
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn enqueue_and_run_export(
     app: AppHandle,
     state: State<'_, AppState>,
+    request_id: String,
     clip_id: String,
     preset: ExportPreset,
     output_path: String,
@@ -3075,24 +3102,60 @@ pub async fn enqueue_and_run_export(
     if state.is_quiescing_or_shutting_down() {
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
-    let _clip_guard = state.try_lock_clip_op(&clip_id)?;
+    let request = state.exports.register(request_id)?;
+    let cancel_flag = request.flag.clone();
+    let config_app = app.clone();
+    let cfg = tokio::task::spawn_blocking(move || {
+        let st = config_app.state::<AppState>();
+        let _cfg_lock = st
+            .config_lock()
+            .lock()
+            .map_err(|_| "Config mutex poisoned".to_string())?;
+        Ok::<_, String>(AppConfig::load_or_default(st.config_path()).unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-    // Offload validation, config load, and job enqueue onto a blocking thread so SQLite/FS I/O
+    // Discord is an explicit share action, including from the corner popup.
+    // For other exports allow the recorder one foreground poll to catch up
+    // after Alt+Tab. Never wait on the post-game name or hold a clip lock here.
+    if respects_game_pause(preset, cfg.export.pause_queue_on_game_launch) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
+        loop {
+            if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("Canceled.".into());
+            }
+            let playing = matches!(
+                ipc_client::send_request_with_timeout(state.ipc_endpoint(), &IpcRequest::GetStatus,
+                    std::time::Duration::from_millis(400)).await,
+                Ok(IpcResponse::Status(status)) if status.game_in_foreground
+            );
+            if !playing {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(
+                    "A fullscreen game is still in front. Switch to TruongClips and try again."
+                        .into(),
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Canceled.".into());
+    }
+    let clip_guard = state.try_lock_clip_op(&clip_id)?;
+
+    // Offload validation and job enqueue onto a blocking thread so SQLite/FS I/O
     // never stalls Tokio async worker threads.
     let prep_app = app.clone();
     let prep_clip_id = clip_id.clone();
-    let (out_path, cfg, clip, job) = tokio::task::spawn_blocking(move || {
+    let (out_path, clip, job) = tokio::task::spawn_blocking(move || {
         let st = prep_app.state::<AppState>();
         let out_path =
             validate_output_path(&output_path, allowed_exts_for_preset(preset), st.home_dir())?;
         let now = Utc::now().timestamp();
-        let cfg = {
-            let _cfg_lock = st
-                .config_lock()
-                .lock()
-                .map_err(|_| "Config mutex poisoned".to_string())?;
-            AppConfig::load_or_default(st.config_path()).unwrap_or_default()
-        };
         let (clip, job) = {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             let clip = db
@@ -3124,48 +3187,10 @@ pub async fn enqueue_and_run_export(
                 .map_err(|e| e.to_string())?;
             (clip, job)
         };
-        Ok::<_, String>((out_path, cfg, clip, job))
+        Ok::<_, String>((out_path, clip, job))
     })
     .await
     .map_err(|e| e.to_string())??;
-
-    // Hold the export while a fullscreen game is running, then run it once the game is gone.
-    if cfg.export.pause_queue_on_game_launch {
-        let mut marked_paused = false;
-        loop {
-            if state.is_quiescing_or_shutting_down() {
-                return Err(
-                    "TruongClips is closing or updating. Try again after it restarts.".into(),
-                );
-            }
-            let game_running = matches!(
-                ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::GetStatus).await,
-                Ok(IpcResponse::Status(status)) if status.active_game.is_some()
-            );
-            if !game_running {
-                break;
-            }
-            if !marked_paused {
-                marked_paused = true;
-                let pause_app = app.clone();
-                let pause_job_id = job.id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let st = pause_app.state::<AppState>();
-                    if let Ok(db) = st.db().lock() {
-                        let _ = db.update_export_job_status(
-                            &pause_job_id,
-                            "paused",
-                            0.0,
-                            Some("Waiting for the game to close"),
-                            Utc::now().timestamp(),
-                        );
-                    };
-                })
-                .await;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        }
-    }
 
     let caps = state.gpu_caps();
     let can_burn_subs = !matches!(
@@ -3297,7 +3322,7 @@ pub async fn enqueue_and_run_export(
     .await
     .map_err(|e| e.to_string())??;
 
-    let audio_tracks_res = resolve_clip_audio_tracks(&clip, &input_path, state.cancel_flag()).await;
+    let audio_tracks_res = resolve_clip_audio_tracks(&clip, &input_path, cancel_flag.clone()).await;
     let input_audio_tracks = match audio_tracks_res {
         Ok(n) if matches!(preset, ExportPreset::AudioMp3 | ExportPreset::AudioWav) && n == 0 => {
             let msg = "This clip has no sound to export.".to_string();
@@ -3324,6 +3349,12 @@ pub async fn enqueue_and_run_export(
         }
         Ok(n) => n,
         Err(msg) => {
+            let canceled = cancel_flag.load(std::sync::atomic::Ordering::Acquire);
+            let msg = if canceled {
+                "Canceled.".to_string()
+            } else {
+                msg
+            };
             let fail_app = app.clone();
             let fail_job_id = job.id.clone();
             let fail_msg = msg.clone();
@@ -3335,7 +3366,7 @@ pub async fn enqueue_and_run_export(
                 if let Ok(db) = st.db().lock() {
                     let _ = db.update_export_job_status(
                         &fail_job_id,
-                        "failed",
+                        if canceled { "cancelled" } else { "failed" },
                         0.0,
                         Some(&fail_msg),
                         Utc::now().timestamp(),
@@ -3373,13 +3404,16 @@ pub async fn enqueue_and_run_export(
         false,
     );
 
-    let cancel_flag = state.cancel_flag();
     let run_app = app.clone();
     let run_job_id = job.id.clone();
     let final_for_commit = out_path.clone();
     let strip_meta = cfg.export.strip_metadata_on_share;
     let clip_dur_for_export = clip.duration_ms;
     let join_res = tokio::task::spawn_blocking(move || {
+        // Keep the clip protected until FFmpeg has exited and its temporary
+        // files are gone, including when the requesting window closes.
+        let _clip_guard = clip_guard;
+        let _request = request;
         struct BlockingTempGuard(Option<PathBuf>);
         impl Drop for BlockingTempGuard {
             fn drop(&mut self) {
@@ -3404,33 +3438,61 @@ pub async fn enqueue_and_run_export(
         }
 
         let exec_res = (|| -> Result<(), String> {
+            let canceled = || cancel_flag.load(std::sync::atomic::Ordering::Acquire);
+            if canceled() {
+                return Err("Canceled.".into());
+            }
+            let fallback = || {
+                truongclips_media::build_export_plan_with_fonts(
+                    &input_path,
+                    &tmp_out_path,
+                    clip_dur_for_export,
+                    input_audio_tracks,
+                    &edit,
+                    preset,
+                    &[truongclips_core::EncoderBackend::X264],
+                    &[truongclips_core::VideoCodec::H264],
+                    strip_meta,
+                    srt_guard.0.as_deref(),
+                    Some(&fonts_dir),
+                    false,
+                )
+            };
+            let timeout = truongclips_media::encode_timeout_for(clip_dur_for_export);
             run_export_plan_with_x264_fallback(
                 &plan,
-                || {
-                    truongclips_media::build_export_plan_with_fonts(
-                        &input_path,
-                        &tmp_out_path,
-                        clip_dur_for_export,
-                        input_audio_tracks,
-                        &edit,
-                        preset,
-                        &[truongclips_core::EncoderBackend::X264],
-                        &[truongclips_core::VideoCodec::H264],
-                        strip_meta,
-                        srt_guard.0.as_deref(),
-                        Some(&fonts_dir),
-                        false,
-                    )
-                },
+                fallback,
                 &tmp_out_path,
-                truongclips_media::encode_timeout_for(clip_dur_for_export),
+                timeout,
                 &cancel_flag,
             )
             .map_err(|e| e.to_string())?;
-            if fs::rename(&tmp_out_path, &final_for_commit).is_err() {
-                let _ = fs::remove_file(&final_for_commit);
-                fs::rename(&tmp_out_path, &final_for_commit).map_err(|e| e.to_string())?;
+            let size = || {
+                fs::metadata(&tmp_out_path)
+                    .map(|m| m.len())
+                    .map_err(|e| e.to_string())
+            };
+            let bytes = size()?;
+            if let Some(mb) = preset.discord_target_mb() {
+                let limit = u64::from(mb) * 1_000_000;
+                if bytes > limit && !canceled() {
+                    // Hardware encoders can overshoot on high-motion footage.
+                    // Retry once with the original edits and a smaller rate budget.
+                    let mut retry = fallback();
+                    retry.reduce_discord_bitrate(limit, bytes);
+                    truongclips_media::ffmpeg::run_ffmpeg_background(
+                        &retry.args,
+                        timeout,
+                        Some(&cancel_flag),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
+            if canceled() {
+                return Err("Canceled.".into());
+            }
+            check_export_size(preset, size()?)?;
+            fs::rename(&tmp_out_path, &final_for_commit).map_err(|e| e.to_string())?;
             out_tmp_guard.0 = None;
             Ok(())
         })();
@@ -3453,7 +3515,11 @@ pub async fn enqueue_and_run_export(
                 if let Ok(db) = st.db().lock() {
                     let _ = db.update_export_job_status(
                         &run_job_id,
-                        "failed",
+                        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        },
                         0.0,
                         Some(&msg),
                         updated_at,
@@ -3472,7 +3538,6 @@ pub async fn enqueue_and_run_export(
 
     match res {
         Ok(updated_at) => {
-            drop(_clip_guard);
             // The app copies Discord exports to the clipboard itself (`copy_file_to_clipboard`),
             // so it can say whether the copy worked.
             Ok(ExportJobRecord {
@@ -4127,6 +4192,23 @@ fn copy_file_to_clipboard_blocking(_file: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discord_never_waits_for_a_game_and_checks_the_final_file() {
+        for preset in [
+            ExportPreset::Discord10Mb,
+            ExportPreset::Discord25Mb,
+            ExportPreset::Discord50Mb,
+        ] {
+            assert!(!respects_game_pause(preset, true));
+            let limit = u64::from(preset.discord_target_mb().unwrap()) * 1_000_000;
+            assert!(check_export_size(preset, limit).is_ok());
+            assert!(check_export_size(preset, limit + 1).is_err());
+            assert!(check_export_size(preset, 0).is_err());
+        }
+        assert!(!respects_game_pause(ExportPreset::OriginalQuality, false));
+        assert!(respects_game_pause(ExportPreset::OriginalQuality, true));
+    }
 
     fn sample_clip(duration_ms: i64, tracks_json: &str) -> ClipRecord {
         ClipRecord {

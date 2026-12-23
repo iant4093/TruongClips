@@ -316,6 +316,27 @@ pub struct ExportPlan {
     pub target_video_kbps: Option<u32>,
 }
 
+impl ExportPlan {
+    /// A single retry retains the edit graph and audio bitrate. Keep some
+    /// headroom for container overhead and the fixed audio portion.
+    pub fn reduce_discord_bitrate(&mut self, limit: u64, actual: u64) {
+        let Some(previous) = self.target_video_kbps else {
+            return;
+        };
+        if actual <= limit {
+            return;
+        }
+        let next = (f64::from(previous) * limit as f64 / actual as f64 * 0.90) as u32;
+        let next = next.max(50);
+        for i in 1..self.args.len() {
+            if matches!(self.args[i - 1].as_str(), "-b:v" | "-maxrate" | "-bufsize") {
+                self.args[i] = format!("{next}k");
+            }
+        }
+        self.target_video_kbps = Some(next);
+    }
+}
+
 /// Locates a bundled sidecar binary next to the executable or in `resources/bin`, falling back to
 /// absolute directories in PATH (skipping empty/relative PATH entries to prevent CWD hijacking).
 pub fn locate_binary(name: &str) -> Option<PathBuf> {
@@ -468,14 +489,6 @@ pub fn discord_audio_kbps(duration_secs: f64, target_mb: u32) -> u32 {
         96
     } else {
         128
-    }
-}
-
-fn discord_target_mb(preset: ExportPreset) -> u32 {
-    match preset {
-        ExportPreset::Discord25Mb => 25,
-        ExportPreset::Discord50Mb => 50,
-        _ => 10,
     }
 }
 
@@ -1420,11 +1433,7 @@ pub fn build_export_plan_with_fonts(
         vfilters.insert(0, "scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
     }
     // Discord budgets are small: cap the height so the bitrate goes into detail, not pixels.
-    if matches!(
-        preset,
-        ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb
-    ) {
-        let target_mb = discord_target_mb(preset);
+    if let Some(target_mb) = preset.discord_target_mb() {
         let kbps = calculate_target_video_kbps(
             full_kept_duration_secs,
             target_mb,
@@ -1601,7 +1610,7 @@ pub fn build_export_plan_with_fonts(
 
     match preset {
         ExportPreset::Discord10Mb | ExportPreset::Discord25Mb | ExportPreset::Discord50Mb => {
-            let target_mb = discord_target_mb(preset);
+            let target_mb = preset.discord_target_mb().unwrap_or(10);
             let audio_kbps = if muted_all_audio {
                 0u32
             } else {
@@ -1616,9 +1625,10 @@ pub fn build_export_plan_with_fonts(
                 "-b:v".into(),
                 format!("{video_kbps}k"),
                 "-maxrate".into(),
-                format!("{}k", (video_kbps as f32 * 1.15) as u32),
+                // A sustained 15% peak can exhaust the entire 8% size reserve.
+                format!("{video_kbps}k"),
                 "-bufsize".into(),
-                format!("{}k", video_kbps * 2),
+                format!("{video_kbps}k"),
             ]);
             if !muted_all_audio {
                 args.extend([
@@ -3779,6 +3789,25 @@ mod tests {
     use truongclips_core::TrackEditSettings;
 
     #[test]
+    fn oversized_discord_retry_reduces_video_rates_but_keeps_audio() {
+        let mut plan = ExportPlan {
+            target_video_kbps: Some(1100),
+            selected_encoder: "libx264".into(),
+            args: [
+                "-b:v", "1100k", "-maxrate", "1100k", "-bufsize", "1100k", "-b:a", "96k",
+            ]
+            .map(String::from)
+            .into(),
+        };
+        plan.reduce_discord_bitrate(10_000_000, 11_000_000);
+        assert_eq!(plan.target_video_kbps, Some(900));
+        assert_eq!(
+            plan.args,
+            ["-b:v", "900k", "-maxrate", "900k", "-bufsize", "900k", "-b:a", "96k"]
+        );
+    }
+
+    #[test]
     fn discord_bitrate_calculator_fits_target_budget() {
         let kbps = calculate_target_video_kbps(30.0, 10, 96);
         // 10 MB over 30s ≈ 2,450 kbps total after the reserve, minus 96k audio
@@ -3811,7 +3840,13 @@ mod tests {
             false,
         );
         assert_eq!(plan.selected_encoder, "h264_nvenc");
-        assert!(plan.target_video_kbps.is_some());
+        let target = format!("{}k", plan.target_video_kbps.unwrap());
+        for opt in ["-b:v", "-maxrate", "-bufsize"] {
+            assert!(plan
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == opt && pair[1] == target));
+        }
         assert!(plan
             .args
             .iter()

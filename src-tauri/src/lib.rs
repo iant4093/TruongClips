@@ -821,6 +821,7 @@ pub fn run() {
             commands::replace_original_lossless_trim,
             commands::list_export_jobs,
             commands::enqueue_and_run_export,
+            commands::cancel_export,
             commands::preview_export_sample,
             commands::stitch_montage,
             commands::list_whisper_models,

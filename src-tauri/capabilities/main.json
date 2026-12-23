@@ -91,6 +91,7 @@
     "allow-replace-original-lossless-trim",
     "allow-list-export-jobs",
     "allow-enqueue-and-run-export",
+    "allow-cancel-export",
     "allow-preview-export-sample",
     "allow-stitch-montage",
     "allow-list-whisper-models",

@@ -7,6 +7,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   emit: vi.fn().mockResolvedValue(undefined),
 }));
 import App from '../src/App';
+import * as api from '../src/lib/tauri';
 import { useStudioStore } from '../src/store/useStudioStore';
 
 const sampleClip = {
@@ -95,6 +96,66 @@ describe('TruongClips Studio Shell', () => {
     fireEvent.click(screen.getByRole('combobox', { name: 'Caption engine' }));
     fireEvent.click(screen.getByRole('option', { name: 'NVIDIA Parakeet' }));
     expect(screen.getByText('NVIDIA Parakeet · Balanced')).toBeInTheDocument();
+  });
+
+  it('cancels just the Discord copy and allows retry even during a library refresh', async () => {
+    const previous = useStudioStore.getState();
+    const refreshLibrary = vi.fn(() => new Promise<void>(() => {}));
+    const pushToast = vi.fn();
+    useStudioStore.setState({ clips: [sampleClip], refreshLibrary, pushToast });
+    const view = render(<App />);
+    const runtime = vi.spyOn(api, 'isTauriRuntime');
+    const path = vi.spyOn(api, 'discordCopyPath');
+    const copy = vi.spyOn(api, 'copyFileToClipboard');
+    const encode = vi.spyOn(api, 'enqueueAndRunExport');
+    const cancel = vi.spyOn(api, 'cancelExport');
+    try {
+      fireEvent.click(screen.getByText('Valorant', { selector: 'strong' }));
+      await screen.findByText('Discord 10 MB');
+      runtime.mockReturnValue(true);
+      path.mockResolvedValue('C:/Discord.mp4');
+      copy.mockResolvedValue(undefined);
+      let stop!: () => void;
+      encode
+        .mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              stop = () => reject('Canceled.');
+            }),
+        )
+        .mockResolvedValueOnce({
+          id: 'job2',
+          clip_id: sampleClip.id,
+          preset: 'discord_10mb',
+          output_path: 'C:/Discord.mp4',
+          status: 'completed',
+          progress_pct: 100,
+          created_at: 1,
+          updated_at: 2,
+          error_message: null,
+        });
+      cancel.mockImplementation(async () => {
+        stop();
+        return true;
+      });
+      fireEvent.click(screen.getByText('Discord 10 MB'));
+      fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Cancel export' }));
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Export Clip' })).toBeEnabled(),
+      );
+      expect(cancel).toHaveBeenCalledWith(encode.mock.calls[0][0]);
+      expect(copy).not.toHaveBeenCalled();
+      expect(refreshLibrary).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
+      await waitFor(() => expect(copy).toHaveBeenCalledWith('C:/Discord.mp4'));
+      expect(encode.mock.calls[1][0]).not.toBe(encode.mock.calls[0][0]);
+      expect(screen.getByRole('button', { name: 'Export Clip' })).toBeEnabled();
+    } finally {
+      for (const spy of [runtime, path, copy, encode, cancel]) spy.mockRestore();
+      view.unmount();
+      useStudioStore.setState(previous, true);
+    }
   });
 
   it('switches to Settings and displays HDR, tray, cache, editable hotkeys, backup buttons, and updates card', async () => {

@@ -139,6 +139,15 @@ pub enum ExportPreset {
 }
 
 impl ExportPreset {
+    pub const fn discord_target_mb(self) -> Option<u32> {
+        match self {
+            Self::Discord10Mb => Some(10),
+            Self::Discord25Mb => Some(25),
+            Self::Discord50Mb => Some(50),
+            _ => None,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Discord10Mb => "discord_10mb",

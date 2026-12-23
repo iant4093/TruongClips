@@ -385,7 +385,7 @@ impl Database {
              SET status = 'failed',
                  error_message = 'Stopped because TruongClips closed.',
                  updated_at = ?1
-             WHERE status IN ('running', 'queued')",
+             WHERE status IN ('running', 'queued', 'paused')",
             params![now_ts],
         )?;
         Ok(updated)
@@ -2329,7 +2329,24 @@ mod tests {
         assert!(db
             .update_export_job_status(&job.id, "running", 25.0, None, 1_795_723_235)
             .expect("running"));
-        assert_eq!(db.reset_stuck_export_jobs(1_795_723_240).expect("reset"), 1);
+        let paused = db
+            .enqueue_export_job(&clip.id, "discord_10mb", "/tmp/paused.mp4", 1_795_723_236)
+            .unwrap();
+        db.update_export_job_status(
+            &paused.id,
+            "paused",
+            0.0,
+            Some("Waiting for the game to close"),
+            1_795_723_237,
+        )
+        .unwrap();
+        assert_eq!(db.reset_stuck_export_jobs(1_795_723_240).expect("reset"), 2);
+        assert!(db
+            .list_export_jobs()
+            .unwrap()
+            .iter()
+            .all(|j| j.status == "failed"));
+        assert_eq!(db.reset_stuck_export_jobs(1_795_723_241).unwrap(), 0);
 
         assert!(db
             .soft_delete_clip(&clip.id, 1_795_723_300)
