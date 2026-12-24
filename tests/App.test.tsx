@@ -98,6 +98,28 @@ describe('TruongClips Studio Shell', () => {
     expect(screen.getByText('NVIDIA Parakeet · Balanced')).toBeInTheDocument();
   });
 
+  it('drops library previews while hidden and restores cached thumbnails on return', async () => {
+    useStudioStore.setState({ clips: [{ ...sampleClip, id: 'hidden-preview' }] });
+    const thumbnail = vi.spyOn(api, 'clipThumbnail').mockResolvedValue('cached.jpg');
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const view = render(<App />);
+    const poster = () => view.container.querySelector('img[src*="cached.jpg"]');
+    try {
+      await waitFor(() => expect(poster()).toBeInTheDocument());
+      hidden.mockReturnValue(true);
+      fireEvent(document, new Event('visibilitychange'));
+      expect(poster()).toBeNull();
+      hidden.mockReturnValue(false);
+      fireEvent(document, new Event('visibilitychange'));
+      expect(poster()).toBeInTheDocument();
+      expect(thumbnail).toHaveBeenCalledOnce();
+    } finally {
+      hidden.mockRestore();
+      thumbnail.mockRestore();
+      view.unmount();
+    }
+  });
+
   it('cancels just the Discord copy and allows retry even during a library refresh', async () => {
     const previous = useStudioStore.getState();
     const refreshLibrary = vi.fn(() => new Promise<void>(() => {}));

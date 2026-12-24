@@ -1966,8 +1966,10 @@ pub fn transcribe_wake_snippet(
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.contains(".en."));
     let lang = if is_en_only { "en" } else { "auto" };
+    // Limit transient CPU spikes without reducing the model's acoustic context,
+    // changing phrase bias or competing with the recording on the GPU.
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4))
+        .map(|n| n.get().min(2))
         .unwrap_or(2)
         .to_string();
     let mut args: Vec<OsString> = vec![
@@ -2079,15 +2081,15 @@ impl WakeWordGuard {
         self.last_trigger_ms = None;
     }
 
+    pub fn cooling_down(&self, now_ms: i64) -> bool {
+        self.last_trigger_ms.is_some_and(|last| {
+            now_ms < last || now_ms.abs_diff(last) < self.cooldown_ms.max(0) as u64
+        })
+    }
+
     pub fn check_utterance(&mut self, utterance: &str, now_ms: i64) -> bool {
-        if !self.enabled || self.phrase_tokens.is_empty() {
+        if !self.enabled || self.phrase_tokens.is_empty() || self.cooling_down(now_ms) {
             return false;
-        }
-        let cooldown = self.cooldown_ms.max(0) as u64;
-        if let Some(last) = self.last_trigger_ms {
-            if now_ms < last || now_ms.abs_diff(last) < cooldown {
-                return false;
-            }
         }
         let words = tokenize_words(utterance);
         let matched = words.len() >= self.phrase_tokens.len()
@@ -2122,6 +2124,16 @@ mod tests {
     fn rejects_malformed_or_inverted_srt_timestamps() {
         let bad = "1\n00:99:00,000 --> 00:00:05,000\nBad minute\n\n2\n00:00:05,000 --> 00:00:03,000\nInverted\n\n3\n-00:00:01,000 --> 00:00:02,000\nNegative\n";
         assert!(parse_srt_segments(bad).is_empty());
+    }
+
+    #[test]
+    fn wake_cooldown_can_be_checked_before_launching_a_worker() {
+        let mut guard = WakeWordGuard::new("save that", true);
+        assert!(!guard.cooling_down(0));
+        assert!(guard.check_utterance("save that!", 150));
+        assert!(guard.cooling_down(4149));
+        assert!(!guard.cooling_down(4150));
+        assert!(guard.check_utterance("please save that", 4150));
     }
 
     #[test]

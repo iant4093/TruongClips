@@ -217,6 +217,11 @@ fn run_whisper(
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        // Speech captured during the refractory period cannot trigger another
+        // replay. Keep listening throughout, but avoid starting a model for it.
+        if guard.cooling_down(started.elapsed().as_millis() as i64) {
+            continue;
+        }
         let now = Instant::now();
         while recent_checks
             .front()
@@ -296,7 +301,7 @@ impl Downsampler {
 /// without ever getting stuck permanently in `in_speech`.
 struct Detector {
     frame: Vec<f32>,
-    history: VecDeque<Vec<f32>>,
+    history: VecDeque<f32>,
     rms_window: VecDeque<f32>,
     rms_scratch: Vec<f32>,
     utterance: Vec<f32>,
@@ -311,7 +316,7 @@ impl Default for Detector {
     fn default() -> Self {
         Self {
             frame: Vec::with_capacity(FRAME),
-            history: VecDeque::with_capacity(PRE_ROLL_FRAMES + 1),
+            history: VecDeque::with_capacity((SPLIT_OVERLAP_FRAMES + 1) * FRAME),
             rms_window: VecDeque::with_capacity(NOISE_WINDOW_FRAMES + 1),
             rms_scratch: Vec::with_capacity(NOISE_WINDOW_FRAMES),
             utterance: Vec::new(),
@@ -326,9 +331,15 @@ impl Default for Detector {
 
 impl Detector {
     fn reset(&mut self) {
-        let floor = self.noise_floor;
-        *self = Self::default();
-        self.noise_floor = floor;
+        // A muted microphone may time out repeatedly. Keep scratch storage.
+        self.frame.clear();
+        self.history.clear();
+        self.rms_window.clear();
+        self.utterance.clear();
+        self.in_speech = false;
+        self.speech_frames = 0;
+        self.silent_run = 0;
+        self.loud_run = 0;
     }
 
     /// Feeds 16 kHz mono samples; returns any utterances that just ended along with how many
@@ -338,10 +349,12 @@ impl Detector {
         for &s in samples {
             self.frame.push(s);
             if self.frame.len() == FRAME {
-                let frame = std::mem::replace(&mut self.frame, Vec::with_capacity(FRAME));
-                if let Some(u) = self.push_frame(frame) {
+                let mut frame = std::mem::take(&mut self.frame);
+                if let Some(u) = self.push_frame(&frame) {
                     done.push(u);
                 }
+                frame.clear();
+                self.frame = frame;
             }
         }
         done
@@ -373,7 +386,7 @@ impl Detector {
         self.noise_floor = p15;
     }
 
-    fn push_frame(&mut self, frame: Vec<f32>) -> Option<(Vec<f32>, usize)> {
+    fn push_frame(&mut self, frame: &[f32]) -> Option<(Vec<f32>, usize)> {
         // Subtract per-frame mean to eliminate USB microphone DC offset before measuring loudness.
         let mean = frame.iter().copied().sum::<f32>() / frame.len() as f32;
         let rms = (frame
@@ -392,9 +405,9 @@ impl Detector {
         let exit_thresh = (self.noise_floor * 1.5).max(MIN_SPEECH_RMS * 0.65);
 
         if !self.in_speech {
-            self.history.push_back(frame);
-            if self.history.len() > PRE_ROLL_FRAMES {
-                self.history.pop_front();
+            self.history.extend(frame.iter().copied());
+            if self.history.len() > PRE_ROLL_FRAMES * FRAME {
+                self.history.drain(..FRAME);
             }
             // Wait for brief ambient warmup so a loud room doesn't trigger on the first 60 ms.
             if self.rms_window.len() < NOISE_WARMUP_FRAMES {
@@ -410,12 +423,12 @@ impl Detector {
                 self.in_speech = true;
                 self.speech_frames = self.loud_run;
                 self.silent_run = 0;
-                self.utterance = self.history.drain(..).flatten().collect();
+                self.utterance.extend(self.history.drain(..));
             }
             return None;
         }
 
-        self.utterance.extend_from_slice(&frame);
+        self.utterance.extend_from_slice(frame);
         if rms > exit_thresh {
             self.speech_frames += 1;
             self.silent_run = 0;
@@ -438,9 +451,7 @@ impl Detector {
                 // Keep the tail as pre-roll so a phrase spanning a split boundary stays intact.
                 let tail_start = utterance.len() - SPLIT_OVERLAP_FRAMES * FRAME;
                 self.history.clear();
-                for chunk in utterance[tail_start..].chunks_exact(FRAME) {
-                    self.history.push_back(chunk.to_vec());
-                }
+                self.history.extend(utterance[tail_start..].iter().copied());
             }
             return enough.then_some((utterance, trailing_silence));
         }
@@ -456,6 +467,25 @@ mod tests {
         (0..frames * FRAME)
             .map(|i| amp * (i as f32 * 0.07).sin())
             .collect()
+    }
+
+    #[test]
+    fn quiet_listening_reuses_storage_across_timeouts_and_keeps_pre_roll() {
+        let mut d = Detector::default();
+        let storage = (d.frame.as_ptr(), d.history.capacity());
+        let quiet = tone(80, 0.001);
+        for _ in 0..3 {
+            assert!(d.push(&quiet).is_empty());
+            assert_eq!(storage, (d.frame.as_ptr(), d.history.capacity()));
+            d.reset();
+        }
+        d.push(&quiet);
+        let speech = tone(20, 0.2);
+        d.push(&speech);
+        let got = d.push(&quiet);
+        let prefix = (PRE_ROLL_FRAMES - 2) * FRAME;
+        assert_eq!(&got[0][..prefix], &quiet[quiet.len() - prefix..]);
+        assert_eq!(&got[0][prefix..prefix + speech.len()], &speech);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! into crash-safe rolling `.mkv` segments with automatic encoder fallback and watchdog recovery.
 
 use crate::audio_feed::{AudioAnchor, AudioFeeds, MediaClock};
+#[cfg(windows)]
+mod ring_cache;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -46,7 +48,7 @@ fn capture_creation_flags(profile: &CaptureProfile) -> u32 {
     // D3D capture has a deadline every frame, even with a hardware encoder. Starving its
     // submission thread leaves CFR filling the timeline with duplicates. Keep CPU-heavy
     // GDI and software capture below normal, and never elevate a worker above the game.
-    if profile.video_inputs == 0 && is_hardware_encoder_backend(profile.backend) {
+    if profile.anchor == AudioAnchor::FfmpegStart && is_hardware_encoder_backend(profile.backend) {
         const NORMAL_PRIORITY_CLASS: u32 = 0x20;
         CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS
     } else {
@@ -164,7 +166,7 @@ pub struct CaptureProfile {
     pub label: String,
     /// Global options and video input(s), plus `-filter_complex` for filter-source capture.
     pub input_args: Vec<String>,
-    /// Number of `-i` inputs in `input_args`; the four audio feeds are the next inputs.
+    /// Number of video inputs. A separate D3D filter input opens after the four PCM feeds.
     pub video_inputs: usize,
     /// What `-map` selects for video (`[v]` for a filter-graph output, else `0:v`).
     pub video_map: String,
@@ -175,6 +177,12 @@ pub struct CaptureProfile {
 }
 
 impl CaptureProfile {
+    // A lavfi demuxer owns its own D3D device, independent of the Vulkan
+    // filter device. Open audio first so it is primed before DXGI starts.
+    fn separate_d3d_input(&self) -> bool {
+        self.video_inputs == 1 && self.anchor == AudioAnchor::FfmpegStart
+    }
+
     fn uses_source(&self, filter: &str) -> bool {
         self.input_args.iter().any(|arg| arg.starts_with(filter))
     }
@@ -271,6 +279,8 @@ pub struct LiveCaptureSupervisor {
     segment_secs: u32,
     max_duration_secs: u32,
     max_disk_cache_bytes: u64,
+    #[cfg(windows)]
+    cache: ring_cache::SegmentCache,
     audio_kbps: u32,
     generation: u64,
     /// Earlier capture runs whose segments match the current run's stream layout, so a restart
@@ -314,6 +324,8 @@ impl LiveCaptureSupervisor {
             segment_secs: config.buffer.disk_segment_secs.clamp(2, 5),
             max_duration_secs: config.buffer.duration_secs.max(15),
             max_disk_cache_bytes: u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024,
+            #[cfg(windows)]
+            cache: ring_cache::SegmentCache::new(config.buffer.ram_cap_mb),
             audio_kbps: config.audio.bitrate_kbps,
             generation: 0,
             kept_gens: Vec::new(),
@@ -441,6 +453,8 @@ impl LiveCaptureSupervisor {
         let profiles = build_capture_profiles(config, gpu, monitors, preprobed);
         self.max_duration_secs = config.buffer.duration_secs.max(15);
         self.max_disk_cache_bytes = u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024;
+        #[cfg(windows)]
+        self.cache.set_budget(config.buffer.ram_cap_mb);
         let dir_changed = ring_dir != self.ring_dir;
         let same_stream = !dir_changed
             && segment_secs == self.segment_secs
@@ -521,7 +535,13 @@ impl LiveCaptureSupervisor {
         let dxgi = self
             .active_profile()
             .is_some_and(|p| p.uses_source("ddagrab="));
-        if self.dxgi_recovery.retry(dxgi, code, produced) {
+        // An unsupported Vulkan/CUDA import can fail with the same error as an
+        // Alt+Tab. Before the first successful segment, use regular DXGI immediately.
+        let new_bridge = !produced
+            && self
+                .active_profile()
+                .is_some_and(CaptureProfile::separate_d3d_input);
+        if !new_bridge && self.dxgi_recovery.retry(dxgi, code, produced) {
             // Keep the same stream signature and replay history. The next
             // worker recreates duplication against the new desktop.
             info!("Reacquiring DXGI capture after external device error");
@@ -636,7 +656,16 @@ impl LiveCaptureSupervisor {
                     // If we fell back to a lower-priority profile (e.g. CPU libx264 after a sleep
                     // or transient GPU TDR), promote back to the preferred GPU profile once its
                     // cooldown has expired so the daemon doesn't stay stuck on CPU forever.
-                    if self.active_profile_idx > 0 && !game_in_foreground {
+                    // A healthy standard DXGI path already has hardware encoding.
+                    // Don't restart it every ten minutes on unsupported drivers.
+                    let normal_dxgi = self
+                        .profiles
+                        .first()
+                        .is_some_and(CaptureProfile::separate_d3d_input)
+                        && self
+                            .active_profile()
+                            .is_some_and(|p| !p.separate_d3d_input() && p.uses_source("ddagrab="));
+                    if self.active_profile_idx > 0 && !game_in_foreground && !normal_dxgi {
                         self.failed_profiles
                             .retain(|_, at| at.elapsed() < FAILED_PROFILE_RETRY);
                         let preferred_ready = self
@@ -760,6 +789,8 @@ impl LiveCaptureSupervisor {
         args.push(pattern);
 
         let _ = fs::create_dir_all(&self.ring_dir);
+        #[cfg(windows)]
+        self.cache.prepare(&self.ring_dir, next_gen, 0);
         let mut cmd = Command::new(ffmpeg);
         cmd.current_dir(&self.ring_dir)
             .args(&args)
@@ -872,7 +903,7 @@ impl LiveCaptureSupervisor {
                 if let Some((seg_gen, seq)) = parse_segment_name(fname) {
                     if !gens.contains(&seg_gen) {
                         let _ = fs::remove_file(path);
-                    } else if let Ok(meta) = entry.metadata() {
+                    } else if let Some(meta) = segment_metadata(&entry) {
                         segs.push(RingSegment {
                             generation: seg_gen,
                             seq,
@@ -952,6 +983,12 @@ impl LiveCaptureSupervisor {
         };
 
         let cur_gen = self.generation;
+        #[cfg(windows)]
+        {
+            // Unlink expired files before releasing their cache handles.
+            self.cache
+                .sync(&self.ring_dir, &kept, cur_gen, self.child.is_some());
+        }
         kept.into_iter()
             .filter(|s| s.generation == cur_gen)
             .collect()
@@ -1171,6 +1208,24 @@ fn update_segment_progress(
     progressed
 }
 
+/// Both the supervisor and the independent save worker must agree about
+/// which segment is open. Never count an unused cache reservation as a frame.
+fn segment_metadata(entry: &fs::DirEntry) -> Option<fs::Metadata> {
+    let meta = entry.metadata().ok()?;
+    if !meta.is_file() || meta.is_symlink() {
+        return None;
+    }
+    #[cfg(windows)]
+    if meta.len() <= 1 {
+        // NTFS can lag behind on directory metadata while a file is open.
+        let live = fs::File::open(entry.path())
+            .and_then(|f| f.metadata())
+            .ok()?;
+        return (live.len() != 1).then_some(live);
+    }
+    Some(meta)
+}
+
 /// Segments of the given capture runs, in recording order.
 fn list_ring_segments(ring_dir: &Path, generations: &[u64]) -> Vec<RingSegment> {
     let mut segs = Vec::new();
@@ -1187,7 +1242,7 @@ fn list_ring_segments(ring_dir: &Path, generations: &[u64]) -> Vec<RingSegment> 
             if !generations.contains(&generation) {
                 continue;
             }
-            if let Ok(meta) = entry.metadata() {
+            if let Some(meta) = segment_metadata(&entry) {
                 segs.push(RingSegment {
                     generation,
                     seq,
@@ -2015,15 +2070,28 @@ fn assemble_capture_args(
             "metadata=mode=add:key=tc:value=start:enable='eq(n,0)',",
             r"metadata=mode=print:key=tc:file='pipe\:1':direct=1:enable='eq(n,0)',",
         );
-        if let Some(index) = args.iter().position(|arg| arg == "-filter_complex") {
+        if profile.separate_d3d_input() {
+            if let Some(index) = args.iter().position(|arg| arg == "-i") {
+                let source = &mut args[index + 1];
+                source.push(',');
+                source.push_str(FIRST_FRAME.trim_end_matches(','));
+            }
+        } else if let Some(index) = args.iter().position(|arg| arg == "-filter_complex") {
             let graph = &mut args[index + 1];
             if let Some(pos) = graph.find(',') {
                 graph.insert_str(pos + 1, FIRST_FRAME);
             }
         }
     }
-    args.extend(audio_inputs);
-    let game = profile.video_inputs;
+    let game = if profile.separate_d3d_input() {
+        // Keep global options first. The independent lavfi source is stream 4.
+        let index = args.iter().position(|a| a == "-f").expect("lavfi input");
+        args.splice(index..index, audio_inputs);
+        0
+    } else {
+        args.extend(audio_inputs);
+        profile.video_inputs
+    };
     let voice = game + 1;
     let system = game + 2;
     let mic = game + 3;
@@ -2183,6 +2251,37 @@ fn hdr_sources(
     } else {
         [("DXGI", dxgi), ("WGC", wgc)]
     }
+}
+
+/// Keep tone-mapped NV12 on the GPU. The FP16 transfer before libplacebo
+/// remains necessary with the bundled FFmpeg. Separate Vulkan planes let
+/// CUDA import both NV12 planes without downloading them to the host.
+/// Only the default adapter can be selected reliably inside a lavfi input.
+#[cfg(any(target_os = "windows", test))]
+fn nvenc_tonemap_input(graph: &str) -> Option<Vec<String>> {
+    let (source, conversion) = graph.split_once(',')?;
+    if !source.starts_with("ddagrab=")
+        || !conversion.starts_with("hwdownload,format=rgbaf16le,libplacebo=")
+    {
+        return None;
+    }
+    let conversion = conversion.strip_suffix("[v]")?;
+    let mut args = base_args();
+    args.extend([
+        "-init_hw_device".into(),
+        "vulkan=tc:NVIDIA,disable_multiplane=1".into(),
+        "-filter_hw_device".into(),
+        "tc".into(),
+        "-f".into(),
+        "lavfi".into(),
+        "-thread_queue_size".into(),
+        "2".into(),
+        "-i".into(),
+        source.into(),
+        "-filter_complex".into(),
+        format!("[4:v]{conversion},format=vulkan,hwupload=derive_device=cuda,format=cuda[v]"),
+    ]);
+    Some(args)
 }
 
 /// Direct NVENC consumes the D3D11 texture. Avoid both the full-frame FP16
@@ -2485,7 +2584,7 @@ fn build_capture_profiles(
                                  dithering=none:downscaler=bilinear:upscaler=bilinear:deband=false[v]"
                             );
                             let mut input_args = dda_args.clone();
-                            input_args.extend(["-filter_complex".into(), filter]);
+                            input_args.extend(["-filter_complex".into(), filter.clone()]);
                             let mut video_args = video_encode_args(
                                 None,
                                 fps,
@@ -2502,6 +2601,23 @@ fn build_capture_profiles(
                                 "-color_range".into(),
                                 "tv".into(),
                             ]);
+                            if backend == EncoderBackend::Nvenc && adapter_idx == 0 {
+                                if let Some(bridge) = nvenc_tonemap_input(&filter) {
+                                    profiles.push(CaptureProfile {
+                                        label: format!(
+                                            "Windows DXGI HDR->SDR CUDA (monitor {output_idx}, {:.0} nits) + {enc}",
+                                            hdr_info.sdr_white_nits
+                                        ),
+                                        input_args: bridge,
+                                        video_inputs: 1,
+                                        video_map: "[v]".into(),
+                                        video_args: video_args.clone(),
+                                        anchor: AudioAnchor::FfmpegStart,
+                                        backend,
+                                        codec,
+                                    });
+                                }
+                            }
                             profiles.push(CaptureProfile {
                                 label: format!(
                                     "Windows {kind} HDR->SDR GPU (monitor {output_idx}, {:.0} nits) + {enc}",
@@ -2927,6 +3043,55 @@ mod tests {
     }
 
     #[test]
+    fn nvenc_bridge_keeps_hdr_conversion_and_first_frame_audio_sync() {
+        let [(_, source), (_, wgc)] = hdr_sources(0, 1, 60, None, None);
+        let tone = "libplacebo=format=nv12:colorspace=bt709:tonemapping=bt.2390:contrast=0.2000";
+        let graph = format!("{source},{tone}[v]");
+        assert!(nvenc_tonemap_input(&format!("{wgc},{tone}[v]")).is_none());
+        let profile = CaptureProfile {
+            label: "bridge".into(),
+            input_args: nvenc_tonemap_input(&graph).unwrap(),
+            video_inputs: 1,
+            video_map: "[v]".into(),
+            video_args: video_encode_args(None, 60, "h264_nvenc", vec![]),
+            anchor: AudioAnchor::FfmpegStart,
+            backend: EncoderBackend::Nvenc,
+            codec: VideoCodec::H264,
+        };
+        let args = assemble_capture_args(&profile, vec!["audio".into()], 192).join(" ");
+        assert!(args.contains("audio -f lavfi"));
+        assert!(args.contains("output_fmt=16bit,metadata=mode=add"));
+        assert_eq!(args.matches("metadata=mode=print").count(), 1);
+        assert!(args.contains(&format!("[4:v]hwdownload,format=rgbaf16le,{tone},format=vulkan,hwupload=derive_device=cuda,format=cuda[v]")));
+        assert!(args.contains("[0:a][1:a][2:a][3:a]amix"));
+        assert!(args.contains("-map [v]"));
+        assert!(profile.uses_source("ddagrab="));
+
+        let dir = std::env::temp_dir().join(format!("tc_bridge_{}", std::process::id()));
+        let gpu = GpuCapabilities {
+            adapter_name: "test".into(),
+            available_backends: vec![],
+            supported_codecs: vec![],
+            software_fallback_only: true,
+        };
+        let mut capture = LiveCaptureSupervisor::new(dir.clone(), &AppConfig::default(), &gpu, &[]);
+        let mut standard = profile.clone();
+        standard.label = "standard".into();
+        standard.input_args = vec!["-filter_complex".into(), graph];
+        standard.video_inputs = 0;
+        capture.profiles = vec![profile, standard];
+        // A working device should reacquire on Alt+Tab. An unsupported device
+        // should move directly to the standard path with the same tone map.
+        capture.handle_capture_exit(Some(AVERROR_EXTERNAL), Duration::from_secs(90), true);
+        assert_eq!(capture.active_profile_idx, 0);
+        capture.handle_capture_exit(Some(AVERROR_EXTERNAL), Duration::from_secs(1), false);
+        assert_eq!(capture.active_profile_idx, 1);
+        assert!(capture.active_profile().unwrap().input_args[1].contains(tone));
+        drop(capture);
+        let _ = fs::remove_dir(dir);
+    }
+
+    #[test]
     fn live_nvenc_uses_low_latency_single_pass_with_output_cfr() {
         let args = video_encode_args(None, 60, "h264_nvenc", vec![]).join(" ");
         assert!(args.contains("-fps_mode cfr -r 60"));
@@ -3088,7 +3253,11 @@ mod tests {
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
         };
+        #[cfg(windows)]
+        let mut cache = ring_cache::SegmentCache::new(256);
         for generation in 1..=2u64 {
+            #[cfg(windows)]
+            cache.prepare(&dir, generation, 0);
             let audio_inputs = (1..=4)
                 .flat_map(|i| {
                     [
@@ -3129,6 +3298,7 @@ mod tests {
             first_segment_pts: None,
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
+        assert_eq!(staged.len(), 6);
         let out = dir.join("clip.mp4");
         remux_staged_segments_to_mp4_with_tail_trim(
             &stage,

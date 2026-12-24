@@ -4537,6 +4537,8 @@ dependencies = [
  "truongclips-media",
  "truongclips-platform-mac",
  "truongclips-platform-win",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]

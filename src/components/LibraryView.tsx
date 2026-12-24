@@ -1661,7 +1661,7 @@ export const LibraryView: React.FC = () => {
                           justifyContent: 'center',
                         }}
                       >
-                        <ClipThumb clip={clip} />
+                        {windowVisible && <ClipThumb clip={clip} />}
                         {unseenSet.has(clip.id) && (
                           <NewClipSeenSentinel
                             clipId={clip.id}

@@ -36,6 +36,10 @@ truongclips-media.workspace = true
 truongclips-platform-mac.workspace = true
 truongclips-platform-win.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-app-kit.workspace = true

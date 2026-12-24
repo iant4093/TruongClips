@@ -18,6 +18,35 @@ use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use truongclips_core::AppConfig;
 use updater::UpdaterAppState;
 
+/// Let WebView2 reclaim hidden renderer resources without suspending JS.
+/// Export completion, edits and update events still need to run in the tray.
+#[cfg(windows)]
+fn set_window_memory_target(window: &tauri::WebviewWindow, hidden: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |webview| {
+        // SAFETY: Tauri invokes this closure on the owning UI thread. Query
+        // the interface first so older WebView2 runtimes simply opt out.
+        unsafe {
+            if let Ok(view) = webview
+                .controller()
+                .CoreWebView2()
+                .and_then(|v| v.cast::<ICoreWebView2_19>())
+            {
+                let _ = view.SetMemoryUsageTargetLevel(if hidden {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                });
+            }
+        }
+    });
+}
+
 /// Shows and focuses the main window (tray menu, mini view's Open button).
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -518,7 +547,34 @@ pub fn run() {
             // Intercept window close when `close_to_tray` is enabled so TruongClips stays visible
             // in the system tray and keeps recording replays in the background.
             let win_handle = main_window.clone();
+            #[cfg(windows)]
+            let low_memory = {
+                let hidden = !main_window.is_visible().unwrap_or(true)
+                    || main_window.is_minimized().unwrap_or(false);
+                if hidden {
+                    set_window_memory_target(&main_window, true);
+                }
+                std::sync::atomic::AtomicBool::new(hidden)
+            };
             main_window.on_window_event(move |event| {
+                #[cfg(windows)]
+                {
+                    let hidden = match event {
+                        tauri::WindowEvent::Focused(true) => Some(false),
+                        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(false) => {
+                            Some(
+                                win_handle.is_minimized().unwrap_or(false)
+                                    || !win_handle.is_visible().unwrap_or(true),
+                            )
+                        }
+                        _ => None,
+                    };
+                    if let Some(hidden) = hidden {
+                        if low_memory.swap(hidden, std::sync::atomic::Ordering::Relaxed) != hidden {
+                            set_window_memory_target(&win_handle, hidden);
+                        }
+                    }
+                }
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     let app_handle = win_handle.app_handle();
                     let Some(st) = app_handle.try_state::<AppState>() else {
@@ -532,6 +588,10 @@ pub fn run() {
                     if close_to_tray {
                         api.prevent_close();
                         let _ = win_handle.hide();
+                        #[cfg(windows)]
+                        if !low_memory.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            set_window_memory_target(&win_handle, true);
+                        }
                     }
                 }
             });
