@@ -8,6 +8,23 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use truongclips_core::config::HotkeyConfig;
 
+/// Coalesce foreground changes. Never inspect windows or wait on the recorder
+/// from inside the OS callback.
+pub static FOCUS_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[cfg(windows)]
+unsafe extern "system" fn foreground_changed(
+    _: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _: u32,
+    _: windows::Win32::Foundation::HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    FOCUS_CHANGED.notify_one();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
     SaveReplay,
@@ -249,6 +266,25 @@ pub fn spawn_global_hotkeys(
                 );
             }
 
+            use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
+            };
+            // An out-of-context hook delivers notifications on this existing message loop.
+            let focus = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(foreground_changed),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if focus.0.is_null() {
+                warn!("Foreground notification unavailable, using periodic checks");
+            }
             let mut msg = MSG::default();
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                 if msg.message == WM_HOTKEY {
@@ -287,6 +323,9 @@ pub fn spawn_global_hotkeys(
             }
 
             unregister_all(&mut registered);
+            if !focus.0.is_null() {
+                let _ = unsafe { UnhookWinEvent(focus) };
+            }
             win_hook::uninstall(hook);
 
             fn parse_windows_hotkey(combo: &str) -> Option<(u32, u32)> {

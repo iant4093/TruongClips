@@ -792,7 +792,7 @@ pub fn run() {
                     let newest_opt = tokio::task::spawn_blocking(move || {
                         let st = fetch_app.try_state::<AppState>()?;
                         let db = st.db().lock().ok()?;
-                        db.list_clips(false).ok()?.into_iter().next()
+                        db.newest_active_clip().ok().flatten()
                     })
                     .await
                     .ok()

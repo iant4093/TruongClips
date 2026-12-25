@@ -791,6 +791,18 @@ impl Database {
         })
     }
 
+    /// One indexed lookup for desktop notifications. Break timestamp ties by
+    /// insertion order (created_at has only second precision).
+    pub fn newest_active_clip(&self) -> Result<Option<ClipRecord>, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
+                    duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
+                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at, title
+             FROM clips WHERE deleted_at IS NULL AND created_at =
+             (SELECT MAX(created_at) FROM clips WHERE deleted_at IS NULL)
+             ORDER BY rowid DESC LIMIT 1",[],map_clip_row).optional()?)
+    }
+
     pub fn list_clips(&self, include_deleted: bool) -> Result<Vec<ClipRecord>, DbError> {
         let sql = if include_deleted {
             "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
@@ -2169,6 +2181,29 @@ fn compute_kept_intervals_abs(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn notification_reads_one_active_row_from_large_library() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.newest_active_clip().unwrap().is_none());
+        let clips: Vec<_> = (0..1200)
+            .map(|i| NewClip {
+                file_path: format!("game-{i}.mp4"),
+                created_at: i / 2,
+                ..sample_clip()
+            })
+            .collect();
+        assert_eq!(db.insert_clips_batch(&clips).unwrap(), 1200);
+        let start = std::time::Instant::now();
+        let newest = db.newest_active_clip().unwrap().unwrap();
+        println!("1200 clip notification query {:?}", start.elapsed());
+        assert_eq!(newest.file_path, "game-1199.mp4");
+        db.soft_delete_clip(&newest.id, 999).unwrap();
+        assert_eq!(
+            db.newest_active_clip().unwrap().unwrap().file_path,
+            "game-1198.mp4"
+        );
+    }
 
     fn sample_clip() -> NewClip {
         NewClip {

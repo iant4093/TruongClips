@@ -137,6 +137,7 @@ pub struct DaemonState {
     monitors_cached: Vec<MonitorInfo>,
     active_game: Option<String>,
     game_in_foreground: bool,
+    pause_recovery: Arc<AtomicBool>,
     last_game_seen_at: Option<Instant>,
     capture_target: CaptureTarget,
     privacy_mode: bool,
@@ -231,6 +232,21 @@ fn sweep_stale_daemon_temps(cache_dir: &std::path::Path) {
     }
 }
 
+fn private_window(config: &AppConfig, fg: &ForegroundApp) -> bool {
+    if fg.is_lock_screen {
+        return true;
+    }
+    if !config.daemon.sensitive_window_auto_pause {
+        return false;
+    }
+    let name = fg.display_name.to_ascii_lowercase();
+    let id = fg.executable_or_bundle_id.to_ascii_lowercase();
+    config.daemon.sensitive_window_blacklist.iter().any(|b| {
+        let needle = b.to_ascii_lowercase();
+        !needle.is_empty() && (name.contains(&needle) || id.contains(&needle))
+    })
+}
+
 impl DaemonState {
     pub fn new(config_path: PathBuf) -> Self {
         let data_dir = default_data_dir();
@@ -277,6 +293,7 @@ impl DaemonState {
             monitors_cached,
             active_game: None,
             game_in_foreground: false,
+            pause_recovery: Arc::new(AtomicBool::new(false)),
             last_game_seen_at: None,
             capture_target,
             privacy_mode,
@@ -374,23 +391,7 @@ impl DaemonState {
         // 1. Foreground app & Sensitive-Window Auto-Pause + Post-Exit Buffer Grace Period
         self.game_in_foreground = false;
         if let Some(fg) = probe.fg {
-            let blacklisted = fg.is_lock_screen
-                || self.config.daemon.sensitive_window_auto_pause
-                    && self
-                        .config
-                        .daemon
-                        .sensitive_window_blacklist
-                        .iter()
-                        .any(|b| {
-                            let needle = b.to_ascii_lowercase();
-                            !needle.is_empty()
-                                && (fg.display_name.to_ascii_lowercase().contains(&needle)
-                                    || fg
-                                        .executable_or_bundle_id
-                                        .to_ascii_lowercase()
-                                        .contains(&needle))
-                        });
-
+            let blacklisted = private_window(&self.config, &fg);
             self.sensitive_paused = blacklisted;
             if !blacklisted {
                 // TruongClips itself in full screen is not a game (it would hold exports back).
@@ -415,11 +416,9 @@ impl DaemonState {
                     }
                 }
             }
-        } else {
-            // No focused window (e.g. desktop click / post-UAC / screen unlock) is not a
-            // blacklisted password manager; clear any prior sensitive-window pause.
-            self.sensitive_paused = false;
         }
+        // A focus transition or failed probe can temporarily report no window.
+        // Keep the last privacy decision until a real foreground is observed.
 
         // 2. Low-Disk Safety Brake (uses Option<u64> so 0 bytes free stays paused!)
         // Both the drive clips are saved to and the drive that holds the replay cache count: a
@@ -525,6 +524,13 @@ impl DaemonState {
             self.recorder_state = RecorderState::Buffering;
         }
 
+        self.pause_recovery.store(
+            self.game_in_foreground
+                || self.sensitive_paused
+                || self.low_disk_paused
+                || self.recorder_state == RecorderState::RecordingSession,
+            Ordering::Release,
+        );
         // 6. Prune stale pending bookmarks
         let max_bm_age = Duration::from_secs(u64::from(self.config.buffer.duration_secs) + 30);
         self.pending_bookmarks
@@ -732,11 +738,16 @@ fn persist_pending(
 }
 
 // Idempotent even if the daemon exited between committing the row and deleting the receipt.
-fn retry_pending(dir: &std::path::Path, db_path: &std::path::Path) -> u64 {
+fn retry_pending(
+    dir: &std::path::Path,
+    db_path: &std::path::Path,
+    pending: &mut std::collections::HashSet<String>,
+) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut added = 0;
+    let mut busy = false;
     for entry in entries
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
@@ -756,17 +767,19 @@ fn retry_pending(dir: &std::path::Path, db_path: &std::path::Path) -> u64 {
         {
             continue;
         }
+        pending.insert(truongclips_core::db::clip_path_key(&clip.file_path));
+        if busy || added >= 8 {
+            continue;
+        }
         let Ok(row) = Database::open_for_capture(db_path)
             .and_then(|db| db.insert_clip_with_bookmarks(&clip, &rows))
         else {
-            break;
+            busy = true;
+            continue;
         };
         let _ = std::fs::remove_file(entry.path());
         if row.is_some() {
             added += 1;
-        }
-        if added >= 8 {
-            break;
         }
     }
     added
@@ -887,65 +900,168 @@ fn dvr_name(name: &str) -> Option<(&str, chrono::NaiveDateTime)> {
 }
 
 static RECOVERED: AtomicU64 = AtomicU64::new(0);
-fn reconcile_recordings(root: &std::path::Path, state: &RwLock<DaemonState>) {
-    use truongclips_core::db::clip_path_key;
-    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
-        return;
+// A single idle scan per output folder. Keep the unprocessed tail across
+// batches and pauses. Only consider files predating this daemon instance.
+struct RecoveryScan {
+    started: std::time::SystemTime,
+    root: Option<PathBuf>,
+    work: Vec<PathBuf>,
+    published: std::collections::HashSet<PathBuf>,
+}
+impl RecoveryScan {
+    fn new() -> Self {
+        Self {
+            started: std::time::SystemTime::now(),
+            root: None,
+            work: Vec::new(),
+            published: Default::default(),
+        }
     }
-    let Ok(db) = Database::open_for_capture(&default_db_path()) else {
-        return;
-    };
-    let Ok(known) = db.all_clip_path_keys() else {
-        return;
-    };
-    let mut dirs = vec![root.to_owned()];
-    let mut attempted = 0;
-    while let Some(dir) = dirs.pop() {
-        if !state
-            .try_read()
-            .is_ok_and(|s| !s.game_in_foreground && !s.shutting_down)
-        {
+
+    fn discover(
+        &mut self,
+        root: &std::path::Path,
+        db: &Database,
+        pending: &std::collections::HashSet<String>,
+        cancel: &AtomicBool,
+    ) {
+        use truongclips_core::db::clip_path_key;
+        if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let Ok(known) = db.all_clip_path_keys() else {
+            return;
         };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
+        let mut dirs = vec![root.to_owned()];
+        let mut work = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                if dir == root {
+                    return;
+                }
                 continue;
             };
-            if kind.is_dir() && dir == root {
-                dirs.push(entry.path());
-                continue;
+            for entry in entries.flatten() {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() && dir == root {
+                    dirs.push(entry.path());
+                    continue;
+                }
+                if !kind.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".session.mkv") && dvr_name(name).is_none() {
+                    continue;
+                }
+                let key = clip_path_key(&path.to_string_lossy());
+                if known.contains(&key) || pending.contains(&key) {
+                    continue;
+                }
+                if entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t < self.started)
+                {
+                    work.push(path);
+                }
             }
-            if !kind.is_file() {
-                continue;
+        }
+        self.root = Some(root.to_owned());
+        self.work = work;
+    }
+
+    fn batch(
+        &mut self,
+        root: &std::path::Path,
+        db_path: &std::path::Path,
+        pending: &std::collections::HashSet<String>,
+        cancel: &AtomicBool,
+    ) -> u64 {
+        if cancel.load(Ordering::Acquire) {
+            return 0;
+        }
+        if self.root.as_deref() == Some(root) && self.work.is_empty() {
+            return 0;
+        }
+        let Ok(db) = Database::open_for_capture(db_path) else {
+            return 0;
+        };
+        if self.root.as_deref() != Some(root) {
+            self.discover(root, &db, pending, cancel);
+            if self.root.as_deref() != Some(root) {
+                return 0;
             }
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some((game, stamp)) = dvr_name(name) else {
+        }
+        let mut added = 0;
+        for _ in 0..16 {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(source) = self.work.pop() else { break };
+            let Some(name) = source.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let path = entry.path();
-            if known.contains(&clip_path_key(&path.to_string_lossy())) {
+            let Ok(meta) = std::fs::symlink_metadata(&source) else {
                 continue;
-            }
-            if !entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(60))
+            };
+            if !meta.is_file()
+                || (!self.published.contains(&source)
+                    && !meta.modified().is_ok_and(|t| t < self.started))
             {
                 continue;
             }
-            if attempted >= 16
-                || !state
-                    .try_read()
-                    .is_ok_and(|s| !s.game_in_foreground && !s.shutting_down)
-            {
-                return;
+            let path = match name.strip_suffix(".session.mkv") {
+                Some(stem) => source.with_file_name(format!("{stem}.mp4")),
+                None => source.clone(),
+            };
+            let key = truongclips_core::db::clip_path_key(&path.to_string_lossy());
+            if pending.contains(&key) {
+                continue;
             }
-            attempted += 1;
-            let Ok(p) = truongclips_media::probe_clip(&path) else {
+            if path != source {
+                if std::fs::symlink_metadata(&path).is_ok()
+                    || !matches!(db.find_clip_id_by_path(&path.to_string_lossy()), Ok(None))
+                {
+                    continue;
+                }
+                if let Err(e) =
+                    crate::capture_engine::recover_interrupted_session(&source, &path, cancel)
+                {
+                    if cancel.load(Ordering::Acquire) {
+                        self.work.push(source);
+                        break;
+                    }
+                    warn!("Session recovery left the original in place: {e}");
+                    continue;
+                }
+                self.published.insert(path.clone());
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let (game, stamp) = dvr_name(name).unwrap_or_else(|| {
+                let time: chrono::DateTime<Local> = meta.modified().unwrap_or(self.started).into();
+                let game = path
+                    .parent()
+                    .filter(|dir| *dir != root)
+                    .and_then(|p| p.file_name()?.to_str())
+                    .unwrap_or("Desktop");
+                (game, time.naive_local())
+            });
+            let Ok(p) = truongclips_media::probe_clip_cancellable(&path, Some(cancel)) else {
+                if cancel.load(Ordering::Acquire) {
+                    self.work.push(path);
+                    break;
+                }
                 continue;
             };
             if p.width <= 0 || p.duration_ms <= 0 {
@@ -971,22 +1087,30 @@ fn reconcile_recordings(root: &std::path::Path, state: &RwLock<DaemonState>) {
                 tracks_json: serde_json::to_string(&p.tracks).unwrap_or_default(),
                 health_json: "{}".into(),
             };
-            if let Ok(Some(_)) = db.insert_clip_ignore_duplicate(&clip) {
-                RECOVERED.fetch_add(1, Ordering::Relaxed);
+
+            match db.insert_clip_ignore_duplicate(&clip) {
+                Ok(Some(_)) => added += 1,
+                Ok(None) => {}
+                Err(_) => {
+                    self.work.push(path);
+                    break;
+                }
             }
         }
+        added
     }
 }
 
-async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
+async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
     let (output_dir, ring_dir, do_slow_poll) = {
         let guard = state.read().await;
         if guard.shutting_down {
             return;
         }
-        let slow = guard
-            .last_slow_poll
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        let slow = !focus_only
+            && guard
+                .last_slow_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
         (
             guard.config.output_dir.clone(),
             guard.capture.ring_dir().to_path_buf(),
@@ -997,9 +1121,8 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
     // Execute all potentially blocking OS probes off the Tokio runtime and without holding any lock!
     // Disk free-space queries run on the 10 s slow poll (instead of every 2 s) so sleeping external
     // USB HDDs aren't constantly spun up and a stalled mapped drive can't stall the 2 s watchdog.
-    let probe = tokio::task::spawn_blocking(move || {
+    let mut probe = tokio::task::spawn_blocking(move || {
         let detector = platform_detector();
-        let fg = detector.foreground_app().ok().flatten();
         let (volume, cache_volume, slow_poll) = if do_slow_poll {
             let vol = detector.resolve_volume_for_path(&output_dir).ok().flatten();
             let cache_vol = detector
@@ -1027,19 +1150,36 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
             (None, None, None)
         };
         WatcherProbeResult {
-            fg,
+            fg: detector.foreground_app().ok().flatten(),
             volume,
             cache_volume,
             slow_poll,
         }
-    })
-    .await;
+    });
+    // A slow volume (including a disconnected output drive) must not queue
+    // privacy events behind a free-space check. Keep a single slow poll alive.
+    let mut interrupted = false;
+    loop {
+        tokio::select! {
+            result=&mut probe=>{
+                let Ok(mut data)=result else{return};
+                if interrupted {
+                    data.fg=tokio::task::spawn_blocking(||platform_detector().foreground_app().ok().flatten()).await.ok().flatten();
+                }
+                apply_watcher_result(state,data).await;
+                break;
+            }
+            _=crate::hotkeys::FOCUS_CHANGED.notified(), if do_slow_poll=>{
+                interrupted=true;
+                let fg=tokio::task::spawn_blocking(||platform_detector().foreground_app().ok().flatten()).await.ok().flatten();
+                apply_watcher_result(state,WatcherProbeResult{fg,volume:None,cache_volume:None,slow_poll:None}).await;
+            }
+        }
+    }
+}
 
-    let Ok(probe) = probe else {
-        return;
-    };
-
-    let (mut effects, _watcher_job, _watcher_fin, cancel_remux) = {
+async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherProbeResult) {
+    let (mut effects, watcher_job, watcher_fin, cancel_remux) = {
         let mut guard = state.write().await;
         if guard.shutting_down {
             return;
@@ -1064,88 +1204,96 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         (eff, job_guard, fin_guard, Arc::clone(&guard.cancel_remux))
     };
 
-    // Signal the session before waiting for the replay process to drain.
-    if let Some((child, _, _, _)) = effects.session_to_finalize.as_mut() {
-        if let Some(mut input) = child.stdin.take() {
-            use std::io::Write;
-            let _ = input.write_all(b"q\n");
+    if watcher_job.is_none() {
+        return;
+    }
+    // Keep listening for privacy events while old workers flush or large sessions
+    // remux. Job guards still keep shutdown and macOS capture restart serialized.
+    tokio::spawn(async move {
+        let _guards = (watcher_job, watcher_fin);
+        // Signal the session before waiting for the replay process to drain.
+        if let Some((child, _, _, _)) = effects.session_to_finalize.as_mut() {
+            if let Some(mut input) = child.stdin.take() {
+                use std::io::Write;
+                let _ = input.write_all(b"q\n");
+            }
         }
-    }
-    // Stop detached FFmpeg children, drop SleepGuard, or finalize/salvage recordings off-lock.
-    if !effects.ring_children_to_stop.is_empty()
-        || effects.orphaned_ring_child.is_some()
-        || effects.sleep_guard_to_drop.is_some()
-    {
-        let children = effects.ring_children_to_stop;
-        let c2 = effects.orphaned_ring_child;
-        let sg = effects.sleep_guard_to_drop;
-        let _ = tokio::task::spawn_blocking(move || {
-            for child in children {
-                child.stop_blocking();
-            }
-            if let Some(child) = c2 {
-                child.stop_blocking();
-            }
-            drop(sg);
-        })
-        .await;
-    }
-    let mut bookmarks_opt = Some(effects.bookmarks);
-    let mut session_res_opt = effects.session_dest_reservation;
-    let saved_at = effects.saved_at;
-    if let Some(session_handle) = effects.session_to_finalize {
-        let (w, h, fps, delivery) = effects.meta;
-        let bms = bookmarks_opt.take().unwrap_or_default();
-        let res_guard = session_res_opt.take();
-        let cancel_flag = Arc::clone(&cancel_remux);
-        let _ = tokio::task::spawn_blocking(move || {
-            let _dest_res = res_guard;
-            if let Ok(Some((dest, game))) =
-                finalize_session_recording(session_handle, Some(&cancel_flag))
-            {
-                let _ = index_saved_clip_detached(
-                    &dest,
-                    &game,
-                    w,
-                    h,
-                    fps,
-                    delivery,
-                    bms,
-                    saved_at,
-                    Some(&cancel_flag),
-                );
-            }
-        })
-        .await;
-    }
-    if let Some((fatal_child, temp_mkv, dest_mp4, game)) = effects.crashed_session_to_salvage {
-        let (w, h, fps, delivery) = effects.meta;
-        let bms = bookmarks_opt.take().unwrap_or_default();
-        let res_guard = session_res_opt.take();
-        let cancel_flag = Arc::clone(&cancel_remux);
-        let _ = tokio::task::spawn_blocking(move || {
-            let _dest_res = res_guard;
-            if let Some(child) = fatal_child {
-                stop_child_blocking(child);
-            }
-            if let Ok(Some((dest, g))) =
-                salvage_session_mkv(temp_mkv, dest_mp4, game, Some(&cancel_flag))
-            {
-                let _ = index_saved_clip_detached(
-                    &dest,
-                    &g,
-                    w,
-                    h,
-                    fps,
-                    delivery,
-                    bms,
-                    saved_at,
-                    Some(&cancel_flag),
-                );
-            }
-        })
-        .await;
-    }
+        // Stop detached FFmpeg children, drop SleepGuard, or finalize/salvage recordings off-lock.
+        if !effects.ring_children_to_stop.is_empty()
+            || effects.orphaned_ring_child.is_some()
+            || effects.sleep_guard_to_drop.is_some()
+        {
+            let children = effects.ring_children_to_stop;
+            let c2 = effects.orphaned_ring_child;
+            let sg = effects.sleep_guard_to_drop;
+            let _ = tokio::task::spawn_blocking(move || {
+                for child in children {
+                    child.stop_blocking();
+                }
+                if let Some(child) = c2 {
+                    child.stop_blocking();
+                }
+                drop(sg);
+            })
+            .await;
+        }
+        let mut bookmarks_opt = Some(effects.bookmarks);
+        let mut session_res_opt = effects.session_dest_reservation;
+        let saved_at = effects.saved_at;
+        if let Some(session_handle) = effects.session_to_finalize {
+            let (w, h, fps, delivery) = effects.meta;
+            let bms = bookmarks_opt.take().unwrap_or_default();
+            let res_guard = session_res_opt.take();
+            let cancel_flag = Arc::clone(&cancel_remux);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _dest_res = res_guard;
+                if let Ok(Some((dest, game))) =
+                    finalize_session_recording(session_handle, Some(&cancel_flag))
+                {
+                    let _ = index_saved_clip_detached(
+                        &dest,
+                        &game,
+                        w,
+                        h,
+                        fps,
+                        delivery,
+                        bms,
+                        saved_at,
+                        Some(&cancel_flag),
+                    );
+                }
+            })
+            .await;
+        }
+        if let Some((fatal_child, temp_mkv, dest_mp4, game)) = effects.crashed_session_to_salvage {
+            let (w, h, fps, delivery) = effects.meta;
+            let bms = bookmarks_opt.take().unwrap_or_default();
+            let res_guard = session_res_opt.take();
+            let cancel_flag = Arc::clone(&cancel_remux);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _dest_res = res_guard;
+                if let Some(child) = fatal_child {
+                    stop_child_blocking(child);
+                }
+                if let Ok(Some((dest, g))) =
+                    salvage_session_mkv(temp_mkv, dest_mp4, game, Some(&cancel_flag))
+                {
+                    let _ = index_saved_clip_detached(
+                        &dest,
+                        &g,
+                        w,
+                        h,
+                        fps,
+                        delivery,
+                        bms,
+                        saved_at,
+                        Some(&cancel_flag),
+                    );
+                }
+            })
+            .await;
+        }
+    });
 }
 
 async fn save_replay_inner(
@@ -2183,6 +2331,18 @@ async fn dispatch_request(
                         let handle = if cfg!(test) {
                             None
                         } else {
+                            // The foreground may have changed while probing devices or
+                            // releasing the macOS ring. Recheck before opening the screen.
+                            if platform_detector()
+                                .foreground_app()
+                                .ok()
+                                .flatten()
+                                .is_some_and(|fg| private_window(&config, &fg))
+                            {
+                                return Err(
+                                    "Close the private window before recording.".to_string()
+                                );
+                            }
                             Some(spawn_session_recording_off_lock(
                                 dest_res.path.clone(),
                                 game,
@@ -2413,6 +2573,7 @@ async fn dispatch_request(
             ) = {
                 let mut guard = state.write().await;
                 guard.shutting_down = true;
+                guard.pause_recovery.store(true, Ordering::Release);
                 guard.wake_listener = None;
                 guard.cancel_snapshots.store(true, Ordering::Release);
                 guard.recorder_state = RecorderState::Idle;
@@ -2755,7 +2916,7 @@ async fn init_daemon_runtime(
     let watcher_task = tokio::spawn(async move {
         #[cfg(windows)]
         let mut last_window = 0usize;
-        let mut scan_needed = true;
+        let recovery = Arc::new(std::sync::Mutex::new(RecoveryScan::new()));
         let mut retry_timer = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(5),
             Duration::from_secs(15),
@@ -2779,28 +2940,30 @@ async fn init_daemon_runtime(
                         let guard = watcher_state.read().await;
                         if !guard.shutting_down {
                             let job = JobGuard::acquire(&guard.in_flight_jobs);
-                            let scan = scan_needed && !guard.game_in_foreground && !guard.sensitive_paused;
-                            let root = scan.then(||guard.config.output_dir.clone());
-                            let monitor=Arc::clone(&watcher_state);
-                            scan_needed &= !scan;
+                            let scan=Arc::clone(&recovery);
+                            let root=guard.config.output_dir.clone();
+                            let cancel=Arc::clone(&guard.pause_recovery);
                             retry_task = Some(tokio::task::spawn_blocking(move || {
                                 let _job=job;
-                                let dir=default_data_dir().join("pending-clips");
-                                let n=retry_pending(&dir,&default_db_path());
+                                let mut pending=std::collections::HashSet::new();
+                                let db=default_db_path();
+                                let n=retry_pending(&default_data_dir().join("pending-clips"),&db,&mut pending);
                                 if n>0 {CLIPS_SAVED.fetch_add(n,Ordering::Relaxed);}
-                                // Pending records have richer metadata and bookmarks. Never
-                                // race their retry with the legacy DVR file sweep.
-                                if let Some(root)=root {
-                                    if !std::fs::read_dir(dir).is_ok_and(|mut d|d.any(|e|e.is_ok_and(|e|e.path().extension().is_some_and(|ext|ext=="json")))){
-                                        reconcile_recordings(&root, &monitor);
-                                    }
+                                if let Ok(mut scan)=scan.lock(){
+                                    let n=scan.batch(&root,&db,&pending,&cancel);
+                                    if n>0 {RECOVERED.fetch_add(n,Ordering::Relaxed);}
                                 }
                             }));
                         }
                     }
                 }
+                _ = crate::hotkeys::FOCUS_CHANGED.notified() => {
+                    run_watcher_cycle(&watcher_state,true).await;
+                    #[cfg(windows)]
+                    { last_window=unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as usize; }
+                }
                 _ = interval.tick() => {
-                    run_watcher_cycle(&watcher_state).await;
+                    run_watcher_cycle(&watcher_state,false).await;
                 }
                 // A fullscreen transition can invalidate DXGI twice within a
                 // second. Poll only the process handle, leaving disk scans and
@@ -2816,7 +2979,7 @@ async fn init_daemon_runtime(
                         let changed = window != last_window;
                         last_window = window;
                         if exited || changed {
-                            run_watcher_cycle(&watcher_state).await;
+                            run_watcher_cycle(&watcher_state,true).await;
                             interval.reset();
                         }
                     }
@@ -2850,6 +3013,7 @@ async fn finalize_daemon_shutdown(
     ) = {
         let mut guard = state.write().await;
         guard.shutting_down = true;
+        guard.pause_recovery.store(true, Ordering::Release);
         guard.wake_listener = None;
         guard.cancel_snapshots.store(true, Ordering::Release);
         guard.recorder_state = RecorderState::Idle;
@@ -3460,9 +3624,74 @@ mod tests {
                 slow_poll: None,
             });
             assert_ne!(state.recorder_state, RecorderState::RecordingSession);
+            assert!(state.sensitive_paused);
+            let _ = state.apply_watcher_probe(WatcherProbeResult {
+                fg: Some(ForegroundApp {
+                    pid: 43,
+                    executable_or_bundle_id: "ordinary.exe".into(),
+                    display_name: "Test".into(),
+                    window_title: String::new(),
+                    is_fullscreen: false,
+                    is_lock_screen: false,
+                }),
+                volume: None,
+                cache_volume: None,
+                slow_poll: None,
+            });
             assert_eq!(state.should_pause_ring(), !enabled);
         }
         drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn interrupted_scan_resumes_past_sixteen_and_skips_only_pending_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "tc-batch-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_micros()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("db.sqlite");
+        let src = root.join("sample.mp4");
+        truongclips_media::run_ffmpeg(&[
+            "-v".into(),
+            "error".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "color=s=64x64:d=0.5".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            src.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let mut pending = std::collections::HashSet::new();
+        for n in 0..20 {
+            let dest = root.join(format!("Test 2026.12.21 - 13.14.15.{n:02}.DVR.mp4"));
+            std::fs::copy(&src, &dest).unwrap();
+            if n == 0 {
+                pending.insert(truongclips_core::db::clip_path_key(&dest.to_string_lossy()));
+            }
+        }
+        let mut scan = RecoveryScan::new();
+        scan.started += Duration::from_secs(1);
+        let pause = AtomicBool::new(false);
+        assert_eq!(scan.batch(&root, &db, &pending, &pause), 16);
+        pause.store(true, Ordering::Release);
+        assert_eq!(scan.batch(&root, &db, &pending, &pause), 0);
+        pause.store(false, Ordering::Release);
+        assert_eq!(scan.batch(&root, &db, &pending, &pause), 3);
+        assert_eq!(scan.batch(&root, &db, &pending, &pause), 0);
+        assert_eq!(
+            Database::open(&db)
+                .unwrap()
+                .list_clips(false)
+                .unwrap()
+                .len(),
+            19
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3508,10 +3737,10 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(retry_pending(&dir, &db_path), 0);
+        assert_eq!(retry_pending(&dir, &db_path, &mut Default::default()), 0);
         std::fs::write(&path, b"vid").unwrap();
-        assert_eq!(retry_pending(&dir, &db_path), 1);
-        assert_eq!(retry_pending(&dir, &db_path), 0);
+        assert_eq!(retry_pending(&dir, &db_path, &mut Default::default()), 1);
+        assert_eq!(retry_pending(&dir, &db_path, &mut Default::default()), 0);
         let db = Database::open(&db_path).unwrap();
         let id = db.find_clip_id_by_path(&clip.file_path).unwrap().unwrap();
         assert_eq!(db.list_bookmarks(&id).unwrap().len(), 1);

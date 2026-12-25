@@ -1295,6 +1295,26 @@ fn segment_metadata(entry: &fs::DirEntry) -> Option<fs::Metadata> {
     Some(meta)
 }
 
+// FFmpeg splits sequentially. While waiting for rollover, probe one path
+// instead of enumerating and sorting up to 1,800 files every 80 ms.
+fn next_segment(path: &Path, generation: u64) -> Option<PathBuf> {
+    let (g, seq) = parse_segment_name(path.file_name()?.to_str()?)?;
+    let next = if g == generation {
+        seq.checked_add(1)?
+    } else {
+        0
+    };
+    Some(path.with_file_name(format!("seg_g{generation:06}_{next:06}.mkv")))
+}
+
+fn segment_opened(path: &Path) -> bool {
+    // One-byte Windows lookahead reservations are not live segments.
+    // Query the handle because NTFS directory lengths can be stale.
+    fs::File::open(path)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|m| m.is_file() && m.len() != 1)
+}
+
 /// Segments of the given capture runs, in recording order.
 fn list_ring_segments(ring_dir: &Path, generations: &[u64]) -> Vec<RingSegment> {
     let mut segs = Vec::new();
@@ -1385,71 +1405,58 @@ pub fn stage_remux_segments_with_timing(
 
     let mut last_segment_media_end_secs: Option<f64> = None;
     if snap.is_capturing {
-        let in_progress = segments.last().cloned();
         let mut finished = false;
         if wait_for_current_segment {
-            if let Some(target_end) = target_media_end_secs {
-                // Wait until a finalized segment (strictly before the currently open last segment)
-                // covers `target_end` in media PTS time. Re-parse the CSV only when its metadata
-                // changes so polling never wastes CPU/IO.
-                let csv_path = snap
-                    .ring_dir
-                    .join(format!("segments_g{:06}.csv", snap.current_generation));
-                let mut last_csv_sig: Option<(u64, Option<std::time::SystemTime>)> = None;
-                let mut rel_ends = HashMap::new();
-                let deadline =
-                    Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
-                loop {
-                    let now = list();
-                    if now.len() >= 2 {
-                        let sig = fs::metadata(&csv_path)
-                            .ok()
-                            .map(|m| (m.len(), m.modified().ok()));
-                        if sig != last_csv_sig {
-                            rel_ends = read_segment_csv_rel_ends(
-                                &snap.ring_dir,
-                                snap.current_generation,
-                                snap.first_segment_pts,
-                            );
-                            last_csv_sig = sig;
-                        }
-                        let finalized = &now[..now.len() - 1];
-                        if let Some((idx, end_secs)) =
-                            finalized.iter().enumerate().find_map(|(i, p)| {
-                                let name = p.file_name()?.to_str()?;
-                                let end = rel_ends.get(name).copied()?;
-                                (end >= target_end).then_some((i, end))
-                            })
-                        {
-                            segments = now[..=idx].to_vec();
-                            last_segment_media_end_secs = Some(end_secs);
-                            finished = true;
-                            break;
-                        }
-                    }
-                    if Instant::now() >= deadline {
+            let csv_path = snap
+                .ring_dir
+                .join(format!("segments_g{:06}.csv", snap.current_generation));
+            let deadline = Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
+            let mut check_timing = true;
+            let mut last_sig = None;
+            let mut next = segments
+                .last()
+                .and_then(|p| next_segment(p, snap.current_generation));
+            loop {
+                let rolled = next.as_deref().is_some_and(segment_opened);
+                if rolled {
+                    segments = list();
+                    next = segments
+                        .last()
+                        .and_then(|p| next_segment(p, snap.current_generation));
+                    if target_media_end_secs.is_none() && segments.len() > 1 {
+                        segments.pop();
+                        finished = true;
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(80));
                 }
-            } else {
-                let deadline =
-                    Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
-                while Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(80));
-                    let now = list();
-                    // FFmpeg opens the next segment only after closing the current one.
-                    if let Some(pos) = in_progress
-                        .as_ref()
-                        .and_then(|p| now.iter().position(|s| s == p))
-                    {
-                        if pos + 1 < now.len() {
-                            segments = now[..=pos].to_vec();
+                if let Some(target) = target_media_end_secs {
+                    let sig = fs::metadata(&csv_path)
+                        .ok()
+                        .map(|m| (m.len(), m.modified().ok()));
+                    if check_timing || rolled || sig != last_sig {
+                        check_timing = false;
+                        last_sig = sig;
+                        let ends = read_segment_csv_rel_ends(
+                            &snap.ring_dir,
+                            snap.current_generation,
+                            snap.first_segment_pts,
+                        );
+                        let finalized = segments.iter().take(segments.len().saturating_sub(1));
+                        if let Some((i, end)) = finalized.enumerate().find_map(|(i, path)| {
+                            let end = *ends.get(path.file_name()?.to_str()?)?;
+                            (end >= target).then_some((i, end))
+                        }) {
+                            segments.truncate(i + 1);
+                            last_segment_media_end_secs = Some(end);
                             finished = true;
                             break;
                         }
                     }
                 }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
             }
         }
         if !finished {
@@ -1850,6 +1857,91 @@ fn remux_staged_segments_internal(
     Ok(segments.len())
 }
 
+fn remux_session(
+    temp_mkv: &Path,
+    tmp_mp4: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-v".into(),
+        "error".into(),
+        "-i".into(),
+        temp_mkv.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:v?".into(),
+        "-map".into(),
+        "0:a?".into(),
+        "-c".into(),
+        "copy".into(),
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+    ];
+    args.extend(truongclips_media::hevc_mp4_tag_args(temp_mkv, cancel));
+    args.extend([
+        "-movflags".into(),
+        "+faststart".into(),
+        tmp_mp4.to_string_lossy().into_owned(),
+    ]);
+    truongclips_media::ffmpeg::run_ffmpeg_background(&args, Duration::from_secs(30 * 60), cancel)
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Recover a previous daemon's session without ever replacing a destination
+/// or deleting the only copy of a damaged recording.
+pub(crate) fn recover_interrupted_session(
+    source: &Path,
+    dest: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err("Destination in use".into());
+    }
+    let before = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
+    if !before.is_file() || before.len() <= 1024 {
+        return Err("Incomplete recording".into());
+    }
+    let probe = truongclips_media::probe_clip_cancellable(source, Some(cancel))
+        .map_err(|e| e.to_string())?;
+    let names = [
+        "All Audio",
+        "Game Audio",
+        "Voice Chat",
+        "System Audio",
+        "Microphone",
+    ];
+    if !probe.tracks.iter().map(|t| t.label.as_str()).eq(names) {
+        return Err("Unrecognized session tracks".into());
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix(".truongclips-recovery-")
+        .suffix(".mp4")
+        .tempfile_in(dest.parent().ok_or("Missing session folder")?)
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    remux_session(source, &tmp, Some(cancel))?;
+    let out =
+        truongclips_media::probe_clip_cancellable(&tmp, Some(cancel)).map_err(|e| e.to_string())?;
+    let after = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
+    if !after.is_file()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || out.width <= 0
+        || out.duration_ms <= 0
+        || out.duration_ms + 250 < probe.duration_ms
+        || out.tracks.len() != probe.tracks.len()
+        || out.codec != probe.codec
+        || out.is_hdr != probe.is_hdr
+        || cancel.load(Ordering::Acquire)
+    {
+        return Err("Recording changed or recovery could not be verified".into());
+    }
+    // Publish without clobbering another save. The source remains as a backup.
+    tmp.persist_noclobber(dest).map_err(|e| e.to_string())
+}
+
 pub fn salvage_session_mkv(
     temp_mkv: PathBuf,
     dest_mp4: PathBuf,
@@ -1862,29 +1954,7 @@ pub fn salvage_session_mkv(
         }
         let tmp_mp4 = make_sibling_temp_mp4(&dest_mp4);
         let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
-        let mut args: Vec<String> = vec![
-            "-y".into(),
-            "-v".into(),
-            "error".into(),
-            "-i".into(),
-            temp_mkv.to_string_lossy().into_owned(),
-            "-map".into(),
-            "0:v?".into(),
-            "-map".into(),
-            "0:a?".into(),
-            "-c".into(),
-            "copy".into(),
-            "-avoid_negative_ts".into(),
-            "make_zero".into(),
-        ];
-        args.extend(truongclips_media::hevc_mp4_tag_args(&temp_mkv, cancel));
-        args.extend([
-            "-movflags".into(),
-            "+faststart".into(),
-            tmp_mp4.to_string_lossy().into_owned(),
-        ]);
-        truongclips_media::run_ffmpeg_cancellable(&args, Duration::from_secs(30 * 60), cancel)
-            .map_err(|e| e.to_string())?;
+        remux_session(&temp_mkv, &tmp_mp4, cancel)?;
         commit_temp_mp4(&tmp_mp4, &dest_mp4)?;
         tmp_guard.disarm();
         let _ = fs::remove_file(&temp_mkv);
@@ -3267,6 +3337,13 @@ mod tests {
         assert_eq!(staged.len(), 2);
         let _ = fs::remove_dir_all(stage);
 
+        let reservation = dir.join("seg_g000003_000001.mkv");
+        fs::write(&reservation, [0]).unwrap();
+        assert!(!segment_opened(&reservation));
+        assert_eq!(
+            next_segment(&dir.join("seg_g000003_000000.mkv"), 3),
+            Some(reservation)
+        );
         // Waiting picks up the in-progress segment once FFmpeg starts the next one.
         let dir2 = dir.clone();
         let writer = std::thread::spawn(move || {
@@ -3277,6 +3354,16 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(staged.len(), 3);
         let _ = fs::remove_dir_all(stage);
+        // A voice request may already be covered by a closed segment.
+        fs::write(
+            dir.join("segments_g000003.csv"),
+            "seg_g000003_000000.mkv,0,2\n",
+        )
+        .unwrap();
+        let staged = stage_remux_segments_with_timing(&snap, true, None, Some(1.4)).unwrap();
+        assert_eq!(staged.last_segment_media_end_secs, Some(2.0));
+        assert_eq!(staged.segments.len(), 3);
+        let _ = fs::remove_dir_all(staged.stage_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3386,6 +3473,25 @@ mod tests {
                 .unwrap();
             assert!(status.success());
         }
+        // Simulate a prior session interrupted before the MKV trailer. Verify
+        // that recovery keeps all five tracks, the original, and existing files.
+        let source = dir.join("Crash.session.mkv");
+        fs::copy(dir.join("seg_g000001_000000.mkv"), &source).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&source).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 24).unwrap();
+        drop(file);
+        let bytes = fs::read(&source).unwrap();
+        let dest = dir.join("Crash.mp4");
+        let cancel = AtomicBool::new(true);
+        assert!(recover_interrupted_session(&source, &dest, &cancel).is_err());
+        assert!(!dest.exists());
+        cancel.store(false, Ordering::Release);
+        recover_interrupted_session(&source, &dest, &cancel).unwrap();
+        let recovered = truongclips_media::probe_clip(&dest).unwrap();
+        assert_eq!(recovered.tracks.len(), 5);
+        assert!(recovered.duration_ms >= 1900);
+        assert_eq!(bytes, fs::read(&source).unwrap());
+        assert!(recover_interrupted_session(&source, &dest, &cancel).is_err());
         let snap = RemuxSnapshot {
             ring_dir: dir.clone(),
             generations: vec![1, 2],

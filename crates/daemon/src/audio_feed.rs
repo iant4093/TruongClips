@@ -1724,3 +1724,47 @@ fn overlapping_mic_feeds_have_one_owner_and_fail_over() {
     assert!(lease.accepts(other, now + Duration::from_millis(200)));
     assert!(!lease.accepts(first, now + Duration::from_millis(210)));
 }
+
+/// Feed a local fixture through the real voice tap, VAD and installed Whisper
+/// model, using a private channel so this can never trigger a desktop recording.
+#[test]
+#[ignore = "needs whisper-cli, TC_TEST_MODEL and TC_TEST_CLIP_THAT_PCM (16 kHz mono s16le)"]
+fn local_voice_phrase_triggers_one_replay() {
+    let (Some(model), Some(file)) = (
+        std::env::var_os("TC_TEST_MODEL"),
+        std::env::var_os("TC_TEST_CLIP_THAT_PCM"),
+    ) else {
+        return;
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let work = tempfile::tempdir().unwrap();
+    let listener = crate::wake_word::WakeListener::start(
+        "Clip that".into(),
+        model.into(),
+        work.path().to_owned(),
+        tx,
+    )
+    .unwrap();
+    let pcm = std::fs::read(file).unwrap();
+    let samples: Vec<_> = pcm
+        .chunks_exact(2)
+        .flat_map(|v| [i16::from_le_bytes([v[0], v[1]]) as f32 / 32768.0; 6])
+        .collect();
+    for packet in samples.chunks(960) {
+        send_to_voice_tap(packet);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while rx.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(crate::hotkeys::HotkeyAction::VoiceSaveReplay { .. })
+        ),
+        "{}",
+        listener.status_note()
+    );
+    assert!(rx.is_empty());
+}

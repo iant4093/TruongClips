@@ -344,6 +344,10 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    #[cfg(target_os = "macos")]
+    truongclips_platform_mac::watch_app_activation(|| {
+        truongclips_daemon::hotkeys::FOCUS_CHANGED.notify_one()
+    });
     let res = run_ipc_server(endpoint, None, shutdown_tx).await;
     #[cfg(target_os = "windows")]
     session_wnd.signal_done_and_close();

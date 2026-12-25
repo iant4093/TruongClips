@@ -3562,15 +3562,7 @@ pub async fn enqueue_and_run_export(
         }
     };
 
-    static EXPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let out_ext = out_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4");
-    let mut tmp_os = out_path.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.{}.tmp.{out_ext}", std::process::id(), seq));
-    let tmp_out_path = PathBuf::from(tmp_os);
+    let tmp_out_path = crate::state::export_temp_path(&out_path, &job.id);
 
     let fonts_dir = state.data_dir().join("fonts");
     let plan = truongclips_media::build_export_plan_with_fonts(

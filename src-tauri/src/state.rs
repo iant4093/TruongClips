@@ -195,6 +195,53 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
+// The exact job ID makes leftover exports identifiable without globbing a
+// user's videos directory or deleting their existing destination.
+pub(crate) fn export_temp_path(output: &Path, id: &str) -> PathBuf {
+    let ext = output.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    output.with_file_name(format!(".truongclips-{id}.tmp.{ext}"))
+}
+
+fn cleanup_interrupted_export(output: &Path, id: &str) {
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+        || !output.is_absolute()
+        || truongclips_core::config::is_unc_or_network_path(output)
+    {
+        return;
+    }
+    let tmp = export_temp_path(output, id);
+    if tmp != output
+        && has_no_symlink_ancestors(&tmp)
+        && fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_file())
+    {
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+#[test]
+fn cleanup_only_removes_the_recorded_jobs_temporary_file() {
+    let root = std::env::temp_dir().join(format!("tc-export-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let out = root.join("original.mp4");
+    let id = "ee457135-3c9d-4903-be8a-9c9fb3b650ae";
+    let tmp = export_temp_path(&out, id);
+    fs::write(&out, b"original").unwrap();
+    fs::write(&tmp, b"temporary").unwrap();
+    cleanup_interrupted_export(&out, "invalid");
+    assert!(tmp.is_file());
+    cleanup_interrupted_export(&out, id);
+    assert!(!tmp.exists());
+    assert_eq!(fs::read(&out).unwrap(), b"original");
+    let _ = fs::remove_dir_all(root);
+}
+
 fn sweep_stale_temp_artifacts(data_dir: &Path) {
     if !has_no_symlink_ancestors(data_dir) || !is_real_dir(data_dir) {
         return;
@@ -335,6 +382,14 @@ impl AppState {
         // Crash-recovery housekeeping: mark interrupted export jobs as failed, purge expired trash
         // (unlinking expired files strictly inside TruongClips's own `output_dir`), and sweep stale temps.
         let now = chrono::Utc::now().timestamp();
+        if let Ok(jobs) = db.list_export_jobs() {
+            for job in jobs
+                .iter()
+                .filter(|job| matches!(job.status.as_str(), "running" | "queued" | "paused"))
+            {
+                cleanup_interrupted_export(Path::new(&job.output_path), &job.id);
+            }
+        }
         let _ = db.reset_stuck_export_jobs(now);
         if let Ok(expired) = db.purge_expired_trash(now - retention_days * 86_400) {
             for (clip, _) in &expired {

@@ -436,3 +436,126 @@ fn real_ffmpeg_end_to_end_pipeline() {
     extract_frame_grab(&src_clip, 99_000, &eof_png).expect("past-EOF PNG frame grab fallback");
     assert!(fs::metadata(&eof_png).expect("eof png").len() > 100);
 }
+
+#[test]
+#[ignore = "requires local FFmpeg sidecars and 4K encoding"]
+fn four_k_sixty_discord_preview_matches_export_audio() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("4k.mp4");
+    let input = [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=3840x2160:r=60:d=1.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=400:r=48000:d=1.5",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=800:r=48000:d=1.5",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-threads:v",
+        "2",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "aac",
+        source.to_str().unwrap(),
+    ]
+    .map(String::from);
+    run_ffmpeg(&input).unwrap();
+    let probe = probe_clip(&source).unwrap();
+    assert_eq!((probe.width, probe.height, probe.fps), (3840, 2160, 60.0));
+    let edit = ClipEditPayload {
+        trim_start_ms: 100,
+        trim_end_ms: Some(1400),
+        middle_cuts: vec![TimeRangeMs {
+            start_ms: 450,
+            end_ms: 750,
+        }],
+        tracks: (0..2)
+            .map(|track_index| TrackEditSettings {
+                track_index,
+                volume: 1.0,
+                muted: track_index == 0,
+                sync_offset_ms: 0,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                spot_mutes: vec![],
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let render = |preview| {
+        let out = dir
+            .path()
+            .join(if preview { "preview.mp4" } else { "upload.mp4" });
+        let mut plan = build_export_plan(
+            &source,
+            &out,
+            probe.duration_ms,
+            2,
+            &edit,
+            ExportPreset::Discord10Mb,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            true,
+            None,
+            preview,
+        );
+        // Bound CPU usage in this integration test while leaving the actual export options intact.
+        plan.args.splice(
+            plan.args.len() - 1..plan.args.len() - 1,
+            ["-threads:v".into(), "2".into()],
+        );
+        truongclips_media::ffmpeg::run_export_background(
+            &plan.args,
+            std::time::Duration::from_secs(45),
+            None,
+        )
+        .unwrap();
+        let clip = probe_clip(&out).unwrap();
+        assert!(
+            (clip.duration_ms - 1000).abs() <= 65,
+            "duration {}",
+            clip.duration_ms
+        );
+        assert_eq!(clip.tracks.len(), 1);
+        assert!(clip.file_size_bytes < 10_000_000);
+        let samples = std::process::Command::new(locate_binary("ffmpeg").unwrap())
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args(["-vn", "-f", "s16le", "-ar", "48000", "-ac", "1", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(samples.status.success());
+        let data: Vec<i16> = samples
+            .stdout
+            .chunks_exact(2)
+            .map(|x| i16::from_le_bytes([x[0], x[1]]))
+            .collect();
+        let crossings = data[4800..43200]
+            .windows(2)
+            .filter(|p| p[0] < 0 && p[1] >= 0)
+            .count();
+        assert!(
+            (630..=650).contains(&crossings),
+            "expected 800 Hz track, saw {crossings} crossings in 800ms"
+        );
+        data
+    };
+    let preview = render(true);
+    let upload = render(false);
+    assert!(preview == upload, "Decoded preview and export differ");
+}

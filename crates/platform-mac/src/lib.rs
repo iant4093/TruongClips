@@ -1454,6 +1454,22 @@ pub fn system_is_ending() -> bool {
 /// [`system_is_ending`]). Call once, on the main thread.
 pub fn watch_for_system_ending() {
     #[cfg(target_os = "macos")]
+    watch_workspace_notice(c"NSWorkspaceWillPowerOffNotification", || {
+        SYSTEM_ENDING.store(true, std::sync::atomic::Ordering::Release);
+    });
+}
+
+/// Receive application activations without polling LaunchServices more often
+/// or requesting Accessibility permissions.
+#[cfg(target_os = "macos")]
+pub fn watch_app_activation(notify: fn()) {
+    watch_workspace_notice(c"NSWorkspaceDidActivateApplicationNotification", notify);
+}
+
+#[cfg(target_os = "macos")]
+fn watch_workspace_notice(notification: &std::ffi::CStr, notify: fn()) {
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
     {
         use std::ffi::{c_char, c_void};
         type Id = *mut c_void;
@@ -1483,13 +1499,13 @@ pub fn watch_for_system_ending() {
             let name = make_str(
                 str_cls,
                 sel_registerName(c"stringWithUTF8String:".as_ptr()),
-                c"NSWorkspaceWillPowerOffNotification".as_ptr(),
+                notification.as_ptr(),
             );
             if center.is_null() || name.is_null() {
                 return;
             }
-            let block = block2::RcBlock::new(|_note: *mut objc2::runtime::AnyObject| {
-                SYSTEM_ENDING.store(true, std::sync::atomic::Ordering::Release);
+            let block = block2::RcBlock::new(move |_note: *mut objc2::runtime::AnyObject| {
+                notify();
             });
             let block_ptr: *const c_void = (&*block as *const block2::Block<_>).cast();
             let add: unsafe extern "C" fn(Id, Sel, Id, Id, Id, *const c_void) -> Id =

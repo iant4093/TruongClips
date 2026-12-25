@@ -4592,6 +4592,7 @@ dependencies = [
  "chrono",
  "serde_json",
  "socket2",
+ "tempfile",
  "tokio",
  "tracing",
  "truongclips-ai-local",
