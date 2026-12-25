@@ -163,27 +163,170 @@ fn request_macos_mic_permission() -> bool {
     rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false)
 }
 
+/// Returns `true` if macOS Screen Recording permission is currently granted to this process.
+pub fn has_screen_recording_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Returns `true` if macOS Input Monitoring permission is currently granted to this process.
+pub fn has_input_monitoring_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { CGPreflightListenEventAccess() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Returns `true` if macOS Microphone permission is currently granted to this process.
+pub fn has_microphone_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        microphone_authorization_status() == 3
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn running_bundle_id() -> Option<String> {
+    use std::ffi::{c_char, c_void, CStr};
+    type Id = *mut c_void;
+    type Sel = *const c_void;
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    let res = (|| {
+        let bundle_cls = unsafe { objc_getClass(c"NSBundle".as_ptr()) };
+        if bundle_cls.is_null() {
+            return None;
+        }
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        let main_bundle = unsafe { send0(bundle_cls, sel_registerName(c"mainBundle".as_ptr())) };
+        if main_bundle.is_null() {
+            return None;
+        }
+        let bid = unsafe { send0(main_bundle, sel_registerName(c"bundleIdentifier".as_ptr())) };
+        if bid.is_null() {
+            return None;
+        }
+        let to_utf8: unsafe extern "C" fn(Id, Sel) -> *const c_char =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        let cstr = unsafe { to_utf8(bid, sel_registerName(c"UTF8String".as_ptr())) };
+        if cstr.is_null() {
+            return None;
+        }
+        unsafe { CStr::from_ptr(cstr) }
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    })();
+    unsafe { objc_autoreleasePoolPop(pool) };
+    res
+}
+
+/// Clears a stale ad-hoc TCC entry strictly for TruongClips's own bundle ID (`com.truong.clips`)
+/// so macOS binds the current binary's CDHash instead of leaving a broken ON toggle from an older
+/// update. Never runs outside the signed/ad-hoc `com.truong.clips` app bundle.
+#[cfg(target_os = "macos")]
+fn reset_tcc_service(service: &str) -> bool {
+    const ALLOWED_SERVICES: [&str; 4] =
+        ["ScreenCapture", "ListenEvent", "Microphone", "AudioCapture"];
+    if !ALLOWED_SERVICES.contains(&service) {
+        return false;
+    }
+    if running_bundle_id().as_deref() != Some("com.truong.clips") {
+        return false;
+    }
+    std::process::Command::new("/usr/bin/tccutil")
+        .args(["reset", service, "com.truong.clips"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Resets all four TruongClips TCC permissions (`ScreenCapture`, `AudioCapture`, `Microphone`,
+/// `ListenEvent`) for `com.truong.clips` so stale post-update ad-hoc grants can be re-authorized
+/// cleanly from System Settings.
+pub fn reset_tcc_permissions() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        for service in ["ScreenCapture", "AudioCapture", "Microphone", "ListenEvent"] {
+            let _ = reset_tcc_service(service);
+        }
+        audio_capture::reset_system_tap_permission_state();
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
 /// Requests a specific macOS TCC permission (`"screen"`, `"audio"`, `"microphone"`, or
-/// `"input_monitoring"`), triggering the native OS consent dialog when macOS has not yet
-/// registered TruongClips in System Settings. Returns `Ok(true)` if the permission is now granted,
-/// or `Ok(false)` if the user still needs to toggle it in System Settings.
+/// `"input_monitoring"`), clearing any stale ad-hoc post-update TCC entry for `com.truong.clips`
+/// first when not currently granted, then triggering the native OS consent dialog. Returns
+/// `Ok(true)` if the permission is now granted, or `Ok(false)` if the user still needs to toggle
+/// it in System Settings (and restart the app for Screen Recording / Input Monitoring).
 pub fn request_tcc_permission(kind: &str) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
         match kind {
-            "microphone" => Ok(request_macos_mic_permission()),
+            "microphone" => {
+                let status = microphone_authorization_status();
+                if status == 3 {
+                    return Ok(true);
+                }
+                if status != 0 {
+                    let _ = reset_tcc_service("Microphone");
+                }
+                Ok(request_macos_mic_permission())
+            }
             "screen" => {
                 if unsafe { CGPreflightScreenCaptureAccess() } {
                     return Ok(true);
                 }
+                let _ = reset_tcc_service("ScreenCapture");
                 let _ = unsafe { CGRequestScreenCaptureAccess() };
                 Ok(unsafe { CGPreflightScreenCaptureAccess() })
             }
-            "audio" => Ok(audio_capture::probe_or_request_system_tap_access()),
+            "audio" => {
+                if audio_capture::probe_or_request_system_tap_access() {
+                    return Ok(true);
+                }
+                if reset_tcc_service("AudioCapture") {
+                    audio_capture::reset_system_tap_permission_state();
+                    return Ok(audio_capture::probe_or_request_system_tap_access());
+                }
+                Ok(false)
+            }
             "input_monitoring" => {
                 if unsafe { CGPreflightListenEventAccess() } {
                     return Ok(true);
                 }
+                let _ = reset_tcc_service("ListenEvent");
                 let _ = unsafe { CGRequestListenEventAccess() };
                 Ok(unsafe { CGPreflightListenEventAccess() })
             }
@@ -448,41 +591,40 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
 pub fn check_tcc_permissions(data_dir: &Path) -> MacPermissionStatus {
     #[cfg(target_os = "macos")]
     {
-        let post_update = data_dir.join("post_update_relaunch").exists();
+        let marker_path = data_dir.join("post_update_relaunch");
+        let post_update = marker_path.exists();
         let screen_granted = unsafe { CGPreflightScreenCaptureAccess() };
         let input_granted = unsafe { CGPreflightListenEventAccess() };
-        let mic_live = probe_macos_mic_permission();
-        let screen_state = if post_update || !screen_granted {
-            TccGrantState::DeniedOrStale
-        } else {
+        let mic_state = probe_macos_mic_permission();
+        let screen_state = if screen_granted {
             TccGrantState::Granted
-        };
-        let audio_state =
-            if post_update || audio_capture::system_tap_permission_state() == Some(false) {
-                TccGrantState::DeniedOrStale
-            } else {
-                TccGrantState::Granted
-            };
-        let mic_state = if post_update {
-            TccGrantState::DeniedOrStale
         } else {
-            mic_live
-        };
-        let input_state = if post_update || !input_granted {
             TccGrantState::DeniedOrStale
-        } else {
+        };
+        let audio_state = match audio_capture::system_tap_permission_state() {
+            Some(true) => TccGrantState::Granted,
+            Some(false) => TccGrantState::DeniedOrStale,
+            None if post_update => TccGrantState::DeniedOrStale,
+            None => TccGrantState::Granted,
+        };
+        let input_state = if input_granted {
             TccGrantState::Granted
+        } else {
+            TccGrantState::DeniedOrStale
         };
+        let any_needed = screen_state != TccGrantState::Granted
+            || audio_state != TccGrantState::Granted
+            || mic_state != TccGrantState::Granted
+            || input_state != TccGrantState::Granted;
+        if post_update && !any_needed {
+            let _ = std::fs::remove_file(&marker_path);
+        }
         MacPermissionStatus {
             screen_recording: screen_state,
             system_audio: audio_state,
             microphone: mic_state,
             input_monitoring: input_state,
-            post_update_regrant_recommended: post_update
-                || !screen_granted
-                || audio_state != TccGrantState::Granted
-                || mic_state != TccGrantState::Granted
-                || !input_granted,
+            post_update_regrant_recommended: any_needed,
             screen_settings_url: SCREEN_SETTINGS_URL.into(),
             audio_settings_url: AUDIO_SETTINGS_URL.into(),
             mic_settings_url: MIC_SETTINGS_URL.into(),

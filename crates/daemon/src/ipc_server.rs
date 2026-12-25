@@ -634,6 +634,16 @@ impl DaemonState {
                 .or_else(|| self.voice_trigger_note.clone()),
             replay_enabled: self.replay_enabled,
             saving_replay: SAVING_IN_FLIGHT.load(Ordering::Acquire) > 0,
+            screen_permission_missing: {
+                #[cfg(target_os = "macos")]
+                {
+                    !truongclips_platform_mac::has_screen_recording_permission()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            },
         }
     }
 }
@@ -992,6 +1002,16 @@ async fn save_replay_inner(
         }
         if stats.segment_count == 0 {
             guard.play_chime(ChimeKind::Warning);
+            #[cfg(target_os = "macos")]
+            if !truongclips_platform_mac::has_screen_recording_permission() {
+                return (
+                    IpcResponse::Error {
+                        code: "screen_permission_missing".into(),
+                        message: "Screen Recording permission is needed. Open Settings > Mac Permissions to allow TruongClips, then restart the app.".into(),
+                    },
+                    false,
+                );
+            }
             return (
                 IpcResponse::Error {
                     code: "save_replay_failed".into(),

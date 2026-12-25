@@ -13,6 +13,6 @@ runs:
           cp target/release/truongclips-daemon src-tauri/resources/bin/truongclips-daemon
           chmod +x src-tauri/resources/bin/truongclips-daemon
           xattr -cr src-tauri/resources/bin/truongclips-daemon || true
-          codesign --force --sign - --entitlements src-tauri/Entitlements.plist src-tauri/resources/bin/truongclips-daemon
+          codesign --force --sign - --identifier com.truong.clips.daemon --entitlements src-tauri/Entitlements.plist src-tauri/resources/bin/truongclips-daemon
         fi
         ls -lh src-tauri/resources/bin/

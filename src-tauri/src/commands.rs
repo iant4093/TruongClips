@@ -784,17 +784,149 @@ pub async fn create_live_snapshot(state: State<'_, AppState>) -> Result<LiveBuff
     }
 }
 
+#[cfg(target_os = "macos")]
+fn daemon_tcc_lags_gui(gui: &MacPermissionStatus, daemon: &MacPermissionStatus) -> bool {
+    (gui.screen_recording == TccGrantState::Granted
+        && daemon.screen_recording == TccGrantState::DeniedOrStale)
+        || (gui.input_monitoring == TccGrantState::Granted
+            && daemon.input_monitoring == TccGrantState::DeniedOrStale)
+        || (gui.microphone == TccGrantState::Granted
+            && daemon.microphone == TccGrantState::DeniedOrStale)
+        || (gui.system_audio == TccGrantState::Granted
+            && daemon.system_audio == TccGrantState::DeniedOrStale)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn daemon_permissions_lag_behind_gui(endpoint: &str, data_dir: &Path) -> bool {
+    let gui = truongclips_platform_mac::check_tcc_permissions(data_dir);
+    if let Ok(IpcResponse::MacPermissions(daemon)) = ipc_client::send_request_with_timeout(
+        endpoint,
+        &IpcRequest::GetMacPermissions,
+        std::time::Duration::from_millis(800),
+    )
+    .await
+    {
+        return daemon_tcc_lags_gui(&gui, &daemon);
+    }
+    false
+}
+
+/// Restarts the bundled recorder daemon cleanly so it inherits refreshed OS permissions.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) async fn restart_daemon_cleanly(state: &AppState) -> Result<(), String> {
+    if state.is_quiescing_or_shutting_down() {
+        return Ok(());
+    }
+    let _start_guard = state.daemon_start_lock().lock().await;
+    if state.is_quiescing_or_shutting_down() {
+        return Ok(());
+    }
+    let endpoint = state.ipc_endpoint().to_string();
+    let expected_version =
+        option_env!("TRUONGCLIPS_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let ping = IpcRequest::Ping {
+        client_version: expected_version.into(),
+    };
+    if let Ok(IpcResponse::Pong { pid, .. }) =
+        ipc_client::send_request_with_timeout(&endpoint, &ping, std::time::Duration::from_secs(2))
+            .await
+    {
+        let _ = ipc_client::send_request_with_timeout(
+            &endpoint,
+            &IpcRequest::Shutdown,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::updater::wait_for_process_exit_pub(pid, std::time::Duration::from_secs(6))
+        })
+        .await;
+    }
+    if state.is_quiescing_or_shutting_down() {
+        return Ok(());
+    }
+    let ep = endpoint.clone();
+    tokio::task::spawn_blocking(move || spawn_daemon_if_offline(&ep))
+        .await
+        .map_err(|e| e.to_string())??;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if state.is_shutting_down() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if ipc_client::send_request_with_timeout(
+            &endpoint,
+            &ping,
+            std::time::Duration::from_millis(400),
+        )
+        .await
+        .is_ok()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn merged_mac_permissions(state: &AppState) -> MacPermissionStatus {
     let mut status = truongclips_platform_mac::check_tcc_permissions(state.data_dir());
-    if let Ok(IpcResponse::MacPermissions(daemon_status)) = ipc_client::send_request_with_timeout(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut daemon_perm = match ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
         &IpcRequest::GetMacPermissions,
         std::time::Duration::from_millis(800),
     )
     .await
     {
+        Ok(IpcResponse::MacPermissions(d)) => Some(d),
+        _ => None,
+    };
+
+    #[cfg(target_os = "macos")]
+    if let Some(ref d) = daemon_perm {
+        if daemon_tcc_lags_gui(&status, d) {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST_RESYNC_SECS: AtomicU64 = AtomicU64::new(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |t| t.as_secs());
+            let prev = LAST_RESYNC_SECS.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 15
+                && LAST_RESYNC_SECS
+                    .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let _ = restart_daemon_cleanly(state).await;
+                daemon_perm = match ipc_client::send_request_with_timeout(
+                    state.ipc_endpoint(),
+                    &IpcRequest::GetMacPermissions,
+                    std::time::Duration::from_millis(800),
+                )
+                .await
+                {
+                    Ok(IpcResponse::MacPermissions(fresh)) => Some(fresh),
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    if let Some(daemon_status) = daemon_perm {
+        if daemon_status.screen_recording == TccGrantState::DeniedOrStale {
+            status.screen_recording = TccGrantState::DeniedOrStale;
+            status.post_update_regrant_recommended = true;
+        }
         if daemon_status.system_audio == TccGrantState::DeniedOrStale {
             status.system_audio = TccGrantState::DeniedOrStale;
+            status.post_update_regrant_recommended = true;
+        }
+        if daemon_status.microphone == TccGrantState::DeniedOrStale {
+            status.microphone = TccGrantState::DeniedOrStale;
+            status.post_update_regrant_recommended = true;
+        }
+        if daemon_status.input_monitoring == TccGrantState::DeniedOrStale {
+            status.input_monitoring = TccGrantState::DeniedOrStale;
             status.post_update_regrant_recommended = true;
         }
     }
@@ -814,12 +946,69 @@ pub async fn request_mac_permission(
     kind: String,
 ) -> Result<MacPermissionStatus, String> {
     let kind_owned = kind.trim().to_ascii_lowercase();
-    tokio::task::spawn_blocking(move || {
+    let granted = tokio::task::spawn_blocking(move || {
         truongclips_platform_mac::request_tcc_permission(&kind_owned)
     })
     .await
     .map_err(|e| e.to_string())??;
+    if granted {
+        let marker = state.data_dir().join("post_update_relaunch");
+        if marker.exists() {
+            let gui = truongclips_platform_mac::check_tcc_permissions(state.data_dir());
+            if !gui.post_update_regrant_recommended {
+                let _ = fs::remove_file(marker);
+            }
+        }
+    }
     Ok(merged_mac_permissions(&state).await)
+}
+
+#[tauri::command]
+pub async fn reset_mac_permissions(
+    state: State<'_, AppState>,
+) -> Result<MacPermissionStatus, String> {
+    tokio::task::spawn_blocking(truongclips_platform_mac::reset_tcc_permissions)
+        .await
+        .map_err(|e| e.to_string())??;
+    let marker = state.data_dir().join("post_update_relaunch");
+    if marker.exists() {
+        let _ = fs::remove_file(marker);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = restart_daemon_cleanly(&state).await;
+    }
+    Ok(merged_mac_permissions(&state).await)
+}
+
+#[tauri::command]
+pub async fn restart_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if state.is_updating() {
+        return Err("An update is currently installing.".into());
+    }
+    let endpoint = state.ipc_endpoint().to_string();
+    let ping = IpcRequest::Ping {
+        client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .into(),
+    };
+    state.begin_shutdown();
+    if let Ok(IpcResponse::Pong { pid, .. }) =
+        ipc_client::send_request_with_timeout(&endpoint, &ping, std::time::Duration::from_secs(2))
+            .await
+    {
+        let _ = ipc_client::send_request_with_timeout(
+            &endpoint,
+            &IpcRequest::Shutdown,
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::updater::wait_for_process_exit_pub(pid, std::time::Duration::from_secs(5))
+        })
+        .await;
+    }
+    crate::updater::relaunch_after_update(&app, false);
 }
 
 #[tauri::command]
@@ -891,11 +1080,13 @@ pub(crate) fn sync_daemon_autostart(config: &AppConfig) {
         config.daemon.startup_delay_secs,
     );
     #[cfg(target_os = "macos")]
-    let _ = truongclips_platform_mac::configure_launch_agent_autostart(
-        config.daemon.autostart,
-        &daemon_bin,
-        config.daemon.startup_delay_secs,
-    );
+    {
+        // On macOS, `com.truong.clips.app` launches TruongClips.app hidden in the menu bar and
+        // spawns `truongclips-daemon` as its child so TCC attributes Screen Recording, Audio,
+        // Microphone, and Input Monitoring to `com.truong.clips`. Remove any legacy standalone
+        // daemon LaunchAgent so launchd never starts an unattributed daemon outside the app tree.
+        let _ = truongclips_platform_mac::configure_launch_agent_autostart(false, &daemon_bin, 0);
+    }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (config, daemon_bin);
 }

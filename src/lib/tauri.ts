@@ -136,6 +136,10 @@ export const requestMacPermission = (kind: MacPermissionKind) =>
   isTauriRuntime()
     ? invoke<MacPermissionStatus>('request_mac_permission', { kind })
     : Promise.resolve(null);
+export const resetMacPermissions = () =>
+  isTauriRuntime() ? invoke<MacPermissionStatus>('reset_mac_permissions') : Promise.resolve(null);
+export const restartApp = () =>
+  isTauriRuntime() ? invoke<void>('restart_app') : Promise.resolve();
 export const dismissPostUpdateMarker = () => invoke<void>('dismiss_post_update_marker');
 
 export const getConfig = () =>

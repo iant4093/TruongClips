@@ -92,6 +92,13 @@ pub fn spawn_session_recording_off_lock(
     monitors: &[MonitorInfo],
     preprobed: &PreprobedCaptureDevices,
 ) -> Result<(Child, PathBuf, PathBuf, String), String> {
+    #[cfg(target_os = "macos")]
+    if !truongclips_platform_mac::has_screen_recording_permission() {
+        return Err(
+            "Screen Recording permission is needed. Open Settings > Mac Permissions to allow TruongClips, then restart the app."
+                .into(),
+        );
+    }
     let Some(ffmpeg) = locate_binary("ffmpeg") else {
         return Err("FFmpeg binary not found for full-session recording.".into());
     };
@@ -305,6 +312,8 @@ pub struct LiveCaptureSupervisor {
     consecutive_failures: u32,
     next_retry_at: Option<Instant>,
     paused: bool,
+    #[cfg(target_os = "macos")]
+    screen_permission_blocked: bool,
     session_child: Option<(Child, PathBuf, PathBuf, String)>,
 }
 
@@ -353,6 +362,8 @@ impl LiveCaptureSupervisor {
             consecutive_failures: 0,
             next_retry_at: None,
             paused: false,
+            #[cfg(target_os = "macos")]
+            screen_permission_blocked: false,
             session_child: None,
         }
     }
@@ -743,6 +754,25 @@ impl LiveCaptureSupervisor {
     }
 
     fn spawn_ring_capture(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if !truongclips_platform_mac::has_screen_recording_permission() {
+                if !self.screen_permission_blocked {
+                    self.screen_permission_blocked = true;
+                    warn!(
+                        "Waiting for macOS Screen Recording permission before starting live capture"
+                    );
+                }
+                return;
+            }
+            if self.screen_permission_blocked {
+                self.screen_permission_blocked = false;
+                self.failed_profiles.clear();
+                self.active_profile_idx = 0;
+                self.consecutive_failures = 0;
+                self.next_retry_at = None;
+            }
+        }
         let Some(ffmpeg) = locate_binary("ffmpeg") else {
             return;
         };
@@ -1891,6 +1921,10 @@ fn probe_avfoundation_indices(
         _ => 0,
     };
     let target_label = format!("Capture screen {desired_screen_num}");
+
+    if !truongclips_platform_mac::has_screen_recording_permission() {
+        return (target_label, None);
+    }
 
     if let Some(ffmpeg) = locate_binary("ffmpeg") {
         let probe_args: Vec<std::ffi::OsString> = [

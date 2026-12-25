@@ -170,6 +170,8 @@ if (isMac) {
       '--force',
       '--sign',
       '-',
+      '--identifier',
+      'com.truong.clips.daemon',
       '--entitlements',
       join(root, 'src-tauri', 'Entitlements.plist'),
       stagedDaemon,

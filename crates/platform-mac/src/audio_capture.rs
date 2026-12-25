@@ -18,6 +18,11 @@ pub fn system_tap_permission_state() -> Option<bool> {
     }
 }
 
+/// Clears the cached process-tap permission outcome (e.g. after resetting TCC permissions).
+pub fn reset_system_tap_permission_state() {
+    SYSTEM_TAP_STATUS.store(0, Ordering::Relaxed);
+}
+
 /// Probes/triggers macOS System Audio Recording permission by creating and immediately destroying
 /// a minimal global Core Audio process tap. Returns `true` if macOS allowed the tap.
 pub fn probe_or_request_system_tap_access() -> bool {

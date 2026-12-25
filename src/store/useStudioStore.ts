@@ -83,6 +83,8 @@ interface StudioState {
   importConfigFromFile: (inputPath: string) => Promise<AppConfig>;
   refreshMacPermissions: () => Promise<MacPermissionStatus | null>;
   requestMacPermission: (kind: api.MacPermissionKind) => Promise<MacPermissionStatus | null>;
+  resetMacPermissions: () => Promise<MacPermissionStatus | null>;
+  restartApp: () => Promise<void>;
   dismissMacPostUpdateModal: () => Promise<void>;
 }
 
@@ -537,10 +539,37 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (!next) return null;
       const merged = macModalDismissed ? { ...next, post_update_regrant_recommended: false } : next;
       set({ macPermissions: merged });
+      void get().refreshDaemon();
       return merged;
     } catch (err) {
       get().pushToast('error', String(err));
       return null;
+    }
+  },
+
+  resetMacPermissions: async () => {
+    try {
+      const next = await api.resetMacPermissions();
+      if (!next) return null;
+      macModalDismissed = false;
+      set({ macPermissions: next });
+      get().pushToast(
+        'info',
+        'Permissions reset. Click Allow on each item, then restart TruongClips.',
+      );
+      void get().refreshDaemon();
+      return next;
+    } catch (err) {
+      get().pushToast('error', String(err));
+      return null;
+    }
+  },
+
+  restartApp: async () => {
+    try {
+      await api.restartApp();
+    } catch (err) {
+      get().pushToast('error', `Couldn't restart TruongClips: ${String(err)}`);
     }
   },
 

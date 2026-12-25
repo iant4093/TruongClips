@@ -107,6 +107,7 @@ export interface DaemonStatus {
   voice_trigger?: string | null;
   replay_enabled?: boolean;
   saving_replay?: boolean;
+  screen_permission_missing?: boolean;
 }
 
 export interface LiveBufferInfo {

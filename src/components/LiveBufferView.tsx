@@ -44,8 +44,10 @@ export const LiveBufferView: React.FC = () => {
     daemonConnected,
     daemonStatus,
     daemonError,
+    macPermissions,
     monitors,
     audioDevices,
+    setActiveView,
     pingDaemon,
     startDaemon,
     toggleRecording,
@@ -56,6 +58,9 @@ export const LiveBufferView: React.FC = () => {
     pushToast,
   } = useStudioStore();
   const replayEnabled = daemonStatus?.replay_enabled ?? true;
+  const screenPermissionMissing =
+    daemonStatus?.screen_permission_missing === true ||
+    macPermissions?.screen_recording === 'denied_or_stale';
   const [refreshingDevices, setRefreshingDevices] = useState(false);
 
   const micDevices = audioDevices.filter((d) => d.is_input);
@@ -220,15 +225,40 @@ export const LiveBufferView: React.FC = () => {
 
       {daemonError && !daemonConnected && <div className="error-banner">{daemonError}</div>}
 
+      {screenPermissionMissing && (
+        <div className="warn-banner row-between" style={{ marginBottom: 16, gap: 12 }}>
+          <span>
+            Screen Recording permission is needed before Instant Replay or session recording can
+            capture video.
+          </span>
+          <button
+            type="button"
+            className="button button-primary"
+            style={{ flexShrink: 0 }}
+            onClick={() => setActiveView('settings')}
+          >
+            Fix Permissions
+          </button>
+        </div>
+      )}
+
       <div className="grid-3" style={{ marginBottom: 16 }}>
         <div className="card">
           <div className="card-body stack">
             <span className="muted">Recorder</span>
-            <strong>{daemonStatus ? stateText(daemonStatus.state) : 'Off'}</strong>
+            <strong>
+              {!daemonStatus
+                ? 'Off'
+                : screenPermissionMissing
+                  ? 'Needs permission'
+                  : stateText(daemonStatus.state)}
+            </strong>
             <span className="muted tabular">
-              {daemonStatus
-                ? `Recording ${daemonStatus.active_game ?? 'desktop'} · ${formatUptime(daemonStatus.uptime_secs)}`
-                : 'Press Start Recorder'}
+              {!daemonStatus
+                ? 'Press Start Recorder'
+                : screenPermissionMissing
+                  ? 'Allow Screen Recording in Settings'
+                  : `Recording ${daemonStatus.active_game ?? 'desktop'} · ${formatUptime(daemonStatus.uptime_secs)}`}
             </span>
           </div>
         </div>
@@ -248,18 +278,22 @@ export const LiveBufferView: React.FC = () => {
             <strong className="tabular">
               {!daemonStatus
                 ? '—'
-                : !replayEnabled
-                  ? 'Off'
-                  : `${Math.min(daemonStatus.buffer.buffered_secs, daemonStatus.buffer.target_secs).toFixed(0)}s of ${daemonStatus.buffer.target_secs}s`}
+                : screenPermissionMissing
+                  ? 'Waiting'
+                  : !replayEnabled
+                    ? 'Off'
+                    : `${Math.min(daemonStatus.buffer.buffered_secs, daemonStatus.buffer.target_secs).toFixed(0)}s of ${daemonStatus.buffer.target_secs}s`}
             </strong>
             <span className="muted">
               {!daemonStatus
                 ? 'Recorder offline'
-                : !replayEnabled
-                  ? 'Not capturing in the background'
-                  : daemonStatus.buffer.buffered_secs < daemonStatus.buffer.target_secs
-                    ? 'Filling up'
-                    : 'Ready to save'}
+                : screenPermissionMissing
+                  ? 'Needs Screen Recording permission'
+                  : !replayEnabled
+                    ? 'Not capturing in the background'
+                    : daemonStatus.buffer.buffered_secs < daemonStatus.buffer.target_secs
+                      ? 'Filling up'
+                      : 'Ready to save'}
             </span>
           </div>
         </div>

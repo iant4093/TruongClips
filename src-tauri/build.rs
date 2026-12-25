@@ -32,6 +32,8 @@ const APP_COMMANDS: &[&str] = &[
     "create_live_snapshot",
     "get_mac_permissions",
     "request_mac_permission",
+    "reset_mac_permissions",
+    "restart_app",
     "clip_thumbnail",
     "dismiss_post_update_marker",
     "get_config",

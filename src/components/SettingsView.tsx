@@ -222,6 +222,8 @@ export const SettingsView: React.FC = () => {
     audioDevices,
     macPermissions,
     requestMacPermission,
+    resetMacPermissions,
+    restartApp,
     saveConfig,
     importConfigFromFile,
     refreshLibrary,
@@ -481,7 +483,32 @@ export const SettingsView: React.FC = () => {
       {/* macOS Ad-Hoc TCC Permissions Health */}
       {macPermissions && macPermissions.screen_recording !== 'not_applicable' && (
         <>
-          <div className="section-title">Mac Permissions</div>
+          <div className="row-between" style={{ marginTop: 20, marginBottom: 8 }}>
+            <div className="section-title" style={{ margin: 0 }}>
+              Mac Permissions
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="button button-quiet timeline-mini-btn"
+                title="Clear stale macOS permission entries from previous updates so they can be re-granted cleanly"
+                onClick={() => void resetMacPermissions()}
+              >
+                <RotateCcw size={11} /> Reset Permissions
+              </button>
+              {(macPermissions.screen_recording !== 'granted' ||
+                macPermissions.input_monitoring === 'denied_or_stale' ||
+                daemonStatus?.screen_permission_missing) && (
+                <button
+                  type="button"
+                  className="button timeline-mini-btn"
+                  onClick={() => void restartApp()}
+                >
+                  Restart TruongClips
+                </button>
+              )}
+            </div>
+          </div>
           <div className="card">
             {(
               [
@@ -553,6 +580,16 @@ export const SettingsView: React.FC = () => {
                 </button>
               </div>
             ))}
+            {(macPermissions.screen_recording !== 'granted' ||
+              macPermissions.system_audio !== 'granted' ||
+              macPermissions.microphone !== 'granted' ||
+              macPermissions.input_monitoring === 'denied_or_stale') && (
+              <div className="card-body muted" style={{ fontSize: 12 }}>
+                Clicking Allow clears any stale entry left from a previous update. After turning
+                Screen Recording or Input Monitoring on in System Settings, click Restart
+                TruongClips so macOS applies it immediately.
+              </div>
+            )}
           </div>
         </>
       )}
@@ -740,8 +777,8 @@ export const SettingsView: React.FC = () => {
             <div>
               <div>Start when I log in</div>
               <div className="toggle-description">
-                Opens in the tray and starts recording {draft?.daemon.startup_delay_secs ?? 20}s
-                after login
+                Opens in the {isMac ? 'menu bar' : 'tray'} and starts recording{' '}
+                {draft?.daemon.startup_delay_secs ?? 20}s after login
               </div>
             </div>
             <input

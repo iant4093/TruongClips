@@ -40,6 +40,8 @@
     "allow-create-live-snapshot",
     "allow-get-mac-permissions",
     "allow-request-mac-permission",
+    "allow-reset-mac-permissions",
+    "allow-restart-app",
     "allow-dismiss-post-update-marker",
     "allow-get-config",
     "allow-set-last-page",

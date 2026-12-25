@@ -752,7 +752,6 @@ mod mac {
         fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
         fn CGEventGetFlags(event: *mut c_void) -> u64;
         fn CGPreflightListenEventAccess() -> bool;
-        fn CGRequestListenEventAccess() -> bool;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -997,14 +996,11 @@ mod mac {
         run_loop: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
     ) {
-        let mut asked = false;
         let mut logged_wait = false;
         while !stop.load(Ordering::Acquire) {
             if !unsafe { CGPreflightListenEventAccess() } {
-                if !asked {
-                    asked = true;
-                    unsafe { CGRequestListenEventAccess() };
-                }
+                // Never pop OS consent prompts from the background daemon on startup: ad-hoc
+                // updates can leave stale TCC rows that must be reset from the GUI's Allow flow.
                 if !logged_wait {
                     logged_wait = true;
                     warn!(

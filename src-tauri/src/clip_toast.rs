@@ -379,6 +379,8 @@ pub fn focus_clip_toast(app: AppHandle) {
 #[tauri::command]
 pub fn open_clip_from_toast(app: AppHandle, clip_id: String) {
     hide_toast(&app);
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.show();
         let _ = main.unminimize();

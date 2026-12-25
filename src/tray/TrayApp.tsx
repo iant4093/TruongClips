@@ -64,10 +64,12 @@ export const TrayApp: React.FC = () => {
   const status = result?.connected ? result.status : null;
   const replayOn = status?.replay_enabled ?? status?.state !== 'idle';
   const recording = status?.state === 'recording_session';
+  const permBlocked = status?.screen_permission_missing === true;
 
   let badge: { label: string; tone: MiniTone } = { label: 'Not running', tone: 'muted' };
   if (status) {
-    if (recording) badge = { label: 'Recording', tone: 'danger' };
+    if (permBlocked) badge = { label: 'Needs permission', tone: 'warn' };
+    else if (recording) badge = { label: 'Recording', tone: 'danger' };
     else if (status.state.startsWith('paused')) badge = { label: 'Paused', tone: 'warn' };
     else if (replayOn) badge = { label: 'Replay on', tone: 'ok' };
     else badge = { label: 'Replay off', tone: 'muted' };
@@ -133,13 +135,17 @@ export const TrayApp: React.FC = () => {
         </>
       }
     >
-      <MiniRow label="Recorder">{status ? stateText(status.state) : 'Not running'}</MiniRow>
+      <MiniRow label="Recorder">
+        {!status ? 'Not running' : permBlocked ? 'Needs permission' : stateText(status.state)}
+      </MiniRow>
       <MiniRow label="Replay buffer">
         {!status
           ? '—'
-          : replayOn && buffer
-            ? `${formatSeconds(Math.floor(buffer.buffered_secs))} of ${formatSeconds(buffer.target_secs)}`
-            : 'Off'}
+          : permBlocked
+            ? 'Needs Screen Recording'
+            : replayOn && buffer
+              ? `${formatSeconds(Math.floor(buffer.buffered_secs))} of ${formatSeconds(buffer.target_secs)}`
+              : 'Off'}
       </MiniRow>
       <MiniRow label="Game">{status?.active_game || 'None'}</MiniRow>
       <MiniRow label="Saved this session">{(status?.clips_saved ?? 0).toLocaleString()}</MiniRow>

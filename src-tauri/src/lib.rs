@@ -49,6 +49,8 @@ fn set_window_memory_target(window: &tauri::WebviewWindow, hidden: bool) {
 
 /// Shows and focuses the main window (tray menu, mini view's Open button).
 fn show_main_window(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -246,11 +248,7 @@ pub fn run() {
         // Must be the first plugin: a second launch focuses the open window and exits before it
         // touches the library, the export queue or temp files.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
@@ -409,7 +407,9 @@ pub fn run() {
                 if started_at_login {
                     let delay = AppConfig::load_or_default(st.config_path())
                         .map_or(20, |c| c.daemon.startup_delay_secs.min(120));
-                    tokio::time::sleep(std::time::Duration::from_secs(u64::from(delay) + 5)).await;
+                    let extra = if cfg!(target_os = "macos") { 0 } else { 5 };
+                    tokio::time::sleep(std::time::Duration::from_secs(u64::from(delay) + extra))
+                        .await;
                 }
                 if st.is_quiescing_or_shutting_down() {
                     return;
@@ -431,13 +431,19 @@ pub fn run() {
                     pid,
                 }) = ipc_client::send_request(&endpoint, &ping).await
                 {
-                    if protocol_version == truongclips_core::IPC_PROTOCOL_VERSION
-                        && daemon_version == expected_version
-                    {
+                    let version_ok = protocol_version == truongclips_core::IPC_PROTOCOL_VERSION
+                        && daemon_version == expected_version;
+                    #[cfg(target_os = "macos")]
+                    let perms_stale = version_ok
+                        && commands::daemon_permissions_lag_behind_gui(&endpoint, st.data_dir())
+                            .await;
+                    #[cfg(not(target_os = "macos"))]
+                    let perms_stale = false;
+                    if version_ok && !perms_stale {
                         need_spawn = false;
                     } else {
-                        // A stale daemon from a prior version survived an update; stop it cleanly
-                        // before launching the newly installed bundled daemon.
+                        // A stale daemon from a prior version or pre-permission grant survived;
+                        // stop it cleanly before launching a fresh child daemon.
                         let _ = ipc_client::send_request_with_timeout(
                             &endpoint,
                             &truongclips_core::IpcRequest::Shutdown,
@@ -587,6 +593,16 @@ pub fn run() {
                         .map_or(true, |c| c.daemon.close_to_tray);
                     if close_to_tray {
                         api.prevent_close();
+                        #[cfg(target_os = "macos")]
+                        if win_handle.is_fullscreen().unwrap_or(false) {
+                            let _ = win_handle.set_fullscreen(false);
+                            let later = win_handle.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(650));
+                                let _ = later.hide();
+                            });
+                            return;
+                        }
                         let _ = win_handle.hide();
                         #[cfg(windows)]
                         if !low_memory.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -701,9 +717,14 @@ pub fn run() {
                     "tray_quit" => quit_app(app_handle),
                     _ => {}
                 });
+            #[cfg(target_os = "macos")]
+            {
+                tray_builder =
+                    tray_builder.icon_templated(tauri::include_image!("icons/tray-icon.png"));
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Some(icon) = app.default_window_icon() {
-                // A template image on macOS (drawn to match the menu bar), a plain icon elsewhere.
-                tray_builder = tray_builder.icon_templated(icon.clone());
+                tray_builder = tray_builder.icon(icon.clone());
             }
             let _ = tray_builder.build(app)?;
 
@@ -831,6 +852,8 @@ pub fn run() {
             commands::create_live_snapshot,
             commands::get_mac_permissions,
             commands::request_mac_permission,
+            commands::reset_mac_permissions,
+            commands::restart_app,
             commands::dismiss_post_update_marker,
             commands::get_config,
             commands::set_last_page,
@@ -899,11 +922,7 @@ pub fn run() {
                 ..
             } = &event
             {
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
+                show_main_window(app_handle);
             }
             if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
                 if code.is_none() && !QUITTING.load(std::sync::atomic::Ordering::Acquire) {

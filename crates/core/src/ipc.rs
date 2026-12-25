@@ -126,6 +126,10 @@ pub struct DaemonStatus {
     /// True while the daemon is actively staging/remuxing a triggered Save Replay clip.
     #[serde(default)]
     pub saving_replay: bool,
+    /// True on macOS when the daemon lacks Screen Recording permission and is waiting before
+    /// starting capture (so the UI can explain why the buffer is empty instead of looking stuck).
+    #[serde(default)]
+    pub screen_permission_missing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

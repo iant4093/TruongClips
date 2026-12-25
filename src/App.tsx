@@ -129,6 +129,8 @@ export const App: React.FC = () => {
     openClipInEditor,
     refreshMacPermissions,
     requestMacPermission,
+    resetMacPermissions,
+    restartApp,
     dismissMacPostUpdateModal,
     pushToast,
     triggerSaveReplay,
@@ -472,15 +474,18 @@ export const App: React.FC = () => {
             {(() => {
               const st = daemonStatus?.state;
               const replayOn = daemonStatus?.replay_enabled !== false;
+              const permBlocked = daemonStatus?.screen_permission_missing === true;
               const dotClass = !daemonConnected
                 ? 'is-off'
-                : st === 'recording_session'
-                  ? 'is-recording'
-                  : st === 'buffering' && replayOn
-                    ? 'is-connected'
-                    : st === 'idle' || !replayOn
-                      ? 'is-off'
-                      : 'is-warn';
+                : permBlocked
+                  ? 'is-warn'
+                  : st === 'recording_session'
+                    ? 'is-recording'
+                    : st === 'buffering' && replayOn
+                      ? 'is-connected'
+                      : st === 'idle' || !replayOn
+                        ? 'is-off'
+                        : 'is-warn';
               const micMuted = daemonStatus?.privacy_mode_active ?? false;
               return (
                 <>
@@ -488,7 +493,11 @@ export const App: React.FC = () => {
                     <span>Recorder</span>
                     <span className="resource-status">
                       <span className={`ws-dot ${dotClass}`} />
-                      {daemonConnected ? formatStateLabel(st) : 'Off'}
+                      {!daemonConnected
+                        ? 'Off'
+                        : permBlocked
+                          ? 'Needs permission'
+                          : formatStateLabel(st)}
                     </span>
                   </div>
                   <div className="resource-row">
@@ -496,9 +505,11 @@ export const App: React.FC = () => {
                     <span className="resource-status">
                       {!daemonConnected || !daemonStatus
                         ? 'Off'
-                        : !replayOn
-                          ? 'Off'
-                          : `Last ${formatSeconds(daemonStatus.buffer.target_secs)}`}
+                        : permBlocked
+                          ? 'Waiting'
+                          : !replayOn
+                            ? 'Off'
+                            : `Last ${formatSeconds(daemonStatus.buffer.target_secs)}`}
                     </span>
                   </div>
                   <div className="resource-row">
@@ -588,7 +599,8 @@ export const App: React.FC = () => {
             <h3 id="tcc-modal-title">macOS Permissions Needed</h3>
             <p>
               Allow TruongClips in System Settings so screen, audio, mic, and global hotkeys work.
-              After an update, toggle them off and back on if needed.
+              Clicking an item resets any stale entry from an older update first. After turning
+              Screen Recording or Input Monitoring on, click Restart TruongClips.
             </p>
             <div className="stack" style={{ gap: 8 }}>
               {(
@@ -653,6 +665,16 @@ export const App: React.FC = () => {
               ))}
             </div>
             <div className="confirm-actions">
+              <button
+                type="button"
+                className="button button-quiet"
+                onClick={() => void resetMacPermissions()}
+              >
+                Reset All
+              </button>
+              <button type="button" className="button" onClick={() => void restartApp()}>
+                Restart TruongClips
+              </button>
               <button
                 type="button"
                 className="button button-primary"
