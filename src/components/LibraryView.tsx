@@ -233,13 +233,22 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
   );
 };
 
-function droppedFrames(healthJson: string): number {
+function captureWarning(healthJson: string): string | null {
   try {
-    const parsed = JSON.parse(healthJson) as { dropped_frames?: number };
-    return parsed.dropped_frames ?? 0;
+    const parsed = JSON.parse(healthJson) as {
+      dropped_frames?: number;
+      duplicated_frames?: number;
+      stalled?: boolean;
+    };
+    const drops = parsed.dropped_frames ?? 0;
+    const repeats = parsed.duplicated_frames ?? 0;
+    if (parsed.stalled) return 'Capture stalled';
+    if (drops > 0) return drops + ' dropped frames';
+    if (repeats > 0) return repeats + ' repeated frames';
   } catch {
-    return 0;
+    return null;
   }
+  return null;
 }
 
 /** "session-20261210" -> "Dec 10, 2026"; other names pass through. */
@@ -1810,10 +1819,10 @@ export const LibraryView: React.FC = () => {
                       </div>
 
                       {(() => {
-                        const drops = droppedFrames(clip.health_json);
-                        return drops > 0 ? (
+                        const warning = captureWarning(clip.health_json);
+                        return warning ? (
                           <div className="row-wrap" style={{ gap: 4 }}>
-                            <span className="badge badge-warn">{drops} dropped frames</span>
+                            <span className="badge badge-warn">{warning}</span>
                           </div>
                         ) : null;
                       })()}

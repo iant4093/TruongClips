@@ -35,6 +35,11 @@ use truongclips_platform_win::wasapi_capture::{
 };
 
 /// Privacy mode: when set, the microphone device is closed and the mic track carries silence.
+static LAST_MIC_PACKET: AtomicU64 = AtomicU64::new(0);
+pub fn mic_missing() -> bool {
+    !MIC_MUTED.load(Ordering::Relaxed)
+        && chime_gate_now_ms().saturating_sub(LAST_MIC_PACKET.load(Ordering::Relaxed)) > 10_000
+}
 static MIC_MUTED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_mic_muted(muted: bool) {
@@ -196,8 +201,31 @@ pub fn set_voice_tap(tap: Option<std::sync::mpsc::SyncSender<Vec<f32>>>) {
     VOICE_TAP_ACTIVE.store(active, Ordering::Release);
 }
 
+// Several capture workers can overlap during a restart or full-session recording.
+// Keep one live producer for the recognizer. A disconnected/stalled producer
+// loses its lease so another feed can pick up without restarting recognition.
+#[derive(Default)]
+struct MicLease(Option<(std::thread::ThreadId, Instant)>);
+impl MicLease {
+    fn accepts(&mut self, id: std::thread::ThreadId, now: Instant) -> bool {
+        if self.0.is_some_and(|(owner, last)| {
+            owner != id && now.saturating_duration_since(last) < Duration::from_millis(150)
+        }) {
+            return false;
+        }
+        self.0 = Some((id, now));
+        true
+    }
+}
+static MIC_LEASE: Mutex<MicLease> = Mutex::new(MicLease(None));
 fn send_to_voice_tap(stereo: &[f32]) {
     if stereo.is_empty() || !VOICE_TAP_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if !MIC_LEASE
+        .lock()
+        .is_ok_and(|mut lease| lease.accepts(std::thread::current().id(), Instant::now()))
+    {
         return;
     }
     if let Ok(slot) = VOICE_TAP.lock() {
@@ -766,6 +794,9 @@ fn run_feed(
             std::mem::swap(&mut *buf, &mut stereo);
         }
         if matches!(source, Source::Mic) {
+            if !stereo.is_empty() {
+                LAST_MIC_PACKET.store(chime_gate_now_ms(), Ordering::Relaxed);
+            }
             send_to_voice_tap(&stereo);
         }
 
@@ -1677,4 +1708,19 @@ mod tests {
                          -muxdelay <seconds> set the maximum demux-decode delay\n";
         assert!(!parse_supports_input_thread_queue_size(ff91_help));
     }
+}
+
+#[test]
+fn overlapping_mic_feeds_have_one_owner_and_fail_over() {
+    let mut lease = MicLease::default();
+    let first = std::thread::current().id();
+    let other = std::thread::spawn(|| std::thread::current().id())
+        .join()
+        .unwrap();
+    let now = Instant::now();
+    assert!(lease.accepts(first, now));
+    assert!(!lease.accepts(other, now + Duration::from_millis(10)));
+    assert!(lease.accepts(first, now + Duration::from_millis(20)));
+    assert!(lease.accepts(other, now + Duration::from_millis(200)));
+    assert!(!lease.accepts(first, now + Duration::from_millis(210)));
 }

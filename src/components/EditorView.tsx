@@ -494,6 +494,20 @@ export const EditorView: React.FC = () => {
     });
   };
   const clipExport = useClipExport();
+  const [retryCopy, setRetryCopy] = useState<{ id: string; file: string } | null>(null);
+  const copyDiscordFile = async (id: string, file: string) => {
+    try {
+      await api.copyFileToClipboard(file);
+      setRetryCopy(null);
+      pushToast('success', 'Copied. Paste it into Discord.');
+    } catch {
+      setRetryCopy({ id, file });
+      pushToast(
+        'info',
+        'Clipboard unavailable. Retry copying without exporting again. File saved to ' + file,
+      );
+    }
+  };
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
   const [syncDrafts, setSyncDrafts] = useState<Record<number, string>>({});
@@ -1490,15 +1504,7 @@ export const EditorView: React.FC = () => {
       }
       const file = await clipExport.run(clip.id, exportPreset, out, normalizedEdit);
       if (exportPreset.startsWith('discord')) {
-        try {
-          await api.copyFileToClipboard(file);
-          pushToast('success', 'Export done and copied. Paste it into Discord.');
-        } catch {
-          pushToast(
-            'info',
-            `Export saved, but the clipboard was unavailable. File saved to ${file}`,
-          );
-        }
+        await copyDiscordFile(clip.id, file);
       } else {
         pushToast('success', 'Export done.');
       }
@@ -1524,12 +1530,7 @@ export const EditorView: React.FC = () => {
         await api.saveTranscript(clip.id, captions);
       }
       const file = await clipExport.run(clip.id, preset, out, normalizedEdit);
-      try {
-        await api.copyFileToClipboard(file);
-        pushToast('success', 'Copied. Paste it into Discord.');
-      } catch {
-        pushToast('info', `Clipboard unavailable. Your Discord copy is saved to ${file}`);
-      }
+      await copyDiscordFile(clip.id, file);
     } catch (err) {
       if (String(err) === 'Canceled.') pushToast('info', 'Discord copy canceled.');
       else pushToast('error', `Couldn't copy for Discord. ${String(err)}`);
@@ -2935,7 +2936,8 @@ export const EditorView: React.FC = () => {
                     <input
                       type="checkbox"
                       className="toggle-switch"
-                      checked={edit.hdr_to_sdr}
+                      disabled={exportPreset.startsWith('discord')}
+                      checked={exportPreset.startsWith('discord') ? clip.is_hdr : edit.hdr_to_sdr}
                       onChange={(e) =>
                         setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))
                       }
@@ -2980,6 +2982,22 @@ export const EditorView: React.FC = () => {
                   >
                     <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
                   </button>
+                  {retryCopy?.id === clip.id && (
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busyAction !== null}
+                      title={retryCopy.file}
+                      onClick={() => {
+                        setBusyAction('clipboard');
+                        void copyDiscordFile(clip.id, retryCopy.file).finally(() =>
+                          setBusyAction(null),
+                        );
+                      }}
+                    >
+                      <Copy size={14} /> Retry clipboard copy
+                    </button>
+                  )}
                   {clipExport.running && (
                     <button
                       type="button"
@@ -3008,8 +3026,14 @@ export const EditorView: React.FC = () => {
           <div className="panel confirm-dialog">
             <h3 id="replace-modal-title">Trim the original file?</h3>
             <p>
-              Keeps {formatMs(trimStart)} to {trimEndUnbounded ? 'the end' : formatMs(trimEnd)} and
-              deletes the rest. You can&apos;t undo this. Use Export to keep the full clip.
+              Trims the file to {formatMs(trimStart)} through{' '}
+              {trimEndUnbounded ? 'the end' : formatMs(trimEnd)}.
+              {(config?.export.smart_cut_default ?? true)
+                ? ' Smart Cut re-encodes the video as H.264.'
+                : ' The start may move to a nearby keyframe.'}
+              {normalizedEdit.middle_cuts.length > 0 &&
+                ' The marked sections inside this range will also be deleted.'}{' '}
+              You can&apos;t undo this. Use Export to keep the full clip.
             </p>
             <div className="confirm-actions">
               <button

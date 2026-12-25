@@ -127,6 +127,7 @@ where
         max_stdout,
         max_stderr,
         Some(on_stderr_line),
+        None,
     )
 }
 
@@ -202,7 +203,7 @@ fn run_command_cancellable(
     max_stderr: usize,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError> {
     run_command_cancellable_with_stderr::<fn(&str)>(
-        cmd, timeout, cancel, max_stdout, max_stderr, None,
+        cmd, timeout, cancel, max_stdout, max_stderr, None, None,
     )
 }
 
@@ -213,13 +214,14 @@ fn run_command_cancellable_with_stderr<F>(
     max_stdout: usize,
     max_stderr: usize,
     on_stderr_line: Option<F>,
+    stall_limit: Option<Duration>,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError>
 where
     F: FnMut(&str) + Send + 'static,
 {
     let pipe_stderr = max_stderr > 0 || on_stderr_line.is_some();
     cmd.stdin(Stdio::null())
-        .stdout(if max_stdout > 0 {
+        .stdout(if max_stdout > 0 || stall_limit.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -231,10 +233,28 @@ where
         });
 
     let mut child = cmd.spawn()?;
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|s| std::thread::spawn(move || read_bounded(s, max_stdout)));
+    let last_progress = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+    let tick = last_progress.clone();
+    let stdout_handle = child.stdout.take().map(|s| {
+        std::thread::spawn(move || {
+            if stall_limit.is_none() {
+                return read_bounded(s, max_stdout);
+            }
+            let mut last = 0i64;
+            read_bounded_lines(s, 0, move |line| {
+                if let Some(t) = line
+                    .strip_prefix("out_time_us=")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|t| *t > last)
+                {
+                    last = t;
+                    if let Ok(mut at) = tick.lock() {
+                        *at = Instant::now();
+                    }
+                }
+            })
+        })
+    });
     let stderr_handle = child.stderr.take().map(|s| {
         std::thread::spawn(move || match on_stderr_line {
             Some(cb) => read_bounded_lines(s, max_stderr, cb),
@@ -260,7 +280,10 @@ where
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                let stalled = stall_limit.is_some_and(|limit| {
+                    last_progress.lock().is_ok_and(|at| at.elapsed() >= limit)
+                });
+                if stalled || start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
                     if let Some(h) = stdout_handle {
@@ -269,7 +292,12 @@ where
                     if let Some(h) = stderr_handle {
                         let _ = h.join();
                     }
-                    return Err(MediaError::TimedOut(timeout.as_secs().max(1)));
+                    let limit = if stalled {
+                        stall_limit.unwrap_or(timeout)
+                    } else {
+                        timeout
+                    };
+                    return Err(MediaError::TimedOut(limit.as_secs().max(1)));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -1271,10 +1299,7 @@ pub fn build_export_plan_with_fonts(
     }
 
     if edit.hdr_to_sdr {
-        vfilters.push(
-            "zscale=tin=smpte2084:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100:m=bt709:p=bt709:r=tv,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
-                .into(),
-        );
+        vfilters.push(HDR_SDR_FILTER.into());
     }
 
     if edit.burn_captions {
@@ -1773,10 +1798,7 @@ pub fn build_multitrack_trim_plan(
     // cleanly in WebView2, and keeps every audio track separate with its original track names.
     let mut vfilters: Vec<String> = vec!["scale=trunc(iw/2)*2:trunc(ih/2)*2".into()];
     if edit.hdr_to_sdr {
-        vfilters.push(
-            "zscale=tin=smpte2084:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100:m=bt709:p=bt709:r=tv,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
-                .into(),
-        );
+        vfilters.push(HDR_SDR_FILTER.into());
     }
 
     if has_middle_cuts {
@@ -2495,6 +2517,74 @@ pub fn run_ffmpeg_background(
     run_ffmpeg_with_priority(args, timeout, cancel, true)
 }
 
+const HDR_SDR_FILTER:&str="zscale=min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100:m=bt709:p=bt709:r=tv,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+
+// Preserve the legacy manual conversion for untagged recordings. Normally
+// zscale reads PQ or HLG directly from the decoded frames. Only retry when
+// zscale cannot determine the source transfer, never on cancellation.
+fn with_transfer_fallback(
+    args: &[String],
+    cancel: Option<&AtomicBool>,
+    run: impl Fn(&[String]) -> Result<(), MediaError>,
+) -> Result<(), MediaError> {
+    let result = run(args);
+    if matches!(&result,Err(MediaError::CommandFailed { stderr,.. }) if stderr.contains("no path between colorspaces"))
+        && !cancel.is_some_and(|f| f.load(Ordering::Relaxed))
+    {
+        let mut fallback = args.to_vec();
+        let mut changed = false;
+        for i in 1..fallback.len() {
+            if matches!(fallback[i - 1].as_str(), "-vf" | "-filter_complex")
+                && fallback[i].contains(HDR_SDR_FILTER)
+            {
+                fallback[i] = fallback[i]
+                    .replace("zscale=min=bt2020nc:", "zscale=tin=smpte2084:min=bt2020nc:");
+                changed = true;
+            }
+        }
+        if changed {
+            return run(&fallback);
+        }
+    }
+    result
+}
+
+/// Keep long, progressing encodes alive, but release the clip when an encoder
+/// hangs. stdout is reserved for machine-readable progress on file exports.
+pub fn run_export_background(
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), MediaError> {
+    let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
+    with_transfer_fallback(args, cancel, |args| {
+        let mut os_args = vec![
+            OsString::from("-progress"),
+            OsString::from("pipe:1"),
+            OsString::from("-stats_period"),
+            OsString::from("2"),
+        ];
+        os_args.extend(args.iter().map(OsString::from));
+        let cmd = build_background_command(&ffmpeg, &os_args);
+        let (status, _, stderr) = run_command_cancellable_with_stderr::<fn(&str)>(
+            cmd,
+            timeout,
+            cancel,
+            0,
+            64 * 1024,
+            None,
+            Some(Duration::from_secs(90)),
+        )?;
+        if !status.success() {
+            return Err(MediaError::CommandFailed {
+                status: status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            });
+        }
+        Ok(())
+    })
+}
+
 fn run_ffmpeg_with_priority(
     args: &[String],
     timeout: Duration,
@@ -2502,20 +2592,22 @@ fn run_ffmpeg_with_priority(
     background: bool,
 ) -> Result<(), MediaError> {
     let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
-    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let run = if background {
-        run_binary_cancellable_background
-    } else {
-        run_binary_cancellable
-    };
-    let (status, _stdout, stderr) = run(&ffmpeg, &os_args, timeout, cancel, 0, 64 * 1024)?;
-    if !status.success() {
-        return Err(MediaError::CommandFailed {
-            status: status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        });
-    }
-    Ok(())
+    with_transfer_fallback(args, cancel, |args| {
+        let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let run = if background {
+            run_binary_cancellable_background
+        } else {
+            run_binary_cancellable
+        };
+        let (status, _stdout, stderr) = run(&ffmpeg, &os_args, timeout, cancel, 0, 64 * 1024)?;
+        if !status.success() {
+            return Err(MediaError::CommandFailed {
+                status: status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            });
+        }
+        Ok(())
+    })
 }
 
 /// Safety timeout for a re-encode of `duration_ms` of media: at least 30 minutes, and long enough
@@ -3817,6 +3909,81 @@ mod tests {
         assert_eq!(audio, 64);
         let video = calculate_target_video_kbps(300.0, 10, audio);
         assert!(f64::from(video + audio) * 300.0 / 8.0 < 10_000_000.0 / 1000.0);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with zscale and x264"]
+    fn discord_exports_both_hdr_curves_and_leaves_sdr_alone() {
+        let root = std::env::temp_dir().join(format!("tc-color-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let timeout = Duration::from_secs(15);
+        for curve in ["smpte2084", "arib-std-b67", "bt709"] {
+            let hdr = curve != "bt709";
+            let input = root.join(format!("{curve}.mkv"));
+            let output = root.join(format!("{curve}.mp4"));
+            let primaries = if hdr { "bt2020" } else { "bt709" };
+            let matrix = if hdr { "bt2020nc" } else { "bt709" };
+            let src=format!("testsrc2=s=192x112:r=10,format=yuv420p10le,setparams=color_primaries={primaries}:color_trc={curve}:colorspace={matrix}");
+            run_ffmpeg_cancellable(
+                &[
+                    "-v".into(),
+                    "error".into(),
+                    "-y".into(),
+                    "-f".into(),
+                    "lavfi".into(),
+                    "-i".into(),
+                    src,
+                    "-frames:v".into(),
+                    "6".into(),
+                    "-c:v".into(),
+                    "ffv1".into(),
+                    input.to_string_lossy().into_owned(),
+                ],
+                timeout,
+                None,
+            )
+            .unwrap();
+            let clip = probe_clip(&input).unwrap();
+            assert_eq!(clip.is_hdr, hdr);
+            let edit = ClipEditPayload {
+                hdr_to_sdr: clip.is_hdr,
+                ..Default::default()
+            };
+            let plan = build_export_plan(
+                &input,
+                &output,
+                600,
+                0,
+                &edit,
+                ExportPreset::Discord10Mb,
+                &[EncoderBackend::X264],
+                &[VideoCodec::H264],
+                true,
+                None,
+                false,
+            );
+            assert_eq!(plan.args.join(" ").contains("tonemap="), hdr);
+            run_export_background(&plan.args, timeout, None).unwrap();
+            let result = probe_clip(&output).unwrap();
+            assert!(!result.is_hdr);
+            assert!(result.duration_ms >= 500);
+            let report = hidden_command(&locate_binary("ffprobe").unwrap())
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=color_transfer,pix_fmt",
+                ])
+                .arg(&output)
+                .output()
+                .unwrap();
+            let tags = String::from_utf8_lossy(&report.stdout);
+            assert!(
+                tags.contains("pix_fmt=yuv420p") && tags.contains("color_transfer=bt709"),
+                "{tags}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

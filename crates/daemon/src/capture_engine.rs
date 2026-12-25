@@ -3,8 +3,10 @@
 //! into crash-safe rolling `.mkv` segments with automatic encoder fallback and watchdog recovery.
 
 use crate::audio_feed::{AudioAnchor, AudioFeeds, MediaClock};
+mod metrics;
 #[cfg(windows)]
 mod ring_cache;
+pub use metrics::Delivery;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -132,7 +134,7 @@ pub fn spawn_session_recording_off_lock(
         } else {
             Stdio::null()
         })
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     cmd.creation_flags(capture_creation_flags(&profile));
     #[cfg(target_os = "macos")]
@@ -206,7 +208,7 @@ impl CaptureProfile {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RingStats {
     pub segment_count: usize,
     pub buffered_secs: f32,
@@ -314,6 +316,8 @@ pub struct LiveCaptureSupervisor {
     paused: bool,
     #[cfg(target_os = "macos")]
     screen_permission_blocked: bool,
+    ring_meter: metrics::Meter,
+    session_meter: metrics::Meter,
     session_child: Option<(Child, PathBuf, PathBuf, String)>,
 }
 
@@ -331,7 +335,7 @@ impl LiveCaptureSupervisor {
         Self {
             ring_dir,
             segment_secs: config.buffer.disk_segment_secs.clamp(2, 5),
-            max_duration_secs: config.buffer.duration_secs.max(15),
+            max_duration_secs: config.buffer.duration_secs.max(5),
             max_disk_cache_bytes: u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024,
             #[cfg(windows)]
             cache: ring_cache::SegmentCache::new(config.buffer.ram_cap_mb),
@@ -364,6 +368,8 @@ impl LiveCaptureSupervisor {
             paused: false,
             #[cfg(target_os = "macos")]
             screen_permission_blocked: false,
+            ring_meter: metrics::Meter::default(),
+            session_meter: metrics::Meter::default(),
             session_child: None,
         }
     }
@@ -462,7 +468,7 @@ impl LiveCaptureSupervisor {
         let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         let audio_kbps = config.audio.bitrate_kbps;
         let profiles = build_capture_profiles(config, gpu, monitors, preprobed);
-        self.max_duration_secs = config.buffer.duration_secs.max(15);
+        self.max_duration_secs = config.buffer.duration_secs.max(5);
         self.max_disk_cache_bytes = u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024;
         #[cfg(windows)]
         self.cache.set_budget(config.buffer.ram_cap_mb);
@@ -498,6 +504,10 @@ impl LiveCaptureSupervisor {
         prev
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
     pub fn set_paused(&mut self, paused: bool) -> Option<DetachedRingChild> {
         if self.paused == paused {
             return None;
@@ -505,6 +515,12 @@ impl LiveCaptureSupervisor {
         self.paused = paused;
         self.dxgi_recovery = DxgiRecovery::default();
         if paused {
+            // A deliberate pause is a hard boundary. Never bring back pre-pause
+            // footage (including a final private-window frame) on resume.
+            self.kept_gens.clear();
+            self.last_spawn_sig = None;
+            self.generation = self.generation.saturating_add(1);
+            self.cached_ring_stats = RingStats::default();
             self.take_ring_child()
         } else {
             self.active_profile_idx = 0;
@@ -830,7 +846,7 @@ impl LiveCaptureSupervisor {
             } else {
                 Stdio::null()
             })
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(target_os = "windows")]
         cmd.creation_flags(capture_creation_flags(profile));
         #[cfg(target_os = "macos")]
@@ -860,6 +876,7 @@ impl LiveCaptureSupervisor {
                     profile.label
                 );
                 let now = Instant::now();
+                self.ring_meter.start(&mut child);
                 self.child = Some(child);
                 self.feed_stop = Some(feeds.stop_handle());
                 self.media_clock = Some(feeds.media_clock());
@@ -952,7 +969,11 @@ impl LiveCaptureSupervisor {
 
         segs.sort_by_key(|s| (order(s.generation), s.generation, s.seq));
 
-        let max_keep = ((self.max_duration_secs / self.segment_secs.max(1)).max(2) + 2) as usize;
+        let max_keep = (self
+            .max_duration_secs
+            .div_ceil(self.segment_secs.max(1))
+            .max(2)
+            + 2) as usize;
         let max_age = Duration::from_secs(u64::from(self.max_duration_secs + self.segment_secs));
         let excess = segs.len().saturating_sub(max_keep);
         let mut kept: Vec<RingSegment> = Vec::with_capacity(segs.len());
@@ -1052,6 +1073,22 @@ impl LiveCaptureSupervisor {
         remux_staged_segments_to_mp4(&stage_dir, &segments, dest_mp4, None)
     }
 
+    pub fn session_health(&self) -> Delivery {
+        self.session_meter.read(None)
+    }
+    pub fn replay_health(&self) -> Delivery {
+        self.ring_meter.read(Some(self.max_duration_secs))
+    }
+    pub fn live_health(&self) -> Delivery {
+        if self.child.is_some() {
+            self.ring_meter.read(Some(5))
+        } else if self.session_child.is_some() {
+            self.session_meter.read(Some(5))
+        } else {
+            Delivery::default()
+        }
+    }
+
     pub fn install_session_recording(
         &mut self,
         handle: (Child, PathBuf, PathBuf, String),
@@ -1059,6 +1096,8 @@ impl LiveCaptureSupervisor {
         if self.session_child.is_some() {
             return Err(Box::new(handle));
         }
+        let mut handle = handle;
+        self.session_meter.start(&mut handle.0);
         self.session_child = Some(handle);
         Ok(())
     }
@@ -1359,7 +1398,7 @@ pub fn stage_remux_segments_with_timing(
                 let mut last_csv_sig: Option<(u64, Option<std::time::SystemTime>)> = None;
                 let mut rel_ends = HashMap::new();
                 let deadline =
-                    Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) * 2 + 4);
+                    Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
                 loop {
                     let now = list();
                     if now.len() >= 2 {
@@ -1524,7 +1563,13 @@ fn sweep_ring_dir(ring_dir: &Path) {
             let p = entry.path();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if ft.is_dir() {
-                if name.starts_with("remux_stage_") {
+                if name
+                    .strip_prefix("remux_stage_")
+                    .and_then(|tail| tail.split_once('_'))
+                    .is_some_and(|(pid, seq)| {
+                        pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()
+                    })
+                {
                     let _ = fs::remove_dir_all(p);
                 }
             } else if ft.is_file()
@@ -1569,10 +1614,6 @@ fn make_sibling_temp_mp4(dest_mp4: &Path) -> PathBuf {
 }
 
 fn commit_temp_mp4(tmp: &Path, dest: &Path) -> Result<(), String> {
-    if fs::rename(tmp, dest).is_ok() {
-        return Ok(());
-    }
-    let _ = fs::remove_file(dest);
     fs::rename(tmp, dest).map_err(|e| e.to_string())
 }
 
@@ -1599,6 +1640,7 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         active_codec,
         false,
         None,
+        None,
         2.0,
         cancel,
     )
@@ -1607,12 +1649,14 @@ pub fn remux_staged_segments_to_mp4_with_codec(
 /// Remuxes staged segments with an optional tail trim (`trim_tail_secs`) so voice-triggered clips
 /// end right at the user's chosen cutoff (`phrase_ended_at + wake_word_post_secs`) instead of
 /// including 1–3 seconds of segment-boundary rollover past the phrase.
+#[allow(clippy::too_many_arguments)]
 pub fn remux_staged_segments_to_mp4_with_tail_trim(
     stage_dir: &Path,
     segments: &[PathBuf],
     dest_mp4: &Path,
     active_codec: Option<VideoCodec>,
     trim_tail_secs: Option<f64>,
+    window_secs: Option<u32>,
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
@@ -1623,6 +1667,7 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
         active_codec,
         false,
         trim_tail_secs,
+        window_secs,
         fallback_segment_secs,
         cancel,
     )
@@ -1643,6 +1688,7 @@ pub fn remux_preview_segments_to_mp4(
         dest_mp4,
         active_codec,
         true,
+        None,
         None,
         2.0,
         cancel,
@@ -1675,6 +1721,7 @@ fn remux_staged_segments_internal(
     active_codec: Option<VideoCodec>,
     mix_audio_only: bool,
     trim_tail_secs: Option<f64>,
+    window_secs: Option<u32>,
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, String> {
@@ -1699,6 +1746,25 @@ fn remux_staged_segments_internal(
         }
     }
 
+    // Discard whole segments first. The remaining sub-GOP prefix is kept as
+    // decoder preroll in an MP4 edit list, never re-encoded or shown on playback.
+    let seg_fb = fallback_segment_secs.clamp(1.0, 10.0);
+    let duration = |p: &PathBuf| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|name| seg_durations.get(name).copied())
+            .unwrap_or(seg_fb)
+    };
+    let total: f64 = segments.iter().map(duration).sum();
+    let end =
+        compute_tail_trimmed_duration(total, trim_tail_secs, seg_fb * 2.5 + 1.5).unwrap_or(total);
+    let length = window_secs.map_or(end, |secs| end.min(f64::from(secs)));
+    let mut skip = end - length;
+    let mut segments = segments;
+    while segments.len() > 1 && skip >= duration(&segments[0]) {
+        skip -= duration(&segments[0]);
+        segments = &segments[1..];
+    }
     let manifest_path = stage_dir.join("concat.txt");
     let mut content = String::new();
     for (idx, seg) in segments.iter().enumerate() {
@@ -1711,12 +1777,8 @@ fn remux_staged_segments_internal(
         // Specify exact FFmpeg segment split duration on every segment before the last so the
         // concat demuxer aligns audio packets seamlessly across boundaries (0 ms gap instead of
         // Matroska's 25–58 ms overhanging AAC tail inflation).
-        if idx + 1 < segments.len() {
-            if let Some(fname) = seg.file_name().and_then(|n| n.to_str()) {
-                if let Some(&dur) = seg_durations.get(fname) {
-                    content.push_str(&format!("duration {dur:.6}\n"));
-                }
-            }
+        if idx + 1 < segments.len() || skip > 0.001 {
+            content.push_str(&format!("duration {:.6}\n", duration(seg)));
         }
     }
     fs::write(&manifest_path, content).map_err(|e| e.to_string())?;
@@ -1769,24 +1831,15 @@ fn remux_staged_segments_internal(
     // Single-pass MP4 write (no `+faststart` second-pass full-file copy) cuts local Save Replay
     // disk I/O in half; local range-based players seek trailing `moov` atoms instantly, and share
     // exports apply `+faststart` when encoding for upload.
-    if trim_tail_secs.is_some() {
-        let seg_fb = fallback_segment_secs.clamp(1.0, 10.0);
-        let total_secs: f64 = segments
-            .iter()
-            .map(|seg| {
-                seg.file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|name| seg_durations.get(name).copied())
-                    .unwrap_or(seg_fb)
-            })
-            .sum();
-        let max_trim = seg_fb * 2.5 + 1.5;
-        if let Some(target_dur) =
-            compute_tail_trimmed_duration(total_secs, trim_tail_secs, max_trim)
-        {
-            args.push("-t".into());
-            args.push(format!("{target_dur:.3}"));
-        }
+    if skip > 0.001 {
+        let input = args.iter().position(|a| a == "-i").unwrap();
+        args.splice(input..input, ["-ss".to_string(), format!("{skip:.6}")]);
+        let mode = args.iter().position(|a| a == "make_zero").unwrap();
+        args[mode] = "disabled".into();
+        args.extend(["-use_editlist".into(), "1".into()]);
+    }
+    if length < total {
+        args.extend(["-t".into(), format!("{length:.6}")]);
     }
     args.push(tmp_mp4.to_string_lossy().into_owned());
 
@@ -2096,6 +2149,13 @@ fn assemble_capture_args(
     audio_kbps: u32,
 ) -> Vec<String> {
     let mut args = profile.input_args.clone();
+    args.extend([
+        "-nostats".into(),
+        "-stats_period".into(),
+        "1".into(),
+        "-progress".into(),
+        "pipe:2".into(),
+    ]);
     if profile.anchor == AudioAnchor::FfmpegStart {
         // Signal PTS zero immediately after the D3D source, before HDR conversion
         // and encoder queues. Only the first frame emits a record. This does not
@@ -3018,6 +3078,12 @@ mod tests {
         assert_eq!(capture.active_profile_idx, 0);
         assert!(!capture.failed_profiles.contains_key("ddagrab"));
         assert!(capture.failed_profiles.contains_key("gfxcapture"));
+        let old = capture.generation;
+        capture.cached_ring_stats.segment_count = 2;
+        let _ = capture.set_paused(true);
+        assert_eq!(capture.ring_stats().segment_count, 0);
+        let _ = capture.set_paused(false);
+        assert!(!capture.live_generations().contains(&old));
         drop(capture);
         let _ = fs::remove_dir(&dir);
     }
@@ -3340,6 +3406,7 @@ mod tests {
             &out,
             snap.active_codec,
             None,
+            None,
             2.0,
             None,
         )
@@ -3373,6 +3440,40 @@ mod tests {
                 .any(|line| line.contains("codec_type=video") && line.contains("nb_frames=300")),
             "{text}"
         );
+        let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
+        let short = dir.join("short.mp4");
+        remux_staged_segments_to_mp4_with_tail_trim(
+            &stage,
+            &staged,
+            &short,
+            snap.active_codec,
+            Some(0.65),
+            Some(5),
+            2.0,
+            None,
+        )
+        .unwrap();
+        let probe = Command::new(locate_binary("ffprobe").unwrap())
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,start_time,duration",
+                "-of",
+                "json",
+            ])
+            .arg(&short)
+            .output()
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        println!("{info}");
+        let streams = info["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 6);
+        for stream in streams {
+            let seconds = |key: &str| stream[key].as_str().unwrap().parse::<f64>().unwrap();
+            assert!((seconds("duration") - 5.0).abs() < 0.12, "{info}");
+            assert!(seconds("start_time").abs() < 0.08, "{info}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

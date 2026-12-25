@@ -1163,16 +1163,9 @@ fn write_file_atomic_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String>
         let _ = fs::remove_file(&tmp_pb);
         return Err("Refusing to overwrite a symlinked file.".into());
     }
-    if fs::rename(&tmp_pb, dest).is_err() {
-        if fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
-            let _ = fs::remove_file(&tmp_pb);
-            return Err("Refusing to overwrite a symlinked file.".into());
-        }
-        let _ = fs::remove_file(dest);
-        if let Err(err) = fs::rename(&tmp_pb, dest) {
-            let _ = fs::remove_file(&tmp_pb);
-            return Err(err.to_string());
-        }
+    if let Err(err) = fs::rename(&tmp_pb, dest) {
+        let _ = fs::remove_file(&tmp_pb);
+        return Err(err.to_string());
     }
     Ok(())
 }
@@ -2753,7 +2746,7 @@ fn run_export_plan_with_x264_fallback(
     timeout: std::time::Duration,
     cancel_flag: &std::sync::atomic::AtomicBool,
 ) -> Result<(), truongclips_media::MediaError> {
-    match truongclips_media::ffmpeg::run_ffmpeg_background(
+    match truongclips_media::ffmpeg::run_export_background(
         &primary_plan.args,
         timeout,
         Some(cancel_flag),
@@ -2765,7 +2758,7 @@ fn run_export_plan_with_x264_fallback(
         {
             let _ = fs::remove_file(tmp_output);
             let fallback_plan = build_fallback();
-            truongclips_media::ffmpeg::run_ffmpeg_background(
+            truongclips_media::ffmpeg::run_export_background(
                 &fallback_plan.args,
                 timeout,
                 Some(cancel_flag),
@@ -3004,6 +2997,14 @@ pub async fn replace_original_lossless_trim(
         nanos
     ));
     let tmp = PathBuf::from(tmp_os);
+    if !smart_cut && !edit.middle_cuts.is_empty() {
+        return Err(
+            "Enable Smart Cut to remove sections in the middle, or use Export Clip.".into(),
+        );
+    }
+    if clip.is_hdr && smart_cut && !edit.hdr_to_sdr {
+        return Err("Smart Cut produces an 8-bit file. Enable HDR conversion or use keyframe trimming to preserve HDR.".into());
+    }
     let input_tracks = resolve_clip_audio_tracks_meta(&clip, &orig, state.cancel_flag()).await?;
     let caps = state.gpu_caps();
     let plan = truongclips_media::build_multitrack_trim_plan(
@@ -3061,25 +3062,7 @@ pub async fn replace_original_lossless_trim(
     let tracks_json = serde_json::to_string(&probed.tracks).unwrap_or_else(|_| "[]".into());
     let file_size_bytes = probed.file_size_bytes;
     let orig_dur_ms = clip.duration_ms;
-    let mut bookmark_edit = edit;
-    if !smart_cut && !bookmark_edit.middle_cuts.is_empty() {
-        let trim_start = bookmark_edit.trim_start_ms.max(0);
-        let min_end = trim_start.saturating_add(200);
-        let raw_end = match bookmark_edit.trim_end_ms {
-            Some(end) if orig_dur_ms > 0 => end.min(orig_dur_ms.max(min_end)).max(min_end),
-            Some(end) => end.max(min_end),
-            None if orig_dur_ms <= 0 => (i64::MAX / 4).max(min_end),
-            None => orig_dur_ms.max(min_end),
-        };
-        let bounded_cuts = &bookmark_edit.middle_cuts[..bookmark_edit.middle_cuts.len().min(64)];
-        let kept_rel =
-            truongclips_media::compute_kept_intervals_rel(trim_start, raw_end, bounded_cuts);
-        if kept_rel.len() >= 2 {
-            // Keyframe-copy stream-copies the contiguous [trim_start, raw_end] range without
-            // removing interior middle cuts; preserve bookmarks across those intact segments.
-            bookmark_edit.middle_cuts.clear();
-        }
-    }
+    let bookmark_edit = edit;
     tokio::task::spawn_blocking(move || {
         let st = app.state::<AppState>();
         if let Some(stems_dir) = clip_audio_stems_dir(&canonical_cache_dir(&st), &clip_id) {
@@ -3262,6 +3245,15 @@ pub fn cancel_export(state: State<'_, AppState>, request_id: String) -> bool {
     state.exports.cancel(&request_id)
 }
 
+fn share_edit(mut edit: ClipEditPayload, preset: ExportPreset, is_hdr: bool) -> ClipEditPayload {
+    // Preview, editor, toast and software fallback must agree. Captures that
+    // were already mapped to SDR by the recorder are tagged SDR.
+    if preset.discord_target_mb().is_some() {
+        edit.hdr_to_sdr = is_hdr;
+    }
+    edit
+}
+
 fn respects_game_pause(preset: ExportPreset, pause_enabled: bool) -> bool {
     pause_enabled && preset.discord_target_mb().is_none()
 }
@@ -3384,6 +3376,7 @@ pub async fn enqueue_and_run_export(
     .map_err(|e| e.to_string())??;
 
     let caps = state.gpu_caps();
+    let edit = share_edit(edit, preset, clip.is_hdr);
     let can_burn_subs = !matches!(
         preset,
         ExportPreset::AudioMp3 | ExportPreset::AudioWav | ExportPreset::LosslessKeyframeCopy
@@ -3671,7 +3664,7 @@ pub async fn enqueue_and_run_export(
                     // Retry once with the original edits and a smaller rate budget.
                     let mut retry = fallback();
                     retry.reduce_discord_bitrate(limit, bytes);
-                    truongclips_media::ffmpeg::run_ffmpeg_background(
+                    truongclips_media::ffmpeg::run_export_background(
                         &retry.args,
                         timeout,
                         Some(&cancel_flag),
@@ -3780,6 +3773,7 @@ pub async fn preview_export_sample(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
+    let edit = share_edit(edit, preset, clip.is_hdr);
     let preview_ext = match preset {
         ExportPreset::Gif => "gif",
         ExportPreset::AnimatedWebp => "webp",
@@ -3839,12 +3833,9 @@ pub async fn preview_export_sample(
             let _ = fs::remove_file(&tmp_for_task);
             return Err(err.to_string());
         }
-        if fs::rename(&tmp_for_task, &final_for_task).is_err() {
-            let _ = fs::remove_file(&final_for_task);
-            if let Err(err) = fs::rename(&tmp_for_task, &final_for_task) {
-                let _ = fs::remove_file(&tmp_for_task);
-                return Err(err.to_string());
-            }
+        if let Err(err) = fs::rename(&tmp_for_task, &final_for_task) {
+            let _ = fs::remove_file(&tmp_for_task);
+            return Err(err.to_string());
         }
         Ok(())
     })
@@ -3986,14 +3977,8 @@ pub async fn stitch_montage(
         if fs::symlink_metadata(&out_for_task).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("Refusing to overwrite symlink montage destination.".into());
         }
-        if fs::rename(&tmp_out, &out_for_task).is_err() {
-            if fs::symlink_metadata(&out_for_task).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err("Refusing to overwrite symlink montage destination.".into());
-            }
-            let _ = fs::remove_file(&out_for_task);
-            fs::rename(&tmp_out, &out_for_task)
-                .map_err(|e| format!("Couldn't save the joined video: {e}"))?;
-        }
+        fs::rename(&tmp_out, &out_for_task)
+            .map_err(|e| format!("Couldn't save the joined video: {e}"))?;
         tmp_guard.0 = None;
         let probed =
             truongclips_media::probe_clip_cancellable(&out_for_task, Some(&cancel_flag)).ok();
@@ -4314,10 +4299,12 @@ pub async fn discord_copy_path(
             .map_err(|_| "Config mutex poisoned".to_string())?;
         AppConfig::load_or_default(&config_path).unwrap_or_default()
     };
+    static DISCORD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = format!(
-        "{}_{}_discord.mp4",
+        "{}_{}_{}_discord.mp4",
         truongclips_core::sanitize_filename_segment(&game_name),
-        chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")
+        chrono::Local::now().format("%Y-%m-%d_%H-%M-%S-%3f"),
+        DISCORD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     Ok(cfg
         .output_dir
@@ -4391,6 +4378,9 @@ mod tests {
             ExportPreset::Discord25Mb,
             ExportPreset::Discord50Mb,
         ] {
+            let hdr = share_edit(ClipEditPayload::default(), preset, true);
+            assert!(hdr.hdr_to_sdr);
+            assert!(!share_edit(hdr, preset, false).hdr_to_sdr);
             assert!(!respects_game_pause(preset, true));
             let limit = u64::from(preset.discord_target_mb().unwrap()) * 1_000_000;
             assert!(check_export_size(preset, limit).is_ok());

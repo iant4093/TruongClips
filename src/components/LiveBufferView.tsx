@@ -307,6 +307,12 @@ export const LiveBufferView: React.FC = () => {
               {daemonStatus?.health.active_encoder
                 ? daemonStatus.health.active_encoder.toUpperCase()
                 : 'Idle'}
+              {daemonStatus?.health.capture_stalled
+                ? ' · Capture stalled'
+                : daemonStatus?.health.fps_measured
+                  ? ' · ' + daemonStatus.health.avg_fps.toFixed(1) + ' fps'
+                  : ''}
+              {daemonStatus?.health.silent_mic_warning && ' · No mic input'}
             </span>
           </div>
         </div>

@@ -48,6 +48,12 @@ pub struct BufferStatus {
 pub struct HealthSnapshot {
     pub dropped_frames: u64,
     pub avg_fps: f32,
+    #[serde(default)]
+    pub fps_measured: bool,
+    #[serde(default)]
+    pub duplicated_frames: u64,
+    #[serde(default)]
+    pub capture_stalled: bool,
     pub encoder_load_pct: Option<f32>,
     pub active_encoder: Option<EncoderBackend>,
     pub active_codec: Option<VideoCodec>,
@@ -116,6 +122,8 @@ pub struct DaemonStatus {
     /// hotkey saves one.
     #[serde(default)]
     pub clips_saved: u64,
+    #[serde(default)]
+    pub recovered_clips: u64,
     /// Plain words on the spoken "save a replay" phrase: listening, or what it still needs.
     /// `None` when it's off.
     #[serde(default)]

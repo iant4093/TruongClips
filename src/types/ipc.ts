@@ -47,6 +47,9 @@ export interface BufferStatus {
 export interface HealthSnapshot {
   dropped_frames: number;
   avg_fps: number;
+  fps_measured?: boolean;
+  duplicated_frames?: number;
+  capture_stalled?: boolean;
   encoder_load_pct: number | null;
   active_encoder: EncoderBackend | null;
   active_codec: VideoCodec | null;
@@ -104,6 +107,7 @@ export interface DaemonStatus {
   competing_recorders: CompetingRecorderSummary[];
   /** Clips the daemon has saved to the library since it started (absent on older daemons). */
   clips_saved?: number;
+  recovered_clips?: number;
   voice_trigger?: string | null;
   replay_enabled?: boolean;
   saving_replay?: boolean;

@@ -46,7 +46,7 @@ pub struct ClipRecord {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewClip {
     pub file_path: String,
     pub drive_uuid: Option<String>,
@@ -203,12 +203,22 @@ fn sanitize_fps(fps: f64) -> f64 {
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self, DbError> {
+        Self::open_with_timeout(path, 8000)
+    }
+
+    // The recorder has a durable retry queue. A busy editor must not hold up
+    // the replay writer for several consecutive eight-second timeouts.
+    pub fn open_for_capture(path: &Path) -> Result<Self, DbError> {
+        Self::open_with_timeout(path, 350)
+    }
+
+    fn open_with_timeout(path: &Path, timeout_ms: u64) -> Result<Self, DbError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
         let db = Self { conn };
-        db.configure_pragmas(false)?;
+        db.configure_pragmas(false, timeout_ms)?;
         db.migrate()?;
         Ok(db)
     }
@@ -216,7 +226,7 @@ impl Database {
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         let db = Self { conn };
-        db.configure_pragmas(true)?;
+        db.configure_pragmas(true, 8000)?;
         db.migrate()?;
         Ok(db)
     }
@@ -244,11 +254,12 @@ impl Database {
         Ok(val)
     }
 
-    fn configure_pragmas(&self, in_memory: bool) -> Result<(), DbError> {
+    fn configure_pragmas(&self, in_memory: bool, timeout_ms: u64) -> Result<(), DbError> {
         // Set busy_timeout FIRST so concurrent daemon/UI opens wait instead of throwing SQLITE_BUSY.
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
         self.conn.execute_batch(
-            "PRAGMA busy_timeout = 8000;
-             PRAGMA foreign_keys = ON;
+            "PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -16000;",

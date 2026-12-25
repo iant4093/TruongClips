@@ -47,7 +47,7 @@ function defaultExportEdit(clip: ClipRecord): ClipEditPayload {
       target_track_index: 0,
       attenuation_db: -8,
     },
-    hdr_to_sdr: false,
+    hdr_to_sdr: clip.is_hdr,
     burn_captions: false,
   };
 }
@@ -63,8 +63,12 @@ export const ClipToastApp: React.FC = () => {
   const [discordState, setDiscordState] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
   const [progress, setProgress] = useState(100);
   const remainingRef = useRef(6000);
+  const retryFile = useRef<string | null>(null);
+  const payloadSeq = useRef(0);
 
   const loadPayload = (payload: ToastPayload) => {
+    retryFile.current = null;
+    const seq = ++payloadSeq.current;
     const next = payload.clip;
     const ms = Math.max(2000, Math.min(30000, (payload.duration_secs || 6) * 1000));
     setClip(next);
@@ -78,7 +82,9 @@ export const ClipToastApp: React.FC = () => {
     setProgress(100);
     void api
       .clipThumbnail(next.id)
-      .then((path) => setThumb(path))
+      .then((path) => {
+        if (payloadSeq.current === seq) setThumb(path);
+      })
       .catch(() => {});
   };
 
@@ -172,14 +178,23 @@ export const ClipToastApp: React.FC = () => {
 
   const handleCopyDiscord = async () => {
     if (!clip || discordState === 'copying' || clipExport.running) return;
+    const seq = payloadSeq.current;
     setDiscordState('copying');
     try {
-      const out = await api.discordCopyPath(clip.game_name);
-      const file = await clipExport.run(clip.id, 'discord10_mb', out, defaultExportEdit(clip));
+      let file = retryFile.current;
+      if (!file) {
+        const out = await api.discordCopyPath(clip.game_name);
+        file = await clipExport.run(clip.id, 'discord10_mb', out, defaultExportEdit(clip));
+      }
+      if (seq === payloadSeq.current) retryFile.current = file;
       await api.copyFileToClipboard(file);
+      if (seq !== payloadSeq.current) return;
+      retryFile.current = null;
       setDiscordState('copied');
       remainingRef.current = 3000;
     } catch (err) {
+      if (seq !== payloadSeq.current) return;
+      remainingRef.current = 10000;
       setDiscordState(String(err) === 'Canceled.' ? 'idle' : 'error');
     }
   };
@@ -296,7 +311,7 @@ export const ClipToastApp: React.FC = () => {
               : discordState === 'copied'
                 ? 'Copied!'
                 : discordState === 'error'
-                  ? 'Failed'
+                  ? 'Retry'
                   : 'Discord'}
         </button>
       </div>

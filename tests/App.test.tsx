@@ -136,7 +136,7 @@ describe('TruongClips Studio Shell', () => {
       await screen.findByText('Discord 10 MB');
       runtime.mockReturnValue(true);
       path.mockResolvedValue('C:/Discord.mp4');
-      copy.mockResolvedValue(undefined);
+      copy.mockRejectedValueOnce(new Error('Busy clipboard')).mockResolvedValue(undefined);
       let stop!: () => void;
       encode
         .mockImplementationOnce(
@@ -171,6 +171,9 @@ describe('TruongClips Studio Shell', () => {
       expect(refreshLibrary).toHaveBeenCalledOnce();
       fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
       await waitFor(() => expect(copy).toHaveBeenCalledWith('C:/Discord.mp4'));
+      fireEvent.click(await screen.findByRole('button', { name: 'Retry clipboard copy' }));
+      await waitFor(() => expect(copy).toHaveBeenCalledTimes(2));
+      expect(encode).toHaveBeenCalledTimes(2);
       expect(encode.mock.calls[1][0]).not.toBe(encode.mock.calls[0][0]);
       expect(screen.getByRole('button', { name: 'Export Clip' })).toBeEnabled();
     } finally {

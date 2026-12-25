@@ -91,6 +91,7 @@ interface StudioState {
 let daemonReqSeq = 0;
 let libraryReqSeq = 0;
 let configReqSeq = 0;
+let deferredLibraryRefresh = false;
 let uiTriggerSavesInFlight = 0;
 let macModalDismissed = false;
 
@@ -346,8 +347,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     try {
       const daemon = await api.getDaemonStatus();
       if (seq !== daemonReqSeq) return;
-      const prevSaved = get().daemonStatus?.clips_saved;
+      const prevStatus = get().daemonStatus;
+      const prevSaved = prevStatus?.clips_saved;
       const nextSaved = daemon.status?.clips_saved;
+      if ((daemon.status?.recovered_clips ?? 0) > (prevStatus?.recovered_clips ?? 0)) {
+        if (daemon.status?.game_in_foreground) deferredLibraryRefresh = true;
+        else void get().refreshLibrary();
+      }
       const competingRecorders = daemon.status?.competing_recorders ?? get().competingRecorders;
       set({
         daemonConnected: daemon.connected,
@@ -355,6 +361,25 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         daemonError: daemon.error,
         competingRecorders,
       });
+      if (
+        prevStatus?.game_in_foreground &&
+        daemon.status &&
+        !daemon.status.game_in_foreground &&
+        prevSaved === nextSaved
+      ) {
+        // A save observed while a game was in front skipped the expensive library refresh.
+        if (deferredLibraryRefresh) {
+          deferredLibraryRefresh = false;
+          void get().refreshLibrary();
+        }
+      }
+      if (
+        daemon.status?.game_in_foreground &&
+        prevSaved !== undefined &&
+        nextSaved !== undefined &&
+        nextSaved > prevSaved
+      )
+        deferredLibraryRefresh = true;
       // A voice ("Clip that") or hotkey save bumps clips_saved; pull the new clip into Clips right away.
       if (
         !daemon.status?.game_in_foreground &&
@@ -362,6 +387,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         nextSaved !== undefined &&
         nextSaved > prevSaved
       ) {
+        deferredLibraryRefresh = false;
         if (uiTriggerSavesInFlight === 0) {
           const added = nextSaved - prevSaved;
           get().pushToast('success', added === 1 ? 'Replay saved!' : `${added} replays saved!`);

@@ -2,8 +2,8 @@ use crate::capture_engine::{
     finalize_session_recording, probe_capture_devices, remux_preview_segments_to_mp4,
     remux_staged_segments_to_mp4_with_tail_trim, salvage_session_mkv,
     spawn_session_recording_off_lock, stage_remux_segments_off_lock_limited,
-    stage_remux_segments_with_timing, stop_child_blocking, CaptureProfile, DetachedRingChild,
-    LiveCaptureSupervisor, PreprobedCaptureDevices,
+    stage_remux_segments_with_timing, stop_child_blocking, CaptureProfile, Delivery,
+    DetachedRingChild, LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
@@ -26,7 +26,7 @@ use truongclips_core::{
     GpuCapabilities, HealthSnapshot, IpcRequest, IpcResponse, LiveBufferInfo, MacPermissionStatus,
     MonitorSummary, NamingContext, NewClip, PlatformKind, RecorderState, IPC_PROTOCOL_VERSION,
 };
-use truongclips_media::{synthesize_chime_wav, CfrPacer, ChimeKind};
+use truongclips_media::{synthesize_chime_wav, ChimeKind};
 
 const MAX_CONCURRENT_IPC_CONNS: usize = 16;
 const MAX_PENDING_BOOKMARKS: usize = 256;
@@ -111,7 +111,7 @@ struct WatcherSideEffects {
     session_dest_reservation: Option<DestReservation>,
     bookmarks: Vec<PendingBookmark>,
     saved_at: Instant,
-    meta: (u32, u32, u32, u64, u32),
+    meta: (u32, u32, u32, Delivery),
 }
 
 pub struct DaemonState {
@@ -140,12 +140,10 @@ pub struct DaemonState {
     last_game_seen_at: Option<Instant>,
     capture_target: CaptureTarget,
     privacy_mode: bool,
-    silent_mic_warning: bool,
     gpu: GpuCapabilities,
     sleep_guard: Option<SleepGuard>,
     hotkey_controller: Option<HotkeyController>,
     capture: LiveCaptureSupervisor,
-    cfr_pacer: CfrPacer,
     competing_recorders: Vec<CompetingRecorderSummary>,
     pending_bookmarks: Vec<PendingBookmark>,
     saved_replay_count: u64,
@@ -252,7 +250,6 @@ impl DaemonState {
         if !replay_enabled {
             let _ = capture.set_paused(true);
         }
-        let cfr_pacer = CfrPacer::new(config.recording.fps);
 
         Self {
             started_at: Instant::now(),
@@ -283,12 +280,10 @@ impl DaemonState {
             last_game_seen_at: None,
             capture_target,
             privacy_mode,
-            silent_mic_warning: false,
             gpu,
             sleep_guard: None,
             hotkey_controller: None,
             capture,
-            cfr_pacer,
             competing_recorders: Vec::new(),
             pending_bookmarks: Vec::new(),
             saved_replay_count: 0,
@@ -369,8 +364,7 @@ impl DaemonState {
                 self.config.recording.width,
                 self.config.recording.height,
                 self.config.recording.fps,
-                self.cfr_pacer.dropped_frames(),
-                self.cfr_pacer.target_fps(),
+                self.capture.session_health(),
             ),
         };
         if self.shutting_down {
@@ -501,7 +495,7 @@ impl DaemonState {
             effects.ring_children_to_stop.push(prev);
         }
 
-        if self.low_disk_paused {
+        if self.low_disk_paused || self.sensitive_paused {
             if self.recorder_state == RecorderState::RecordingSession {
                 effects.session_to_finalize = self.capture.take_session_recording();
                 if effects.session_to_finalize.is_some() {
@@ -513,14 +507,14 @@ impl DaemonState {
                     effects.sleep_guard_to_drop = self.sleep_guard.take();
                 }
             }
-            self.recorder_state = RecorderState::PausedLowDisk;
+            self.recorder_state = if self.low_disk_paused {
+                RecorderState::PausedLowDisk
+            } else {
+                RecorderState::PausedSensitiveWindow
+            };
         } else if !self.replay_enabled {
             if self.recorder_state != RecorderState::RecordingSession {
                 self.recorder_state = RecorderState::Idle;
-            }
-        } else if self.sensitive_paused {
-            if self.recorder_state != RecorderState::RecordingSession {
-                self.recorder_state = RecorderState::PausedSensitiveWindow;
             }
         } else if matches!(
             self.recorder_state,
@@ -587,6 +581,7 @@ impl DaemonState {
             .map(|p| p.codec)
             .or_else(|| self.gpu.supported_codecs.first().copied());
 
+        let delivery = self.capture.live_health();
         DaemonStatus {
             protocol_version: IPC_PROTOCOL_VERSION,
             daemon_version: DAEMON_BUILD_VERSION.to_string(),
@@ -607,18 +602,24 @@ impl DaemonState {
                 disk_bytes: stats.total_bytes,
             },
             health: HealthSnapshot {
-                dropped_frames: self.cfr_pacer.dropped_frames(),
-                avg_fps: self.cfr_pacer.target_fps() as f32,
+                dropped_frames: delivery.dropped,
+                duplicated_frames: delivery.duplicated,
+                capture_stalled: delivery.stalled,
+                fps_measured: delivery.fps.is_some(),
+                avg_fps: delivery.fps.unwrap_or_default(),
                 encoder_load_pct: None,
                 active_encoder: active_enc,
                 active_codec,
                 on_battery: self.on_battery_cached,
                 sleep_guard_active: self.sleep_guard.as_ref().is_some_and(SleepGuard::is_active),
-                silent_mic_warning: self.silent_mic_warning,
+                silent_mic_warning: !self.privacy_mode
+                    && delivery.fps.is_some()
+                    && crate::audio_feed::mic_missing(),
             },
             gpu: self.gpu.clone(),
             competing_recorders: self.competing_recorders.clone(),
             clips_saved: CLIPS_SAVED.load(Ordering::Relaxed),
+            recovered_clips: RECOVERED.load(Ordering::Relaxed),
             voice_trigger: self
                 .wake_listener
                 .as_ref()
@@ -711,6 +712,66 @@ fn reserve_unique_dest_path(
     }
 }
 
+type BookmarkRows = Vec<(i64, String, String, i64)>;
+
+fn persist_pending(
+    dir: &std::path::Path,
+    clip: &NewClip,
+    rows: &BookmarkRows,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let id = format!(
+        "{}-{}-{}",
+        Local::now().timestamp_micros(),
+        std::process::id(),
+        SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp = dir.join(format!("{id}.part"));
+    std::fs::write(&tmp, serde_json::to_vec(&(clip, rows))?)?;
+    std::fs::rename(tmp, dir.join(format!("{id}.json")))
+}
+
+// Idempotent even if the daemon exited between committing the row and deleting the receipt.
+fn retry_pending(dir: &std::path::Path, db_path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut added = 0;
+    for entry in entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+    {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok((clip, rows)) = serde_json::from_slice::<(NewClip, BookmarkRows)>(&bytes) else {
+            continue;
+        };
+        let path = std::path::Path::new(&clip.file_path);
+        if !std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.len() as i64 == clip.file_size_bytes)
+        {
+            continue;
+        }
+        let Ok(row) = Database::open_for_capture(db_path)
+            .and_then(|db| db.insert_clip_with_bookmarks(&clip, &rows))
+        else {
+            break;
+        };
+        let _ = std::fs::remove_file(entry.path());
+        if row.is_some() {
+            added += 1;
+        }
+        if added >= 8 {
+            break;
+        }
+    }
+    added
+}
+
 #[allow(clippy::too_many_arguments)]
 fn index_saved_clip_detached(
     path: &std::path::Path,
@@ -718,12 +779,11 @@ fn index_saved_clip_detached(
     default_width: u32,
     default_height: u32,
     default_fps: u32,
-    dropped_frames: u64,
-    target_fps: u32,
+    delivery: Delivery,
     bookmarks: Vec<PendingBookmark>,
     saved_at: Instant,
     cancel: Option<&AtomicBool>,
-) {
+) -> Result<(), String> {
     let detector = platform_detector();
     let drive_uuid = detector
         .resolve_volume_for_path(path)
@@ -755,8 +815,10 @@ fn index_saved_clip_detached(
             .and_then(|p| serde_json::to_string(&p.tracks).ok())
             .unwrap_or_else(|| "[]".into()),
         health_json: serde_json::json!({
-            "dropped_frames": dropped_frames,
-            "avg_fps": target_fps,
+            "dropped_frames": delivery.dropped,
+            "duplicated_frames": delivery.duplicated,
+            "avg_fps": delivery.fps,
+            "stalled": delivery.stalled,
         })
         .to_string(),
     };
@@ -782,25 +844,135 @@ fn index_saved_clip_detached(
         bm_rows.push((ts_ms, bm.note, safe_source, now_ts));
     }
 
-    let db_path = default_db_path();
-    for attempt in 0..4u64 {
-        match Database::open(&db_path)
-            .and_then(|db| db.insert_clip_with_bookmarks(&new_clip, &bm_rows))
-        {
-            Ok(_) => {
-                // Lets the app refresh its library when a clip is saved from a hotkey.
+    match Database::open_for_capture(&default_db_path())
+        .and_then(|db| db.insert_clip_with_bookmarks(&new_clip, &bm_rows))
+    {
+        Ok(row) => {
+            if row.is_some() {
                 CLIPS_SAVED.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            warn!("Library update delayed for '{}': {err}", path.display());
+            let detail = match persist_pending(
+                &default_data_dir().join("pending-clips"),
+                &new_clip,
+                &bm_rows,
+            ) {
+                Ok(()) => "The library will retry automatically.",
+                Err(e) => {
+                    warn!("Could not queue library update: {e}");
+                    "Import the file from its folder."
+                }
+            };
+            Err(format!("File saved to {}. {detail}", path.display()))
+        }
+    }
+}
+
+// Only recognize the recorder's default filename, never arbitrary videos,
+// exports, renamed clips, or links in a user-selected output directory.
+fn dvr_name(name: &str) -> Option<(&str, chrono::NaiveDateTime)> {
+    let stem = name.strip_suffix(".DVR.mp4")?;
+    let (left, time) = stem.rsplit_once(" - ")?;
+    let (game, date) = left.rsplit_once(' ')?;
+    if game.is_empty() || date.len() != 10 || time.len() != 11 {
+        return None;
+    }
+    let at =
+        chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y.%m.%d %H.%M.%S%.f")
+            .ok()?;
+    Some((game, at))
+}
+
+static RECOVERED: AtomicU64 = AtomicU64::new(0);
+fn reconcile_recordings(root: &std::path::Path, state: &RwLock<DaemonState>) {
+    use truongclips_core::db::clip_path_key;
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(db) = Database::open_for_capture(&default_db_path()) else {
+        return;
+    };
+    let Ok(known) = db.all_clip_path_keys() else {
+        return;
+    };
+    let mut dirs = vec![root.to_owned()];
+    let mut attempted = 0;
+    while let Some(dir) = dirs.pop() {
+        if !state
+            .try_read()
+            .is_ok_and(|s| !s.game_in_foreground && !s.shutting_down)
+        {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && dir == root {
+                dirs.push(entry.path());
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some((game, stamp)) = dvr_name(name) else {
+                continue;
+            };
+            let path = entry.path();
+            if known.contains(&clip_path_key(&path.to_string_lossy())) {
+                continue;
+            }
+            if !entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(60))
+            {
+                continue;
+            }
+            if attempted >= 16
+                || !state
+                    .try_read()
+                    .is_ok_and(|s| !s.game_in_foreground && !s.shutting_down)
+            {
                 return;
             }
-            Err(err) => {
-                if attempt < 3 {
-                    std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
-                } else {
-                    warn!(
-                        "Failed to index saved clip '{}' in SQLite after retries: {err}",
-                        path.display()
-                    );
-                }
+            attempted += 1;
+            let Ok(p) = truongclips_media::probe_clip(&path) else {
+                continue;
+            };
+            if p.width <= 0 || p.duration_ms <= 0 {
+                continue;
+            }
+            let clip = NewClip {
+                file_path: normalize_clip_path(&path),
+                game_name: game.into(),
+                drive_uuid: None,
+                created_at: stamp
+                    .and_local_timezone(Local)
+                    .earliest()
+                    .unwrap_or_else(Local::now)
+                    .timestamp(),
+                session_id: Some(format!("session-{}", stamp.format("%Y%m%d"))),
+                duration_ms: p.duration_ms,
+                width: p.width,
+                height: p.height,
+                fps: p.fps,
+                codec: p.codec,
+                is_hdr: p.is_hdr,
+                file_size_bytes: p.file_size_bytes,
+                tracks_json: serde_json::to_string(&p.tracks).unwrap_or_default(),
+                health_json: "{}".into(),
+            };
+            if let Ok(Some(_)) = db.insert_clip_ignore_duplicate(&clip) {
+                RECOVERED.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -867,7 +1039,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         return;
     };
 
-    let (effects, _watcher_job, _watcher_fin, cancel_remux) = {
+    let (mut effects, _watcher_job, _watcher_fin, cancel_remux) = {
         let mut guard = state.write().await;
         if guard.shutting_down {
             return;
@@ -892,6 +1064,13 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         (eff, job_guard, fin_guard, Arc::clone(&guard.cancel_remux))
     };
 
+    // Signal the session before waiting for the replay process to drain.
+    if let Some((child, _, _, _)) = effects.session_to_finalize.as_mut() {
+        if let Some(mut input) = child.stdin.take() {
+            use std::io::Write;
+            let _ = input.write_all(b"q\n");
+        }
+    }
     // Stop detached FFmpeg children, drop SleepGuard, or finalize/salvage recordings off-lock.
     if !effects.ring_children_to_stop.is_empty()
         || effects.orphaned_ring_child.is_some()
@@ -915,7 +1094,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
     let mut session_res_opt = effects.session_dest_reservation;
     let saved_at = effects.saved_at;
     if let Some(session_handle) = effects.session_to_finalize {
-        let (w, h, fps, dropped, target_fps) = effects.meta;
+        let (w, h, fps, delivery) = effects.meta;
         let bms = bookmarks_opt.take().unwrap_or_default();
         let res_guard = session_res_opt.take();
         let cancel_flag = Arc::clone(&cancel_remux);
@@ -924,14 +1103,13 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
             if let Ok(Some((dest, game))) =
                 finalize_session_recording(session_handle, Some(&cancel_flag))
             {
-                index_saved_clip_detached(
+                let _ = index_saved_clip_detached(
                     &dest,
                     &game,
                     w,
                     h,
                     fps,
-                    dropped,
-                    target_fps,
+                    delivery,
                     bms,
                     saved_at,
                     Some(&cancel_flag),
@@ -941,7 +1119,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
         .await;
     }
     if let Some((fatal_child, temp_mkv, dest_mp4, game)) = effects.crashed_session_to_salvage {
-        let (w, h, fps, dropped, target_fps) = effects.meta;
+        let (w, h, fps, delivery) = effects.meta;
         let bms = bookmarks_opt.take().unwrap_or_default();
         let res_guard = session_res_opt.take();
         let cancel_flag = Arc::clone(&cancel_remux);
@@ -953,14 +1131,13 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
             if let Ok(Some((dest, g))) =
                 salvage_session_mkv(temp_mkv, dest_mp4, game, Some(&cancel_flag))
             {
-                index_saved_clip_detached(
+                let _ = index_saved_clip_detached(
                     &dest,
                     &g,
                     w,
                     h,
                     fps,
-                    dropped,
-                    target_fps,
+                    delivery,
                     bms,
                     saved_at,
                     Some(&cancel_flag),
@@ -974,7 +1151,6 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>) {
 async fn save_replay_inner(
     state: &Arc<RwLock<DaemonState>>,
     tag: Option<String>,
-    play_initial_chime: bool,
     target_cutoff_at: Option<Instant>,
 ) -> (IpcResponse, bool) {
     let saved_at = target_cutoff_at.unwrap_or_else(Instant::now);
@@ -990,12 +1166,21 @@ async fn save_replay_inner(
             );
         }
         let stats = guard.capture.ring_stats();
-        if !guard.replay_enabled && stats.segment_count == 0 {
+        if !guard.replay_enabled {
             guard.play_chime(ChimeKind::Warning);
             return (
                 IpcResponse::Error {
                     code: "replay_disabled".into(),
                     message: "Instant Replay is turned off. Turn it on in the Recorder tab to capture clips.".into(),
+                },
+                false,
+            );
+        }
+        if guard.should_pause_ring() || guard.capture.is_paused() {
+            return (
+                IpcResponse::Error {
+                    code: "replay_paused".into(),
+                    message: "Instant Replay is paused. Resume capture before saving.".into(),
                 },
                 false,
             );
@@ -1020,11 +1205,6 @@ async fn save_replay_inner(
                 false,
             );
         }
-        if play_initial_chime {
-            // Confirm capture immediately with audio feedback so the user knows the moment was
-            // caught right away while the MP4 remux & indexing finish in the background.
-            guard.play_chime(ChimeKind::ReplaySaved);
-        }
         // Acquire `JobGuard` while still holding the read lock so `QuiesceForUpdate`
         // cannot observe `in_flight_jobs == 0` between the shutdown check and job start.
         (
@@ -1037,12 +1217,11 @@ async fn save_replay_inner(
 
     let active_codec = snap.active_codec;
     let fallback_seg_secs = f64::from(snap.segment_secs.max(1));
-    let target_media_end_secs = match (target_cutoff_at, snap.media_clock_origin) {
-        (Some(cutoff), Some(origin)) if cutoff > origin => {
-            Some(cutoff.saturating_duration_since(origin).as_secs_f64())
-        }
-        _ => None,
-    };
+    let window_secs = snap.max_duration_secs;
+    let target_media_end_secs = snap
+        .media_clock_origin
+        .filter(|origin| saved_at > *origin)
+        .map(|origin| saved_at.duration_since(origin).as_secs_f64());
     // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
     let staged_res = tokio::task::spawn_blocking(move || {
         stage_remux_segments_with_timing(&snap, true, None, target_media_end_secs)
@@ -1078,7 +1257,7 @@ async fn save_replay_inner(
         }
     };
 
-    let (raw_dest, reserved, game, w, h, fps, dropped, target_fps, bookmarks) = {
+    let (raw_dest, reserved, game, w, h, fps, delivery, bookmarks) = {
         let mut guard = state.write().await;
         if guard.shutting_down {
             let _ = std::fs::remove_dir_all(&stage_dir);
@@ -1103,7 +1282,11 @@ async fn save_replay_inner(
             &guard.config.naming_template,
             &ctx,
         );
-        let bookmarks: Vec<PendingBookmark> = guard.pending_bookmarks.drain(..).collect();
+        let (bookmarks, later): (Vec<_>, Vec<_>) = guard
+            .pending_bookmarks
+            .drain(..)
+            .partition(|b| b.dropped_at <= saved_at);
+        guard.pending_bookmarks.extend(later);
         let reserved = Arc::clone(&guard.reserved_dest_paths);
         (
             raw_dest,
@@ -1112,8 +1295,7 @@ async fn save_replay_inner(
             guard.config.recording.width,
             guard.config.recording.height,
             guard.config.recording.fps,
-            guard.cfr_pacer.dropped_frames(),
-            guard.cfr_pacer.target_fps(),
+            guard.capture.replay_health(),
             bookmarks,
         )
     };
@@ -1133,38 +1315,51 @@ async fn save_replay_inner(
             &dest,
             active_codec,
             trim_tail_secs,
+            Some(window_secs),
             fallback_seg_secs,
             Some(&cancel_remux),
         )?;
-        index_saved_clip_detached(
+        let indexed = index_saved_clip_detached(
             &dest,
             &game_for_task,
             w,
             h,
             fps,
-            dropped,
-            target_fps,
+            delivery,
             bookmarks,
             saved_at,
             Some(&cancel_remux),
         );
-        Ok::<(PathBuf, usize), String>((dest, count))
+        Ok::<_, String>((dest, count, indexed))
     })
     .await;
 
     match res {
-        Ok(Ok((dest, _))) => (
-            IpcResponse::Ack {
-                message: format!(
-                    "Replay saved: {}",
-                    dest.file_name().map_or_else(
-                        || dest.display().to_string(),
-                        |n| n.to_string_lossy().into_owned()
-                    )
-                ),
-            },
-            false,
-        ),
+        Ok(Ok((_, _, Err(message)))) => {
+            state.read().await.play_chime(ChimeKind::Warning);
+            (
+                IpcResponse::Error {
+                    code: "library_pending".into(),
+                    message,
+                },
+                false,
+            )
+        }
+        Ok(Ok((dest, _, Ok(())))) => {
+            state.read().await.play_chime(ChimeKind::ReplaySaved);
+            (
+                IpcResponse::Ack {
+                    message: format!(
+                        "Replay saved: {}",
+                        dest.file_name().map_or_else(
+                            || dest.display().to_string(),
+                            |n| n.to_string_lossy().into_owned()
+                        )
+                    ),
+                },
+                false,
+            )
+        }
         Ok(Err(err)) => {
             // Restore drained bookmarks if remux failed so user doesn't lose them.
             {
@@ -1437,7 +1632,6 @@ async fn dispatch_request(
                 crate::audio_feed::set_mic_device_id(cfg.audio.mic_device_id.clone());
                 crate::audio_feed::set_voice_apps(cfg.audio.voice_apps.clone());
                 guard.capture_target = cfg.recording.capture_target.clone();
-                guard.cfr_pacer = CfrPacer::new(cfg.recording.fps);
                 guard.monitors_cached = mons;
                 if let Some(ref hk) = guard.hotkey_controller {
                     hk.reload(cfg.hotkeys.clone());
@@ -1709,11 +1903,11 @@ async fn dispatch_request(
                 false,
             )
         }
-        IpcRequest::TriggerSaveReplay { tag } => save_replay_inner(state, tag, true, None).await,
+        IpcRequest::TriggerSaveReplay { tag } => save_replay_inner(state, tag, None).await,
         IpcRequest::CreateLiveSnapshot => {
             let (snap_dir, snap, stats, _job, cancel_snapshots) = {
                 let guard = state.read().await;
-                if guard.shutting_down {
+                if guard.shutting_down || guard.should_pause_ring() || guard.capture.is_paused() {
                     return (
                         IpcResponse::LiveBuffer(LiveBufferInfo {
                             available: false,
@@ -1822,8 +2016,7 @@ async fn dispatch_request(
                     w: u32,
                     h: u32,
                     fps: u32,
-                    dropped: u64,
-                    target_fps: u32,
+                    delivery: Delivery,
                     bookmarks: Vec<PendingBookmark>,
                     cancel_remux: Arc<AtomicBool>,
                 },
@@ -1878,8 +2071,7 @@ async fn dispatch_request(
                             w: guard.config.recording.width,
                             h: guard.config.recording.height,
                             fps: guard.config.recording.fps,
-                            dropped: guard.cfr_pacer.dropped_frames(),
-                            target_fps: guard.cfr_pacer.target_fps(),
+                            delivery: guard.capture.session_health(),
                             bookmarks,
                             cancel_remux,
                         };
@@ -1900,6 +2092,15 @@ async fn dispatch_request(
                                 false,
                             );
                         };
+                        if guard.sensitive_paused {
+                            return (
+                                IpcResponse::Error {
+                                    code: "private_window".into(),
+                                    message: "Close the private window before recording.".into(),
+                                },
+                                false,
+                            );
+                        }
                         if guard.low_disk_paused {
                             guard.play_chime(ChimeKind::Warning);
                             return (
@@ -2036,7 +2237,7 @@ async fn dispatch_request(
 
                     let abort_payload = {
                         let mut guard = state.write().await;
-                        if guard.shutting_down || guard.low_disk_paused {
+                        if guard.shutting_down || guard.low_disk_paused || guard.sensitive_paused {
                             Some((
                                 handle,
                                 sleep_guard,
@@ -2046,6 +2247,8 @@ async fn dispatch_request(
                                         "shutting_down",
                                         "The recorder is restarting. Try again in a moment.",
                                     )
+                                } else if guard.sensitive_paused {
+                                    ("private_window", "Recording stopped for a private window.")
                                 } else {
                                     (
                                         "low_disk",
@@ -2123,8 +2326,7 @@ async fn dispatch_request(
                     w,
                     h,
                     fps,
-                    dropped,
-                    target_fps,
+                    delivery,
                     bookmarks,
                     cancel_remux,
                 } => {
@@ -2141,12 +2343,11 @@ async fn dispatch_request(
                                     w,
                                     h,
                                     fps,
-                                    dropped,
-                                    target_fps,
+                                    delivery,
                                     bookmarks,
                                     saved_at,
                                     Some(&cancel_remux),
-                                );
+                                )?;
                             }
                             Ok::<Option<(PathBuf, String)>, String>(out)
                         })
@@ -2229,8 +2430,7 @@ async fn dispatch_request(
                     guard.config.recording.width,
                     guard.config.recording.height,
                     guard.config.recording.fps,
-                    guard.cfr_pacer.dropped_frames(),
-                    guard.cfr_pacer.target_fps(),
+                    guard.capture.session_health(),
                 );
                 let inflight = Arc::clone(&guard.in_flight_jobs);
                 let cancel_rmx = Arc::clone(&guard.cancel_remux);
@@ -2261,18 +2461,17 @@ async fn dispatch_request(
                     c.stop_blocking();
                 }
                 if let Some(sh) = session_handle {
-                    let (w, h, fps, dropped, target_fps) = meta;
+                    let (w, h, fps, delivery) = meta;
                     if let Ok(Some((dest, game))) =
                         finalize_session_recording(sh, Some(&cancel_for_cleanup))
                     {
-                        index_saved_clip_detached(
+                        let _ = index_saved_clip_detached(
                             &dest,
                             &game,
                             w,
                             h,
                             fps,
-                            dropped,
-                            target_fps,
+                            delivery,
                             bookmarks,
                             saved_at,
                             Some(&cancel_for_cleanup),
@@ -2440,6 +2639,7 @@ async fn init_daemon_runtime(
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
 )> {
+    let maintain_library = config_path.is_none() && !cfg!(test);
     let cfg_path = config_path.unwrap_or_else(default_config_path);
     let (hk_tx, mut hk_rx) = mpsc::channel(16);
     let voice_tx = hk_tx.clone();
@@ -2468,7 +2668,7 @@ async fn init_daemon_runtime(
                 }
                 Some(action) = hk_rx.recv() => {
                     if let HotkeyAction::VoiceSaveReplay { phrase_ended_at } = action {
-                        // Play confirmation chime immediately on phrase recognition, wait only
+                        // Wait only
                         // until `phrase_ended_at + wake_word_post_secs` (never an extra full
                         // segment!), and trim any segment rollover past `cutoff_at` during remux.
                         let plan = {
@@ -2477,11 +2677,10 @@ async fn init_daemon_runtime(
                                 None
                             } else {
                                 let stats = guard.capture.ring_stats();
-                                if stats.segment_count == 0 {
+                                if guard.should_pause_ring() || guard.capture.is_paused() || stats.segment_count == 0 {
                                     guard.play_chime(ChimeKind::Warning);
                                     None
                                 } else {
-                                    guard.play_chime(ChimeKind::ReplaySaved);
                                     let post_secs = u64::from(guard.config.ai.wake_word_post_secs);
                                     let cutoff_at =
                                         phrase_ended_at + Duration::from_secs(post_secs);
@@ -2502,7 +2701,7 @@ async fn init_daemon_runtime(
                                     tokio::time::sleep(rem.min(Duration::from_millis(100))).await;
                                 }
                                 let (resp, _) =
-                                    save_replay_inner(&task_state, None, false, Some(cutoff_at))
+                                    save_replay_inner(&task_state, None, Some(cutoff_at))
                                         .await;
                                 info!("VoiceSaveReplay handled -> {resp:?}");
                             });
@@ -2520,7 +2719,7 @@ async fn init_daemon_runtime(
                             let task_state = Arc::clone(&hk_state);
                             tokio::spawn(async move {
                                 let _slot = slot;
-                                let (resp, _) = save_replay_inner(&task_state, None, true, None).await;
+                                let (resp, _) = save_replay_inner(&task_state, None, None).await;
                                 info!("SaveReplay handled -> {resp:?}");
                             });
                             continue;
@@ -2554,6 +2753,15 @@ async fn init_daemon_runtime(
     let watcher_state = Arc::clone(&state);
     let mut watcher_shutdown = shutdown_tx.subscribe();
     let watcher_task = tokio::spawn(async move {
+        #[cfg(windows)]
+        let mut last_window = 0usize;
+        let mut scan_needed = true;
+        let mut retry_timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(15),
+        );
+        retry_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut retry_task: Option<tokio::task::JoinHandle<()>> = None;
         let mut interval = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_millis(500),
             Duration::from_secs(2),
@@ -2564,6 +2772,31 @@ async fn init_daemon_runtime(
                 _ = watcher_shutdown.changed() => {
                     if *watcher_shutdown.borrow() {
                         break;
+                    }
+                }
+                _ = retry_timer.tick(), if maintain_library => {
+                    if retry_task.as_ref().is_none_or(|t| t.is_finished()) {
+                        let guard = watcher_state.read().await;
+                        if !guard.shutting_down {
+                            let job = JobGuard::acquire(&guard.in_flight_jobs);
+                            let scan = scan_needed && !guard.game_in_foreground && !guard.sensitive_paused;
+                            let root = scan.then(||guard.config.output_dir.clone());
+                            let monitor=Arc::clone(&watcher_state);
+                            scan_needed &= !scan;
+                            retry_task = Some(tokio::task::spawn_blocking(move || {
+                                let _job=job;
+                                let dir=default_data_dir().join("pending-clips");
+                                let n=retry_pending(&dir,&default_db_path());
+                                if n>0 {CLIPS_SAVED.fetch_add(n,Ordering::Relaxed);}
+                                // Pending records have richer metadata and bookmarks. Never
+                                // race their retry with the legacy DVR file sweep.
+                                if let Some(root)=root {
+                                    if !std::fs::read_dir(dir).is_ok_and(|mut d|d.any(|e|e.is_ok_and(|e|e.path().extension().is_some_and(|ext|ext=="json")))){
+                                        reconcile_recordings(&root, &monitor);
+                                    }
+                                }
+                            }));
+                        }
                     }
                 }
                 _ = interval.tick() => {
@@ -2577,7 +2810,12 @@ async fn init_daemon_runtime(
                     {
                         let exited = watcher_state.try_write()
                             .is_ok_and(|mut guard| guard.capture.ring_worker_exited());
-                        if exited {
+                        // React to Alt+Tab and private windows without doing expensive OS
+                        // probes on every fast tick while the same game stays in front.
+                        let window = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as usize;
+                        let changed = window != last_window;
+                        last_window = window;
+                        if exited || changed {
                             run_watcher_cycle(&watcher_state).await;
                             interval.reset();
                         }
@@ -2629,8 +2867,7 @@ async fn finalize_daemon_shutdown(
             guard.config.recording.width,
             guard.config.recording.height,
             guard.config.recording.fps,
-            guard.cfr_pacer.dropped_frames(),
-            guard.cfr_pacer.target_fps(),
+            guard.capture.session_health(),
         );
         let inflight = Arc::clone(&guard.in_flight_jobs);
         let cancel_rmx = Arc::clone(&guard.cancel_remux);
@@ -2662,16 +2899,15 @@ async fn finalize_daemon_shutdown(
             c.stop_blocking();
         }
         if let Some(sh) = session_handle {
-            let (w, h, fps, dropped, target_fps) = meta;
+            let (w, h, fps, delivery) = meta;
             if let Ok(Some((dest, game))) = finalize_session_recording(sh, Some(&cancel_for_fin)) {
-                index_saved_clip_detached(
+                let _ = index_saved_clip_detached(
                     &dest,
                     &game,
                     w,
                     h,
                     fps,
-                    dropped,
-                    target_fps,
+                    delivery,
                     bookmarks,
                     saved_at,
                     Some(&cancel_for_fin),
@@ -3187,6 +3423,101 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use truongclips_core::{read_frame, write_frame};
+
+    #[test]
+    fn private_window_ends_session_and_prevents_replay_even_when_buffer_was_off() {
+        let root = std::env::temp_dir().join(format!("tc-private-{}", std::process::id()));
+        let config_path = root.join("settings.json");
+        let mut config = AppConfig::default();
+        config.buffer.cache_dir = Some(root.join("ring"));
+        config.daemon.sensitive_window_auto_pause = true;
+        config.daemon.sensitive_window_blacklist = vec!["mockvault".into()];
+        config.save_atomic(&config_path).unwrap();
+        let mut state = DaemonState::new(config_path);
+        for enabled in [true, false] {
+            state.replay_enabled = enabled;
+            state.recorder_state = RecorderState::RecordingSession;
+            let probe = WatcherProbeResult {
+                fg: Some(ForegroundApp {
+                    pid: 42,
+                    executable_or_bundle_id: "MockVault.exe".into(),
+                    display_name: "Test".into(),
+                    window_title: String::new(),
+                    is_fullscreen: false,
+                    is_lock_screen: false,
+                }),
+                volume: None,
+                cache_volume: None,
+                slow_poll: None,
+            };
+            let _ = state.apply_watcher_probe(probe);
+            assert!(state.should_pause_ring());
+            assert_eq!(state.recorder_state, RecorderState::PausedSensitiveWindow);
+            let _ = state.apply_watcher_probe(WatcherProbeResult {
+                fg: None,
+                volume: None,
+                cache_volume: None,
+                slow_poll: None,
+            });
+            assert_ne!(state.recorder_state, RecorderState::RecordingSession);
+            assert_eq!(state.should_pause_ring(), !enabled);
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_preserves_bookmarks_and_never_duplicates_clips() {
+        let root = std::env::temp_dir().join(format!(
+            "tc-retry-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_micros()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("library.db");
+        let dir = root.join("pending");
+        let path = root.join("Test Game 2026.12.21 - 13.14.15.26.DVR.mp4");
+        assert_eq!(
+            dvr_name(path.file_name().unwrap().to_str().unwrap())
+                .unwrap()
+                .0,
+            "Test Game"
+        );
+        assert!(dvr_name("manual.DVR.mp4").is_none());
+        let clip = NewClip {
+            file_path: normalize_clip_path(&path),
+            drive_uuid: None,
+            game_name: "Game".into(),
+            session_id: None,
+            created_at: 1,
+            duration_ms: 5000,
+            width: 1280,
+            height: 720,
+            fps: 60.0,
+            codec: "h264".into(),
+            is_hdr: false,
+            file_size_bytes: 3,
+            tracks_json: "[]".into(),
+            health_json: "{}".into(),
+        };
+        for _ in 0..2 {
+            persist_pending(
+                &dir,
+                &clip,
+                &vec![(300, "action".into(), "voice".into(), 1)],
+            )
+            .unwrap();
+        }
+        assert_eq!(retry_pending(&dir, &db_path), 0);
+        std::fs::write(&path, b"vid").unwrap();
+        assert_eq!(retry_pending(&dir, &db_path), 1);
+        assert_eq!(retry_pending(&dir, &db_path), 0);
+        let db = Database::open(&db_path).unwrap();
+        let id = db.find_clip_id_by_path(&clip.file_path).unwrap().unwrap();
+        assert_eq!(db.list_bookmarks(&id).unwrap().len(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     async fn send_once(endpoint: &str, req: &IpcRequest) -> IpcResponse {
         #[cfg(target_os = "windows")]
