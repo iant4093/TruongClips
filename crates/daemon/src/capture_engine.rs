@@ -139,7 +139,7 @@ pub(crate) fn spawn_session_recording_off_lock(
     ));
     // Only the Windows hardware path can share a live recording. Independent
     // recording and macOS continue to use the original Matroska output.
-    let shared = can_share && shared_capture::add_output(&mut args, &temp_mkv);
+    let shared = can_share && shared_capture::add_output(&mut args, &temp_mkv, config);
     if !shared {
         args.push(temp_mkv.to_string_lossy().into_owned());
     }

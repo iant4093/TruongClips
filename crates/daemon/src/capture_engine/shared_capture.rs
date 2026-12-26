@@ -18,7 +18,26 @@ pub(super) fn compatible_storage(replay: Option<&Path>, recording: &Path) -> boo
     }
 }
 
-pub(super) fn add_output(args: &mut Vec<String>, path: &Path) -> bool {
+fn stall_limit(segment_secs: u32, started: bool) -> u32 {
+    // Allow a full keyframe interval and extra probe time at startup.
+    segment_secs
+        .max(2)
+        .saturating_add(if started { 2 } else { 4 })
+}
+
+fn queue_packets(fps: u32, segment_secs: u32) -> u32 {
+    // FIFO capacity is measured in packets, including all five AAC streams
+    // (1024 samples each at 48 kHz). A 640-packet queue ran out in ~2s at
+    // 60 fps, before the supervisor could detach a stuck reader. Allow the
+    // startup timeout, one two-second watcher tick and a second of slack.
+    // Bound even custom segment lengths to nine seconds at the maximum rate.
+    const AUDIO: u32 = 5 * 48_000u32.div_ceil(1024);
+    const MAX_PACKETS: u32 = (240 + AUDIO) * 9;
+    let seconds = stall_limit(segment_secs.clamp(2, 15), false) + 3;
+    ((fps.clamp(15, 240) + AUDIO) * seconds).min(MAX_PACKETS)
+}
+
+pub(super) fn add_output(args: &mut Vec<String>, path: &Path, config: &AppConfig) -> bool {
     let Some(path) = path.to_str().filter(|p| !p.contains('|')) else {
         return false;
     };
@@ -31,27 +50,19 @@ pub(super) fn add_output(args: &mut Vec<String>, path: &Path) -> bool {
         return false;
     };
     *graph = graph.replace(r"key=tc:file='pipe\:1'", r"key=tc:file='pipe\:2'");
-    append_tee(args, path);
+    append_tee(args, path, config);
     true
 }
 
-fn append_tee(args: &mut Vec<String>, path: &str) {
+fn append_tee(args: &mut Vec<String>, path: &str, config: &AppConfig) {
     // Quote as an FFmpeg token, never as a command line. Backslashes in
     // Windows paths are literal inside single quotes.
     let quoted = path.replace('\'', "'\\''");
     // Separate, bounded muxer queues absorb short disk stalls. The recording
     // is the primary output. Losing the replay reader must not end it.
-    args.extend(
-        [
-            "-flags",
-            "+global_header",
-            "-f",
-            "tee",
-            "-fifo_options",
-            "queue_size=640",
-        ]
-        .map(String::from),
-    );
+    let capacity = queue_packets(config.recording.fps, config.buffer.disk_segment_secs);
+    args.extend(["-flags", "+global_header", "-f", "tee", "-fifo_options"].map(String::from));
+    args.push(format!("queue_size={capacity}"));
     args.push(format!(
         "[f=matroska:use_fifo=1]'{quoted}'|[f=matroska:use_fifo=1:onfail=ignore:cluster_time_limit=125]pipe:1"
     ));
@@ -103,14 +114,8 @@ impl LiveCaptureSupervisor {
     pub(super) fn shared_output_stalled(&self) -> bool {
         self.sharing
             && self.last_segment_progress_at.is_some_and(|last| {
-                // Allow for a full keyframe interval and startup probe. After
-                // startup, either a frozen producer or frozen relay is enough.
-                let limit = if self.produced_finalized_segment {
-                    u64::from(self.segment_secs).saturating_add(2).max(4)
-                } else {
-                    u64::from(self.segment_secs).saturating_add(4).max(6)
-                };
-                last.elapsed() >= Duration::from_secs(limit)
+                let limit = stall_limit(self.segment_secs, self.produced_finalized_segment);
+                last.elapsed() >= Duration::from_secs(u64::from(limit))
             })
     }
 
@@ -200,12 +205,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_queues_hold_video_and_all_aac_tracks_until_recovery() {
+        for fps in [15, 30, 60, 120, 144, 240] {
+            let packets = queue_packets(fps, 2);
+            let required = (fps + 5 * 47) * (stall_limit(2, false) + 2);
+            assert!(packets > required);
+            assert!(queue_packets(fps, 15) <= 4_275);
+        }
+        assert_eq!(queue_packets(60, 2), 2_655);
+        assert_eq!(queue_packets(u32::MAX, u32::MAX), 4_275);
+    }
+
+    #[test]
     fn both_outputs_share_the_clock_and_do_not_interpret_destination_as_options() {
         let mut args = vec![r"metadata=mode=print:key=tc:file='pipe\:1':direct=1".into()];
         let dir = Path::new("recordings");
-        assert!(!add_output(&mut args, &dir.join("bad|file.mkv")));
-        assert!(add_output(&mut args, &dir.join("It's [good].mkv")));
+        let config = AppConfig::default();
+        assert!(!add_output(&mut args, &dir.join("bad|file.mkv"), &config));
+        assert!(add_output(&mut args, &dir.join("It's [good].mkv"), &config));
         assert!(args[0].contains(r"pipe\:2"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-fifo_options", "queue_size=2655"]));
         let tee = args.last().unwrap();
         assert!(tee.contains(r"It'\''s [good]"));
         assert!(tee.ends_with("]pipe:1"));
@@ -413,7 +434,7 @@ mod tests {
                 ]
                 .map(String::from),
             );
-            append_tee(&mut args, session.to_str().unwrap());
+            append_tee(&mut args, session.to_str().unwrap(), &AppConfig::default());
             let mut source = Command::new(&ff)
                 .args(args)
                 .stdout(Stdio::piped())
