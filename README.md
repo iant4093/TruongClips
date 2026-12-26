@@ -16,9 +16,17 @@ Instant replay, a clip library and a simple editor for games and your screen, on
 
 TruongClips keeps the last few minutes of your screen and audio ready. Press your replay shortcut or say “Clip that” to save what just happened. Voice activation is optional and runs locally.
 
-## Using TruongClips 2.0
+## Using TruongClips 2.1
 
 **Recorder** has separate controls for Instant Replay and Screen Recording. Use **Save last** for a moment that already happened. Choose **Start recording** for a new session and **Stop & Save** to finish it. On Mac, replay pauses during a session and resumes afterward if it was on. The two modes share the same source, audio, quality and HDR settings. Under **Settings → Screen Recording**, you can give sessions a separate folder and file name.
+
+**Settings → Facecam** is off by default. Choose **Find cameras**, select a camera, and optionally check **Test frame**. Enable **Instant Replay facecam**, **Screen Recording facecam**, or both, then select **Save Changes**. With replay facecam enabled, the camera runs while the replay buffer is active, including in the background. With only recording facecam enabled, it runs during a standalone recording. The Recorder shows the camera status and lets you turn both switches off. Muting the microphone only affects audio.
+
+**Crop & Framing → Custom** lets you move the selection while the clip plays. Drag an edge or corner to resize, or drag outside the selection to draw a new one. Choose **Free** or lock an aspect ratio. For precise adjustments, enter the width, height, left and top in source pixels, or use the arrow keys on a handle. **Done cropping** previews one frame for the entire clip, including across cuts. **No Crop** restores the full picture.
+
+**Facecam in the editor** lets you drag, resize, mirror, hide or adjust camera sync after capture. The original gameplay stays clean. Quick Share starts from your saved edit and lets you change camera placement or visibility just for that copy. The small save notification’s Discord shortcut shares gameplay without facecam. When you include facecam with an HDR recording, the export converts gameplay to SDR before adding the camera. Hide the camera to export full-quality HDR with conversion off.
+
+The silent 640 × 360, 30 fps camera file lives in `.truongclips-facecam` beside the gameplay file. Keep the folder with your clips when moving them to another drive. Hiding a camera in an edit keeps that file. Deleting both files from disk through Recently Deleted removes it. Trims and cuts apply to both tracks in an export. **Trim File** is unavailable for paired clips. Turning the camera off or changing devices during a recording ends that camera track and keeps earlier footage. Start a new recording to use the camera again.
 
 **Settings → Commands** lets you add phrases, aliases and shortcuts. The existing phrase, post-roll and shortcuts carry over on upgrade. Add only the commands you want, then save the settings. You can test a typed phrase first. For a microphone test, turn on voice activation, wait for **Test active** and speak. Voice actions are suspended during the 12-second test.
 
@@ -41,7 +49,7 @@ Other actions include bookmarks, separate start and stop commands and muting the
 - Replay buffering up to an hour with a disk space safeguard. Saving reuses the captured streams.
 - Separate game, voice chat, system and mic audio with per-track levels, mute, sync adjustment, ducking and loudness normalization.
 - Clip search, collections, tags, drive matching and Recently Deleted.
-- Trim, middle cuts, crop presets, lossless Smart Cut, offline captions and montage stitching.
+- Trim, middle cuts, crop presets and custom framing, lossless Smart Cut, offline captions and montage stitching.
 
 ## Install
 

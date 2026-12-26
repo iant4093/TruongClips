@@ -49,6 +49,14 @@ function ffmpegAlreadyStaged() {
   try {
     execFileSync(ffmpegDest, ['-version'], { stdio: 'ignore' });
     execFileSync(ffprobeDest, ['-version'], { stdio: 'ignore' });
+    // A cached pre-facecam helper needs to be restaged with camera access.
+    if (isMac) {
+      const entitlements = execFileSync('codesign', ['-d', '--entitlements', '-', ffmpegDest], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (!entitlements.includes('com.apple.security.device.camera')) return false;
+    }
     return true;
   } catch {
     return false;
@@ -343,7 +351,20 @@ async function stageMacOs() {
   } catch (err) {
     console.warn(`[sidecars] Warning: xattr -cr skipped: ${err.message}`);
   }
-  execFileSync('codesign', ['--force', '--sign', '-', ffmpegStaged], { stdio: 'inherit' });
+  // AVFoundation is opened by this helper. The GUI requests permission
+  // first. Only the recorder and GUI need the audio-input entitlement.
+  execFileSync(
+    'codesign',
+    [
+      '--force',
+      '--sign',
+      '-',
+      '--entitlements',
+      join(root, 'src-tauri', 'CameraEntitlements.plist'),
+      ffmpegStaged,
+    ],
+    { stdio: 'inherit' },
+  );
   execFileSync('codesign', ['--force', '--sign', '-', ffprobeStaged], { stdio: 'inherit' });
 
   const ffVer = execFileSync(ffmpegStaged, ['-version'], { encoding: 'utf8' }).split('\n')[0];

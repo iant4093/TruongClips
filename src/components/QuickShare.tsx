@@ -1,3 +1,12 @@
+import {
+  cameraTrack,
+  canvasSize,
+  cropBox,
+  defaultCamera,
+  fitPicture,
+  pictureStyle,
+} from '../lib/framing';
+import { FacecamControls, FacecamLayer, useCameraSource } from './Facecam';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Clipboard, Download, Film, FolderOpen, Minus, Play, X } from 'lucide-react';
 import { useStudioStore } from '../store/useStudioStore';
@@ -80,6 +89,18 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     else setMinimized(true);
   };
   const source = useRef<HTMLVideoElement>(null);
+  const track = useMemo(() => cameraTrack(clip.health_json), [clip.health_json]);
+  const camera = useCameraSource(clip.id, track, !!edit?.facecam?.visible);
+  const sizePx = canvasSize(clip.width, clip.height);
+  const box = edit ? cropBox(edit.crop, sizePx) : { x: 0, y: 0, ...sizePx };
+  const changeCamera = (facecam: NonNullable<ClipEditPayload['facecam']>) => {
+    if (!edit || inFlight.current) return;
+    setEdit({ ...edit, facecam });
+    setAtEnd(false);
+    setPlaying(false);
+    setNote('');
+    setError('');
+  };
 
   useEffect(() => {
     if (minimized) return;
@@ -102,6 +123,8 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
         tracks,
         saved,
       );
+      if (track) current.facecam ??= { ...defaultCamera };
+      else delete current.facecam;
       const span = shareTimeline(current, clip.duration_ms);
       if (span.length < 200)
         throw new Error('This edit is too short. Check the trim in the editor.');
@@ -114,9 +137,30 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     return () => {
       stopped = true;
     };
-  }, [clip.id, clip.duration_ms, clip.tracks_json, tracks]);
+  }, [clip.id, clip.duration_ms, clip.tracks_json, tracks, track]);
 
-  const sourceTime = timeline ? timeline.sourceAt(atEnd ? Math.max(from, to - 1) : from) / 1000 : 0;
+  const firstMs = timeline?.sourceAt(from) ?? 0;
+  const cameraStart = (track?.offset_ms ?? 0) + (edit?.facecam?.sync_ms ?? 0);
+  const cameraSample =
+    timeline && track && edit?.facecam?.visible
+      ? timeline.firstLayerFrame(from, to, cameraStart, cameraStart + track.duration_ms)
+      : null;
+  const sampleMs =
+    atEnd && timeline
+      ? timeline.sourceAt(Math.max(from, to - 1))
+      : firstMs < cameraStart && cameraSample !== null
+        ? cameraSample
+        : firstMs;
+  const sourceTime = sampleMs / 1000;
+  const previewButton = (
+    <button
+      className={track ? 'button' : 'thumb-action share-play'}
+      disabled={!!busy}
+      onClick={() => void run('preview')}
+    >
+      <Play size={14} /> {file ? 'Play export' : 'Prepare & preview'}
+    </button>
+  );
   useEffect(() => {
     if (source.current && !playing && timeline && !minimized)
       source.current.currentTime = sourceTime;
@@ -255,32 +299,72 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                 />
               ) : (
                 <>
-                  <video
-                    ref={source}
-                    muted
-                    playsInline
-                    preload="metadata"
-                    src={api.toAssetUrl(clip.file_path)}
-                    onLoadedMetadata={(e) => {
-                      e.currentTarget.currentTime = sourceTime;
-                    }}
-                  />
-                  <button
-                    className="thumb-action share-play"
-                    disabled={!!busy}
-                    onClick={() => void run('preview')}
-                  >
-                    <Play size={14} /> {file ? 'Play export' : 'Prepare & preview'}
-                  </button>
+                  <div className="player-picture" style={fitPicture(box)}>
+                    <video
+                      style={pictureStyle(box, sizePx)}
+                      ref={source}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      src={api.toAssetUrl(clip.file_path)}
+                      onLoadedMetadata={(e) => {
+                        e.currentTarget.currentTime = sourceTime;
+                      }}
+                    />
+                    {edit.facecam?.visible && track && camera.url && (
+                      <FacecamLayer
+                        key={track.id}
+                        track={track}
+                        size={box}
+                        url={camera.url}
+                        source={source}
+                        value={edit.facecam}
+                        onChange={changeCamera}
+                        onError={camera.onError}
+                        disabled={!!busy}
+                      />
+                    )}
+                  </div>
+                  {!track && previewButton}
                 </>
               )}
             </div>
-            <div className="muted share-tip">
-              {playing
-                ? 'Playing the exported copy.'
-                : 'Source frame · Preview prepares a full copy in your Discord exports folder.'}
+            <div className={'muted share-tip' + (track ? ' share-layer-tip' : '')}>
+              {track &&
+                (playing ? (
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={!!busy}
+                    onClick={() => setPlaying(false)}
+                  >
+                    Back to framing
+                  </button>
+                ) : (
+                  previewButton
+                ))}
+              <span>
+                {playing
+                  ? 'Playing the exported copy.'
+                  : track && edit.facecam?.visible
+                    ? cameraSample === null
+                      ? 'No facecam footage in this range.'
+                      : sampleMs !== firstMs && !atEnd
+                        ? 'Showing the first facecam frame. The range is unchanged.'
+                        : 'Preview prepares a copy with this camera position.'
+                    : 'Source frame · Preview prepares a full copy in your Discord exports folder.'}
+              </span>
             </div>
             <fieldset disabled={!!busy} className="share-controls">
+              {track && edit.facecam && (
+                <FacecamControls
+                  compact
+                  disabled={!!busy}
+                  value={edit.facecam}
+                  error={camera.error}
+                  onChange={changeCamera}
+                />
+              )}
               <div className="row-between">
                 <strong>Range</strong>
                 <span className="tabular">

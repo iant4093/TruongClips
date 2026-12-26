@@ -81,11 +81,13 @@ impl PreprobedCaptureDevices {
     }
 }
 
+pub(crate) type SessionProcess = (Child, PathBuf, PathBuf, String);
+
 /// Spawns the full-session FFmpeg recording child completely off-lock inside `spawn_blocking`
 /// so directory creation, binary lookup, and process spawning never stall `DaemonState` locks.
 /// It records with the same capture method as the replay buffer (`profile`, when the buffer is
 /// running), with game/system audio and microphone tracks.
-pub fn spawn_session_recording_off_lock(
+pub(crate) fn spawn_session_recording_off_lock(
     dest_mp4: PathBuf,
     game_name: String,
     profile: Option<CaptureProfile>,
@@ -93,7 +95,7 @@ pub fn spawn_session_recording_off_lock(
     gpu: &GpuCapabilities,
     monitors: &[MonitorInfo],
     preprobed: &PreprobedCaptureDevices,
-) -> Result<(Child, PathBuf, PathBuf, String), String> {
+) -> Result<(SessionProcess, MediaClock), String> {
     #[cfg(target_os = "macos")]
     if !truongclips_platform_mac::has_screen_recording_permission() {
         return Err(
@@ -147,7 +149,7 @@ pub fn spawn_session_recording_off_lock(
     if let Some(pipe) = child.stdout.take() {
         feeds.watch_video_start(pipe);
     }
-    Ok((child, temp_mkv, dest_mp4, game_name))
+    Ok(((child, temp_mkv, dest_mp4, game_name), feeds.media_clock()))
 }
 
 /// Probes platform capture device indices (AVFoundation on macOS; no-op elsewhere).
@@ -513,6 +515,10 @@ impl LiveCaptureSupervisor {
         self.consecutive_failures = 0;
         self.next_retry_at = None;
         prev
+    }
+
+    pub(crate) fn ring_running(&self) -> bool {
+        !self.paused && self.child.is_some()
     }
 
     pub fn is_paused(&self) -> bool {

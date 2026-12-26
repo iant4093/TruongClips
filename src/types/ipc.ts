@@ -127,7 +127,42 @@ export interface SaveStatus {
   file_path: string | null;
   detail: string | null;
 }
+export interface CameraDevice {
+  id: string;
+  name: string;
+}
+
+export interface FacecamConfig {
+  device: CameraDevice | null;
+  replay: boolean;
+  recording: boolean;
+}
+
+export interface FacecamStatus {
+  state: 'off' | 'starting' | 'live' | 'unavailable';
+  replay: boolean;
+  recording: boolean;
+  message: string | null;
+}
+
+export interface FacecamEdit {
+  visible: boolean;
+  x: number;
+  y: number;
+  width: number;
+  sync_ms: number;
+  mirror: boolean;
+}
+
+export interface CameraTrack {
+  id: string;
+  offset_ms: number;
+  duration_ms: number;
+  bytes: number;
+}
+
 export interface DaemonStatus {
+  facecam?: FacecamStatus;
   saves?: SaveStatus[];
   recording_secs?: number | null;
   recording_bytes?: number;
@@ -317,6 +352,7 @@ export interface ClipEditPayload {
   middle_cuts: TimeRangeMs[];
   tracks: TrackEditSettings[];
   crop: CropSettings;
+  facecam?: FacecamEdit;
   auto_normalize_lufs: number | null;
   ducking: DuckingSettings;
   hdr_to_sdr: boolean;
@@ -423,6 +459,7 @@ export interface WhisperModelSpec {
 }
 
 export interface AppConfig {
+  facecam?: FacecamConfig;
   schema_version: number;
   last_page?: string | null;
   output_dir: string;

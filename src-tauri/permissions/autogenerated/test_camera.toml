@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-test-camera"
+description = "Enables the test_camera command without any pre-configured scope."
+commands.allow = ["test_camera"]
+
+[[permission]]
+identifier = "deny-test-camera"
+description = "Denies the test_camera command without any pre-configured scope."
+commands.deny = ["test_camera"]

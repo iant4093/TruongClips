@@ -296,6 +296,12 @@ fn validate_output_path(
         return Err("Invalid output path.".into());
     }
     let pb = PathBuf::from(trimmed);
+    if pb.components().any(|c| {
+        c.as_os_str()
+            .eq_ignore_ascii_case(truongclips_core::facecam::CAMERA_FOLDER)
+    }) {
+        return Err("Choose a folder outside the camera files.".into());
+    }
     if !pb.is_absolute() {
         return Err("Output path must be an absolute path.".into());
     }
@@ -745,6 +751,141 @@ pub async fn list_monitors(state: State<'_, AppState>) -> Result<Vec<MonitorSumm
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Camera permission is requested exclusively from the explicit Find cameras
+/// action. Startup, the generic permissions screen and loading settings never ask.
+#[tauri::command]
+pub async fn list_cameras(
+    state: State<'_, AppState>,
+) -> Result<Vec<truongclips_core::facecam::CameraDevice>, String> {
+    let cancel = state.cancel_flag();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        if !truongclips_platform_mac::request_camera_permission() {
+            return Err(
+                "Allow TruongClips in System Settings → Privacy & Security → Camera, then try again."
+                    .into(),
+            );
+        }
+        truongclips_media::camera::list_cameras(Some(&cancel))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn test_camera(
+    state: State<'_, AppState>,
+    device: truongclips_core::facecam::CameraDevice,
+) -> Result<tauri::ipc::Response, String> {
+    use truongclips_core::facecam::CameraState;
+    if state.is_quiescing_or_shutting_down() {
+        return Err("TruongClips is closing.".into());
+    }
+    if let Ok(IpcResponse::Status(status)) = ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &IpcRequest::GetStatus,
+        std::time::Duration::from_millis(600),
+    )
+    .await
+    {
+        if status.replay_pause.is_some() {
+            return Err("Camera test is paused with the recorder.".into());
+        }
+        if matches!(
+            status.facecam.state,
+            CameraState::Starting | CameraState::Live
+        ) {
+            return Err("The recorder is using the camera. Switch off facecam and save before testing another frame.".into());
+        }
+    }
+    let cancel = state.cancel_flag();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        if !truongclips_platform_mac::has_camera_permission() {
+            return Err("Choose Find cameras to request camera access first.".to_string());
+        }
+        truongclips_media::camera::test_frame(&device, Some(&cancel)).map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn verified_camera(clip: &ClipRecord) -> Result<Option<truongclips_media::CameraSource>, String> {
+    use truongclips_core::facecam::FacecamTrack;
+    let Some(track) = FacecamTrack::from_health(&clip.health_json) else {
+        return Ok(None);
+    };
+    let missing = "Facecam file unavailable. Restore the camera file or hide facecam to export clean gameplay.";
+    let path = track.path(Path::new(&clip.file_path)).ok_or(missing)?;
+    let path = validate_media_input_path(path.to_str().ok_or(missing)?).map_err(|_| missing)?;
+    if !fs::metadata(&path).is_ok_and(|m| m.len() == track.bytes) {
+        return Err(missing.into());
+    }
+    Ok(Some(truongclips_media::CameraSource {
+        path,
+        offset_ms: track.offset_ms,
+        duration_ms: track.duration_ms,
+    }))
+}
+
+fn camera_for_export(
+    clip: &ClipRecord,
+    edit: &ClipEditPayload,
+    preset: ExportPreset,
+) -> Result<Option<truongclips_media::CameraSource>, String> {
+    if !edit.facecam.is_some_and(|p| p.visible)
+        || matches!(
+            preset,
+            ExportPreset::AudioWav | ExportPreset::AudioMp3 | ExportPreset::LosslessKeyframeCopy
+        )
+    {
+        return Ok(None);
+    }
+    verified_camera(clip)
+}
+
+#[tauri::command]
+pub async fn facecam_source(app: AppHandle, clip_id: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let clip = st
+            .db()
+            .lock()
+            .map_err(|_| "DB busy")?
+            .get_clip(&clip_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("Clip unavailable.")?;
+        let Some(source) = verified_camera(&clip)? else {
+            return Ok(None);
+        };
+        if path_is_within_dir(&source.path, &canonical_data_dir(&st)) {
+            return Err("Invalid camera folder.".into());
+        }
+        app.asset_protocol_scope()
+            .allow_file(&source.path)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(source.path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn remove_camera_file(clip: &ClipRecord) -> Result<(), String> {
+    let Some(track) = truongclips_core::facecam::FacecamTrack::from_health(&clip.health_json)
+    else {
+        return Ok(());
+    };
+    let Some(path) = track.path(Path::new(&clip.file_path)) else {
+        return Ok(());
+    };
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if !meta.is_file() || meta.len() != track.bytes {
+            return Err("The camera file changed outside TruongClips, so it was kept.".into());
+        }
+    }
+    remove_regular_file_if_exists(&path)
 }
 
 #[tauri::command]
@@ -1423,6 +1564,7 @@ pub async fn import_portable_config(
             let existing = AppConfig::load_or_default(st.config_path()).unwrap_or_default();
             cfg.output_dir = existing.output_dir;
             cfg.buffer.cache_dir = existing.buffer.cache_dir;
+            cfg.facecam = existing.facecam;
             cfg.daemon.autostart = existing.daemon.autostart;
             cfg.daemon.sensitive_window_auto_pause = existing.daemon.sensitive_window_auto_pause;
             cfg.audio.privacy_mode_active = existing.audio.privacy_mode_active;
@@ -2130,7 +2272,12 @@ fn collect_video_files(
         {
             break;
         }
-        if path_is_within_dir(&dir, skip_data_dir) {
+        if path_is_within_dir(&dir, skip_data_dir)
+            || dir.components().any(|c| {
+                c.as_os_str()
+                    .eq_ignore_ascii_case(truongclips_core::facecam::CAMERA_FOLDER)
+            })
+        {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -2436,6 +2583,7 @@ pub async fn permanently_delete_clip(
         };
         remove_clip_thumbnails(st.cache_dir(), &clip.id);
         if delete_disk && safe_to_unlink {
+            remove_camera_file(&clip)?;
             remove_regular_file_if_exists(Path::new(&clip.file_path))?;
         }
         Ok(true)
@@ -2480,7 +2628,9 @@ pub async fn empty_trash(
                 removed += 1;
                 remove_clip_thumbnails(st.cache_dir(), &row.id);
                 if delete_disk && safe_to_unlink {
-                    if let Err(err) = remove_regular_file_if_exists(Path::new(&row.file_path)) {
+                    if let Err(err) = remove_camera_file(&row)
+                        .and_then(|_| remove_regular_file_if_exists(Path::new(&row.file_path)))
+                    {
                         errors.push(err);
                     }
                 }
@@ -2689,6 +2839,7 @@ pub fn save_clip_edit(
             "burn_captions": edit.burn_captions,
             "caption_font": edit.caption_font,
             "caption_style": edit.caption_style,
+            "facecam": edit.facecam,
         }))
         .map_err(|e| e.to_string())?,
         crop_json: serde_json::to_string(&edit.crop).map_err(|e| e.to_string())?,
@@ -3058,6 +3209,9 @@ pub async fn replace_original_lossless_trim(
     })
     .await
     .map_err(|e| e.to_string())??;
+    if truongclips_core::facecam::FacecamTrack::from_health(&clip.health_json).is_some() {
+        return Err("This clip has a separate camera track. Use the saved edit or Export Clip to keep both originals aligned.".into());
+    }
     let ext = orig
         .extension()
         .and_then(|e| e.to_str())
@@ -3333,7 +3487,9 @@ pub fn cancel_export(state: State<'_, AppState>, request_id: String) -> bool {
 fn share_edit(mut edit: ClipEditPayload, preset: ExportPreset, is_hdr: bool) -> ClipEditPayload {
     // Preview, editor, toast and software fallback must agree. Captures that
     // were already mapped to SDR by the recorder are tagged SDR.
-    if preset.discord_target_mb().is_some() {
+    // The camera is BT.709 SDR. Composite it only after converting an HDR
+    // gameplay source so highlights and camera colors use the same space.
+    if preset.discord_target_mb().is_some() || edit.facecam.is_some_and(|p| p.visible) {
         edit.hdr_to_sdr = is_hdr;
     }
     edit
@@ -3524,7 +3680,7 @@ pub async fn enqueue_and_run_export(
     let stage_out_path = out_path.clone();
     let stage_job_id = job.id.clone();
     let stage_clip_id = clip_id.clone();
-    let (input_path, srt_temp_path) = tokio::task::spawn_blocking(move || {
+    let (input_path, srt_temp_path, camera) = tokio::task::spawn_blocking(move || {
         let st = stage_app.state::<AppState>();
         let mark_failed = |msg: &str| {
             if let Ok(db) = st.db().lock() {
@@ -3551,6 +3707,8 @@ pub async fn enqueue_and_run_export(
                 return Err(msg);
             }
         }
+        let camera =
+            camera_for_export(&stage_clip, &stage_edit, preset).inspect_err(|e| mark_failed(e))?;
         let mut srt_path_opt: Option<PathBuf> = None;
         if stage_edit.burn_captions && can_burn_subs {
             let transcript_opt = {
@@ -3636,7 +3794,7 @@ pub async fn enqueue_and_run_export(
                 }
             }
         }
-        Ok::<(PathBuf, Option<PathBuf>), String>((input_path, srt_path_opt))
+        Ok::<_, String>((input_path, srt_path_opt, camera))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -3700,7 +3858,7 @@ pub async fn enqueue_and_run_export(
     let tmp_out_path = crate::state::export_temp_path(&out_path, &job.id);
 
     let fonts_dir = state.data_dir().join("fonts");
-    let plan = truongclips_media::build_export_plan_with_fonts(
+    let plan = truongclips_media::build_export_plan_with_facecam(
         &input_path,
         &tmp_out_path,
         clip.duration_ms,
@@ -3713,6 +3871,7 @@ pub async fn enqueue_and_run_export(
         srt_temp_path.as_deref(),
         Some(&fonts_dir),
         false,
+        camera.as_ref(),
     );
 
     let run_app = app.clone();
@@ -3754,7 +3913,7 @@ pub async fn enqueue_and_run_export(
                 return Err("Canceled.".into());
             }
             let fallback = || {
-                truongclips_media::build_export_plan_with_fonts(
+                truongclips_media::build_export_plan_with_facecam(
                     &input_path,
                     &tmp_out_path,
                     clip_dur_for_export,
@@ -3767,6 +3926,7 @@ pub async fn enqueue_and_run_export(
                     srt_guard.0.as_deref(),
                     Some(&fonts_dir),
                     false,
+                    camera.as_ref(),
                 )
             };
             let timeout = truongclips_media::encode_timeout_for(clip_dur_for_export);
@@ -3887,7 +4047,8 @@ pub async fn preview_export_sample(
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let prep_id = clip_id.clone();
-    let (clip, input_path, preview_dir) = tokio::task::spawn_blocking(move || {
+    let requested_edit = edit.clone();
+    let (clip, input_path, preview_dir, camera) = tokio::task::spawn_blocking(move || {
         let st = app.state::<AppState>();
         let clip = {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
@@ -3898,7 +4059,8 @@ pub async fn preview_export_sample(
         let input_path = validate_media_input_path(&clip.file_path)?;
         let preview_dir = st.cache_dir().join("previews");
         let _ = fs::create_dir_all(&preview_dir);
-        Ok::<(ClipRecord, PathBuf, PathBuf), String>((clip, input_path, preview_dir))
+        let camera = camera_for_export(&clip, &requested_edit, preset)?;
+        Ok::<_, String>((clip, input_path, preview_dir, camera))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -3929,7 +4091,7 @@ pub async fn preview_export_sample(
         seq
     ));
     let caps = state.gpu_caps();
-    let plan = truongclips_media::build_export_plan(
+    let plan = truongclips_media::build_export_plan_with_facecam(
         &input_path,
         &tmp_path,
         clip.duration_ms,
@@ -3940,7 +4102,9 @@ pub async fn preview_export_sample(
         &caps.supported_codecs,
         true,
         None,
+        None,
         true,
+        camera.as_ref(),
     );
     let cancel_flag = state.cancel_flag();
     let tmp_for_task = tmp_path.clone();
@@ -3950,7 +4114,7 @@ pub async fn preview_export_sample(
         let res = run_export_plan_with_x264_fallback(
             &plan,
             || {
-                truongclips_media::build_export_plan(
+                truongclips_media::build_export_plan_with_facecam(
                     &input_path,
                     &tmp_for_task,
                     clip_dur_for_preview,
@@ -3961,7 +4125,9 @@ pub async fn preview_export_sample(
                     &[truongclips_core::VideoCodec::H264],
                     true,
                     None,
+                    None,
                     true,
+                    camera.as_ref(),
                 )
             },
             &tmp_for_task,
@@ -4606,6 +4772,67 @@ mod tests {
             deleted_at: None,
             title: None,
         }
+    }
+
+    #[test]
+    fn camera_file_is_private_to_the_clip_and_optional_for_clean_exports() {
+        use truongclips_core::facecam::{FacecamEdit, FacecamTrack, CAMERA_FOLDER};
+        let root = std::env::temp_dir().join(format!(
+            "tc-layer-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        ));
+        let game = root.join("game.mp4");
+        let folder = root.join(CAMERA_FOLDER);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&game, b"clean source").unwrap();
+        let mut clip = sample_clip(5_000, "[]");
+        clip.file_path = game.to_string_lossy().into_owned();
+        clip.health_json=r#"{"facecam":{"id":"03d0a3ff-e466-4d0e-a153-20efce57685a","offset_ms":-125,"duration_ms":5125,"bytes":6}}"#.into();
+        let path = FacecamTrack::from_health(&clip.health_json)
+            .unwrap()
+            .path(&game)
+            .unwrap();
+        let edit = ClipEditPayload {
+            facecam: Some(FacecamEdit::default()),
+            ..Default::default()
+        };
+        let preset = ExportPreset::OriginalQuality;
+        assert!(camera_for_export(&clip, &edit, preset).is_err());
+        assert!(
+            camera_for_export(&clip, &ClipEditPayload::default(), preset)
+                .unwrap()
+                .is_none()
+        );
+        for mode in [
+            ExportPreset::LosslessKeyframeCopy,
+            ExportPreset::AudioMp3,
+            ExportPreset::AudioWav,
+        ] {
+            assert!(camera_for_export(&clip, &edit, mode).unwrap().is_none());
+        }
+        assert!(share_edit(edit.clone(), preset, true).hdr_to_sdr);
+        assert!(!share_edit(edit.clone(), preset, false).hdr_to_sdr);
+        fs::write(&path, b"camera").unwrap();
+        let layer = camera_for_export(&clip, &edit, preset).unwrap().unwrap();
+        assert_eq!((layer.offset_ms, layer.duration_ms), (-125, 5125));
+        assert_eq!(fs::read(layer.path).unwrap(), b"camera");
+        let skip = root.join("private-data");
+        assert_eq!(collect_video_files(&root, &skip, None), vec![game.clone()]);
+        assert!(collect_video_files(&folder, &skip, None).is_empty());
+        assert!(validate_output_path(path.to_str().unwrap(), &["mp4"], &skip).is_err());
+        fs::write(&path, b"changed externally").unwrap();
+        assert!(verified_camera(&clip).is_err());
+        assert!(remove_camera_file(&clip).is_err());
+        assert!(path.is_file());
+        fs::write(&path, b"camera").unwrap();
+        remove_camera_file(&clip).unwrap();
+        remove_camera_file(&clip).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(&game).unwrap(), b"clean source");
+        fs::remove_file(game).unwrap();
+        fs::remove_dir(folder).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

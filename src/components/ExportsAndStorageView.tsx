@@ -1,3 +1,4 @@
+import { clipStorageBytes } from '../lib/framing';
 import React, { useEffect, useState } from 'react';
 import { Download, HardDrive, Trash2 } from 'lucide-react';
 import { formatBytes } from '../lib/format';
@@ -190,7 +191,7 @@ export const ExportsAndStorageView: React.FC = () => {
                 </span>
               </div>
               <div className="row" style={{ gap: 8 }}>
-                <span className="badge tabular">{formatBytes(clip.file_size_bytes)}</span>
+                <span className="badge tabular">{formatBytes(clipStorageBytes(clip))}</span>
                 <button
                   type="button"
                   className="button"

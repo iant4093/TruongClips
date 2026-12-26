@@ -1,3 +1,4 @@
+import { CameraSettings } from './CameraSettings';
 import { CommandSettings, bindings, commandConflict } from './CommandSettings';
 import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
@@ -270,6 +271,8 @@ export const SettingsView: React.FC = () => {
       if (new Set(vals).size !== vals.length) return;
       const base = draftRef.current ?? config;
       if (!base) return;
+      // A shortcut recording must never grant camera consent as a side effect.
+      if (JSON.stringify(base.facecam) !== JSON.stringify(config?.facecam)) return;
       const nextCfg: AppConfig = { ...base, hotkeys: nextHotkeys };
       setSaving(true);
       try {
@@ -475,6 +478,15 @@ export const SettingsView: React.FC = () => {
             }
           >
             Commands &amp; shortcuts ↓
+          </button>
+          <button
+            type="button"
+            className="button button-quiet timeline-mini-btn"
+            onClick={() =>
+              document.getElementById('settings-facecam')?.scrollIntoView({ block: 'start' })
+            }
+          >
+            Facecam ↓
           </button>
           <div className="view-subtitle">{unsaved ? 'Unsaved changes' : 'All changes saved'}</div>
         </div>
@@ -1218,6 +1230,18 @@ export const SettingsView: React.FC = () => {
         </>
       )}
 
+      {draft && (
+        <CameraSettings
+          status={daemonStatus?.facecam}
+          inSession={daemonStatus?.state === 'recording_session'}
+          value={draft.facecam}
+          blocked={saving}
+          retry={() => {
+            if (config) void saveConfig(config, { silent: true });
+          }}
+          onChange={(facecam) => setDraft({ ...draft, facecam })}
+        />
+      )}
       <VoiceSettings draft={draft} setDraft={setDraft} saved={config} />
       {draft && (
         <CommandSettings

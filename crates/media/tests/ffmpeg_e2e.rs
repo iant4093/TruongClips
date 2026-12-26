@@ -707,3 +707,192 @@ fn discord_presets_keep_only_selected_tracks_after_cuts_and_report_progress() {
         assert_eq!(fs::read(&source).unwrap(), original);
     }
 }
+
+#[test]
+fn facecam_stays_inside_the_custom_crop_and_follows_source_time() {
+    use truongclips_core::{facecam::FacecamEdit, CropSettings};
+    use truongclips_media::{build_export_plan_with_facecam, CameraSource};
+    let Some(tool) = locate_binary("ffmpeg") else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let main = dir.path().join("game.mp4");
+    let camera = dir.path().join("webcam.mp4");
+    let run = |args: &[&str]| {
+        run_ffmpeg(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    };
+    run(&[
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=640x360:d=4:r=60,drawbox=x=0:y=0:w=160:h=360:color=white:t=fill",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=523:duration=4",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=700:duration=4",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "aac",
+        main.to_str().unwrap(),
+    ]);
+    run(&[
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=640x360:d=2:r=30,drawbox=x=0:y=0:w=320:h=360:color=lime:t=fill",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        camera.to_str().unwrap(),
+    ]);
+    let before = fs::read(&main).unwrap();
+    let layer = CameraSource {
+        path: camera.clone(),
+        offset_ms: 600,
+        duration_ms: 2000,
+    };
+    let mut edit = ClipEditPayload {
+        crop: CropSettings {
+            preset: CropPreset::Custom,
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+            zoom: 1.0,
+        },
+        facecam: Some(FacecamEdit {
+            width: 0.4,
+            x: 1.0,
+            y: 1.0,
+            ..Default::default()
+        }),
+        tracks: vec![
+            TrackEditSettings::default(),
+            TrackEditSettings {
+                track_index: 1,
+                muted: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let render = |edit: &ClipEditPayload, preset: ExportPreset, file: &str| {
+        let output = dir.path().join(file);
+        let plan = build_export_plan_with_facecam(
+            &main,
+            &output,
+            4000,
+            2,
+            edit,
+            preset,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            true,
+            None,
+            None,
+            false,
+            Some(&layer),
+        );
+        if !edit.facecam.unwrap().visible
+            || matches!(
+                preset,
+                ExportPreset::AudioMp3 | ExportPreset::LosslessKeyframeCopy
+            )
+        {
+            assert!(!plan.args.iter().any(|s| s == camera.to_str().unwrap()));
+        }
+        run_ffmpeg(&plan.args).unwrap_or_else(|e| panic!("Failed {file}: {e} {:?}", plan.args));
+        output
+    };
+    let pixels = |path: &std::path::Path, at: &str| {
+        let out = std::process::Command::new(&tool)
+            .args(["-loglevel", "error", "-ss", at, "-i"])
+            .arg(path)
+            .args([
+                "-an",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 320 * 180 * 3);
+        move |x: usize, y: usize| {
+            let pos = (y * 320 + x) * 3;
+            let rgb = &out.stdout[pos..pos + 3];
+            assert!(rgb.iter().max().unwrap() > &160);
+            rgb.iter().enumerate().max_by_key(|(_, v)| *v).unwrap().0
+        }
+    };
+    let full = render(&edit, ExportPreset::OriginalQuality, "full.mp4");
+    let probe = probe_clip(&full).unwrap();
+    assert_eq!(
+        (probe.width, probe.height, probe.tracks.len()),
+        (320, 180, 1)
+    );
+    assert!((probe.duration_ms - 4000).abs() < 100);
+    assert!(
+        (probe.fps - 60.).abs() < 0.1,
+        "The 30 fps camera must not throttle gameplay: {}",
+        probe.fps
+    );
+    assert_eq!(pixels(&full, "0.2")(293, 160), 2);
+    let p = pixels(&full, "1.2");
+    assert_eq!(
+        (p(40, 150), p(205, 160), p(300, 160), p(293, 75)),
+        (2, 1, 0, 2)
+    );
+    assert_eq!(pixels(&full, "3.1")(277, 150), 2);
+    edit.trim_start_ms = 300;
+    edit.middle_cuts = vec![TimeRangeMs {
+        start_ms: 1100,
+        end_ms: 2100,
+    }];
+    edit.facecam.as_mut().unwrap().mirror = true;
+    let cut = render(&edit, ExportPreset::Discord10Mb, "discord.mp4");
+    assert!((probe_clip(&cut).unwrap().duration_ms - 2700).abs() < 100);
+    assert_eq!(pixels(&cut, "1.0")(287, 163), 1);
+    assert_eq!(pixels(&cut, "1.6")(287, 163), 2);
+    edit.facecam.as_mut().unwrap().visible = false;
+    let clean = render(&edit, ExportPreset::Discord25Mb, "clean.mp4");
+    assert_eq!(pixels(&clean, "1.0")(287, 163), 2);
+    edit.facecam.as_mut().unwrap().visible = true;
+    edit.facecam.as_mut().unwrap().sync_ms = 500;
+    let moved = render(&edit, ExportPreset::OriginalQuality, "moved.mp4");
+    assert_eq!(pixels(&moved, "0.6")(287, 163), 2);
+    assert_eq!(pixels(&moved, "1.6")(287, 163), 1);
+    render(&edit, ExportPreset::Gif, "loop.gif");
+    render(&edit, ExportPreset::AnimatedWebp, "loop.webp");
+    edit.middle_cuts.clear();
+    edit.trim_start_ms = 1300;
+    render(&edit, ExportPreset::AudioMp3, "audio.mp3");
+    render(&edit, ExportPreset::LosslessKeyframeCopy, "original.mp4");
+    let late = render(&edit, ExportPreset::Discord50Mb, "late.mp4");
+    assert_eq!(pixels(&late, "0.1")(287, 163), 1);
+    assert_eq!(pixels(&late, "2.2")(287, 163), 2);
+    render(&edit, ExportPreset::Gif, "single.gif");
+    assert_eq!(before, fs::read(main).unwrap());
+}

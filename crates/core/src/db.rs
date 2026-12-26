@@ -1856,7 +1856,11 @@ impl Database {
 
     pub fn storage_breakdown(&self) -> Result<Vec<StorageBreakdownEntry>, DbError> {
         let mut stmt = self.conn.prepare(
-            "SELECT game_name, COUNT(*) AS cnt, COALESCE(SUM(file_size_bytes), 0) AS total_bytes
+            "SELECT game_name, COUNT(*) AS cnt, COALESCE(SUM(file_size_bytes +
+                 CASE WHEN instr(health_json, '\"facecam\"') > 0 AND json_valid(health_json)
+                 THEN CASE WHEN json_type(health_json, '$.facecam.bytes') = 'integer'
+                           THEN max(0, json_extract(health_json, '$.facecam.bytes')) ELSE 0 END
+                 ELSE 0 END), 0) AS total_bytes
              FROM clips
              WHERE deleted_at IS NULL
              GROUP BY game_name
@@ -2325,6 +2329,28 @@ mod tests {
             .search_fts("buddy", 10)
             .expect("trashed excluded")
             .is_empty());
+    }
+
+    #[test]
+    fn storage_includes_camera_bytes_once_and_retains_the_original_file_size() {
+        let db = Database::open_in_memory().unwrap();
+        let mut paired = sample_clip();
+        paired.health_json=r#"{"facecam":{"id":"296baa55-5315-4af2-b09c-46b9bf445c54","bytes":800000,"offset_ms":75,"duration_ms":44925}}"#.into();
+        let row = db.insert_clip(&paired).unwrap();
+        assert_eq!(row.file_size_bytes, 64_000_000);
+        let mut old = sample_clip();
+        old.file_path = "old.mp4".into();
+        old.health_json = r#"{"facecam":"#.into();
+        db.insert_clip(&old).unwrap();
+        assert_eq!(db.storage_breakdown().unwrap()[0].total_bytes, 128_800_000);
+        db.soft_delete_clip(&row.id, 123).unwrap();
+        assert_eq!(db.storage_breakdown().unwrap()[0].total_bytes, 64_000_000);
+        db.restore_clip(&row.id).unwrap();
+        let usage = db.storage_breakdown().unwrap();
+        assert_eq!(
+            (usage[0].clip_count, usage[0].total_bytes),
+            (2, 128_800_000)
+        );
     }
 
     #[test]

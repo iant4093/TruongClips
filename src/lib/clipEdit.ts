@@ -1,3 +1,4 @@
+import { restoreCameraEdit } from './framing';
 import type {
   ClipTrackMeta,
   ClipEditPayload,
@@ -88,6 +89,7 @@ export function restoreEdit(
     rawTrackCfg && typeof rawTrackCfg === 'object'
       ? (rawTrackCfg as {
           tracks?: unknown;
+          facecam?: unknown;
           auto_normalize_lufs?: unknown;
           ducking?: unknown;
           hdr_to_sdr?: unknown;
@@ -202,6 +204,7 @@ export function restoreEdit(
     middle_cuts: safeCuts,
     tracks: sanitizedTracks.length > 0 || parsedTracks.length === 0 ? sanitizedTracks : base.tracks,
     crop: safeCrop,
+    facecam: restoreCameraEdit(parsedTrackCfg.facecam, base.facecam),
     auto_normalize_lufs:
       typeof parsedTrackCfg.auto_normalize_lufs === 'number' &&
       Number.isFinite(parsedTrackCfg.auto_normalize_lufs)
@@ -262,6 +265,18 @@ export function shareTimeline(edit: ClipEditPayload, duration: number) {
   return {
     length,
     sourceAt,
+    // Choose the first visible camera frame on the edited timeline. This is
+    // a preview position only and never moves a trim or reintroduces a cut.
+    firstLayerFrame: (from: number, to: number, startMs: number, endMs: number) => {
+      const low = Math.max(sourceAt(from), startMs);
+      const high = Math.min(sourceAt(to, true), endMs);
+      for (const span of spans) {
+        const a = Math.max(low, span.from),
+          b = Math.min(high, span.to);
+        if (b > a) return Math.min(a + 40, (a + b) / 2);
+      }
+      return null;
+    },
     range: (from: number, to: number): ClipEditPayload => {
       if (from < 0 || to > length || to - from < 200 || !Number.isFinite(to - from))
         throw new Error('Choose at least 0.2 seconds of the edit.');

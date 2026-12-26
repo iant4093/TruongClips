@@ -1,3 +1,4 @@
+import { cameraLabel } from './CameraSettings';
 import React, { useState } from 'react';
 import {
   Activity,
@@ -11,6 +12,7 @@ import {
   Square,
   Settings2,
   RefreshCw,
+  Video,
   Volume2,
   X,
 } from 'lucide-react';
@@ -371,11 +373,45 @@ export const LiveBufferView: React.FC = () => {
               ? ' · ' + daemonStatus.health.avg_fps.toFixed(1) + ' fps'
               : ''}
         </span>
+        <button
+          type="button"
+          className={'capture-link camera-status camera-' + (daemonStatus?.facecam?.state ?? 'off')}
+          onClick={() => settings('facecam')}
+        >
+          <Video size={14} /> Facecam · {cameraLabel(daemonStatus?.facecam)}
+        </button>
+        {config?.facecam && (config.facecam.replay || config.facecam.recording) && (
+          <button
+            type="button"
+            className="capture-link"
+            title="Switch off facecam for both modes"
+            onClick={() =>
+              void saveConfig({
+                ...config,
+                facecam: {
+                  device: config.facecam?.device ?? null,
+                  replay: false,
+                  recording: false,
+                },
+              })
+            }
+          >
+            Turn camera off
+          </button>
+        )}
         <button className="capture-link" onClick={() => settings('commands')}>
           <Mic size={13} /> Commands &amp; shortcuts
         </button>
       </div>
 
+      {daemonStatus?.facecam?.state === 'unavailable' && (
+        <div className="warn-banner row-between" style={{ marginBottom: 14 }}>
+          <span>{daemonStatus.facecam.message} Gameplay recording is unaffected.</span>
+          <button type="button" className="button" onClick={() => settings('facecam')}>
+            Camera settings
+          </button>
+        </div>
+      )}
       {snapshotUrl && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-body stack">

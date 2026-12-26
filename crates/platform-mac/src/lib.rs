@@ -42,10 +42,10 @@ extern "C" {
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {}
 
-/// Returns macOS `AVAuthorizationStatus` for audio (`"soun"`):
+/// Returns macOS `AVAuthorizationStatus` for audio (`"soun"`) or video (`"vide"`):
 /// `0` = NotDetermined, `1` = Restricted, `2` = Denied, `3` = Authorized.
 #[cfg(target_os = "macos")]
-pub(crate) fn microphone_authorization_status() -> isize {
+fn authorization_status(media: &str) -> isize {
     use std::ffi::{c_char, c_void, CString};
     type Id = *mut c_void;
     type Sel = *const c_void;
@@ -64,18 +64,18 @@ pub(crate) fn microphone_authorization_status() -> isize {
         let av_cls = unsafe { objc_getClass(c"AVCaptureDevice".as_ptr()) };
         let ns_str_cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
         if av_cls.is_null() || ns_str_cls.is_null() {
-            return 3;
+            return 1;
         }
         let sel_utf8 = unsafe { sel_registerName(c"stringWithUTF8String:".as_ptr()) };
         let sel_auth = unsafe { sel_registerName(c"authorizationStatusForMediaType:".as_ptr()) };
-        let Ok(soun) = CString::new("soun") else {
-            return 3;
+        let Ok(kind) = CString::new(media) else {
+            return 1;
         };
         let make_str: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
             unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
-        let media_type = unsafe { make_str(ns_str_cls, sel_utf8, soun.as_ptr()) };
+        let media_type = unsafe { make_str(ns_str_cls, sel_utf8, kind.as_ptr()) };
         if media_type.is_null() {
-            return 3;
+            return 1;
         }
         let get_status: unsafe extern "C" fn(Id, Sel, Id) -> isize =
             unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
@@ -83,6 +83,22 @@ pub(crate) fn microphone_authorization_status() -> isize {
     })();
     unsafe { objc_autoreleasePoolPop(pool) };
     status
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn microphone_authorization_status() -> isize {
+    authorization_status("soun")
+}
+
+#[cfg(target_os = "macos")]
+pub fn has_camera_permission() -> bool {
+    authorization_status("vide") == 3
+}
+
+/// Called only after the user explicitly asks to find cameras in Settings.
+#[cfg(target_os = "macos")]
+pub fn request_camera_permission() -> bool {
+    request_macos_av_permission("vide")
 }
 
 #[cfg(target_os = "macos")]
@@ -94,18 +110,17 @@ fn probe_macos_mic_permission() -> TccGrantState {
     }
 }
 
-/// Triggers the native macOS microphone permission dialog when status is `NotDetermined` (0) so
-/// macOS actually registers TruongClips in System Settings > Privacy & Security > Microphone.
+/// Triggers only the requested permission dialog when the status is NotDetermined.
 /// Must be called off the main AppKit thread (e.g. inside `spawn_blocking`).
 #[cfg(target_os = "macos")]
-fn request_macos_mic_permission() -> bool {
+fn request_macos_av_permission(media: &str) -> bool {
     use std::ffi::{c_char, c_void, CString};
     use std::sync::mpsc;
     use std::time::Duration;
     type Id = *mut c_void;
     type Sel = *const c_void;
 
-    let status = microphone_authorization_status();
+    let status = authorization_status(media);
     if status == 3 {
         return true;
     }
@@ -135,12 +150,12 @@ fn request_macos_mic_permission() -> bool {
         let sel_utf8 = unsafe { sel_registerName(c"stringWithUTF8String:".as_ptr()) };
         let sel_req =
             unsafe { sel_registerName(c"requestAccessForMediaType:completionHandler:".as_ptr()) };
-        let Ok(soun) = CString::new("soun") else {
+        let Ok(kind) = CString::new(media) else {
             return false;
         };
         let make_str: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
             unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
-        let media_type = unsafe { make_str(ns_str_cls, sel_utf8, soun.as_ptr()) };
+        let media_type = unsafe { make_str(ns_str_cls, sel_utf8, kind.as_ptr()) };
         if media_type.is_null() {
             return false;
         }
@@ -302,7 +317,7 @@ pub fn request_tcc_permission(kind: &str) -> Result<bool, String> {
                 if status != 0 {
                     let _ = reset_tcc_service("Microphone");
                 }
-                Ok(request_macos_mic_permission())
+                Ok(request_macos_av_permission("soun"))
             }
             "screen" => {
                 if unsafe { CGPreflightScreenCaptureAccess() } {

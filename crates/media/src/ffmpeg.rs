@@ -131,7 +131,7 @@ where
     )
 }
 
-fn build_background_command(bin: &Path, args: &[OsString]) -> Command {
+pub(crate) fn build_background_command(bin: &Path, args: &[OsString]) -> Command {
     #[cfg(target_os = "windows")]
     {
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
@@ -1000,6 +1000,103 @@ fn supports_mp4_faststart(path: &Path) -> bool {
     )
 }
 
+/// Only resolved from a validated companion in the library. The editor
+/// payload itself can never supply another input path.
+#[derive(Debug, Clone)]
+pub struct CameraSource {
+    pub path: PathBuf,
+    pub offset_ms: i64,
+    pub duration_ms: i64,
+}
+
+struct Layer {
+    placement: truongclips_core::facecam::FacecamEdit,
+    delay: f64,
+    until: f64,
+}
+
+impl Layer {
+    fn input(
+        args: &mut Vec<String>,
+        camera: Option<&CameraSource>,
+        edit: &ClipEditPayload,
+        preset: ExportPreset,
+        seek_ms: i64,
+        span_ms: i64,
+    ) -> Option<Self> {
+        if matches!(
+            preset,
+            ExportPreset::AudioMp3 | ExportPreset::AudioWav | ExportPreset::LosslessKeyframeCopy
+        ) {
+            return None;
+        }
+        let placement = edit.facecam.filter(|p| p.visible)?;
+        let camera = camera?;
+        let delta = camera
+            .offset_ms
+            .saturating_add(i64::from(placement.sync_ms.clamp(-2000, 2000)))
+            .saturating_sub(seek_ms);
+        let until = delta.saturating_add(camera.duration_ms);
+        if until <= 0 || delta >= span_ms || camera.duration_ms <= 0 {
+            return None;
+        }
+        if delta < 0 {
+            args.extend([
+                "-ss".into(),
+                format!("{:.3}", delta.unsigned_abs() as f64 / 1000.),
+            ]);
+        }
+        args.extend([
+            "-threads".into(),
+            "1".into(),
+            "-i".into(),
+            camera.path.to_string_lossy().into_owned(),
+        ]);
+        Some(Self {
+            placement,
+            delay: delta.max(0) as f64 / 1000.,
+            until: until as f64 / 1000.,
+        })
+    }
+
+    // Place the SDR camera on the cropped, tone-mapped picture before the
+    // timeline split. The same cuts then apply to both sources. Captions and
+    // the Discord size cap still apply to the final composite.
+    fn graph(&self, filters: &mut Vec<String>, segments: usize) -> Vec<String> {
+        let p = self.placement;
+        let x = sanitize_finite(p.x, 0.97).clamp(0., 1.);
+        let y = sanitize_finite(p.y, 0.96).clamp(0., 1.);
+        let width = sanitize_finite(p.width, 0.24).clamp(0.1, 0.6);
+        let mirror = if p.mirror { "hflip," } else { "" };
+        let mut fc = Vec::new();
+        let board = if filters.is_empty() {
+            "[0:v:0]"
+        } else {
+            fc.push(format!("[0:v:0]{}[canvas]", filters.join(",")));
+            filters.clear();
+            "[canvas]"
+        };
+        let delay = self.delay;
+        let until = self.until;
+        let size = format!("min(iw*{width:.7},ih*1.6)");
+        fc.push(format!(
+            "[1:v:0]{mirror}setpts=PTS-STARTPTS+{delay:.6}/TB[camera]"
+        ));
+        fc.push(format!("[camera]{board}scale2ref=w='max(2,round({size}/2)*2)':h='max(2,round({size}*9/32)*2)'[scaled][base]"));
+        fc.push("[scaled]setsar=1[layer]".into());
+        let split = if segments > 1 {
+            format!(",split={segments}")
+        } else {
+            String::new()
+        };
+        let outputs = (0..segments)
+            .map(|i| format!("[framed{i}]"))
+            .collect::<String>();
+        fc.push(format!("[base][layer]overlay=x='(W-w)*{x:.7}':y='(H-h)*{y:.7}':eof_action=pass:repeatlast=0:enable='gte(t,{delay:.6})*lt(t,{until:.6})'{split}{outputs}"));
+        fc
+    }
+}
+
 /// Builds a complete FFmpeg argument vector for non-destructive edits, presets, tonemapping,
 /// multi-track audio mixing, middle cuts, captions burn-in, and metadata stripping.
 #[allow(clippy::too_many_arguments)]
@@ -1048,6 +1145,39 @@ pub fn build_export_plan_with_fonts(
     captions_srt_path: Option<&Path>,
     fonts_dir: Option<&Path>,
     preview_3s_only: bool,
+) -> ExportPlan {
+    build_export_plan_with_facecam(
+        input_path,
+        output_path,
+        clip_duration_ms,
+        input_audio_tracks,
+        edit,
+        preset,
+        available_backends,
+        supported_codecs,
+        strip_metadata,
+        captions_srt_path,
+        fonts_dir,
+        preview_3s_only,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_export_plan_with_facecam(
+    input_path: &Path,
+    output_path: &Path,
+    clip_duration_ms: i64,
+    input_audio_tracks: usize,
+    edit: &ClipEditPayload,
+    preset: ExportPreset,
+    available_backends: &[EncoderBackend],
+    supported_codecs: &[VideoCodec],
+    strip_metadata: bool,
+    captions_srt_path: Option<&Path>,
+    fonts_dir: Option<&Path>,
+    preview_3s_only: bool,
+    camera: Option<&CameraSource>,
 ) -> ExportPlan {
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -1119,6 +1249,14 @@ pub fn build_export_plan_with_fonts(
         args.extend(["-ss".into(), format!("{trim_start_secs:.3}")]);
     }
     args.extend(["-i".into(), input_path.to_string_lossy().into_owned()]);
+    let layer = Layer::input(
+        &mut args,
+        camera,
+        edit,
+        preset,
+        seek_ms,
+        raw_end_ms.saturating_sub(seek_ms),
+    );
     let omit_duration_cap = !has_middle_cuts && is_open_tail(kept_rel[0].1) && !preview_3s_only;
     if !has_middle_cuts && !omit_duration_cap {
         args.extend(["-t".into(), format!("{span_secs:.3}")]);
@@ -1315,7 +1453,16 @@ pub fn build_export_plan_with_fonts(
                     .into(),
             );
         }
-        CropPreset::Zoom16x9 | CropPreset::Custom => {
+        CropPreset::Custom => {
+            let w = sanitize_finite(edit.crop.width, 1.).clamp(0.01, 1.);
+            let h = sanitize_finite(edit.crop.height, 1.).clamp(0.01, 1.);
+            let x = sanitize_finite(edit.crop.x, 0.).clamp(0., 1. - w);
+            let y = sanitize_finite(edit.crop.y, 0.).clamp(0., 1. - h);
+            vfilters.push(format!(
+                r"crop=max(2\,min(trunc(iw/2)\,round(iw*{w:.8}/2))*2):max(2\,min(trunc(ih/2)\,round(ih*{h:.8}/2))*2):min(iw-ow\,round(iw*{x:.8}/2)*2):min(ih-oh\,round(ih*{y:.8}/2)*2)"
+            ));
+        }
+        CropPreset::Zoom16x9 => {
             let zoom = sanitize_finite(edit.crop.zoom, 1.0).clamp(1.0, 4.0);
             let base_w = sanitize_finite(edit.crop.width, 1.0).clamp(0.1, 1.0);
             let base_h = sanitize_finite(edit.crop.height, 1.0).clamp(0.1, 1.0);
@@ -1334,6 +1481,37 @@ pub fn build_export_plan_with_fonts(
     if edit.hdr_to_sdr {
         vfilters.push(HDR_SDR_FILTER.into());
     }
+
+    let intro = layer
+        .as_ref()
+        .map(|l| l.graph(&mut vfilters, kept_rel.len()))
+        .unwrap_or_default();
+    let video_label = |idx: usize| {
+        if layer.is_some() {
+            format!("[framed{idx}]")
+        } else {
+            "[0:v:0]".to_string()
+        }
+    };
+    let single_video = |args: &mut Vec<String>, chain: String| {
+        if layer.is_some() {
+            let mut parts = intro.clone();
+            let label = if chain.is_empty() {
+                "[framed0]"
+            } else {
+                parts.push(format!("[framed0]{chain}[vout]"));
+                "[vout]"
+            };
+            args.extend([
+                "-filter_complex".into(),
+                parts.join(";"),
+                "-map".into(),
+                label.into(),
+            ]);
+        } else if !chain.is_empty() {
+            args.extend(["-vf".into(), chain]);
+        }
+    };
 
     if edit.burn_captions {
         if let Some(sub_path) = captions_srt_path {
@@ -1371,18 +1549,20 @@ pub fn build_export_plan_with_fonts(
     // GIF / Animated WebP presets (respecting middle cuts and preview_3s_only)
     if preset == ExportPreset::Gif {
         if has_middle_cuts {
-            let mut fc_parts: Vec<String> = Vec::new();
+            let mut fc_parts = intro.clone();
             let mut concat_inputs = String::new();
             for (i, (s_ms, e_ms)) in kept_rel.iter().enumerate() {
                 let s = (*s_ms as f64) / 1000.0;
                 if is_open_tail(*e_ms) {
                     fc_parts.push(format!(
-                        "[0:v:0]trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                        "{}trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]",
+                        video_label(i)
                     ));
                 } else {
                     let e = (*e_ms as f64) / 1000.0;
                     fc_parts.push(format!(
-                        "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                        "{}trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]",
+                        video_label(i)
                     ));
                 }
                 concat_inputs.push_str(&format!("[vseg{i}]"));
@@ -1416,7 +1596,7 @@ pub fn build_export_plan_with_fonts(
             chain.push_str(
                 "fps=15,scale=640:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
             );
-            args.extend(["-vf".into(), chain]);
+            single_video(&mut args, chain);
         }
         args.extend([
             "-loop".into(),
@@ -1434,18 +1614,20 @@ pub fn build_export_plan_with_fonts(
         vfilters.push("fps=20".into());
         vfilters.push("scale=720:-1:flags=lanczos".into());
         if has_middle_cuts {
-            let mut fc_parts: Vec<String> = Vec::new();
+            let mut fc_parts = intro.clone();
             let mut concat_inputs = String::new();
             for (i, (s_ms, e_ms)) in kept_rel.iter().enumerate() {
                 let s = (*s_ms as f64) / 1000.0;
                 if is_open_tail(*e_ms) {
                     fc_parts.push(format!(
-                        "[0:v:0]trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                        "{}trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]",
+                        video_label(i)
                     ));
                 } else {
                     let e = (*e_ms as f64) / 1000.0;
                     fc_parts.push(format!(
-                        "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                        "{}trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]",
+                        video_label(i)
                     ));
                 }
                 concat_inputs.push_str(&format!("[vseg{i}]"));
@@ -1465,7 +1647,7 @@ pub fn build_export_plan_with_fonts(
                 args.extend(["-t".into(), format!("{effective_duration_secs:.3}")]);
             }
         } else {
-            args.extend(["-vf".into(), vfilters.join(",")]);
+            single_video(&mut args, vfilters.join(","));
         }
         args.extend([
             "-c:v".into(),
@@ -1504,7 +1686,7 @@ pub fn build_export_plan_with_fonts(
     // Combine middle cuts + video filters + audio filtergraph cleanly without conflicting -vf/-filter_complex
     let mut muted_all_audio = false;
     if has_middle_cuts {
-        let mut fc_parts: Vec<String> = Vec::new();
+        let mut fc_parts = intro.clone();
         let has_audio_stream = !matches!(audio_graph, AudioGraphResult::MuteAll);
         let seg_audio_labels: Option<Vec<String>> = match audio_graph {
             AudioGraphResult::Filter(af) => {
@@ -1532,12 +1714,14 @@ pub fn build_export_plan_with_fonts(
             let open_tail = is_open_tail(*e_ms);
             if open_tail {
                 fc_parts.push(format!(
-                    "[0:v:0]trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                    "{}trim=start={s:.3},setpts=PTS-STARTPTS[vseg{i}]",
+                    video_label(i)
                 ));
             } else {
                 let e = (*e_ms as f64) / 1000.0;
                 fc_parts.push(format!(
-                    "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]"
+                    "{}trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[vseg{i}]",
+                    video_label(i)
                 ));
             }
             concat_inputs.push_str(&format!("[vseg{i}]"));
@@ -1597,26 +1781,24 @@ pub fn build_export_plan_with_fonts(
             args.extend(["-t".into(), format!("{effective_duration_secs:.3}")]);
         }
     } else {
-        if !vfilters.is_empty() {
-            args.extend(["-vf".into(), vfilters.join(",")]);
-        }
+        single_video(&mut args, vfilters.join(","));
         match audio_graph {
             AudioGraphResult::Filter(af) => {
-                args.extend([
-                    "-filter_complex".into(),
-                    af,
-                    "-map".into(),
-                    "0:v:0".into(),
-                    "-map".into(),
-                    "[aout]".into(),
-                ]);
+                args.extend(["-filter_complex".into(), af]);
+                if layer.is_none() {
+                    args.extend(["-map".into(), "0:v:0".into()]);
+                }
+                args.extend(["-map".into(), "[aout]".into()]);
             }
             AudioGraphResult::MuteAll => {
                 muted_all_audio = true;
                 args.push("-an".into());
             }
             AudioGraphResult::Passthrough => {
-                args.extend(["-map".into(), "0:v?".into(), "-map".into(), "0:a?".into()]);
+                if layer.is_none() {
+                    args.extend(["-map".into(), "0:v?".into()]);
+                }
+                args.extend(["-map".into(), "0:a?".into()]);
             }
         }
     }
@@ -4038,6 +4220,33 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tc-color-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let timeout = Duration::from_secs(15);
+        // A camera clip is already SDR. Tone-map the gameplay before
+        // compositing, and make sure a subsequent overlay retains the tags.
+        let camera = root.join("sdr-camera.mp4");
+        run_ffmpeg_cancellable(
+            &[
+                "-v".into(),
+                "error".into(),
+                "-y".into(),
+                "-f".into(),
+                "lavfi".into(),
+                "-i".into(),
+                "color=red:s=640x360:r=30:d=1".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "-threads:v".into(),
+                "1".into(),
+                camera.to_string_lossy().into_owned(),
+            ],
+            timeout,
+            None,
+        )
+        .unwrap();
+        let layer = CameraSource {
+            path: camera,
+            offset_ms: -125,
+            duration_ms: 1000,
+        };
         for curve in ["smpte2084", "arib-std-b67", "bt709"] {
             let hdr = curve != "bt709";
             let input = root.join(format!("{curve}.mkv"));
@@ -4102,6 +4311,84 @@ mod tests {
             assert!(
                 tags.contains("pix_fmt=yuv420p") && tags.contains("color_transfer=bt709"),
                 "{tags}"
+            );
+            let layered = root.join(format!("{curve}-facecam.mp4"));
+            let composited = ClipEditPayload {
+                crop: truongclips_core::CropSettings {
+                    preset: CropPreset::Custom,
+                    x: 0.125,
+                    y: 0.125,
+                    width: 0.75,
+                    height: 0.75,
+                    zoom: 1.0,
+                },
+                facecam: Some(truongclips_core::facecam::FacecamEdit {
+                    x: 0.,
+                    y: 0.,
+                    width: 0.5,
+                    ..Default::default()
+                }),
+                ..edit
+            };
+            let plan = build_export_plan_with_facecam(
+                &input,
+                &layered,
+                600,
+                0,
+                &composited,
+                ExportPreset::Discord10Mb,
+                &[EncoderBackend::X264],
+                &[VideoCodec::H264],
+                true,
+                None,
+                None,
+                false,
+                Some(&layer),
+            );
+            let command = plan.args.join(" ");
+            assert_eq!(command.matches(HDR_SDR_FILTER).count(), usize::from(hdr));
+            if hdr {
+                assert!(command.find("tonemap=").unwrap() < command.find("overlay=").unwrap());
+            }
+            run_export_background(&plan.args, timeout, None).unwrap();
+            let result = probe_clip(&layered).unwrap();
+            assert!(!result.is_hdr);
+            assert_eq!((result.width, result.height), (144, 84));
+            let tags = hidden_command(&locate_binary("ffprobe").unwrap())
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=color_transfer,pix_fmt",
+                ])
+                .arg(&layered)
+                .output()
+                .unwrap();
+            let tags = String::from_utf8_lossy(&tags.stdout);
+            assert!(
+                tags.contains("pix_fmt=yuv420p") && tags.contains("color_transfer=bt709"),
+                "{curve} {tags}"
+            );
+            let rgb = hidden_command(&locate_binary("ffmpeg").unwrap())
+                .args(["-v", "error", "-i"])
+                .arg(&layered)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(rgb.stdout.len(), 144 * 84 * 3);
+            let i = (12 * 144 + 12) * 3;
+            let pixel = &rgb.stdout[i..i + 3];
+            assert!(
+                pixel[0] > 220 && pixel[1] < 40 && pixel[2] < 40,
+                "{curve} {pixel:?}"
             );
         }
         let _ = std::fs::remove_dir_all(root);

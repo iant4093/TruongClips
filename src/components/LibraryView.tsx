@@ -1,3 +1,4 @@
+import { cameraTrack, clipStorageBytes } from '../lib/framing';
 import { SaveCards, UndoVoiceSave, pending } from './SaveCards';
 import { Share2 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -241,9 +242,11 @@ function captureWarning(healthJson: string): string | null {
       dropped_frames?: number;
       duplicated_frames?: number;
       stalled?: boolean;
+      facecam_missing?: boolean;
     };
     const drops = parsed.dropped_frames ?? 0;
     const repeats = parsed.duplicated_frames ?? 0;
+    if (parsed.facecam_missing) return 'Camera track unavailable';
     if (parsed.stalled) return 'Capture stalled';
     if (drops > 0) return drops + ' dropped frames';
     if (repeats > 0) return repeats + ' repeated frames';
@@ -867,9 +870,9 @@ export const LibraryView: React.FC = () => {
         case 'shortest':
           return a.duration_ms - b.duration_ms;
         case 'largest':
-          return b.file_size_bytes - a.file_size_bytes;
+          return clipStorageBytes(b) - clipStorageBytes(a);
         case 'smallest':
-          return a.file_size_bytes - b.file_size_bytes;
+          return clipStorageBytes(a) - clipStorageBytes(b);
         default:
           return b.created_at - a.created_at;
       }
@@ -1662,6 +1665,7 @@ export const LibraryView: React.FC = () => {
                     : clip.height > 0
                       ? `${clip.height}p`
                       : '';
+                  const facecam = cameraTrack(clip.health_json);
                   const fpsLabel = clip.fps > 0 ? `${Math.round(clip.fps)}fps` : '';
                   const isRenamingThis = renamingClipId === clip.id;
                   return (
@@ -1726,12 +1730,20 @@ export const LibraryView: React.FC = () => {
                             onSeen={handleMarkClipSeen}
                           />
                         )}
-                        {(highlightedNewSet.has(clip.id) || clip.is_hdr) && (
+                        {(highlightedNewSet.has(clip.id) || clip.is_hdr || facecam) && (
                           <div className="clip-thumb-badges">
                             {highlightedNewSet.has(clip.id) && (
                               <span className="badge clip-new-badge">New</span>
                             )}
                             {clip.is_hdr && <span className="badge badge-info">HDR</span>}
+                            {facecam && (
+                              <span
+                                title={`Separate camera track · ${formatBytes(facecam.bytes)}`}
+                                className="badge badge-info"
+                              >
+                                Facecam
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1857,7 +1869,7 @@ export const LibraryView: React.FC = () => {
                           </span>
                         )}
                         <span>
-                          {[resLabel, fpsLabel, formatBytes(clip.file_size_bytes)]
+                          {[resLabel, fpsLabel, formatBytes(clipStorageBytes(clip))]
                             .filter(Boolean)
                             .join(' · ')}
                         </span>

@@ -164,6 +164,15 @@ export const TrayApp: React.FC = () => {
               ? `${formatSeconds(Math.floor(buffer.buffered_secs))} of ${formatSeconds(buffer.target_secs)}`
               : 'Off'}
       </MiniRow>
+      {status?.facecam && status.facecam.state !== 'off' && (
+        <MiniRow label="Facecam">
+          {status.facecam.state === 'live'
+            ? 'Camera on'
+            : status.facecam.state === 'starting'
+              ? 'Starting…'
+              : 'Unavailable'}
+        </MiniRow>
+      )}
       <MiniRow label="Game">{status?.active_game || 'None'}</MiniRow>
       <MiniRow label="Saved this session">{(status?.clips_saved ?? 0).toLocaleString()}</MiniRow>
       {notice && <div className="mini-view-row">{notice}</div>}

@@ -275,6 +275,7 @@ pub struct AppConfig {
     pub trash_retention_days: u32,
     pub recording: RecordingConfig,
     pub buffer: BufferConfig,
+    pub facecam: crate::facecam::FacecamConfig,
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
     pub daemon: DaemonConfig,
@@ -300,6 +301,7 @@ impl Default for AppConfig {
             trash_retention_days: 30,
             recording: RecordingConfig::default(),
             buffer: BufferConfig::default(),
+            facecam: Default::default(),
             audio: AudioConfig::default(),
             hotkeys: HotkeyConfig::default(),
             daemon: DaemonConfig::default(),
@@ -542,6 +544,11 @@ impl AppConfig {
             return Err(ConfigError::Validation(
                 "Output directory must be an absolute local non-root path without '..' or network UNC prefixes."
                     .into(),
+            ));
+        }
+        if !self.facecam.valid() {
+            return Err(ConfigError::Validation(
+                "Choose a valid camera before enabling facecam.".into(),
             ));
         }
         if self.trash_retention_days == 0 || self.trash_retention_days > 365 {
@@ -900,6 +907,7 @@ impl AppConfig {
         portable.buffer.cache_dir = None;
         portable.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         portable.audio.mic_device_id = None;
+        portable.facecam = Default::default();
         portable.daemon.autostart = DaemonConfig::default().autostart;
         portable.last_page = None;
         Ok(serde_json::to_string_pretty(&portable)?)
@@ -914,6 +922,7 @@ impl AppConfig {
         cfg.buffer.cache_dir = None;
         cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
         cfg.audio.mic_device_id = None;
+        cfg.facecam = Default::default();
         cfg.daemon.autostart = DaemonConfig::default().autostart;
         cfg.last_page = None;
         cfg.validate()?;

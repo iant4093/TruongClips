@@ -148,6 +148,8 @@ pub struct DaemonStatus {
     pub privacy_mode_active: bool,
     pub buffer: BufferStatus,
     pub health: HealthSnapshot,
+    #[serde(default)]
+    pub facecam: crate::facecam::FacecamStatus,
     pub gpu: GpuCapabilities,
     pub competing_recorders: Vec<CompetingRecorderSummary>,
     /// Clips added to the library since the daemon started, so the app can refresh when a

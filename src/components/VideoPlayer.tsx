@@ -87,6 +87,7 @@ interface VideoPlayerProps extends VideoProps {
   fullscreenControlRef?: React.MutableRefObject<(() => void) | null>;
   className?: string;
   stageStyle?: React.CSSProperties;
+  pictureStyle?: React.CSSProperties;
 }
 
 /**
@@ -111,6 +112,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   fullscreenControlRef,
   className,
   stageStyle,
+  pictureStyle,
   style,
   poster,
   onLoadedMetadata,
@@ -477,78 +479,89 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   return (
     <div
       ref={stageRef}
-      className={`player-stage ${hideControls ? 'is-idle' : ''} ${!showOverlayControls ? 'is-editor-monitor' : ''} ${filled ? 'is-filled' : ''} ${className ?? ''}`}
+      className={`player-stage ${pictureStyle ? 'is-framed' : ''} ${hideControls ? 'is-idle' : ''} ${!showOverlayControls ? 'is-editor-monitor' : ''} ${filled ? 'is-filled' : ''} ${className ?? ''}`}
       style={stageStyle}
       onPointerMove={showOverlayControls ? wake : undefined}
       onPointerLeave={showOverlayControls ? () => !paused && setIdle(true) : undefined}
     >
-      {poster && !frameReady && (
-        <img src={poster} alt="" aria-hidden="true" className="player-poster" />
-      )}
-      <video
-        {...videoProps}
-        ref={setRefs}
-        playsInline
-        style={{
-          width: '100%',
-          height: '100%',
-          objectFit: 'contain',
-          display: 'block',
-          opacity: frameReady ? 1 : 0,
-          transition: 'opacity 120ms ease-out',
-          ...style,
-        }}
-        onClick={togglePlay}
-        onDoubleClick={toggleFullscreen}
-        onPlay={(e) => {
-          setPaused(false);
-          videoProps.onPlay?.(e);
-        }}
-        onPause={(e) => {
-          setPaused(true);
-          videoProps.onPause?.(e);
-        }}
-        onVolumeChange={(e) => {
-          setMuted(e.currentTarget.muted);
-          setVolume(e.currentTarget.volume);
-          videoProps.onVolumeChange?.(e);
-        }}
-        onDurationChange={(e) => {
-          const d = e.currentTarget.duration;
-          setDuration(Number.isFinite(d) ? d : 0);
-          drawProgress();
-          videoProps.onDurationChange?.(e);
-        }}
-        onLoadedMetadata={(e) => {
-          drawProgress();
-          onLoadedMetadata?.(e);
-        }}
-        onLoadedData={(e) => {
-          setFrameReady(true);
-          drawProgress();
-          onLoadedData?.(e);
-        }}
-        onCanPlay={(e) => {
-          setFrameReady(true);
-          onCanPlay?.(e);
-        }}
-        onSeeked={(e) => {
-          drawProgress();
-          videoProps.onSeeked?.(e);
-        }}
-      />
-      {overlay}
       <div
-        ref={captionRef}
-        className={`player-caption-overlay style-${captionStyle}`}
-        aria-live="off"
-        style={{
-          display: 'none',
-          fontFamily: getCaptionFontOption(captionFont, customCaptionFonts).fontFamily,
-          fontWeight: getCaptionFontOption(captionFont, customCaptionFonts).fontWeight,
-          letterSpacing: getCaptionFontOption(captionFont, customCaptionFonts).letterSpacing,
-        }}
-      />
+        className={pictureStyle ? 'player-picture' : undefined}
+        style={pictureStyle ?? { display: 'contents' }}
+      >
+        {poster && !frameReady && (
+          <img
+            src={poster}
+            alt=""
+            aria-hidden="true"
+            className="player-poster"
+            style={pictureStyle ? style : undefined}
+          />
+        )}
+        <video
+          {...videoProps}
+          ref={setRefs}
+          playsInline
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            display: 'block',
+            opacity: frameReady ? 1 : 0,
+            transition: 'opacity 120ms ease-out',
+            ...style,
+          }}
+          onClick={togglePlay}
+          onDoubleClick={toggleFullscreen}
+          onPlay={(e) => {
+            setPaused(false);
+            videoProps.onPlay?.(e);
+          }}
+          onPause={(e) => {
+            setPaused(true);
+            videoProps.onPause?.(e);
+          }}
+          onVolumeChange={(e) => {
+            setMuted(e.currentTarget.muted);
+            setVolume(e.currentTarget.volume);
+            videoProps.onVolumeChange?.(e);
+          }}
+          onDurationChange={(e) => {
+            const d = e.currentTarget.duration;
+            setDuration(Number.isFinite(d) ? d : 0);
+            drawProgress();
+            videoProps.onDurationChange?.(e);
+          }}
+          onLoadedMetadata={(e) => {
+            drawProgress();
+            onLoadedMetadata?.(e);
+          }}
+          onLoadedData={(e) => {
+            setFrameReady(true);
+            drawProgress();
+            onLoadedData?.(e);
+          }}
+          onCanPlay={(e) => {
+            setFrameReady(true);
+            onCanPlay?.(e);
+          }}
+          onSeeked={(e) => {
+            drawProgress();
+            videoProps.onSeeked?.(e);
+          }}
+        />
+        {overlay}
+        <div
+          ref={captionRef}
+          className={`player-caption-overlay style-${captionStyle}`}
+          aria-live="off"
+          style={{
+            display: 'none',
+            fontFamily: getCaptionFontOption(captionFont, customCaptionFonts).fontFamily,
+            fontWeight: getCaptionFontOption(captionFont, customCaptionFonts).fontWeight,
+            letterSpacing: getCaptionFontOption(captionFont, customCaptionFonts).letterSpacing,
+          }}
+        />
+      </div>
       {showOverlayControls && (
         <div className="player-controls" onClick={(e) => e.stopPropagation()}>
           <div

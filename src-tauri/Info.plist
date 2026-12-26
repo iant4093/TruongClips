@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSCameraUsageDescription</key>
+  <string>TruongClips uses the selected camera for an optional, separate facecam video in your replays and recordings.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>TruongClips uses your microphone to record voice audio tracks and optional offline voice-activated clipping.</string>
   <key>NSScreenCaptureUsageDescription</key>

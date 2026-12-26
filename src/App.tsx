@@ -538,6 +538,26 @@ export const App: React.FC = () => {
                       {!daemonConnected ? 'Off' : micMuted ? 'Muted' : 'On'}
                     </span>
                   </div>
+                  {daemonConnected &&
+                    daemonStatus?.facecam &&
+                    daemonStatus.facecam.state !== 'off' && (
+                      <div className="resource-row">
+                        <span>Camera</span>
+                        <span className="resource-status">
+                          <span
+                            className={
+                              'ws-dot ' +
+                              (daemonStatus.facecam.state === 'live' ? 'is-connected' : 'is-warn')
+                            }
+                          />
+                          {daemonStatus.facecam.state === 'live'
+                            ? 'On'
+                            : daemonStatus.facecam.state === 'starting'
+                              ? 'Starting'
+                              : 'Unavailable'}
+                        </span>
+                      </div>
+                    )}
                 </>
               );
             })()}

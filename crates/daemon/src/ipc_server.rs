@@ -5,6 +5,7 @@ use crate::capture_engine::{
     stage_remux_segments_with_timing, stop_child_blocking, CaptureProfile, Delivery,
     DetachedRingChild, LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
+use crate::facecam::{Facecam, Window as CameraWindow};
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
 use crate::save_jobs::{Saves, Ticket};
@@ -156,6 +157,7 @@ pub struct DaemonState {
     sleep_guard: Option<SleepGuard>,
     hotkey_controller: Option<HotkeyController>,
     capture: LiveCaptureSupervisor,
+    facecam: Facecam,
     competing_recorders: Vec<CompetingRecorderSummary>,
     pending_bookmarks: Vec<PendingBookmark>,
     session_bookmarks: Vec<PendingBookmark>,
@@ -326,6 +328,7 @@ impl DaemonState {
             sleep_guard: None,
             hotkey_controller: None,
             capture,
+            facecam: Facecam::default(),
             competing_recorders: Vec::new(),
             pending_bookmarks: Vec::new(),
             session_bookmarks: Vec::new(),
@@ -605,7 +608,36 @@ impl DaemonState {
     }
 
     fn tick_capture(&mut self) -> Option<DetachedRingChild> {
-        self.capture.tick(self.game_in_foreground)
+        let previous = self.capture.tick(self.game_in_foreground);
+        self.sync_facecam();
+        previous
+    }
+
+    fn sync_facecam(&mut self) {
+        let cam = &self.config.facecam;
+        let allowed = !self.shutting_down && !self.sensitive_paused && !self.low_disk_paused;
+        let replay = allowed && self.replay_enabled && self.capture.ring_running();
+        let recording = allowed
+            && self.recorder_state == RecorderState::RecordingSession
+            && self.session_dest_reservation.as_ref().is_some_and(|r| {
+                r.clock.is_some() && r.camera.as_ref().is_none_or(CameraWindow::is_open)
+            });
+        self.facecam.sync(
+            cam,
+            replay,
+            recording,
+            self.config.buffer.duration_secs,
+            self.capture.ring_dir(),
+        );
+        if let Some(res) = &mut self.session_dest_reservation {
+            if !recording || !cam.recording {
+                if let Some(window) = &mut res.camera {
+                    window.seal();
+                }
+            } else if res.camera.is_none() {
+                res.camera = res.clock.clone().and_then(|c| self.facecam.recording(c));
+            }
+        }
     }
 
     fn should_pause_ring(&self) -> bool {
@@ -704,6 +736,11 @@ impl DaemonState {
                 })
                 .or_else(|| self.voice_trigger_note.clone()),
             replay_enabled: self.replay_enabled,
+            facecam: self.facecam.status(
+                self.session_dest_reservation
+                    .as_ref()
+                    .is_some_and(|r| r.camera.as_ref().is_some_and(CameraWindow::is_open)),
+            ),
             saves: self.saves.snapshot(),
             last_indexed_id: self.saves.last_indexed(),
             recording_bytes: if self.recorder_state == RecorderState::RecordingSession {
@@ -769,6 +806,8 @@ fn path_occupied(path: &std::path::Path) -> bool {
 
 struct DestReservation {
     path: PathBuf,
+    clock: Option<crate::audio_feed::MediaClock>,
+    camera: Option<CameraWindow>,
     reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
 }
 
@@ -819,6 +858,8 @@ fn reserve_unique_dest_path(
     set.insert(chosen.clone());
     DestReservation {
         path: chosen,
+        clock: None,
+        camera: None,
         reserved: Arc::clone(reserved),
     }
 }
@@ -938,6 +979,7 @@ fn index_saved_clip_detached(
     saved_at: Instant,
     cancel: Option<&AtomicBool>,
     ticket: Option<&Ticket>,
+    camera: Option<&CameraWindow>,
 ) -> Result<(), String> {
     let detector = platform_detector();
     let drive_uuid = detector
@@ -949,6 +991,23 @@ fn index_saved_clip_detached(
     let probed = truongclips_media::probe_clip_cancellable(path, cancel).ok();
     let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
     let duration_ms = probed.as_ref().map_or(0, |p| p.duration_ms);
+    let mut health = serde_json::json!({
+        "dropped_frames": delivery.dropped,
+        "duplicated_frames": delivery.duplicated,
+        "avg_fps": delivery.fps,
+        "stalled": delivery.stalled,
+    });
+    if let Some(camera) = camera {
+        match camera.save(path, saved_at, duration_ms, cancel) {
+            Ok(Some(track)) => health["facecam"] = serde_json::json!(track),
+            error => {
+                if let Err(e) = error {
+                    warn!("Could not save optional facecam layer: {e}");
+                }
+                health["facecam_missing"] = serde_json::json!(true);
+            }
+        }
+    }
     let now_ts = ticket.map_or_else(|| Local::now().timestamp(), |t| t.created_ms / 1000);
     let new_clip = NewClip {
         file_path: normalize_clip_path(path),
@@ -969,13 +1028,7 @@ fn index_saved_clip_detached(
             .as_ref()
             .and_then(|p| serde_json::to_string(&p.tracks).ok())
             .unwrap_or_else(|| "[]".into()),
-        health_json: serde_json::json!({
-            "dropped_frames": delivery.dropped,
-            "duplicated_frames": delivery.duplicated,
-            "avg_fps": delivery.fps,
-            "stalled": delivery.stalled,
-        })
-        .to_string(),
+        health_json: health.to_string(),
     };
 
     let mut bm_rows: Vec<(i64, String, String, i64)> = Vec::new();
@@ -1417,6 +1470,7 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
                         saved_at,
                         Some(&cancel_flag),
                         Some(&ticket),
+                        _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
                     );
                 }
             })
@@ -1447,6 +1501,7 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
                         saved_at,
                         Some(&cancel_flag),
                         Some(&ticket),
+                        _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
                     );
                 }
             })
@@ -1740,7 +1795,7 @@ async fn write_replay(
         }
     }
     ticket.phase(SavePhase::Preparing);
-    let (snap, cancel_remux) = {
+    let (snap, cancel_remux, mut camera) = {
         let guard = state.read().await;
         if ticket.canceled()
             || guard.shutting_down
@@ -1752,8 +1807,11 @@ async fn write_replay(
         (
             guard.capture.remux_snapshot(),
             Arc::clone(&guard.cancel_remux),
+            guard.facecam.replay(saved_at, limit),
         )
     };
+    let camera_origin = snap.media_clock_origin;
+    let multiple_generations = snap.generations.len() > 1;
     let active_codec = snap.active_codec;
     let fallback_seg_secs = f64::from(snap.segment_secs.max(1));
     let target_media_end_secs = snap
@@ -1782,6 +1840,13 @@ async fn write_replay(
             {
                 discard_staged(staged.stage_dir).await;
                 return save_error("That moment is no longer available.");
+            }
+            if let Some(camera) = &mut camera {
+                camera.align_replay(
+                    camera_origin,
+                    staged.last_segment_media_end_secs,
+                    multiple_generations,
+                );
             }
             (staged.stage_dir, staged.segments, trim_tail)
         }
@@ -1891,6 +1956,7 @@ async fn write_replay(
             saved_at,
             Some(&cancel_remux),
             Some(&writer),
+            camera.as_ref(),
         );
         Ok::<_, String>((dest, count, indexed))
     })
@@ -2291,7 +2357,22 @@ async fn dispatch_request(
                 } else if guard.replay_enabled && guard.recorder_state == RecorderState::Idle {
                     guard.recorder_state = RecorderState::Buffering;
                 }
+                if guard.config.facecam.device != cfg.facecam.device || guard.facecam.failed() {
+                    guard.facecam = Facecam::default();
+                    if let Some(res) = &mut guard.session_dest_reservation {
+                        if res
+                            .camera
+                            .as_ref()
+                            .is_some_and(CameraWindow::failed_before_capture)
+                        {
+                            res.camera = None;
+                        } else if let Some(camera) = &mut res.camera {
+                            camera.seal();
+                        }
+                    }
+                }
                 guard.config = cfg;
+                guard.sync_facecam();
                 guard.apply_wake_word();
                 let job = (prev.is_some() || paused_child.is_some())
                     .then(|| JobGuard::acquire(&guard.in_flight_jobs));
@@ -2340,6 +2421,7 @@ async fn dispatch_request(
                 guard.config.buffer.enabled = enabled;
                 let should_pause = guard.should_pause_ring();
                 let detached = guard.capture.set_paused(should_pause);
+                guard.sync_facecam();
                 if !enabled {
                     if guard.recorder_state != RecorderState::RecordingSession {
                         guard.recorder_state = RecorderState::Idle;
@@ -2737,6 +2819,7 @@ async fn dispatch_request(
                         let fin_guard = AtomicFlagGuard::acquire(&guard.session_finalizing);
                         let handle = guard.capture.take_session_recording();
                         let dest_res = guard.session_dest_reservation.take();
+                        guard.sync_facecam();
                         let sleep_guard = guard.sleep_guard.take();
                         let bookmarks: Vec<PendingBookmark> =
                             std::mem::take(&mut guard.session_bookmarks);
@@ -2853,7 +2936,7 @@ async fn dispatch_request(
                         if let Some(prev_ring) = ring_child_to_stop {
                             prev_ring.stop_blocking();
                         }
-                        let dest_res = reserve_unique_dest_path(raw_dest, &reserved);
+                        let mut dest_res = reserve_unique_dest_path(raw_dest, &reserved);
                         let handle = if cfg!(test) {
                             None
                         } else {
@@ -2869,7 +2952,7 @@ async fn dispatch_request(
                                     "Close the private window before recording.".to_string()
                                 );
                             }
-                            Some(spawn_session_recording_off_lock(
+                            let (handle, clock) = spawn_session_recording_off_lock(
                                 dest_res.path.clone(),
                                 game,
                                 profile,
@@ -2877,7 +2960,9 @@ async fn dispatch_request(
                                 &gpu,
                                 &monitors,
                                 &preprobed,
-                            )?)
+                            )?;
+                            dest_res.clock = Some(clock);
+                            Some(handle)
                         };
                         let sleep_guard =
                             SleepGuard::acquire(prevent_sleep, "TruongClips active recording");
@@ -2958,6 +3043,7 @@ async fn dispatch_request(
                                 guard.saves.disarm();
                                 guard.recorder_state = RecorderState::RecordingSession;
                                 guard.session_dest_reservation = Some(dest_res);
+                                guard.sync_facecam();
                                 guard.sleep_guard = Some(sleep_guard);
                                 guard.play_chime(ChimeKind::RecordingStarted);
                                 drop(start_guard.take());
@@ -2968,6 +3054,7 @@ async fn dispatch_request(
                             guard.saves.disarm();
                             guard.recorder_state = RecorderState::RecordingSession;
                             guard.session_dest_reservation = Some(dest_res);
+                            guard.sync_facecam();
                             guard.sleep_guard = Some(sleep_guard);
                             guard.play_chime(ChimeKind::RecordingStarted);
                             drop(start_guard.take());
@@ -3045,6 +3132,7 @@ async fn dispatch_request(
                                     saved_at,
                                     Some(&cancel_remux),
                                     Some(&worker_ticket),
+                                    _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
                                 )?;
                             }
                             Ok::<Option<(PathBuf, String)>, String>(out)
@@ -3122,6 +3210,7 @@ async fn dispatch_request(
                 let rc = guard.capture.set_paused(true);
                 let sh = guard.capture.take_session_recording();
                 let sr = guard.session_dest_reservation.take();
+                guard.sync_facecam();
                 let sg = guard.sleep_guard.take();
                 let hk = guard.hotkey_controller.take();
                 let bms: Vec<PendingBookmark> = if sh.is_some() {
@@ -3179,6 +3268,7 @@ async fn dispatch_request(
                             saved_at,
                             Some(&cancel_for_cleanup),
                             None,
+                            _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
                         );
                     }
                 }
@@ -3594,6 +3684,7 @@ async fn finalize_daemon_shutdown(
         let rc = guard.capture.set_paused(true);
         let sh = guard.capture.take_session_recording();
         let sr = guard.session_dest_reservation.take();
+        guard.sync_facecam();
         let sg = guard.sleep_guard.take();
         let hk = guard.hotkey_controller.take();
         let bms: Vec<PendingBookmark> = if sh.is_some() {
@@ -3650,6 +3741,7 @@ async fn finalize_daemon_shutdown(
                     saved_at,
                     Some(&cancel_for_fin),
                     None,
+                    _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
                 );
             }
         }

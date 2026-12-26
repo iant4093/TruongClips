@@ -1,3 +1,15 @@
+import { CropControls, CropOverlay } from './CropControls';
+import { FacecamControls, FacecamLayer, useCameraSource } from './Facecam';
+import {
+  cameraTrack,
+  canvasSize,
+  cropBox,
+  cropPresets,
+  customCrop,
+  defaultCamera,
+  fitPicture,
+  pictureStyle,
+} from '../lib/framing';
 import { parseClipTracks, defaultEdit, restoreEdit } from '../lib/clipEdit';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
@@ -65,7 +77,6 @@ import type {
   CaptionSegment,
   ClipEditPayload,
   ClipTrackMeta,
-  CropPreset,
   CustomCaptionFont,
   ExportPreset,
   TimeRangeMs,
@@ -236,12 +247,13 @@ function sanitizeFilenamePart(name: string): string {
   return cleaned.length > 0 ? cleaned.slice(0, 64) : 'Clip';
 }
 
-type InspectorSectionKey = 'audio' | 'crop' | 'captions' | 'bookmarks' | 'export';
+type InspectorSectionKey = 'audio' | 'crop' | 'facecam' | 'captions' | 'bookmarks' | 'export';
 
 const INSPECTOR_COLLAPSED_STORAGE_KEY = 'truongclips.editor.collapsed.v1';
 const DEFAULT_COLLAPSED_SECTIONS: Record<InspectorSectionKey, boolean> = {
   audio: false,
   crop: false,
+  facecam: false,
   captions: false,
   bookmarks: false,
   export: false,
@@ -255,6 +267,7 @@ function loadCollapsedSections(): Record<InspectorSectionKey, boolean> {
     return {
       audio: Boolean(parsed.audio),
       crop: Boolean(parsed.crop),
+      facecam: Boolean(parsed.facecam),
       captions: Boolean(parsed.captions),
       bookmarks: Boolean(parsed.bookmarks),
       export: Boolean(parsed.export),
@@ -330,6 +343,9 @@ export const EditorView: React.FC = () => {
   const [abLoop, setAbLoop] = useState(false);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [edit, setEdit] = useState<ClipEditPayload>(() => defaultEdit(clipDurationMs, tracks));
+  const [adjusting, setAdjusting] = useState(false);
+  const [ratio, setRatio] = useState(0);
+  const track = useMemo(() => cameraTrack(clip?.health_json), [clip?.health_json]);
   const [bookmarks, setBookmarks] = useState<BookmarkRecord[]>([]);
   const [bookmarkNote, setBookmarkNote] = useState('');
   const [captions, setCaptions] = useState<CaptionSegment[]>([]);
@@ -433,6 +449,7 @@ export const EditorView: React.FC = () => {
     () => loadCollapsedSections(),
   );
   const toggleSection = (section: InspectorSectionKey) => {
+    if (section === 'crop') setAdjusting(false);
     setCollapsedSections((prev) => {
       const next = { ...prev, [section]: !prev[section] };
       try {
@@ -486,6 +503,8 @@ export const EditorView: React.FC = () => {
   const [hydratedClipId, setHydratedClipId] = useState<string | null>(null);
   const hydratedClipIdRef = useRef<string | null>(null);
   hydratedClipIdRef.current = hydratedClipId;
+  const ready = hydratedClipId === clipId;
+  const layer = useCameraSource(clipId, track, ready && !!edit.facecam?.visible);
   // JSON of the edit/captions as last loaded or saved, used to detect unsaved changes
   const savedEditJsonRef = useRef('');
   const savedCaptionsJsonRef = useRef('[]');
@@ -742,6 +761,9 @@ export const EditorView: React.FC = () => {
     let cancelled = false;
     const parsedTracks = parseClipTracks(clipTracksJson);
     const base = defaultEdit(clipDurationMs, parsedTracks);
+    if (track) base.facecam = { ...defaultCamera };
+    setAdjusting(false);
+    setRatio(0);
     setHydratedClipId(null);
     setSaveStatus('saved');
     setEdit(base);
@@ -764,20 +786,31 @@ export const EditorView: React.FC = () => {
     }
 
     void Promise.all([
-      api.getClipEdit(clipId).catch(() => null),
+      api.getClipEdit(clipId).catch(() => undefined),
       api.listBookmarks(clipId).catch(() => []),
       api.getTranscript(clipId).catch(() => null),
     ]).then(([savedEdit, bms, tr]) => {
       if (cancelled) return;
+      // Never flash a saved hidden layer while loading, or expose it if
+      // reading the user's prior visibility preference fails.
+      let recovered = savedEdit !== undefined;
       if (savedEdit) {
         try {
           const loadedEdit = restoreEdit(savedEdit, parsedTracks, base);
           savedEditJsonRef.current = JSON.stringify(loadedEdit);
           setEdit(loadedEdit);
         } catch {
-          savedEditJsonRef.current = JSON.stringify(base);
-          setEdit(base);
+          recovered = false;
         }
+      }
+      if (!recovered && base.facecam) {
+        const clean = { ...base, facecam: { ...base.facecam, visible: false } };
+        savedEditJsonRef.current = JSON.stringify(clean);
+        setEdit(clean);
+        pushToast(
+          'info',
+          'Could not load the saved edit. Facecam will stay hidden until you turn it on.',
+        );
       }
       setBookmarks(Array.isArray(bms) ? bms : []);
       if (tr) {
@@ -963,7 +996,7 @@ export const EditorView: React.FC = () => {
         return;
       }
       const target = e.target as HTMLElement | null;
-      if (isTextEntryTarget(target)) {
+      if (target?.closest('[data-framing]') || isTextEntryTarget(target)) {
         return;
       }
       // Allow keyboard navigation inside an actively opened dropdown menu.
@@ -1313,7 +1346,7 @@ export const EditorView: React.FC = () => {
   };
 
   const handleExport = async () => {
-    if (busyAction !== null) return;
+    if (!ready || busyAction !== null) return;
     const ext =
       exportPreset === 'gif'
         ? 'gif'
@@ -1359,7 +1392,7 @@ export const EditorView: React.FC = () => {
 
   // Exports at Discord's size and puts the file on the clipboard, ready to paste into a chat.
   const handleCopyForDiscord = async () => {
-    if (busyAction !== null) return;
+    if (!ready || busyAction !== null) return;
     const preset: ExportPreset = exportPreset.startsWith('discord') ? exportPreset : 'discord10_mb';
     setBusyAction('discord');
     let startedExport = false;
@@ -1438,30 +1471,22 @@ export const EditorView: React.FC = () => {
     }));
   };
 
-  const cropPresets: Array<{ id: CropPreset; label: string }> = [
-    { id: 'none', label: 'No Crop' },
-    { id: 'zoom16x9', label: 'Zoom' },
-    { id: 'vertical9x16_center', label: 'Vertical (Center)' },
-    { id: 'vertical9x16_left', label: 'Vertical (Left)' },
-    { id: 'vertical9x16_right', label: 'Vertical (Right)' },
-  ];
-
   const canDuck = tracks.length >= 2;
 
   const isVerticalClip = clip.height > clip.width && clip.width > 0;
   const displayResP = isVerticalClip ? clip.width : clip.height;
-  const clipAspect = clip.width > 0 && clip.height > 0 ? clip.width / clip.height : 16 / 9;
+  const sourceSize = canvasSize(clip.width, clip.height);
+  const box = cropBox(edit.crop, sourceSize);
+  const cropping = edit.crop.preset === 'custom' && adjusting;
+  const picture = fitPicture(cropping ? sourceSize : box);
   const stageStyle: React.CSSProperties = {
     position: 'relative',
     background: 'var(--surface-stage)',
-    width: `min(100%, calc(100cqh * ${clipAspect.toFixed(6)}))`,
-    height: `min(100%, calc(100cqw / ${clipAspect.toFixed(6)}))`,
-    aspectRatio: clipAspect.toFixed(6),
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
+    ...picture,
     overflow: 'hidden',
   };
+  const cameraOn = !!(ready && track && edit.facecam?.visible);
+  const usesSdr = exportPreset.startsWith('discord') || cameraOn;
   const stageOverlays = (
     <>
       {playbackError && (
@@ -1497,54 +1522,32 @@ export const EditorView: React.FC = () => {
           </button>
         </div>
       )}
-      {edit.crop.preset === 'zoom16x9' &&
-        edit.crop.zoom > 1 &&
-        (() => {
-          const zoom = Math.min(4, Math.max(1, edit.crop.zoom));
-          const baseW = Math.min(1, Math.max(0.05, edit.crop.width || 1));
-          const baseH = Math.min(1, Math.max(0.05, edit.crop.height || 1));
-          const baseX = Math.min(1 - baseW, Math.max(0, edit.crop.x || 0));
-          const baseY = Math.min(1 - baseH, Math.max(0, edit.crop.y || 0));
-          const w = baseW / zoom;
-          const h = baseH / zoom;
-          const left = baseX + (baseW - w) * 0.5;
-          const top = baseY + (baseH - h) * 0.5;
-          return (
-            <div
-              style={{
-                position: 'absolute',
-                zIndex: 2,
-                left: `${(left * 100).toFixed(2)}%`,
-                top: `${(top * 100).toFixed(2)}%`,
-                width: `${(w * 100).toFixed(2)}%`,
-                height: `${(h * 100).toFixed(2)}%`,
-                border: '2px dashed #ededed',
-                boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.38)',
-                pointerEvents: 'none',
-              }}
-            />
-          );
-        })()}
-      {edit.crop.preset.startsWith('vertical9x16') && (
-        <div
-          style={{
-            position: 'absolute',
-            zIndex: 2,
-            top: 0,
-            bottom: 0,
-            width: '31.6%',
-            left:
-              edit.crop.preset === 'vertical9x16_left'
-                ? '0%'
-                : edit.crop.preset === 'vertical9x16_right'
-                  ? '68.4%'
-                  : '34.2%',
-            border: '2px dashed #ededed',
-            boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.38)',
-            pointerEvents: 'none',
-          }}
+      {!videoSuspended && !playbackError && cropping && (
+        <CropOverlay
+          source={sourceSize}
+          box={box}
+          ratio={ratio}
+          onCommit={(b) => setEdit((prev) => ({ ...prev, crop: customCrop(b, sourceSize) }))}
+          onDone={() => setAdjusting(false)}
         />
       )}
+      {!videoSuspended &&
+        !playbackError &&
+        !cropping &&
+        track &&
+        edit.facecam?.visible &&
+        layer.url && (
+          <FacecamLayer
+            key={track.id}
+            size={box}
+            source={videoRef}
+            track={track}
+            url={layer.url}
+            value={edit.facecam}
+            onError={layer.onError}
+            onChange={(facecam) => setEdit((prev) => ({ ...prev, facecam }))}
+          />
+        )}
     </>
   );
 
@@ -1679,6 +1682,14 @@ export const EditorView: React.FC = () => {
               </span>
               {isVerticalClip && <span className="badge">Vertical</span>}
               {clip.is_hdr && <span className="badge badge-info">HDR</span>}
+              {track && (
+                <span
+                  className="badge badge-info"
+                  title="The separate recording can be moved or hidden in the Facecam panel."
+                >
+                  Facecam {cameraOn ? 'on' : 'off'}
+                </span>
+              )}
             </div>
             <div className="editor-file-row">
               <span className="editor-filename mono muted" title={clip.file_path}>
@@ -1794,7 +1805,12 @@ export const EditorView: React.FC = () => {
           <button
             type="button"
             className="button"
-            disabled={busyAction !== null}
+            disabled={busyAction !== null || !!track}
+            title={
+              track
+                ? 'Keep the separate camera in sync by using saved trims or Export Clip.'
+                : undefined
+            }
             onClick={() => setConfirmReplace(true)}
           >
             <Scissors size={14} /> Trim File
@@ -1830,6 +1846,19 @@ export const EditorView: React.FC = () => {
       <div className="editor-studio-split">
         <div className="editor-preview-pane">
           <div className="card editor-monitor-card">
+            {cropping && (
+              <div className="frame-toolbar" data-framing="tools">
+                <span>
+                  <Crop size={14} /> Crop{' '}
+                  <b className="tabular">
+                    {box.width} × {box.height}
+                  </b>
+                </span>
+                <button type="button" className="button" onClick={() => setAdjusting(false)}>
+                  Done
+                </button>
+              </div>
+            )}
             <div className="editor-monitor-stage-wrap">
               {!videoSuspended ? (
                 <VideoPlayer
@@ -1892,6 +1921,12 @@ export const EditorView: React.FC = () => {
                     );
                   }}
                   stageStyle={{ ...stageStyle, borderRadius: 6 }}
+                  pictureStyle={picture}
+                  style={
+                    cropping || edit.crop.preset === 'none'
+                      ? undefined
+                      : pictureStyle(box, sourceSize)
+                  }
                   overlay={stageOverlays}
                 />
               ) : (
@@ -2285,55 +2320,62 @@ export const EditorView: React.FC = () => {
             </div>
             {!collapsedSections.crop && (
               <div id="inspector-section-crop" className="card-body stack-md">
-                <div className="segmented-control">
-                  {cropPresets.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className="button"
-                      aria-pressed={edit.crop.preset === p.id}
-                      onClick={() =>
-                        setEdit((prev) => ({
-                          ...prev,
-                          crop: {
-                            ...prev.crop,
-                            preset: p.id,
-                            zoom: p.id === 'zoom16x9' ? Math.max(prev.crop.zoom, 1.35) : 1,
-                          },
-                        }))
-                      }
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-
-                {edit.crop.preset === 'zoom16x9' && (
-                  <label className="settings-field" style={{ marginBottom: 0 }}>
-                    <span>Zoom Level ({edit.crop.zoom.toFixed(2)}×)</span>
-                    <input
-                      type="range"
-                      className="studio-range"
-                      min={1.1}
-                      max={3.0}
-                      step={0.05}
-                      value={edit.crop.zoom}
-                      onChange={(e) =>
-                        setEdit((prev) => ({
-                          ...prev,
-                          crop: { ...prev.crop, zoom: Number(e.target.value) },
-                        }))
-                      }
-                    />
-                  </label>
-                )}
-
-                <div className="muted" style={{ fontSize: 11.5 }}>
-                  9:16 presets frame for TikTok, Reels &amp; Shorts.
-                </div>
+                <CropControls
+                  crop={edit.crop}
+                  source={sourceSize}
+                  editing={cropping}
+                  ratio={ratio}
+                  setRatio={setRatio}
+                  onEdit={setAdjusting}
+                  onChange={(crop) => setEdit((prev) => ({ ...prev, crop }))}
+                />
               </div>
             )}
           </div>
+          {track && edit.facecam && (
+            <div className="card">
+              <div
+                className={
+                  'editor-card-header is-collapsible' +
+                  (collapsedSections.facecam ? ' is-collapsed' : '')
+                }
+                onClick={() => toggleSection('facecam')}
+              >
+                <button
+                  className="editor-card-toggle"
+                  type="button"
+                  aria-expanded={!collapsedSections.facecam}
+                  aria-controls="inspector-facecam"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSection('facecam');
+                  }}
+                >
+                  {collapsedSections.facecam ? (
+                    <ChevronRight size={14} />
+                  ) : (
+                    <ChevronDown size={14} />
+                  )}
+                  <Camera size={14} />
+                  <strong>Facecam</strong>
+                </button>
+                <span className="editor-card-summary">{cameraOn ? 'Visible' : 'Hidden'}</span>
+              </div>
+              {!collapsedSections.facecam && (
+                <div className="card-body" id="inspector-facecam">
+                  <FacecamControls
+                    value={edit.facecam}
+                    hdr={clip.is_hdr}
+                    error={layer.error}
+                    onChange={(facecam) => {
+                      setAdjusting(false);
+                      setEdit((prev) => ({ ...prev, facecam }));
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
           {/* Captions Card */}
           <div className="card">
             <div
@@ -2772,13 +2814,17 @@ export const EditorView: React.FC = () => {
                   <label className="toggle-row" style={{ marginBottom: 0 }}>
                     <div>
                       <div>Convert HDR to standard color</div>
-                      <div className="toggle-description">Looks right on Discord and phones</div>
+                      <div className="toggle-description">
+                        {cameraOn && clip.is_hdr
+                          ? 'Convert gameplay before adding the SDR camera. Hide facecam to keep HDR in a full-quality export.'
+                          : 'Looks right on Discord and phones'}
+                      </div>
                     </div>
                     <input
                       type="checkbox"
                       className="toggle-switch"
-                      disabled={exportPreset.startsWith('discord')}
-                      checked={exportPreset.startsWith('discord') ? clip.is_hdr : edit.hdr_to_sdr}
+                      disabled={usesSdr}
+                      checked={usesSdr ? clip.is_hdr : edit.hdr_to_sdr}
                       onChange={(e) =>
                         setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))
                       }
@@ -2809,7 +2855,7 @@ export const EditorView: React.FC = () => {
                   <button
                     type="button"
                     className="button button-primary"
-                    disabled={busyAction !== null}
+                    disabled={!ready || busyAction !== null}
                     onClick={() => void handleExport()}
                   >
                     <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
@@ -2817,7 +2863,7 @@ export const EditorView: React.FC = () => {
                   <button
                     type="button"
                     className="button"
-                    disabled={busyAction !== null || !api.isTauriRuntime()}
+                    disabled={!ready || busyAction !== null || !api.isTauriRuntime()}
                     title="Makes a Discord-size copy and puts it on your clipboard"
                     onClick={() => void handleCopyForDiscord()}
                   >

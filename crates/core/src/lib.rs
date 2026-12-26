@@ -2,6 +2,7 @@ pub mod commands;
 pub mod config;
 pub mod db;
 pub mod error_log;
+pub mod facecam;
 pub mod ipc;
 pub mod layout;
 pub mod naming;

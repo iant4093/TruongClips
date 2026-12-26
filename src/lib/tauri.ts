@@ -1,3 +1,4 @@
+import type { CameraDevice } from '../types/ipc';
 import { convertFileSrc, invoke, Channel } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import type {
@@ -324,3 +325,8 @@ export const copyFileToClipboard = (path: string, expected?: number, stamp?: str
     expected: expected ?? null,
     ...(stamp ? { stamp } : {}),
   });
+
+export const listCameras = () => invoke<CameraDevice[]>('list_cameras');
+export const testCamera = (device: CameraDevice) => invoke<ArrayBuffer>('test_camera', { device });
+export const facecamSource = (clipId: string) =>
+  invoke<string | null>('facecam_source', { clipId });

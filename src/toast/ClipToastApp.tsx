@@ -161,6 +161,9 @@ export const ClipToastApp: React.FC = () => {
         const tracks = parseClipTracks(clip.tracks_json);
         const saved = await api.getClipEdit(clip.id);
         const edit = shareEdit(clip, tracks, saved);
+        // The corner shortcut has no camera preview or inclusion control.
+        // Facecam sharing is explicit in the editor and Quick Share.
+        delete edit.facecam;
         const out = await api.discordCopyPath(clip.game_name);
         if (seq !== payloadSeq.current) return;
         file = await clipExport.run(clip.id, 'discord10_mb', out, edit);
@@ -279,6 +282,7 @@ export const ClipToastApp: React.FC = () => {
         <button
           type="button"
           className="button clip-toast-btn"
+          title="Copy for Discord without facecam. Use Quick Share to include the camera."
           disabled={clipExport.running ? clipExport.stopping : discordState === 'copying'}
           onClick={() => void (clipExport.running ? clipExport.cancel() : handleCopyDiscord())}
         >

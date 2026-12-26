@@ -266,6 +266,8 @@ pub struct ClipEditPayload {
     pub middle_cuts: Vec<TimeRangeMs>,
     pub tracks: Vec<TrackEditSettings>,
     pub crop: CropSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facecam: Option<crate::facecam::FacecamEdit>,
     pub auto_normalize_lufs: Option<f32>,
     pub ducking: DuckingSettings,
     pub hdr_to_sdr: bool,

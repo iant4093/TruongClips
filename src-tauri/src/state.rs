@@ -425,6 +425,7 @@ impl AppState {
                                         &canon_clip,
                                     ) && path_is_within_canonical(&canon_clip, &canonical_out)
                                     {
+                                        let _ = crate::commands::remove_camera_file(&clip);
                                         let _ = fs::remove_file(p);
                                     }
                                 }
