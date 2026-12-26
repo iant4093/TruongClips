@@ -1011,6 +1011,7 @@ pub struct CameraSource {
 
 struct Layer {
     placement: truongclips_core::facecam::FacecamEdit,
+    first_pts: f64,
     delay: f64,
     until: f64,
 }
@@ -1040,11 +1041,15 @@ impl Layer {
         if until <= 0 || delta >= span_ms || camera.duration_ms <= 0 {
             return None;
         }
-        if delta < 0 {
-            args.extend([
-                "-ss".into(),
-                format!("{:.3}", delta.unsigned_abs() as f64 / 1000.),
-            ]);
+        // The silent companion is CFR 30. Retain the frame covering the
+        // requested instant. Seeking to a fractional frame and rebasing to
+        // zero would advance the camera by up to 33 ms.
+        let frame = delta.min(0).unsigned_abs().saturating_mul(30) / 1000;
+        let seek_secs = frame as f64 / 30.;
+        if frame > 0 {
+            // Round the seek down so even a 1 us overshoot cannot skip it.
+            let seek_us = (seek_secs * 1_000_000.).floor() as u64;
+            args.extend(["-ss".into(), format!("{seek_us}us")]);
         }
         args.extend([
             "-threads".into(),
@@ -1054,6 +1059,7 @@ impl Layer {
         ]);
         Some(Self {
             placement,
+            first_pts: delta as f64 / 1000. + seek_secs,
             delay: delta.max(0) as f64 / 1000.,
             until: until as f64 / 1000.,
         })
@@ -1076,11 +1082,20 @@ impl Layer {
             filters.clear();
             "[canvas]"
         };
-        let delay = self.delay;
-        let until = self.until;
+        // A seek to e.g. 733 ms is quantized to the nearest MP4 track
+        // tick. Compensate for sub-millisecond rounding at both boundaries
+        // so the first sample is included and the exact end is excluded.
+        const TICK_TOLERANCE: f64 = 0.0001;
+        let delay = (self.delay - TICK_TOLERANCE).max(0.);
+        let until = self.until - TICK_TOLERANCE;
         let size = format!("min(iw*{width:.7},ih*1.6)");
+        // Framesync passes through the main picture at the final camera
+        // timestamp. Supply one look-ahead frame so the last sample stays
+        // visible for its full duration. The overlay is still hard-limited
+        // to the authorized interval, including an early camera stop.
         fc.push(format!(
-            "[1:v:0]{mirror}setpts=PTS-STARTPTS+{delay:.6}/TB[camera]"
+            "[1:v:0]{mirror}tpad=stop_mode=clone:stop=1,settb=AVTB,setpts=PTS-STARTPTS+({:.6})/TB[camera]",
+            self.first_pts - TICK_TOLERANCE
         ));
         fc.push(format!("[camera]{board}scale2ref=w='max(2,round({size}/2)*2)':h='max(2,round({size}*9/32)*2)'[scaled][base]"));
         fc.push("[scaled]setsar=1[layer]".into());

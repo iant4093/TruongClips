@@ -866,6 +866,16 @@ fn facecam_stays_inside_the_custom_crop_and_follows_source_time() {
         (2, 1, 0, 2)
     );
     assert_eq!(pixels(&full, "3.1")(277, 150), 2);
+    // A seek that cannot be represented exactly in the gameplay time base.
+    // The source camera runs from game frame 30 through frame 149, inclusive.
+    let mut edge = edit.clone();
+    edge.trim_start_ms = 333;
+    edge.facecam.as_mut().unwrap().sync_ms = -100;
+    let edge = render(&edge, ExportPreset::OriginalQuality, "edge.mp4");
+    assert_eq!(pixels(&edge, "0.145")(287, 163), 2);
+    assert_eq!(pixels(&edge, "0.160")(287, 163), 0);
+    assert_eq!(pixels(&edge, "2.140")(287, 163), 0);
+    assert_eq!(pixels(&edge, "2.158")(287, 163), 2);
     edit.trim_start_ms = 300;
     edit.middle_cuts = vec![TimeRangeMs {
         start_ms: 1100,
@@ -887,11 +897,15 @@ fn facecam_stays_inside_the_custom_crop_and_follows_source_time() {
     render(&edit, ExportPreset::Gif, "loop.gif");
     render(&edit, ExportPreset::AnimatedWebp, "loop.webp");
     edit.middle_cuts.clear();
-    edit.trim_start_ms = 1300;
+    edit.trim_start_ms = 1303;
     render(&edit, ExportPreset::AudioMp3, "audio.mp3");
     render(&edit, ExportPreset::LosslessKeyframeCopy, "original.mp4");
     let late = render(&edit, ExportPreset::Discord50Mb, "late.mp4");
     assert_eq!(pixels(&late, "0.1")(287, 163), 1);
+    // This trim lands between two camera frames. Include the final
+    // camera frame until the 1.797 s cutoff, then show clean gameplay.
+    assert_eq!(pixels(&late, "1.759")(287, 163), 1);
+    assert_eq!(pixels(&late, "1.82")(287, 163), 2);
     assert_eq!(pixels(&late, "2.2")(287, 163), 2);
     render(&edit, ExportPreset::Gif, "single.gif");
     assert_eq!(before, fs::read(main).unwrap());
