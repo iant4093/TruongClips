@@ -587,77 +587,8 @@ pub fn play_wav_chime_async(wav_bytes: Vec<u8>) {
     }
 }
 
-/// Copies a file path to the Windows file clipboard (`CF_HDROP` via PowerShell `Set-Clipboard -LiteralPath`)
-/// passing the path strictly via environment variable (zero string interpolation / command injection).
-pub fn copy_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let raw = path.to_string_lossy();
-        let cleaned = if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            let b = rest.as_bytes();
-            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-                rest
-            } else {
-                &raw
-            }
-        } else {
-            &raw
-        };
-
-        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-        let ps_exe = Path::new(&sys_root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-
-        // Bound the entire clipboard operation, including retries. A stalled
-        // clipboard owner must not keep the editor in its Copying state.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-        for attempt in 0..3u64 {
-            let mut child = std::process::Command::new(&ps_exe)
-                .env("TRUONGCLIPS_CLIP_PATH", cleaned)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Set-Clipboard -LiteralPath $env:TRUONGCLIPS_CLIP_PATH -ErrorAction Stop",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| CaptureError::Backend(format!("Clipboard copy failed: {e}")))?;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) if status.success() => return Ok(()),
-                    Ok(Some(_)) => break,
-                    Ok(None) if std::time::Instant::now() < deadline => {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(CaptureError::Backend("Clipboard unavailable.".into()));
-                    }
-                }
-            }
-            if attempt < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
-            }
-        }
-        Err(CaptureError::Backend("Clipboard unavailable.".into()))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
+#[cfg(windows)]
+pub mod clipboard;
 
 /// Enumerates real active Windows WASAPI capture (microphone) and render (output/loopback) devices.
 pub fn enumerate_wasapi_devices() -> Vec<AudioDeviceInfo> {

@@ -110,7 +110,14 @@ export async function pingDaemon(): Promise<PingResult> {
 export const startDaemon = () => invoke<string>('start_daemon');
 export const triggerSaveReplay = (tag?: string) =>
   invoke<string>('trigger_save_replay', { tag: tag ?? null });
-export const toggleRecording = () => invoke<string>('toggle_recording');
+export const previewCommand = (config: AppConfig, text: string) =>
+  invoke<string>('preview_command', { config, text });
+export const captureControl = (
+  action: 'start' | 'stop' | 'undo' | 'protect' | 'test',
+  id?: string,
+) => invoke<string>('capture_control', { action, id: id ?? null });
+export const toggleRecording = (enabled?: boolean) =>
+  invoke<string>('toggle_recording', { enabled: enabled ?? null });
 export const setReplayEnabled = (enabled: boolean) =>
   invoke<string>('set_replay_enabled', { enabled });
 export const setPrivacyMode = (enabled: boolean) => invoke<string>('set_privacy_mode', { enabled });
@@ -304,7 +311,8 @@ export const importCaptionFont = (sourcePath: string) =>
   invoke<CustomCaptionFont>('import_caption_font', { sourcePath });
 export const deleteCustomCaptionFont = (fontId: string) =>
   invoke<void>('delete_custom_caption_font', { fontId });
+export const clipboardRevision = () => invoke<number | null>('clipboard_revision');
 export const discordCopyPath = (gameName: string) =>
   invoke<string>('discord_copy_path', { gameName });
-export const copyFileToClipboard = (path: string) =>
-  invoke<void>('copy_file_to_clipboard', { path });
+export const copyFileToClipboard = (path: string, expected?: number) =>
+  invoke<void>('copy_file_to_clipboard', { path, expected: expected ?? null });

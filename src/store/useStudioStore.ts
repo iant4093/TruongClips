@@ -37,6 +37,10 @@ export interface ToastItem {
 
 interface StudioState {
   activeView: StudioView;
+  settingsTarget?: string;
+  pendingReplayRequests: number;
+  recordingBusy: boolean;
+  shareClipId: string | null;
   libraryScope: LibraryScope;
   selectedClipId: string | null;
   appInfo: AppInfo | null;
@@ -67,6 +71,7 @@ interface StudioState {
   pushToast: (kind: ToastItem['kind'], message: string) => void;
   hydrate: () => Promise<void>;
   refreshLibrary: () => Promise<void>;
+  refreshExports: () => Promise<void>;
   removeClipsLocally: (clipIds: string[]) => void;
   renameClip: (clipId: string, title: string | null) => Promise<void>;
   refreshWhisperModels: () => Promise<void>;
@@ -97,6 +102,9 @@ let macModalDismissed = false;
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeView: 'library',
+  shareClipId: null,
+  pendingReplayRequests: 0,
+  recordingBusy: false,
   libraryScope: 'all',
   selectedClipId: null,
   appInfo: null,
@@ -140,6 +148,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     })),
 
   openClipInEditor: (clipId) => {
+    if (get().daemonConnected && get().config?.ai.wake_word_enabled) {
+      void api.captureControl('protect', clipId).catch(() => {});
+    }
     get().markClipsSeen([clipId]);
     set((s) => ({
       selectedClipId: clipId,
@@ -260,6 +271,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
+  refreshExports: async () => {
+    try {
+      const exportJobs = await api.listExportJobs();
+      set({ exportJobs });
+    } catch {
+      // A temporary lock is retried by the next normal library refresh.
+    }
+  },
+
   refreshLibrary: async () => {
     const seq = ++libraryReqSeq;
     const results = await Promise.allSettled([
@@ -348,12 +368,29 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const daemon = await api.getDaemonStatus();
       if (seq !== daemonReqSeq) return;
       const prevStatus = get().daemonStatus;
+      const newlyUndone = daemon.status?.saves?.filter(
+        (job) =>
+          job.phase === 'canceled' &&
+          job.clip_id &&
+          !prevStatus?.saves?.some((old) => old.id === job.id && old.phase === 'canceled'),
+      );
+      if (prevStatus && daemon.status?.saves) {
+        for (const job of daemon.status.saves) {
+          if (!prevStatus.saves?.some((old) => old.id === job.id && old.phase === job.phase)) {
+            if (job.phase === 'ready' && job.detail) get().pushToast('info', job.detail);
+            if (job.phase === 'canceled')
+              get().pushToast(
+                'info',
+                job.clip_id ? 'Replay moved to Recently Deleted.' : 'Replay canceled.',
+              );
+          }
+        }
+      }
       const prevSaved = prevStatus?.clips_saved;
       const nextSaved = daemon.status?.clips_saved;
-      if ((daemon.status?.recovered_clips ?? 0) > (prevStatus?.recovered_clips ?? 0)) {
-        if (daemon.status?.game_in_foreground) deferredLibraryRefresh = true;
-        else void get().refreshLibrary();
-      }
+      const recovered = (daemon.status?.recovered_clips ?? 0) > (prevStatus?.recovered_clips ?? 0);
+      const added = (nextSaved ?? 0) - (prevSaved ?? nextSaved ?? 0);
+      const changed = recovered || added > 0 || (prevStatus && newlyUndone?.length);
       const competingRecorders = daemon.status?.competing_recorders ?? get().competingRecorders;
       set({
         daemonConnected: daemon.connected,
@@ -361,38 +398,34 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         daemonError: daemon.error,
         competingRecorders,
       });
+      // Treat one status update as one library change, even if several saves
+      // and an undo complete together. Manual actions refresh after their IPC.
+      if (changed && daemon.status?.game_in_foreground) deferredLibraryRefresh = true;
       if (
-        prevStatus?.game_in_foreground &&
         daemon.status &&
         !daemon.status.game_in_foreground &&
-        prevSaved === nextSaved
-      ) {
-        // A save observed while a game was in front skipped the expensive library refresh.
-        if (deferredLibraryRefresh) {
-          deferredLibraryRefresh = false;
-          void get().refreshLibrary();
-        }
-      }
-      if (
-        daemon.status?.game_in_foreground &&
-        prevSaved !== undefined &&
-        nextSaved !== undefined &&
-        nextSaved > prevSaved
-      )
-        deferredLibraryRefresh = true;
-      // A voice ("Clip that") or hotkey save bumps clips_saved; pull the new clip into Clips right away.
-      if (
-        !daemon.status?.game_in_foreground &&
-        prevSaved !== undefined &&
-        nextSaved !== undefined &&
-        nextSaved > prevSaved
+        (changed || deferredLibraryRefresh)
       ) {
         deferredLibraryRefresh = false;
-        if (uiTriggerSavesInFlight === 0) {
-          const added = nextSaved - prevSaved;
-          get().pushToast('success', added === 1 ? 'Replay saved!' : `${added} replays saved!`);
+        if (uiTriggerSavesInFlight === 0 && !get().recordingBusy) {
+          if (added > 0) {
+            const recording = daemon.status.saves?.some(
+              (j) =>
+                j.session &&
+                j.phase === 'ready' &&
+                !prevStatus?.saves?.some((prev) => prev.id === j.id && prev.phase === 'ready'),
+            );
+            get().pushToast(
+              'success',
+              added === 1
+                ? recording
+                  ? 'Recording saved!'
+                  : 'Replay saved!'
+                : added + ' clips saved!',
+            );
+          }
+          void get().refreshLibrary();
         }
-        void get().refreshLibrary();
       }
     } catch (err) {
       if (seq !== daemonReqSeq) return;
@@ -430,24 +463,38 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   triggerSaveReplay: async () => {
     uiTriggerSavesInFlight += 1;
+    set({ pendingReplayRequests: uiTriggerSavesInFlight });
     try {
       const msg = await api.triggerSaveReplay();
       get().pushToast('success', msg);
-      await Promise.all([get().refreshDaemon(), get().refreshLibrary()]);
+      await get().refreshDaemon();
+      if (get().daemonStatus?.game_in_foreground || document.hidden) deferredLibraryRefresh = true;
+      else void get().refreshLibrary();
     } catch (err) {
       get().pushToast('error', String(err));
     } finally {
       uiTriggerSavesInFlight = Math.max(0, uiTriggerSavesInFlight - 1);
+      set({ pendingReplayRequests: uiTriggerSavesInFlight });
     }
   },
 
   toggleRecording: async () => {
+    if (get().recordingBusy || get().daemonStatus?.recording_transition) return;
+    const stopping = get().daemonStatus?.state === 'recording_session';
+    set({ recordingBusy: true });
     try {
-      const msg = await api.toggleRecording();
+      const msg = await api.captureControl(stopping ? 'stop' : 'start');
       get().pushToast('info', msg);
-      await Promise.all([get().refreshDaemon(), get().refreshLibrary()]);
+      await get().refreshDaemon();
+      if (stopping) {
+        if (get().daemonStatus?.game_in_foreground || document.hidden)
+          deferredLibraryRefresh = true;
+        else void get().refreshLibrary();
+      }
     } catch (err) {
       get().pushToast('error', String(err));
+    } finally {
+      set({ recordingBusy: false });
     }
   },
 

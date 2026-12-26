@@ -32,3 +32,16 @@ export function useClipExport() {
   };
   return { run, cancel, running: active !== null, stopping };
 }
+
+// A fresh manual click can replace the clipboard. A background completion
+// may do so only if nothing has changed since that click.
+export async function copyPreparedFile(path: string, revision?: number | null) {
+  if (revision !== undefined) {
+    if (revision === null || revision !== (await api.clipboardRevision().catch(() => null)))
+      return false;
+    await api.copyFileToClipboard(path, revision);
+  } else {
+    await api.copyFileToClipboard(path);
+  }
+  return true;
+}

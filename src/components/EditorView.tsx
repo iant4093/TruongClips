@@ -1,3 +1,4 @@
+import { parseClipTracks, defaultEdit, restoreEdit } from '../lib/clipEdit';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -30,7 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
-import { useClipExport } from '../lib/useClipExport';
+import { copyPreparedFile, useClipExport } from '../lib/useClipExport';
 import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/thumbCache';
 import { useMultiTrackAudioPreview } from '../lib/audioPreview';
 import {
@@ -39,10 +40,6 @@ import {
   ensureCustomCaptionFontLoaded,
   forgetCustomCaptionFont,
   getCaptionFontOption,
-  isValidCaptionFont,
-  isValidCaptionStyle,
-  loadCaptionFont,
-  loadCaptionStyle,
   loadPreviewMuted,
   loadPreviewVolume,
   saveCaptionFont,
@@ -215,58 +212,6 @@ function whisperModelDetails(
 function fileBasename(filePath: string): string {
   const parts = filePath.split(/[\\/]/);
   return parts[parts.length - 1] || filePath;
-}
-
-function parseClipTracks(tracksJson: string | undefined): ClipTrackMeta[] {
-  if (!tracksJson) return [];
-  try {
-    const parsed = JSON.parse(tracksJson) as ClipTrackMeta[];
-    if (Array.isArray(parsed)) return parsed;
-  } catch {
-    // malformed metadata falls back to video-only so exports never reference missing audio streams
-  }
-  return [];
-}
-
-function defaultEdit(durationMs: number, tracks: ClipTrackMeta[]): ClipEditPayload {
-  // New recordings put a game + mic mix first (what players play) and keep game and mic as
-  // separate tracks; exports mix the separate tracks, so the mix starts muted.
-  const hasMix = tracks.length > 1 && tracks[0]?.role === 'mix';
-  const micTrack =
-    tracks.find((t) => t.role === 'mic') ??
-    tracks.find((t) => t.role === 'voice') ??
-    tracks[1] ??
-    tracks[0];
-  const gameTrack =
-    tracks.find((t) => t.role === 'game' && t.index !== micTrack?.index) ??
-    tracks.find((t) => t.index !== micTrack?.index) ??
-    tracks[0];
-  return {
-    trim_start_ms: 0,
-    trim_end_ms: durationMs > 0 ? durationMs : null,
-    middle_cuts: [],
-    tracks: tracks.map((t) => ({
-      track_index: t.index,
-      volume: 1.0,
-      muted: hasMix && t.role === 'mix',
-      sync_offset_ms: 0,
-      fade_in_ms: 0,
-      fade_out_ms: 0,
-      spot_mutes: [],
-    })),
-    crop: { preset: 'none', x: 0, y: 0, width: 1, height: 1, zoom: 1 },
-    auto_normalize_lufs: null,
-    ducking: {
-      enabled: false,
-      trigger_track_index: micTrack?.index ?? 0,
-      target_track_index: gameTrack?.index ?? 0,
-      attenuation_db: -8,
-    },
-    hdr_to_sdr: false,
-    burn_captions: false,
-    caption_font: loadCaptionFont(),
-    caption_style: loadCaptionStyle(),
-  };
 }
 
 function formatMs(ms: number): string {
@@ -495,9 +440,16 @@ export const EditorView: React.FC = () => {
   };
   const clipExport = useClipExport();
   const [retryCopy, setRetryCopy] = useState<{ id: string; file: string } | null>(null);
-  const copyDiscordFile = async (id: string, file: string) => {
+  const copyDiscordFile = async (id: string, file: string, revision?: number | null) => {
     try {
-      await api.copyFileToClipboard(file);
+      if (!(await copyPreparedFile(file, revision))) {
+        setRetryCopy({ id, file });
+        pushToast(
+          'info',
+          'Clipboard changed while exporting. Click Retry clipboard copy to replace it.',
+        );
+        return;
+      }
       setRetryCopy(null);
       pushToast('success', 'Copied. Paste it into Discord.');
     } catch {
@@ -801,138 +753,7 @@ export const EditorView: React.FC = () => {
       if (cancelled) return;
       if (savedEdit) {
         try {
-          const rawTrackCfg: unknown = JSON.parse(savedEdit.track_settings_json);
-          const parsedTrackCfg =
-            rawTrackCfg && typeof rawTrackCfg === 'object'
-              ? (rawTrackCfg as {
-                  tracks?: unknown;
-                  auto_normalize_lufs?: unknown;
-                  ducking?: unknown;
-                  hdr_to_sdr?: unknown;
-                  burn_captions?: unknown;
-                  caption_font?: unknown;
-                  caption_style?: unknown;
-                })
-              : {};
-          const validIdxSet = new Set(parsedTracks.map((t) => t.index));
-          const rawTracks = Array.isArray(parsedTrackCfg.tracks)
-            ? parsedTrackCfg.tracks
-            : base.tracks;
-          const sanitizedTracks: TrackEditSettings[] = rawTracks
-            .filter(
-              (t): t is Record<string, unknown> =>
-                Boolean(t) &&
-                typeof t === 'object' &&
-                typeof (t as { track_index?: unknown }).track_index === 'number' &&
-                validIdxSet.has((t as { track_index: number }).track_index),
-            )
-            .map((t) => ({
-              track_index: Number(t.track_index),
-              volume: Number.isFinite(Number(t.volume)) ? Number(t.volume) : 1.0,
-              muted: Boolean(t.muted),
-              sync_offset_ms: Number.isFinite(Number(t.sync_offset_ms))
-                ? Math.trunc(Number(t.sync_offset_ms))
-                : 0,
-              fade_in_ms: Number.isFinite(Number(t.fade_in_ms))
-                ? Math.max(0, Math.trunc(Number(t.fade_in_ms)))
-                : 0,
-              fade_out_ms: Number.isFinite(Number(t.fade_out_ms))
-                ? Math.max(0, Math.trunc(Number(t.fade_out_ms)))
-                : 0,
-              spot_mutes: Array.isArray(t.spot_mutes)
-                ? t.spot_mutes.filter(
-                    (m): m is { start_ms: number; end_ms: number } =>
-                      Boolean(m) &&
-                      typeof m === 'object' &&
-                      Number.isFinite((m as { start_ms?: unknown }).start_ms) &&
-                      Number.isFinite((m as { end_ms?: unknown }).end_ms),
-                  )
-                : [],
-            }));
-
-          const rawCuts: unknown = JSON.parse(savedEdit.middle_cuts_json);
-          const safeCuts = Array.isArray(rawCuts)
-            ? rawCuts.filter(
-                (c): c is { start_ms: number; end_ms: number } =>
-                  Boolean(c) &&
-                  typeof c === 'object' &&
-                  Number.isFinite((c as { start_ms?: unknown }).start_ms) &&
-                  Number.isFinite((c as { end_ms?: unknown }).end_ms),
-              )
-            : [];
-
-          const rawCrop: unknown = JSON.parse(savedEdit.crop_json);
-          const cropObj =
-            rawCrop && typeof rawCrop === 'object' ? (rawCrop as Record<string, unknown>) : null;
-          const safeCrop: ClipEditPayload['crop'] =
-            cropObj && typeof cropObj.preset === 'string'
-              ? {
-                  preset: cropObj.preset as CropPreset,
-                  x: Number.isFinite(Number(cropObj.x)) ? Number(cropObj.x) : base.crop.x,
-                  y: Number.isFinite(Number(cropObj.y)) ? Number(cropObj.y) : base.crop.y,
-                  width: Number.isFinite(Number(cropObj.width))
-                    ? Number(cropObj.width)
-                    : base.crop.width,
-                  height: Number.isFinite(Number(cropObj.height))
-                    ? Number(cropObj.height)
-                    : base.crop.height,
-                  zoom: Number.isFinite(Number(cropObj.zoom))
-                    ? Number(cropObj.zoom)
-                    : base.crop.zoom,
-                }
-              : base.crop;
-
-          const duckObj =
-            parsedTrackCfg.ducking && typeof parsedTrackCfg.ducking === 'object'
-              ? (parsedTrackCfg.ducking as Record<string, unknown>)
-              : null;
-          const safeDucking: ClipEditPayload['ducking'] = duckObj
-            ? {
-                enabled: Boolean(duckObj.enabled),
-                trigger_track_index: Number.isFinite(Number(duckObj.trigger_track_index))
-                  ? Math.trunc(Number(duckObj.trigger_track_index))
-                  : base.ducking.trigger_track_index,
-                target_track_index: Number.isFinite(Number(duckObj.target_track_index))
-                  ? Math.trunc(Number(duckObj.target_track_index))
-                  : base.ducking.target_track_index,
-                attenuation_db: Number.isFinite(Number(duckObj.attenuation_db))
-                  ? Number(duckObj.attenuation_db)
-                  : base.ducking.attenuation_db,
-              }
-            : base.ducking;
-
-          const safeTrimStart = Number.isFinite(savedEdit.trim_start_ms)
-            ? Math.max(0, savedEdit.trim_start_ms)
-            : 0;
-          const safeTrimEnd =
-            savedEdit.trim_end_ms !== null && Number.isFinite(savedEdit.trim_end_ms)
-              ? savedEdit.trim_end_ms
-              : null;
-
-          const loadedEdit: ClipEditPayload = {
-            trim_start_ms: safeTrimStart,
-            trim_end_ms: safeTrimEnd,
-            middle_cuts: safeCuts,
-            tracks:
-              sanitizedTracks.length > 0 || parsedTracks.length === 0
-                ? sanitizedTracks
-                : base.tracks,
-            crop: safeCrop,
-            auto_normalize_lufs:
-              typeof parsedTrackCfg.auto_normalize_lufs === 'number' &&
-              Number.isFinite(parsedTrackCfg.auto_normalize_lufs)
-                ? parsedTrackCfg.auto_normalize_lufs
-                : null,
-            ducking: safeDucking,
-            hdr_to_sdr: Boolean(parsedTrackCfg.hdr_to_sdr),
-            burn_captions: Boolean(parsedTrackCfg.burn_captions),
-            caption_font: isValidCaptionFont(parsedTrackCfg.caption_font)
-              ? parsedTrackCfg.caption_font
-              : base.caption_font,
-            caption_style: isValidCaptionStyle(parsedTrackCfg.caption_style)
-              ? parsedTrackCfg.caption_style
-              : base.caption_style,
-          };
+          const loadedEdit = restoreEdit(savedEdit, parsedTracks, base);
           savedEditJsonRef.current = JSON.stringify(loadedEdit);
           setEdit(loadedEdit);
         } catch {
@@ -1497,6 +1318,9 @@ export const EditorView: React.FC = () => {
         [{ name: `${ext.toUpperCase()} Export`, extensions: filterExts }],
       );
       if (!out) return;
+      const revision = exportPreset.startsWith('discord')
+        ? await api.clipboardRevision().catch(() => null)
+        : null;
       startedExport = true;
       // Flush any edited captions before burning subtitles into the exported clip
       if (normalizedEdit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
@@ -1504,7 +1328,7 @@ export const EditorView: React.FC = () => {
       }
       const file = await clipExport.run(clip.id, exportPreset, out, normalizedEdit);
       if (exportPreset.startsWith('discord')) {
-        await copyDiscordFile(clip.id, file);
+        await copyDiscordFile(clip.id, file, revision);
       } else {
         pushToast('success', 'Export done.');
       }
@@ -1513,7 +1337,7 @@ export const EditorView: React.FC = () => {
       else pushToast('error', `Export failed. ${String(err)}`);
     } finally {
       setBusyAction(null);
-      if (startedExport) void refreshLibrary().catch(() => {});
+      if (startedExport) void useStudioStore.getState().refreshExports();
     }
   };
 
@@ -1524,19 +1348,20 @@ export const EditorView: React.FC = () => {
     setBusyAction('discord');
     let startedExport = false;
     try {
+      const revision = await api.clipboardRevision().catch(() => null);
       const out = await api.discordCopyPath(clip.game_name);
       startedExport = true;
       if (normalizedEdit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
         await api.saveTranscript(clip.id, captions);
       }
       const file = await clipExport.run(clip.id, preset, out, normalizedEdit);
-      await copyDiscordFile(clip.id, file);
+      await copyDiscordFile(clip.id, file, revision);
     } catch (err) {
       if (String(err) === 'Canceled.') pushToast('info', 'Discord copy canceled.');
       else pushToast('error', `Couldn't copy for Discord. ${String(err)}`);
     } finally {
       setBusyAction(null);
-      if (startedExport) void refreshLibrary().catch(() => {});
+      if (startedExport) void useStudioStore.getState().refreshExports();
     }
   };
 

@@ -46,6 +46,13 @@ pub struct ClipRecord {
     pub title: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SaveOptions {
+    pub job_id: String,
+    pub favorite: bool,
+    pub collection_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewClip {
     pub file_path: String,
@@ -697,6 +704,15 @@ impl Database {
         clip: &NewClip,
         bookmarks: &[(i64, String, String, i64)],
     ) -> Result<Option<ClipRecord>, DbError> {
+        self.insert_capture(clip, bookmarks, &SaveOptions::default())
+    }
+
+    pub fn insert_capture(
+        &self,
+        clip: &NewClip,
+        bookmarks: &[(i64, String, String, i64)],
+        options: &SaveOptions,
+    ) -> Result<Option<ClipRecord>, DbError> {
         self.with_immediate_tx(|| {
             if self.path_exists_in_db(&clip.file_path)? {
                 return Ok(None);
@@ -729,6 +745,13 @@ impl Database {
             )?;
             if inserted == 0 {
                 return Ok(None);
+            }
+            if options.favorite{
+                self.conn.execute("UPDATE clips SET is_favorite=1 WHERE id=?1",[&clip_id])?;
+            }
+            if let Some(id)=&options.collection_id {
+                self.conn.execute("INSERT INTO collection_clips(collection_id,clip_id,added_at)
+                    SELECT id,?2,?3 FROM collections WHERE id=?1",params![id,clip_id,clip.created_at])?;
             }
             for (ts_ms, note, source, _created_at) in bookmarks {
                 let safe_source = if source == "voice" { "voice" } else { "manual" };

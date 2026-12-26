@@ -1,3 +1,4 @@
+import { CommandSettings, bindings, commandConflict } from './CommandSettings';
 import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
@@ -68,7 +69,7 @@ const CACHE_SIZE_PRESETS: Array<[number, string]> = [
   [0, 'Unlimited (by replay length)'],
 ];
 
-type HotkeyField = keyof AppConfig['hotkeys'];
+type HotkeyField = Exclude<keyof AppConfig['hotkeys'], 'commands' | 'undo_seconds'>;
 
 const HOTKEY_ROWS: Array<{ field: HotkeyField; label: string }> = [
   { field: 'save_replay', label: 'Save replay' },
@@ -229,6 +230,12 @@ export const SettingsView: React.FC = () => {
     refreshLibrary,
     pushToast,
   } = useStudioStore();
+  React.useLayoutEffect(() => {
+    const { settingsTarget } = useStudioStore.getState();
+    if (!settingsTarget) return;
+    document.getElementById('settings-' + settingsTarget)?.scrollIntoView?.({ block: 'start' });
+    useStudioStore.setState({ settingsTarget: undefined });
+  }, []);
   const hasBluetoothHfp = audioDevices.some((d) => d.is_bluetooth_hfp);
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [numDrafts, setNumDrafts] = useState({
@@ -258,7 +265,7 @@ export const SettingsView: React.FC = () => {
   draftRef.current = draft;
 
   const persistHotkeysImmediately = async (nextHotkeys: AppConfig['hotkeys']) => {
-    const vals = Object.values(nextHotkeys).map((v) => v.trim().toLowerCase());
+    const vals = bindings(nextHotkeys);
     if (new Set(vals).size !== vals.length) return;
     const base = draftRef.current ?? config;
     if (!base) return;
@@ -314,6 +321,11 @@ export const SettingsView: React.FC = () => {
 
   const handleSave = async () => {
     if (!draft || saving) return;
+    const conflict = commandConflict(draft);
+    if (conflict) {
+      pushToast('error', conflict);
+      return;
+    }
     const duration_secs = clampInt(numDrafts.duration_secs, 5, 3600, draft.buffer.duration_secs);
     const low_disk_threshold_gb = clampInt(
       numDrafts.low_disk_threshold_gb,
@@ -323,6 +335,14 @@ export const SettingsView: React.FC = () => {
     );
     const normalized: AppConfig = {
       ...draft,
+      hotkeys: {
+        ...draft.hotkeys,
+        commands: draft.hotkeys.commands?.map((c) => ({
+          ...c,
+          name: c.name.trim(),
+          phrases: c.phrases.map((p) => p.trim()).filter(Boolean),
+        })),
+      },
       buffer: {
         ...draft.buffer,
         duration_secs,
@@ -435,7 +455,7 @@ export const SettingsView: React.FC = () => {
   // Detect duplicate hotkey assignments before save
   const duplicateHotkeys = (() => {
     if (!draft) return false;
-    const vals = Object.values(draft.hotkeys).map((v) => v.trim().toLowerCase());
+    const vals = bindings(draft.hotkeys);
     return new Set(vals).size !== vals.length;
   })();
 
@@ -444,6 +464,15 @@ export const SettingsView: React.FC = () => {
       <div className="view-header">
         <div>
           <h2>Settings</h2>
+          <button
+            type="button"
+            className="button button-quiet timeline-mini-btn"
+            onClick={() =>
+              document.getElementById('settings-commands')?.scrollIntoView({ block: 'start' })
+            }
+          >
+            Commands &amp; shortcuts ↓
+          </button>
           <div className="view-subtitle">{unsaved ? 'Unsaved changes' : 'All changes saved'}</div>
         </div>
         {draft && (
@@ -594,7 +623,9 @@ export const SettingsView: React.FC = () => {
         </>
       )}
 
-      <div className="section-title">Recording</div>
+      <div className="section-title" id="settings-quality">
+        Shared capture settings
+      </div>
       <div className="card">
         <div className="card-body stack-md">
           <div className="grid-2">
@@ -904,7 +935,9 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
-      <div className="section-title">Replay Buffer &amp; Cache</div>
+      <div className="section-title" id="settings-replay">
+        Replay Buffer &amp; Cache
+      </div>
       <div className="card">
         <div className="card-body stack-md">
           <div className="grid-2">
@@ -1064,7 +1097,9 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
-      <div className="section-title">Saving</div>
+      <div className="section-title" id="settings-files">
+        Clips folder and file names
+      </div>
       <div className="card">
         <div className="folder-row">
           <div className="stack" style={{ minWidth: 0, flex: 1 }}>
@@ -1133,7 +1168,63 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
+      {draft && (
+        <>
+          <div className="section-title" id="settings-recording">
+            Screen Recording
+          </div>
+          <div className="card">
+            <div className="card-body stack-md">
+              <label className="toggle-row">
+                <div>
+                  <div>Separate recordings folder</div>
+                  <div className="toggle-description">
+                    Save standalone sessions in a Recordings subfolder inside your clips folder.
+                    Leave off to use the same folders as replays.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  checked={draft.separate_recordings ?? false}
+                  onChange={(e) => setDraft({ ...draft, separate_recordings: e.target.checked })}
+                />
+              </label>
+              <label className="settings-field">
+                <span>Recording file name · Leave blank to use the clip file name above</span>
+                <input
+                  type="text"
+                  className="text-input mono"
+                  maxLength={160}
+                  value={draft.recording_name ?? ''}
+                  placeholder={draft.naming_template}
+                  onChange={(e) => setDraft({ ...draft, recording_name: e.target.value })}
+                />
+              </label>
+              <button
+                type="button"
+                className="capture-link"
+                onClick={() =>
+                  document.getElementById('recording-shortcut')?.scrollIntoView({ block: 'center' })
+                }
+              >
+                Change recording shortcut · {displayHotkey(draft.hotkeys.toggle_recording, isMac)}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
       <VoiceSettings draft={draft} setDraft={setDraft} saved={config} />
+      {draft && (
+        <CommandSettings
+          draft={draft}
+          change={setDraft}
+          readKeys={keyboardEventToHotkey}
+          isMac={isMac}
+          unsaved={unsaved}
+        />
+      )}
 
       <div className="row-between" style={{ marginTop: 20, marginBottom: 8 }}>
         <div className="section-title" style={{ margin: 0 }}>
@@ -1146,7 +1237,7 @@ export const SettingsView: React.FC = () => {
             onClick={() => {
               setRecordingHotkey(null);
               setHotkeyError(null);
-              const nextHotkeys = defaultHotkeys(isMac);
+              const nextHotkeys = { ...draft.hotkeys, ...defaultHotkeys(isMac) };
               setDraft({ ...draft, hotkeys: nextHotkeys });
               void persistHotkeysImmediately(nextHotkeys);
             }}
@@ -1165,6 +1256,7 @@ export const SettingsView: React.FC = () => {
               <button
                 type="button"
                 disabled={!draft}
+                id={field === 'toggle_recording' ? 'recording-shortcut' : undefined}
                 className={`hotkey-capture-btn mono ${armed ? 'is-recording' : ''}`}
                 title="Click and press your desired shortcut (Esc to cancel)"
                 onClick={() => {
@@ -1369,12 +1461,14 @@ const VoiceSettings: React.FC<{
 
   return (
     <>
-      <div className="section-title">Voice</div>
+      <div className="section-title" id="settings-commands">
+        Commands
+      </div>
       <div className="card">
         <div className="card-body stack-md">
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Save a replay when I say</div>
+              <div>Voice activation</div>
               <div className="toggle-description">
                 Only while recording and unmuted. Stays on this computer.
               </div>
@@ -1391,7 +1485,7 @@ const VoiceSettings: React.FC<{
             />
           </label>
           <label className="settings-field" style={{ marginBottom: 0 }}>
-            <span>Phrase</span>
+            <span>Default replay phrase</span>
             <input
               type="text"
               className="text-input"

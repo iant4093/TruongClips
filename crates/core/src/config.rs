@@ -151,18 +151,24 @@ pub struct HotkeyConfig {
     pub toggle_recording: String,
     pub drop_bookmark: String,
     pub toggle_privacy_mode: String,
+    pub commands: Vec<crate::commands::Command>,
+    pub undo_seconds: u32,
 }
 
 impl Default for HotkeyConfig {
     fn default() -> Self {
         match PlatformKind::current() {
             PlatformKind::MacOs => Self {
+                commands: Vec::new(),
+                undo_seconds: 15,
                 save_replay: "Cmd+Shift+F10".into(),
                 toggle_recording: "Cmd+Shift+F9".into(),
                 drop_bookmark: "Cmd+Shift+F8".into(),
                 toggle_privacy_mode: "Cmd+Shift+M".into(),
             },
             _ => Self {
+                commands: Vec::new(),
+                undo_seconds: 15,
                 save_replay: "Alt+F10".into(),
                 toggle_recording: "Alt+F9".into(),
                 drop_bookmark: "Alt+F8".into(),
@@ -262,6 +268,9 @@ pub struct AppConfig {
     pub schema_version: u32,
     pub output_dir: PathBuf,
     pub naming_template: String,
+    /// By default sessions follow the existing per-app folder and file name.
+    pub separate_recordings: bool,
+    pub recording_name: String,
     pub nvidia_folder_structure: bool,
     pub trash_retention_days: u32,
     pub recording: RecordingConfig,
@@ -285,6 +294,8 @@ impl Default for AppConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             output_dir: default_videos_dir(),
             naming_template: "{game} {date} - {time}.{ms}.DVR.mp4".into(),
+            separate_recordings: false,
+            recording_name: String::new(),
             nvidia_folder_structure: true,
             trash_retention_days: 30,
             recording: RecordingConfig::default(),
@@ -719,22 +730,25 @@ impl AppConfig {
                 "Voice post-phrase buffer must be between 0 and 30 seconds.".into(),
             ));
         }
-        if self.naming_template.chars().any(|c| c.is_control()) {
-            return Err(ConfigError::Validation(
-                "Naming template must not contain control characters.".into(),
-            ));
-        }
-        let tpl = self.naming_template.trim();
-        if tpl.is_empty()
-            || tpl.len() > 160
-            || tpl.contains("..")
-            || tpl.contains('/')
-            || tpl.contains('\\')
-        {
-            return Err(ConfigError::Validation(
+        let recording_name = (!self.recording_name.is_empty()).then_some(&self.recording_name);
+        for name in std::iter::once(&self.naming_template).chain(recording_name) {
+            if name.chars().any(|c| c.is_control()) {
+                return Err(ConfigError::Validation(
+                    "Naming template must not contain control characters.".into(),
+                ));
+            }
+            let tpl = name.trim();
+            if tpl.is_empty()
+                || tpl.len() > 160
+                || tpl.contains("..")
+                || tpl.contains('/')
+                || tpl.contains('\\')
+            {
+                return Err(ConfigError::Validation(
                 "Naming template must be 1..=160 printable chars without path separators or '..'."
                     .into(),
             ));
+            }
         }
         let mut seen_hotkeys = std::collections::HashSet::new();
         for (label, raw) in [
@@ -749,6 +763,38 @@ impl AppConfig {
                     "Duplicate hotkey binding detected for '{label}' ('{}'). Each action must use a unique shortcut.",
                     raw.trim()
                 )));
+            }
+        }
+        if self.hotkeys.commands.len() > 64 || !(5..=60).contains(&self.hotkeys.undo_seconds) {
+            return Err(ConfigError::Validation(
+                "Use up to 64 commands and an undo window of 5–60 seconds.".into(),
+            ));
+        }
+        let mut phrases =
+            std::collections::HashSet::from([crate::commands::words(&self.ai.wake_word_phrase)]);
+        for command in &self.hotkeys.commands {
+            command.validate().map_err(ConfigError::Validation)?;
+            if !command.enabled {
+                continue;
+            }
+            if !command.shortcut.is_empty()
+                && !seen_hotkeys.insert(parse_and_normalize_hotkey(
+                    &command.name,
+                    &command.shortcut,
+                )?)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "Shortcut already assigned: {}",
+                    command.shortcut
+                )));
+            }
+            for phrase in &command.phrases {
+                let key = crate::commands::words(&phrase.replace("{offset}", "{duration}"));
+                if !phrases.insert(key) {
+                    return Err(ConfigError::Validation(format!(
+                        "Voice phrase already assigned: {phrase}"
+                    )));
+                }
             }
         }
         Ok(())

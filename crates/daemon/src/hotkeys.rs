@@ -33,9 +33,57 @@ pub enum HotkeyAction {
     VoiceSaveReplay {
         phrase_ended_at: std::time::Instant,
     },
+    Command {
+        index: usize,
+        binding_id: u64,
+        pressed_at: Option<std::time::Instant>,
+        seconds: Option<u32>,
+        offset: bool,
+        voice_at: Option<std::time::Instant>,
+    },
     ToggleRecording,
     DropBookmark,
     TogglePrivacyMode,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl HotkeyAction {
+    fn pressed(mut self) -> Self {
+        if let Self::Command { pressed_at, .. } = &mut self {
+            *pressed_at = Some(std::time::Instant::now());
+        }
+        self
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn all_bindings(cfg: &HotkeyConfig) -> impl Iterator<Item = (&str, HotkeyAction)> {
+    [
+        (cfg.save_replay.as_str(), HotkeyAction::SaveReplay),
+        (&cfg.toggle_recording, HotkeyAction::ToggleRecording),
+        (&cfg.drop_bookmark, HotkeyAction::DropBookmark),
+        (&cfg.toggle_privacy_mode, HotkeyAction::TogglePrivacyMode),
+    ]
+    .into_iter()
+    .chain(
+        cfg.commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.enabled && !c.shortcut.is_empty())
+            .map(|(index, c)| {
+                (
+                    c.shortcut.as_str(),
+                    HotkeyAction::Command {
+                        index,
+                        binding_id: c.binding_id(),
+                        pressed_at: None,
+                        seconds: None,
+                        offset: false,
+                        voice_at: None,
+                    },
+                )
+            }),
+    )
 }
 
 /// Handle to reload or shut down the OS global hotkey thread cleanly (keeping the thread's
@@ -187,16 +235,10 @@ pub fn spawn_global_hotkeys(
             let _ = tid_tx.send(tid);
 
             fn register_all(cfg: &HotkeyConfig) -> Vec<(i32, HotkeyAction)> {
-                let bindings: &[(i32, &str, HotkeyAction)] = &[
-                    (1, &cfg.save_replay, HotkeyAction::SaveReplay),
-                    (2, &cfg.toggle_recording, HotkeyAction::ToggleRecording),
-                    (3, &cfg.drop_bookmark, HotkeyAction::DropBookmark),
-                    (4, &cfg.toggle_privacy_mode, HotkeyAction::TogglePrivacyMode),
-                ];
-
                 let mut registered = Vec::new();
                 let mut seen_combos = std::collections::HashSet::new();
-                for &(id, combo, action) in bindings {
+                for (pos, (combo, action)) in all_bindings(cfg).enumerate() {
+                    let id = pos as i32 + 1;
                     match parse_windows_hotkey(combo) {
                         Some((mods, vk)) => {
                             if !seen_combos.insert((mods, vk)) {
@@ -238,12 +280,7 @@ pub fn spawn_global_hotkeys(
             // this thread runs at high priority so it never holds up a key press.
             fn hook_bindings(cfg: &HotkeyConfig) -> Vec<(u32, u32, HotkeyAction)> {
                 let mut out: Vec<(u32, u32, HotkeyAction)> = Vec::new();
-                for (combo, action) in [
-                    (&cfg.save_replay, HotkeyAction::SaveReplay),
-                    (&cfg.toggle_recording, HotkeyAction::ToggleRecording),
-                    (&cfg.drop_bookmark, HotkeyAction::DropBookmark),
-                    (&cfg.toggle_privacy_mode, HotkeyAction::TogglePrivacyMode),
-                ] {
+                for (combo, action) in all_bindings(cfg) {
                     if let Some((mods, vk)) = parse_windows_hotkey(combo) {
                         if !out.iter().any(|&(m, v, _)| m == mods && v == vk) {
                             out.push((mods, vk, action));
@@ -294,7 +331,7 @@ pub fn spawn_global_hotkeys(
                         if hook.is_some() && win_hook::fired_recently(action) {
                             continue;
                         }
-                        match tx.try_send(action) {
+                        match tx.try_send(action.pressed()) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 warn!("Dropping burst hotkey event {action:?} (queue full)");
@@ -748,7 +785,7 @@ mod win_hook {
                                 .retain(|&(_, at)| now.duration_since(at) < SAME_PRESS);
                             st.fired.push((action, now));
                             if let Some(tx) = st.tx.as_ref() {
-                                let _ = tx.try_send(action);
+                                let _ = tx.try_send(action.pressed());
                             }
                         }
                     }
@@ -896,12 +933,7 @@ mod mac {
     }
 
     fn build_bindings(cfg: &HotkeyConfig) -> Vec<(u64, u16, HotkeyAction)> {
-        let entries = [
-            (&cfg.save_replay, HotkeyAction::SaveReplay),
-            (&cfg.toggle_recording, HotkeyAction::ToggleRecording),
-            (&cfg.drop_bookmark, HotkeyAction::DropBookmark),
-            (&cfg.toggle_privacy_mode, HotkeyAction::TogglePrivacyMode),
-        ];
+        let entries = super::all_bindings(cfg);
         let mut out: Vec<(u64, u16, HotkeyAction)> = Vec::new();
         for (combo, action) in entries {
             let parsed = split_combo(combo)
@@ -973,7 +1005,7 @@ mod mac {
                 .map(|&(_, _, a)| a)
         });
         if let Some(action) = action {
-            if let Err(mpsc::error::TrySendError::Full(_)) = ctx.tx.try_send(action) {
+            if let Err(mpsc::error::TrySendError::Full(_)) = ctx.tx.try_send(action.pressed()) {
                 warn!("Dropping burst hotkey event {action:?} (queue full)");
             }
         }

@@ -287,6 +287,7 @@ pub struct LiveCaptureSupervisor {
     ring_dir: PathBuf,
     segment_secs: u32,
     max_duration_secs: u32,
+    hold_until: Option<Instant>,
     max_disk_cache_bytes: u64,
     #[cfg(windows)]
     cache: ring_cache::SegmentCache,
@@ -336,6 +337,7 @@ impl LiveCaptureSupervisor {
             ring_dir,
             segment_secs: config.buffer.disk_segment_secs.clamp(2, 5),
             max_duration_secs: config.buffer.duration_secs.max(5),
+            hold_until: None,
             max_disk_cache_bytes: u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024,
             #[cfg(windows)]
             cache: ring_cache::SegmentCache::new(config.buffer.ram_cap_mb),
@@ -372,6 +374,15 @@ impl LiveCaptureSupervisor {
             session_meter: metrics::Meter::default(),
             session_child: None,
         }
+    }
+
+    // Stand in for a flushing FFmpeg child using a synthetic ring on disk.
+    #[cfg(test)]
+    pub(crate) fn use_fixture(&mut self, origin: Instant) {
+        self.generation = 1;
+        self.media_clock = Some(MediaClock::with_origin(origin));
+        self.stopping_ring_children.store(1, Ordering::Release);
+        self.prune_and_scan_segments();
     }
 
     pub fn ring_dir(&self) -> &Path {
@@ -969,12 +980,20 @@ impl LiveCaptureSupervisor {
 
         segs.sort_by_key(|s| (order(s.generation), s.generation, s.seq));
 
-        let max_keep = (self
-            .max_duration_secs
+        // Protect at most 30 seconds of requested reactions until staging.
+        // The configured byte limit and low-space protection still take priority.
+        let extra = if self.hold_until.is_some_and(|t| Instant::now() < t) {
+            30
+        } else {
+            0
+        };
+        let max_keep = ((self.max_duration_secs + extra)
             .div_ceil(self.segment_secs.max(1))
             .max(2)
             + 2) as usize;
-        let max_age = Duration::from_secs(u64::from(self.max_duration_secs + self.segment_secs));
+        let max_age = Duration::from_secs(u64::from(
+            self.max_duration_secs + extra + self.segment_secs,
+        ));
         let excess = segs.len().saturating_sub(max_keep);
         let mut kept: Vec<RingSegment> = Vec::with_capacity(segs.len());
         for (i, seg) in segs.into_iter().enumerate() {
@@ -1043,6 +1062,11 @@ impl LiveCaptureSupervisor {
         kept.into_iter()
             .filter(|s| s.generation == cur_gen)
             .collect()
+    }
+
+    pub fn retain_reactions(&mut self, cutoff: Instant) {
+        let until = cutoff + Duration::from_secs(u64::from(self.segment_secs) + 2);
+        self.hold_until = Some(self.hold_until.map_or(until, |old| old.max(until)));
     }
 
     /// Captures lightweight metadata so segment scanning and hard-link/copy staging can run

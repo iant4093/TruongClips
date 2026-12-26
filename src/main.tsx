@@ -3,6 +3,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import './styles/theme.css';
 import './styles/app.css';
+import './styles/capture.css';
 import './styles/motion.css';
 import { installMotion } from './lib/motion';
 import { installAppShell } from './lib/appShell';

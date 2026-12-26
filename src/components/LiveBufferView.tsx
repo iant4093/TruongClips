@@ -7,12 +7,14 @@ import {
   MicOff,
   Monitor,
   Play,
-  Power,
+  RotateCcw,
+  Square,
+  Settings2,
   RefreshCw,
   Volume2,
   X,
 } from 'lucide-react';
-import { formatSeconds, formatUptime } from '../lib/format';
+import { formatDuration, formatClock, displayHotkey, formatBytes } from '../lib/format';
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { CaptureTarget } from '../types/ipc';
@@ -20,23 +22,6 @@ import { Dropdown } from './Dropdown';
 import { VideoPlayer } from './VideoPlayer';
 
 let nextSnapshotNonce = 0;
-
-function stateText(state: string): string {
-  switch (state) {
-    case 'buffering':
-      return 'Ready';
-    case 'recording_session':
-      return 'Recording full session';
-    case 'paused_afk':
-      return 'Paused (away)';
-    case 'paused_sensitive_window':
-      return 'Paused (private window)';
-    case 'paused_low_disk':
-      return 'Paused (disk full)';
-    default:
-      return 'Off';
-  }
-}
 
 export const LiveBufferView: React.FC = () => {
   const {
@@ -51,6 +36,9 @@ export const LiveBufferView: React.FC = () => {
     pingDaemon,
     startDaemon,
     toggleRecording,
+    recordingBusy,
+    triggerSaveReplay,
+    appInfo,
     toggleReplayEnabled,
     togglePrivacyMode,
     refreshDaemon,
@@ -160,15 +148,40 @@ export const LiveBufferView: React.FC = () => {
     }
   };
 
+  const recording = daemonStatus?.state === 'recording_session';
+  const available = Math.min(
+    daemonStatus?.buffer.buffered_secs ?? 0,
+    daemonStatus?.buffer.target_secs ?? 0,
+  );
+  const length = daemonStatus?.buffer.target_secs ?? config?.buffer.duration_secs ?? 120;
+  const blocked = !daemonConnected || screenPermissionMissing;
+  const pause = daemonStatus?.replay_pause;
+  const busy = recordingBusy || daemonStatus?.recording_transition;
+  const mac = appInfo?.platform === 'mac_os';
+  const settings = (settingsTarget: string) => {
+    useStudioStore.setState({ settingsTarget });
+    setActiveView('settings');
+  };
+  const destination =
+    config?.output_dir && config.separate_recordings
+      ? config.output_dir.replace(/[\\/]+$/, '') + (mac ? '/Recordings' : '\\Recordings')
+      : config?.output_dir;
+  const shortcut = (k: string | undefined) => (k ? <kbd>{displayHotkey(k, mac)}</kbd> : null);
+  const duration = formatClock(1000 * (daemonStatus?.recording_secs ?? 0));
+  const quality = config?.recording.gpu_downscale ? config.recording.height + 'p' : 'Native';
   return (
     <div className="view-content">
       <div className="view-header">
         <div>
           <h2>Recorder</h2>
           <div className="view-subtitle">
-            {replayEnabled
-              ? `Keeps the last ${formatSeconds(daemonStatus?.buffer.target_secs ?? 120)} ready to save`
-              : 'Instant Replay is off — turn it on when you want to clip moments'}
+            {daemonStatus?.active_game ?? 'Desktop'} · {quality} · {config?.recording.fps ?? 60} fps
+            ·{' '}
+            {config?.recording.hdr_enabled
+              ? 'HDR'
+              : config?.recording.hdr_auto_tonemap
+                ? 'Auto HDR to SDR'
+                : 'SDR'}
           </div>
         </div>
         <div className="view-actions">
@@ -186,23 +199,9 @@ export const LiveBufferView: React.FC = () => {
               </button>
             </>
           )}
-          {daemonConnected && (
-            <>
-              <button
-                type="button"
-                className={`button ${replayEnabled ? 'button-primary' : ''}`}
-                aria-pressed={replayEnabled}
-                onClick={() => void toggleReplayEnabled()}
-              >
-                <Power size={14} />
-                {replayEnabled ? 'Instant Replay: On' : 'Instant Replay: Off'}
-              </button>
-              <button type="button" className="button" onClick={() => void toggleRecording()}>
-                <CircleDot size={14} />
-                {daemonStatus?.state === 'recording_session' ? 'Stop Recording' : 'Record Session'}
-              </button>
-            </>
-          )}
+          <button className="button" onClick={() => settings('quality')}>
+            <Settings2 size={14} /> Capture settings
+          </button>
           <button
             type="button"
             className="button"
@@ -215,7 +214,7 @@ export const LiveBufferView: React.FC = () => {
           <button
             type="button"
             className="button"
-            disabled={!daemonConnected || creatingSnapshot}
+            disabled={blocked || !replayEnabled || Boolean(pause) || creatingSnapshot}
             onClick={() => void handleLiveSnapshot()}
           >
             <Play size={14} /> {creatingSnapshot ? 'Loading…' : 'Preview'}
@@ -242,80 +241,139 @@ export const LiveBufferView: React.FC = () => {
         </div>
       )}
 
-      <div className="grid-3" style={{ marginBottom: 16 }}>
-        <div className="card">
-          <div className="card-body stack">
-            <span className="muted">Recorder</span>
-            <strong>
-              {!daemonStatus
-                ? 'Off'
-                : screenPermissionMissing
-                  ? 'Needs permission'
-                  : stateText(daemonStatus.state)}
-            </strong>
-            <span className="muted tabular">
-              {!daemonStatus
-                ? 'Press Start Recorder'
-                : screenPermissionMissing
-                  ? 'Allow Screen Recording in Settings'
-                  : `Recording ${daemonStatus.active_game ?? 'desktop'} · ${formatUptime(daemonStatus.uptime_secs)}`}
-            </span>
+      <div className="capture-pair">
+        <section className="card capture-pane">
+          <div className="row-between">
+            <h3>
+              <RotateCcw size={17} /> Instant Replay
+            </h3>
+            <input
+              type="checkbox"
+              className="toggle-switch"
+              aria-label="Toggle Instant Replay"
+              disabled={!daemonConnected}
+              checked={daemonConnected && replayEnabled}
+              onChange={() => void toggleReplayEnabled()}
+            />
           </div>
-        </div>
-        <div className="card">
-          <div className="card-body stack">
-            <div className="row-between">
-              <span className="muted">Instant Replay</span>
-              <input
-                type="checkbox"
-                className="toggle-switch"
-                aria-label="Toggle Instant Replay"
-                disabled={!daemonConnected}
-                checked={daemonConnected && replayEnabled}
-                onChange={() => void toggleReplayEnabled()}
-              />
-            </div>
-            <strong className="tabular">
-              {!daemonStatus
-                ? '—'
-                : screenPermissionMissing
-                  ? 'Waiting'
-                  : !replayEnabled
-                    ? 'Off'
-                    : `${Math.min(daemonStatus.buffer.buffered_secs, daemonStatus.buffer.target_secs).toFixed(0)}s of ${daemonStatus.buffer.target_secs}s`}
-            </strong>
-            <span className="muted">
-              {!daemonStatus
-                ? 'Recorder offline'
-                : screenPermissionMissing
-                  ? 'Needs Screen Recording permission'
-                  : !replayEnabled
-                    ? 'Not capturing in the background'
-                    : daemonStatus.buffer.buffered_secs < daemonStatus.buffer.target_secs
-                      ? 'Filling up'
-                      : 'Ready to save'}
-            </span>
+          <div className="muted">Save what just happened</div>
+          <div className="capture-time">
+            {!daemonConnected ? (
+              'Offline'
+            ) : !replayEnabled ? (
+              'Off'
+            ) : pause || screenPermissionMissing ? (
+              'Paused'
+            ) : (
+              <>
+                {formatClock(available * 1000)} <span>/ {formatClock(length * 1000)}</span>
+              </>
+            )}
           </div>
-        </div>
-        <div className="card">
-          <div className="card-body stack">
-            <span className="muted">
-              {daemonStatus?.platform === 'mac_os' ? 'Encoder' : 'Graphics card'}
-            </span>
-            <strong>{daemonStatus?.gpu.adapter_name ?? '—'}</strong>
-            <span className="muted">
-              {daemonStatus?.health.active_encoder
-                ? daemonStatus.health.active_encoder.toUpperCase()
-                : 'Idle'}
-              {daemonStatus?.health.capture_stalled
-                ? ' · Capture stalled'
-                : daemonStatus?.health.fps_measured
-                  ? ' · ' + daemonStatus.health.avg_fps.toFixed(1) + ' fps'
-                  : ''}
-              {daemonStatus?.health.silent_mic_warning && ' · No mic input'}
-            </span>
+          <progress
+            aria-label="Available replay"
+            value={blocked || !replayEnabled || pause ? 0 : available}
+            max={length}
+          />
+          <div className="capture-caption">
+            {screenPermissionMissing
+              ? 'Screen recording permission needed'
+              : !replayEnabled
+                ? 'Turn on to start buffering'
+                : (pause ??
+                  (available >= length
+                    ? 'Ready to save'
+                    : blocked
+                      ? 'Start the capture service'
+                      : 'Filling buffer'))}
           </div>
-        </div>
+          <button
+            className="button button-primary capture-action"
+            disabled={blocked || !replayEnabled || !!pause || available < 1}
+            onClick={() => void triggerSaveReplay()}
+          >
+            <RotateCcw size={15} />{' '}
+            {available >= 1 && replayEnabled && !pause
+              ? 'Save last ' + formatDuration(1000 * Math.floor(available))
+              : 'Save Replay'}
+          </button>
+          <div className="row-between">
+            <button className="capture-link" onClick={() => settings('replay')}>
+              Replay settings
+            </button>
+            {shortcut(config?.hotkeys.save_replay)}
+          </div>
+        </section>
+        <section className={'card capture-pane' + (recording ? ' is-recording' : '')}>
+          <div className="row-between">
+            <h3>
+              <CircleDot size={17} /> Screen Recording
+            </h3>
+            {recording && (
+              <button className="capture-link" onClick={() => void handleDropBookmark()}>
+                <Bookmark size={13} /> Mark
+              </button>
+            )}
+          </div>
+          <div className="muted">
+            {recording ? 'Recording to a separate file' : 'Record from now until you stop'}
+          </div>
+          <div className="capture-time">
+            {recording ? duration : busy ? 'Please wait' : '0:00'}
+            {recording && !!daemonStatus?.recording_bytes && (
+              <span> · {formatBytes(daemonStatus.recording_bytes)}</span>
+            )}
+          </div>
+          <div className="capture-caption path-label" title={destination}>
+            {' '}
+            {destination || 'Recording folder'}
+          </div>
+          <div className="capture-caption">
+            {mac && replayEnabled
+              ? recording
+                ? 'Replay paused until this file finishes'
+                : 'Replay pauses during recording'
+              : daemonStatus?.privacy_mode_active
+                ? 'Microphone muted'
+                : daemonStatus?.health.silent_mic_warning
+                  ? 'No microphone input'
+                  : 'Microphone on'}
+          </div>
+          <button
+            className="button capture-action record-button"
+            disabled={(blocked && !recording) || busy || (!recording && !!pause)}
+            onClick={() => void toggleRecording()}
+          >
+            {recording ? <Square size={12} fill="currentColor" /> : <span className="record-dot" />}
+            {busy
+              ? recording
+                ? 'Stopping…'
+                : 'Working…'
+              : recording
+                ? 'Stop & Save'
+                : 'Start recording'}
+          </button>
+          <div className="row-between">
+            <button className="capture-link" onClick={() => settings('recording')}>
+              Recording settings
+            </button>
+            {shortcut(config?.hotkeys.toggle_recording)}
+          </div>
+        </section>
+      </div>
+      <div className="capture-strip">
+        <span>
+          {daemonStatus?.gpu.adapter_name ?? 'No active encoder'} ·{' '}
+          {daemonStatus?.health.active_encoder?.toUpperCase() ?? 'Idle'}
+          {daemonStatus?.health.capture_stalled
+            ? ' · Capture stalled'
+            : daemonStatus?.health.fps_measured
+              ? ' · ' + daemonStatus.health.avg_fps.toFixed(1) + ' fps'
+              : ''}
+        </span>
+        <button className="capture-link" onClick={() => settings('commands')}>
+          <Mic size={13} /> Commands &amp; shortcuts
+        </button>
       </div>
 
       {snapshotUrl && (

@@ -1,0 +1,444 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Clipboard, Download, Film, FolderOpen, Minus, Play, X } from 'lucide-react';
+import { useStudioStore } from '../store/useStudioStore';
+import { defaultEdit, parseClipTracks, restoreEdit, shareTimeline } from '../lib/clipEdit';
+import * as api from '../lib/tauri';
+import { copyPreparedFile, useClipExport } from '../lib/useClipExport';
+import { formatClock, formatDuration } from '../lib/format';
+import { pushEscapeLayer, popEscapeLayer } from '../lib/escapeStack';
+import type { ClipEditPayload, ClipRecord, ExportPreset } from '../types/ipc';
+
+const sizes = [10, 25, 50];
+const preference = 'truongclips.quickShareSize';
+function initialSize(fallback: number) {
+  try {
+    const saved = Number(localStorage.getItem(preference));
+    if (sizes.includes(saved)) return saved;
+  } catch {
+    /* optional preference */
+  }
+  return sizes.includes(fallback) ? fallback : 10;
+}
+
+export function QuickShareHost() {
+  const id = useStudioStore((s) => s.shareClipId);
+  const clip = useStudioStore((s) =>
+    s.shareClipId ? s.clips.find((c) => c.id === s.shareClipId) : undefined,
+  );
+  if (!id) return null;
+  if (!clip)
+    return (
+      <button
+        className="share-minimized button"
+        onClick={() => useStudioStore.setState({ shareClipId: null })}
+      >
+        Clip unavailable · Dismiss
+      </button>
+    );
+  return <QuickShare key={id} clip={clip} />;
+}
+
+function QuickShare({ clip }: { clip: ClipRecord }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const openClipInEditor = useStudioStore((s) => s.openClipInEditor);
+  const fallback = useStudioStore((s) => s.config?.export.discord_default_target_mb ?? 10);
+  const [size, setSize] = useState(() => initialSize(fallback));
+  const [minimized, setMinimized] = useState(false);
+  const [edit, setEdit] = useState<ClipEditPayload | null>(null);
+  const [from, setFrom] = useState(0);
+  const [atEnd, setAtEnd] = useState(false);
+  const [to, setTo] = useState(0);
+  const [piece, setPiece] = useState('Full edit');
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [note, setNote] = useState('');
+  const [prepared, setPrepared] = useState<{ path: string; key: string } | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const inFlight = useRef(false);
+  const tracks = useMemo(() => parseClipTracks(clip.tracks_json), [clip.tracks_json]);
+  const timeline = useMemo(
+    () => (edit ? shareTimeline(edit, clip.duration_ms) : null),
+    [edit, clip.duration_ms],
+  );
+  const length = timeline?.length ?? 0;
+  const exporter = useClipExport();
+  const preset: ExportPreset =
+    size === 50 ? 'discord50_mb' : size === 25 ? 'discord25_mb' : 'discord10_mb';
+  const key = JSON.stringify([clip.id, clip.file_size_bytes, preset, edit, from, to]);
+  const file = prepared?.key === key ? prepared.path : null;
+  const close = () => {
+    if (!inFlight.current) useStudioStore.setState({ shareClipId: null });
+    else setMinimized(true);
+  };
+  const source = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    if (minimized) return;
+    const el = dialog.current;
+    const layer = pushEscapeLayer();
+    el?.showModal();
+    return () => {
+      el?.close();
+      popEscapeLayer(layer);
+    };
+  }, [minimized]);
+
+  useEffect(() => {
+    let stopped = false;
+    const load = async () => {
+      const saved = await api.getClipEdit(clip.id);
+      if (stopped) return;
+      const base = defaultEdit(clip.duration_ms, tracks);
+      const current = saved ? restoreEdit(saved, tracks, base) : base;
+      const span = shareTimeline(current, clip.duration_ms);
+      if (span.length < 200)
+        throw new Error('This edit is too short. Check the trim in the editor.');
+      setEdit(current);
+      setTo(span.length);
+    };
+    void load().catch((e) => {
+      if (!stopped) setError('Could not load the saved edit. ' + String(e));
+    });
+    return () => {
+      stopped = true;
+    };
+  }, [clip.id, clip.duration_ms, tracks]);
+
+  const sourceTime = timeline ? timeline.sourceAt(atEnd ? Math.max(from, to - 1) : from) / 1000 : 0;
+  useEffect(() => {
+    if (source.current && !playing && timeline && !minimized)
+      source.current.currentTime = sourceTime;
+  }, [timeline, sourceTime, minimized, playing]);
+
+  const range = (a: number, b: number, label = 'Custom') => {
+    setPlaying(false);
+    setAtEnd(label === 'Custom' && a === from && b !== to);
+    setFrom(a);
+    setTo(b);
+    setPiece(label);
+    setNote('');
+    setError('');
+  };
+  const setTrack = (index: number, include: boolean) => {
+    if (!edit) return;
+    setNote('');
+    setError('');
+    setPlaying(false);
+    setEdit({
+      ...edit,
+      tracks: edit.tracks.map((t) => {
+        if (t.track_index === index) return { ...t, muted: !include };
+        // An enabled composite would leak the voices just excluded from a stem.
+        if (tracks.some((m) => m.index === t.track_index && m.role === 'mix'))
+          return { ...t, muted: true };
+        return t;
+      }),
+    });
+  };
+  const copy = async (path: string, revision?: number | null) => {
+    setBusy('Copying to clipboard');
+    try {
+      if (await copyPreparedFile(path, revision)) setNote('Copied. Paste into Discord.');
+      else setNote('Export ready. Click Copy again to replace the current clipboard.');
+    } catch {
+      setError('Clipboard unavailable. Your export is ready. Try Copy again.');
+    }
+  };
+
+  const run = async (mode: 'copy' | 'preview' | 'save') => {
+    if (inFlight.current || !timeline || !edit) return;
+    inFlight.current = true;
+    setError('');
+    setNote('');
+    setBusy('Preparing share');
+    let exported = false;
+    try {
+      const selection = timeline.range(from, to);
+      if (file && mode !== 'save') {
+        if (mode === 'copy') await copy(file);
+        else setPlaying(true);
+        return;
+      }
+      const revision = mode === 'copy' ? await api.clipboardRevision().catch(() => null) : null;
+      const output =
+        mode === 'save'
+          ? await api.pickSavePath('Save a Discord copy', 'TruongClips-' + size + 'MB.mp4', [
+              { name: 'MP4', extensions: ['mp4'] },
+            ])
+          : await api.discordCopyPath(clip.game_name);
+      if (!output) return;
+      setBusy('Exporting ' + formatDuration(to - from) + ' for Discord');
+      exported = true;
+      const path = await exporter.run(clip.id, preset, output, selection);
+      setPrepared({ path, key });
+      if (mode === 'preview') {
+        setPlaying(true);
+        setNote('Preview ready. Copy uses this exact file.');
+      }
+      if (mode === 'save') setNote('Copy saved.');
+      if (mode === 'copy') await copy(path, revision);
+    } catch (e) {
+      setError(String(e) === 'Canceled.' ? 'Export canceled.' : String(e));
+    } finally {
+      inFlight.current = false;
+      setBusy('');
+      if (exported) void useStudioStore.getState().refreshExports();
+    }
+  };
+  const hasMix = tracks.length > 1 && tracks.some((t) => t.role === 'mix');
+  const mixActive =
+    hasMix &&
+    edit?.tracks.some(
+      (t) => !t.muted && tracks.some((m) => m.index === t.track_index && m.role === 'mix'),
+    );
+  if (minimized)
+    return (
+      <button className="button share-minimized" onClick={() => setMinimized(false)}>
+        <Film size={14} /> Quick Share · {busy || error || note || clip.game_name}
+      </button>
+    );
+  return (
+    <dialog
+      className="share-drawer"
+      ref={dialog}
+      aria-labelledby="quick-share-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
+    >
+      <div className="share-top">
+        <div>
+          <h2 id="quick-share-title">Quick Share</h2>
+          <div className="path-label muted">{clip.title || clip.game_name}</div>
+        </div>
+        <button
+          className="icon-button"
+          title={busy ? 'Minimize' : 'Close'}
+          aria-label={busy ? 'Minimize' : 'Close'}
+          onClick={close}
+        >
+          {busy ? <Minus size={16} /> : <X size={16} />}
+        </button>
+      </div>
+      <div className="share-content stack-md">
+        {edit && timeline && (
+          <>
+            <div className="share-preview">
+              {playing && file ? (
+                <video
+                  key={file}
+                  controls
+                  autoPlay
+                  src={api.toAssetUrl(file)}
+                  onError={() => setError('Cannot play this file here. Use Show file to open it.')}
+                />
+              ) : (
+                <>
+                  <video
+                    ref={source}
+                    muted
+                    playsInline
+                    preload="metadata"
+                    src={api.toAssetUrl(clip.file_path)}
+                    onLoadedMetadata={(e) => {
+                      e.currentTarget.currentTime = sourceTime;
+                    }}
+                  />
+                  <button
+                    className="thumb-action share-play"
+                    disabled={!!busy}
+                    onClick={() => void run('preview')}
+                  >
+                    <Play size={14} /> {file ? 'Play export' : 'Prepare & preview'}
+                  </button>
+                </>
+              )}
+            </div>
+            <div className="muted share-tip">
+              {playing
+                ? 'Playing the exported copy.'
+                : 'Source frame · Preview prepares a full copy in your Discord exports folder.'}
+            </div>
+            <fieldset disabled={!!busy} className="share-controls">
+              <div className="row-between">
+                <strong>Range</strong>
+                <span className="tabular">
+                  {formatClock(from)} – {formatClock(to)}
+                </span>
+              </div>
+              <div className="share-choices">
+                {['Full edit', 'Last 15s', 'Last 30s', 'Custom'].map((label, i) => (
+                  <button
+                    className="button"
+                    aria-pressed={piece === label}
+                    key={label}
+                    onClick={() =>
+                      i === 3
+                        ? setPiece(label)
+                        : range(Math.max(0, length - [length, 15000, 30000][i]), length, label)
+                    }
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {piece === 'Custom' && (
+                <div className="share-sliders">
+                  <label>
+                    Start
+                    <input
+                      type="range"
+                      min={0}
+                      max={length}
+                      step={1}
+                      value={from}
+                      onChange={(e) => range(Math.min(to - 200, Number(e.target.value)), to)}
+                    />
+                    {(from / 1000).toFixed(1)}s
+                  </label>
+                  <label>
+                    End
+                    <input
+                      type="range"
+                      min={0}
+                      max={length}
+                      step={1}
+                      value={to}
+                      onChange={(e) => range(from, Math.max(from + 200, Number(e.target.value)))}
+                    />
+                    {(to / 1000).toFixed(1)}s
+                  </label>
+                </div>
+              )}
+              <strong>Include audio</strong>
+              {!tracks.length && <span className="muted">No separate tracks found.</span>}
+              {mixActive ? (
+                <label>
+                  <input
+                    type="checkbox"
+                    checked
+                    onChange={() => {
+                      const mix = tracks.find((t) => t.role === 'mix');
+                      if (mix) setTrack(mix.index, false);
+                    }}
+                  />{' '}
+                  Combined audio · Uncheck to choose separate tracks
+                </label>
+              ) : (
+                <div className="v2-wrap">
+                  {tracks
+                    .filter((t) => !hasMix || t.role !== 'mix')
+                    .map((t) => {
+                      const item = edit.tracks.find((x) => x.track_index === t.index);
+                      return (
+                        <label key={t.index}>
+                          <input
+                            type="checkbox"
+                            disabled={!item}
+                            checked={!!item && !item.muted}
+                            onChange={(e) => setTrack(t.index, e.target.checked)}
+                          />{' '}
+                          {tracks.length === 1 ? 'Combined audio' : t.label}
+                        </label>
+                      );
+                    })}
+                </div>
+              )}
+              {edit.burn_captions && (
+                <span className="muted">Saved captions are included even on muted tracks.</span>
+              )}
+              <strong>Discord size limit</strong>
+              <div className="share-choices">
+                {sizes.map((n) => (
+                  <button
+                    className="button"
+                    key={n}
+                    aria-pressed={size === n}
+                    onClick={() => {
+                      setSize(n);
+                      setPlaying(false);
+                      setNote('');
+                      setError('');
+                      try {
+                        localStorage.setItem(preference, String(n));
+                      } catch {
+                        /* optional preference */
+                      }
+                    }}
+                  >
+                    {n} MB
+                  </button>
+                ))}
+              </div>
+              <span className="muted">
+                {formatDuration(to - from)} · MP4 · {clip.is_hdr ? 'HDR → SDR' : 'SDR'} · Original
+                unchanged
+              </span>
+            </fieldset>
+          </>
+        )}
+        {error && (
+          <div role="alert" className="error-banner selectable">
+            {error}
+          </div>
+        )}
+        {note && (
+          <div role="status" className="v2-wrap">
+            <Check size={14} /> {note}
+          </div>
+        )}
+        {file && (
+          <button
+            className="capture-link"
+            onClick={() => void api.revealInFolder(file).catch((e) => setError(String(e)))}
+          >
+            <FolderOpen size={13} /> Show file
+          </button>
+        )}
+      </div>
+      <div className="share-bottom">
+        {busy ? (
+          <>
+            <div className="row-between">
+              <span role="status">{exporter.stopping ? 'Canceling…' : busy}</span>
+              {exporter.running && (
+                <button
+                  className="button"
+                  disabled={exporter.stopping}
+                  onClick={() => void exporter.cancel()}
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+            <progress aria-label="Preparing export" />
+          </>
+        ) : (
+          <div className="share-choices">
+            <button
+              className="button button-primary"
+              disabled={!edit}
+              onClick={() => void run('copy')}
+            >
+              <Clipboard size={14} /> {file ? 'Copy again' : 'Copy for Discord'}
+            </button>
+            <button className="button" disabled={!edit} onClick={() => void run('save')}>
+              <Download size={14} /> Save a copy
+            </button>
+          </div>
+        )}
+        <button
+          className="capture-link"
+          disabled={!!busy}
+          onClick={() => {
+            close();
+            openClipInEditor(clip.id);
+          }}
+        >
+          Open full editor →
+        </button>
+      </div>
+    </dialog>
+  );
+}

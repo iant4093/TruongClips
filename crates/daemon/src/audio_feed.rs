@@ -536,6 +536,11 @@ impl Source {
 pub struct MediaClock(Arc<OnceLock<Instant>>);
 
 impl MediaClock {
+    #[cfg(test)]
+    pub(crate) fn with_origin(origin: Instant) -> Self {
+        Self(Arc::new(OnceLock::from(origin)))
+    }
+
     pub fn origin(&self) -> Option<Instant> {
         self.0.get().copied()
     }
@@ -1740,7 +1745,8 @@ fn local_voice_phrase_triggers_one_replay() {
     let work = tempfile::tempdir().unwrap();
     let listener = crate::wake_word::WakeListener::start(
         "Clip that".into(),
-        model.into(),
+        Vec::new(),
+        model.clone().into(),
         work.path().to_owned(),
         tx,
     )
@@ -1766,5 +1772,92 @@ fn local_voice_phrase_triggers_one_replay() {
         "{}",
         listener.status_note()
     );
+    assert!(rx.is_empty());
+
+    let Some(dir) = std::env::var_os("TC_COMMAND_FIXTURES") else {
+        return;
+    };
+    drop(listener);
+    use crate::hotkeys::HotkeyAction;
+    use truongclips_core::commands::{Action, Command};
+    let mut commands = vec![
+        Command {
+            name: "Clutch".into(),
+            phrases: vec!["Save the clutch".into()],
+            ..Default::default()
+        },
+        Command {
+            name: "Undo".into(),
+            phrases: vec!["Scratch that".into()],
+            action: Action::Undo,
+            ..Default::default()
+        },
+        Command {
+            name: "Earlier".into(),
+            phrases: vec!["Clip {offset} ago".into()],
+            ..Default::default()
+        },
+    ];
+    commands.extend((3..20).map(|i| Command {
+        name: format!("Highlight {i}"),
+        phrases: vec![format!("Mark highlight {i}")],
+        ..Default::default()
+    }));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let listener = crate::wake_word::WakeListener::start(
+        "Clip that".into(),
+        commands,
+        model.into(),
+        work.path().to_owned(),
+        tx,
+    )
+    .unwrap();
+    let send = |name: &str| {
+        let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{name}.pcm"))).unwrap();
+        let samples = bytes
+            .chunks_exact(2)
+            .flat_map(|v| [i16::from_le_bytes([v[0], v[1]]) as f32 / 32768.; 6])
+            .collect::<Vec<_>>();
+        for packet in samples.chunks(960) {
+            send_to_voice_tap(packet);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for (name, index) in [
+        ("v2-save", 0),
+        ("v2-undo", 1),
+        ("v2-offset", 2),
+        ("v1-speech", 3),
+    ] {
+        if index >= 2 {
+            std::thread::sleep(Duration::from_secs(4));
+        }
+        send(name);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while rx.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let actual = rx.try_recv();
+        eprintln!("{name} => {actual:?}");
+        if index == 3 {
+            assert!(matches!(actual, Ok(HotkeyAction::VoiceSaveReplay { .. })))
+        } else {
+            assert!(
+                matches!(actual,Ok(HotkeyAction::Command{index:i,seconds,..}) if index==i && (index!=2||seconds==Some(30))),
+                "{name} failed: {}",
+                listener.status_note()
+            )
+        }
+        assert!(rx.is_empty());
+    }
+    listener.test_mic();
+    send("v2-undo");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while listener.test_status().is_some_and(|(_, s)| s.is_none()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(listener
+        .test_status()
+        .is_some_and(|(_, s)| s.is_some_and(|s| s.contains("Undo"))));
     assert!(rx.is_empty());
 }

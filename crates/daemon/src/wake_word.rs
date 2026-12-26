@@ -12,8 +12,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use truongclips_ai_local::{transcribe_wake_snippet, WakeWordGuard};
+use truongclips_core::commands::{Action, Command, Matched, Matcher};
 
 use crate::hotkeys::HotkeyAction;
 
@@ -95,11 +96,71 @@ impl UtteranceQueue {
     }
 }
 
+// A mic test borrows the same listener. Suppress the entire timed interval,
+// including words still waiting for transcription when the timer ends.
+#[derive(Default)]
+struct Probe {
+    start: Option<Instant>,
+    result: Option<String>,
+}
+const PROBE_LEN: Duration = Duration::from_secs(12);
+impl Probe {
+    // Treat the whole utterance as a test when any part overlaps the timer.
+    // In particular, never execute a long phrase that ends just after zero.
+    fn overlaps(&self, from: Instant, to: Instant) -> bool {
+        self.start
+            .is_some_and(|start| to >= start && from <= start + PROBE_LEN)
+    }
+}
+struct ListenerRules {
+    commands: Vec<Command>,
+    matcher: Matcher,
+    probe: Mutex<Probe>,
+}
+impl ListenerRules {
+    fn test(&self, from: Instant, at: Instant, text: &str, matched: Option<Matched>) -> bool {
+        let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        if probe.overlaps(from, at) {
+            if !text.is_empty() {
+                let description = match matched {
+                    Some(Matched::DefaultReplay) => "Default replay".to_string(),
+                    Some(Matched::Discard) => "Correction · no save".to_string(),
+                    Some(Matched::Custom {
+                        index,
+                        seconds,
+                        offset,
+                    }) => {
+                        let cmd = &self.commands[index];
+                        let (before, after, ago) = cmd.window(seconds, offset);
+                        if cmd.action == Action::Replay {
+                            format!(
+                                "{} · {before}s before + {after}s after · {ago}s ago",
+                                cmd.name
+                            )
+                        } else {
+                            cmd.name.clone()
+                        }
+                    }
+                    None => "No match".to_string(),
+                };
+                probe.result = Some(format!(
+                    "“{}” → {description}",
+                    text.chars().take(128).collect::<String>()
+                ));
+            }
+            return true;
+        }
+        // Also drop speech queued before a new test started.
+        probe.start.is_some_and(|s| at < s)
+    }
+}
+
 /// A running listener. Dropping it stops both the VAD and Whisper worker threads.
 pub struct WakeListener {
     stop: Arc<AtomicBool>,
     queue: Arc<UtteranceQueue>,
     status: Arc<Mutex<String>>,
+    rules: Arc<ListenerRules>,
     pub phrase: String,
     pub model: PathBuf,
 }
@@ -115,10 +176,16 @@ impl Drop for WakeListener {
 impl WakeListener {
     pub fn start(
         phrase: String,
+        commands: Vec<Command>,
         model: PathBuf,
         work_dir: PathBuf,
         tx: mpsc::Sender<HotkeyAction>,
     ) -> std::io::Result<Self> {
+        let rules = Arc::new(ListenerRules {
+            matcher: Matcher::new(&phrase, &commands),
+            commands,
+            probe: Mutex::default(),
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(UtteranceQueue::new());
         let status = Arc::new(Mutex::new(format!("Listening for \"{phrase}\".")));
@@ -135,12 +202,15 @@ impl WakeListener {
             let stop = Arc::clone(&stop);
             let queue = Arc::clone(&queue);
             let status = Arc::clone(&status);
+            let rules = Arc::clone(&rules);
             let phrase = phrase.clone();
             let model = model.clone();
             std::thread::Builder::new()
                 .name("wake-whisper".into())
                 .spawn(move || {
-                    run_whisper(&phrase, &model, &work_dir, &queue, &tx, &stop, &status)
+                    run_whisper(
+                        &phrase, &model, &work_dir, &queue, &tx, &stop, &status, &rules,
+                    )
                 })?;
         }
 
@@ -150,11 +220,33 @@ impl WakeListener {
             stop,
             queue,
             status,
+            rules,
             phrase,
             model,
         })
     }
 
+    pub fn commands(&self) -> &[Command] {
+        &self.rules.commands
+    }
+    pub fn test_mic(&self) {
+        *self.rules.probe.lock().unwrap_or_else(|e| e.into_inner()) = Probe {
+            start: Some(Instant::now()),
+            result: None,
+        };
+    }
+    pub fn test_status(&self) -> Option<(u64, Option<String>)> {
+        let mut probe = self.rules.probe.lock().ok()?;
+        let elapsed = probe.start?.elapsed();
+        if elapsed > PROBE_LEN + Duration::from_secs(10) {
+            probe.result = None;
+            return None;
+        }
+        Some((
+            PROBE_LEN.saturating_sub(elapsed).as_millis() as u64,
+            probe.result.clone(),
+        ))
+    }
     pub fn status_note(&self) -> String {
         self.status
             .lock()
@@ -199,6 +291,7 @@ fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_whisper(
     phrase: &str,
     model: &std::path::Path,
@@ -207,9 +300,12 @@ fn run_whisper(
     tx: &mpsc::Sender<HotkeyAction>,
     stop: &AtomicBool,
     status: &Mutex<String>,
+    rules: &ListenerRules,
 ) {
     let mut guard = WakeWordGuard::new(phrase, true);
     let started = Instant::now();
+    let mut last_save: Option<Instant> = None;
+    let mut last_custom: Option<(usize, Instant)> = None;
     let mut failures = 0u32;
     let mut recent_checks: VecDeque<Instant> = VecDeque::with_capacity(MAX_CHECKS_PER_MINUTE);
 
@@ -217,9 +313,18 @@ fn run_whisper(
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        // Speech captured during the refractory period cannot trigger another
-        // replay. Keep listening throughout, but avoid starting a model for it.
-        if guard.cooling_down(started.elapsed().as_millis() as i64) {
+        let at = utterance.phrase_ended_at;
+        let span = Duration::from_secs_f64(utterance.samples.len() as f64 / RATE as f64);
+        let from = at.checked_sub(span).unwrap_or(at);
+        let testing = rules.probe.lock().is_ok_and(|p| p.overlaps(from, at));
+        // Keep the v1 shortcut that skips model launches entirely during cooldown
+        // when no custom commands need to handle an immediate follow-up.
+        let repeat =
+            last_save.is_some_and(|t| at.saturating_duration_since(t) < Duration::from_secs(4));
+        if !testing
+            && ((rules.matcher.empty() && guard.cooling_down(started.elapsed().as_millis() as i64))
+                || (repeat && !rules.matcher.has_follow_up))
+        {
             continue;
         }
         let now = Instant::now();
@@ -248,16 +353,59 @@ fn run_whisper(
                         *s = format!("Listening for \"{phrase}\".");
                     }
                 }
-                if !text.is_empty() {
-                    debug!("Wake listener heard: \"{text}\"");
+                if stop.load(Ordering::Acquire) {
+                    return;
                 }
-                let now_ms = started.elapsed().as_millis() as i64;
-                if guard.check_utterance(&text, now_ms) {
-                    info!("Heard the wake phrase \"{text}\"; saving a voice replay");
-                    let _ = tx.blocking_send(HotkeyAction::VoiceSaveReplay {
-                        phrase_ended_at: utterance.phrase_ended_at,
-                    });
+                let matched = rules.matcher.recognize(&text);
+                if rules.test(from, at, &text, matched) {
+                    continue;
                 }
+                let action = if rules.matcher.empty() {
+                    if !guard.check_utterance(&text, started.elapsed().as_millis() as i64) {
+                        continue;
+                    }
+                    HotkeyAction::VoiceSaveReplay {
+                        phrase_ended_at: at,
+                    }
+                } else {
+                    match matched {
+                        Some(Matched::DefaultReplay) if !repeat => {
+                            last_save = Some(at);
+                            HotkeyAction::VoiceSaveReplay {
+                                phrase_ended_at: at,
+                            }
+                        }
+                        Some(Matched::Custom {
+                            index,
+                            seconds,
+                            offset,
+                        }) => {
+                            if rules.commands[index].action == Action::Replay {
+                                if repeat {
+                                    continue;
+                                }
+                                last_save = Some(at);
+                            }
+                            if last_custom.is_some_and(|(i, t)| {
+                                i == index
+                                    && at.saturating_duration_since(t) < Duration::from_millis(1200)
+                            }) {
+                                continue;
+                            }
+                            last_custom = Some((index, at));
+                            HotkeyAction::Command {
+                                index,
+                                binding_id: rules.commands[index].binding_id(),
+                                pressed_at: None,
+                                seconds,
+                                offset,
+                                voice_at: Some(at),
+                            }
+                        }
+                        _ => continue,
+                    }
+                };
+                let _ = tx.blocking_send(action);
             }
             Err(e) => {
                 failures = failures.saturating_add(1);
@@ -462,6 +610,34 @@ impl Detector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mode_catches_the_end_of_a_phrase_and_queued_audio() {
+        let now = Instant::now();
+        let rules = ListenerRules {
+            commands: vec![],
+            matcher: Matcher::new("clip that", &[]),
+            probe: Mutex::new(Probe {
+                start: Some(now),
+                result: None,
+            }),
+        };
+        let one = Duration::from_secs(1);
+        let end = now + PROBE_LEN;
+        let test = |a, b| rules.test(a, b, "clip that", Some(Matched::DefaultReplay));
+        assert!(test(now - one, now - one));
+        assert!(rules.probe.lock().unwrap().result.is_none());
+        assert!(test(end - one, end + one));
+        assert!(rules
+            .probe
+            .lock()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .contains("Default replay"));
+        assert!(!test(end + one, end + one * 2));
+    }
 
     fn tone(frames: usize, amp: f32) -> Vec<f32> {
         (0..frames * FRAME)

@@ -545,11 +545,92 @@ pub async fn trigger_save_replay(
 }
 
 #[tauri::command]
-pub async fn toggle_recording(state: State<'_, AppState>) -> Result<String, String> {
+pub fn preview_command(config: AppConfig, text: String) -> Result<String, String> {
+    use truongclips_core::commands::{Action, Matched, Matcher};
+    config.validate().map_err(|e| e.to_string())?;
+    let commands = &config.hotkeys.commands;
+    let matcher = Matcher::new(&config.ai.wake_word_phrase, commands);
+    Ok(match matcher.recognize(&text) {
+        None => "No matching phrase".into(),
+        Some(Matched::Discard) => "Correction · no clip saved".into(),
+        Some(Matched::DefaultReplay) => {
+            format!("Default replay · {}s", config.buffer.duration_secs)
+        }
+        Some(Matched::Custom {
+            index,
+            seconds,
+            offset,
+        }) => {
+            let cmd = &commands[index];
+            if cmd.action == Action::Replay {
+                let (before, after, ago) = cmd.window(seconds, offset);
+                let start = before + ago;
+                let end = if after > ago {
+                    format!("+{}s", after - ago)
+                } else if after == ago {
+                    "now".into()
+                } else {
+                    format!("−{}s", ago - after)
+                };
+                format!(
+                    "{} · −{start}s to {end}{}",
+                    cmd.name,
+                    if start > config.buffer.duration_secs {
+                        " · exceeds replay length"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                cmd.name.clone()
+            }
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn capture_control(
+    state: State<'_, AppState>,
+    action: String,
+    id: Option<String>,
+) -> Result<String, String> {
+    let req = match action.as_str() {
+        "start" => IpcRequest::SetRecording { enabled: true },
+        "stop" => IpcRequest::SetRecording { enabled: false },
+        "test" => IpcRequest::TestVoice,
+        "undo" => IpcRequest::UndoSave {
+            id: id.ok_or("Missing save id")?,
+        },
+        "protect" => IpcRequest::ProtectSave {
+            clip_id: id.ok_or("Missing clip id")?,
+        },
+        _ => return Err("Unknown capture action".into()),
+    };
     match ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
-        &IpcRequest::ToggleRecording,
-        std::time::Duration::from_secs(60),
+        &req,
+        std::time::Duration::from_secs(if action == "stop" { 300 } else { 30 }),
+    )
+    .await?
+    {
+        IpcResponse::Ack { message } => Ok(message),
+        IpcResponse::Error { message, .. } => Err(message),
+        _ => Err("Unexpected recorder response".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn toggle_recording(
+    state: State<'_, AppState>,
+    enabled: Option<bool>,
+) -> Result<String, String> {
+    let request = enabled.map_or(IpcRequest::ToggleRecording, |enabled| {
+        IpcRequest::SetRecording { enabled }
+    });
+    match ipc_client::send_request_with_timeout(
+        state.ipc_endpoint(),
+        &request,
+        std::time::Duration::from_secs(if enabled == Some(false) { 300 } else { 60 }),
     )
     .await?
     {
@@ -4277,6 +4358,23 @@ fn platform_detector() -> Box<dyn AppDetector> {
     }
 }
 
+/// Observe only the OS change counter, never the contents of the clipboard.
+#[tauri::command]
+pub fn clipboard_revision() -> Option<i64> {
+    #[cfg(windows)]
+    {
+        truongclips_platform_win::clipboard::revision()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(truongclips_platform_mac::clipboard::revision())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// Where "Copy for Discord" saves its file: a `Discord` folder inside the clips folder.
 #[tauri::command]
 pub async fn discord_copy_path(
@@ -4310,7 +4408,16 @@ pub async fn discord_copy_path(
 /// Discord (or a chat, email or folder) as an attachment. Restricted strictly to allowlisted media
 /// extensions belonging to library clips, exports, or the configured clips folder.
 #[tauri::command]
-pub async fn copy_file_to_clipboard(app: AppHandle, path: String) -> Result<(), String> {
+pub async fn copy_file_to_clipboard(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    path: String,
+    expected: Option<i64>,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let owner = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
     tokio::task::spawn_blocking(move || {
         let file = validate_media_input_path(&path)?;
         let ext_ok = file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -4336,27 +4443,23 @@ pub async fn copy_file_to_clipboard(app: AppHandle, path: String) -> Result<(), 
         if !is_allowed_user_artifact_path(&st, &file)? {
             return Err("Only library clips and exports can be copied to the clipboard.".into());
         }
-        copy_file_to_clipboard_blocking(&file)
+        #[cfg(target_os = "windows")]
+        {
+            truongclips_platform_win::clipboard::copy_file(&file, owner, expected)
+                .map_err(String::from)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            truongclips_platform_mac::clipboard::copy_file(&file, expected).map_err(String::from)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = expected;
+            Err("Copying files works on Windows and Mac.".into())
+        }
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-#[cfg(target_os = "windows")]
-fn copy_file_to_clipboard_blocking(file: &Path) -> Result<(), String> {
-    truongclips_platform_win::copy_file_to_clipboard(file)
-        .map_err(|_| "Couldn't copy the file. Try again.".to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn copy_file_to_clipboard_blocking(file: &Path) -> Result<(), String> {
-    truongclips_platform_mac::copy_file_to_clipboard(file)
-        .map_err(|_| "Couldn't copy the file. Try again.".to_string())
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn copy_file_to_clipboard_blocking(_file: &Path) -> Result<(), String> {
-    Err("Copying files works on Windows and Mac.".into())
 }
 
 #[cfg(test)]

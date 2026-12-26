@@ -4514,7 +4514,7 @@ dependencies = [
 
 [[package]]
 name = "truongclips"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "objc2",
@@ -4543,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "truongclips-ai-local"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "bzip2",
  "futures-util",
@@ -4560,7 +4560,7 @@ dependencies = [
 
 [[package]]
 name = "truongclips-capture-traits"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4569,7 +4569,7 @@ dependencies = [
 
 [[package]]
 name = "truongclips-core"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "directories",
@@ -4586,7 +4586,7 @@ dependencies = [
 
 [[package]]
 name = "truongclips-daemon"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4601,12 +4601,13 @@ dependencies = [
  "truongclips-media",
  "truongclips-platform-mac",
  "truongclips-platform-win",
+ "uuid",
  "windows",
 ]
 
 [[package]]
 name = "truongclips-media"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4618,11 +4619,13 @@ dependencies = [
 
 [[package]]
 name = "truongclips-platform-mac"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "block2",
  "libc",
  "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "serde_json",
  "truongclips-capture-traits",
  "truongclips-core",
@@ -4630,7 +4633,7 @@ dependencies = [
 
 [[package]]
 name = "truongclips-platform-win"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "truongclips-capture-traits",
  "truongclips-core",

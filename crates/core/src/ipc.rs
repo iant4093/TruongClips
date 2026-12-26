@@ -100,6 +100,36 @@ pub struct CompetingRecorderSummary {
     pub pid: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavePhase {
+    Collecting,
+    Preparing,
+    Queued,
+    Saving,
+    Finishing,
+    Indexing,
+    Ready,
+    Failed,
+    Canceled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveStatus {
+    pub id: String,
+    pub game: String,
+    pub created_ms: i64,
+    pub session: bool,
+    pub phase: SavePhase,
+    pub requested_secs: u32,
+    pub wait_ms: u64,
+    pub remaining_ms: u64,
+    pub can_undo: bool,
+    pub clip_id: Option<String>,
+    pub file_path: Option<String>,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub protocol_version: u32,
@@ -134,6 +164,20 @@ pub struct DaemonStatus {
     /// True while the daemon is actively staging/remuxing a triggered Save Replay clip.
     #[serde(default)]
     pub saving_replay: bool,
+    #[serde(default)]
+    pub saves: Vec<SaveStatus>,
+    #[serde(default)]
+    pub last_indexed_id: Option<String>,
+    #[serde(default)]
+    pub recording_secs: Option<u64>,
+    #[serde(default)]
+    pub recording_bytes: u64,
+    #[serde(default)]
+    pub recording_transition: bool,
+    #[serde(default)]
+    pub replay_pause: Option<String>,
+    #[serde(default)]
+    pub voice_test: Option<(u64, Option<String>)>,
     /// True on macOS when the daemon lacks Screen Recording permission and is waiting before
     /// starting capture (so the UI can explain why the buffer is empty instead of looking stuck).
     #[serde(default)]
@@ -156,6 +200,10 @@ pub enum IpcRequest {
     ReloadConfig,
     TriggerSaveReplay { tag: Option<String> },
     ToggleRecording,
+    SetRecording { enabled: bool },
+    UndoSave { id: String },
+    ProtectSave { clip_id: String },
+    TestVoice,
     SetReplayEnabled { enabled: bool },
     SetPrivacyMode { enabled: bool },
     DropBookmark { note: String, source: String },

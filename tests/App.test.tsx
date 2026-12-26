@@ -128,6 +128,8 @@ describe('TruongClips Studio Shell', () => {
     const view = render(<App />);
     const runtime = vi.spyOn(api, 'isTauriRuntime');
     const path = vi.spyOn(api, 'discordCopyPath');
+    const revision = vi.spyOn(api, 'clipboardRevision').mockResolvedValue(14);
+    const jobs = vi.spyOn(api, 'listExportJobs').mockResolvedValue([]);
     const copy = vi.spyOn(api, 'copyFileToClipboard');
     const encode = vi.spyOn(api, 'enqueueAndRunExport');
     const cancel = vi.spyOn(api, 'cancelExport');
@@ -168,16 +170,17 @@ describe('TruongClips Studio Shell', () => {
       );
       expect(cancel).toHaveBeenCalledWith(encode.mock.calls[0][0]);
       expect(copy).not.toHaveBeenCalled();
-      expect(refreshLibrary).toHaveBeenCalledOnce();
+      expect(jobs).toHaveBeenCalledOnce();
+      expect(refreshLibrary).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
-      await waitFor(() => expect(copy).toHaveBeenCalledWith('C:/Discord.mp4'));
+      await waitFor(() => expect(copy).toHaveBeenCalledWith('C:/Discord.mp4', 14));
       fireEvent.click(await screen.findByRole('button', { name: 'Retry clipboard copy' }));
       await waitFor(() => expect(copy).toHaveBeenCalledTimes(2));
       expect(encode).toHaveBeenCalledTimes(2);
       expect(encode.mock.calls[1][0]).not.toBe(encode.mock.calls[0][0]);
       expect(screen.getByRole('button', { name: 'Export Clip' })).toBeEnabled();
     } finally {
-      for (const spy of [runtime, path, copy, encode, cancel]) spy.mockRestore();
+      for (const spy of [runtime, path, copy, encode, cancel, revision, jobs]) spy.mockRestore();
       view.unmount();
       useStudioStore.setState(previous, true);
     }
@@ -241,10 +244,15 @@ describe('TruongClips Studio Shell', () => {
 
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText(/Recording Counter-Strike 2/)).toBeInTheDocument();
+      expect(screen.getByText(/Counter-Strike 2/)).toBeInTheDocument();
     });
-    expect(screen.getByText('NVIDIA RTX 4080')).toBeInTheDocument();
-    expect(screen.getAllByText('Ready').length).toBeGreaterThan(0);
+    expect(screen.getByText(/NVIDIA RTX 4080/)).toHaveTextContent('NVENC');
+    expect(screen.getByRole('button', { name: 'Start recording' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Save last 12s' })).toBeEnabled();
+    expect(screen.getByRole('progressbar', { name: 'Available replay' })).toHaveAttribute(
+      'value',
+      '12.5',
+    );
   });
 
   it('shows macOS Post-Update TCC re-grant modal when recommended', async () => {
@@ -376,7 +384,7 @@ describe('TruongClips Studio Shell', () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     await waitFor(() => {
-      expect(screen.getByText('Save a replay when I say')).toBeInTheDocument();
+      expect(screen.getByText('Voice activation')).toBeInTheDocument();
     });
     expect(screen.getByLabelText('Voice chat apps (separated audio track)')).toBeInTheDocument();
   });

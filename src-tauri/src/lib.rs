@@ -767,6 +767,15 @@ pub fn run() {
                     if !notify {
                         continue;
                     }
+                    let indexed = status.last_indexed_id;
+                    if indexed.is_some()
+                        && status.saves.iter().any(|s| {
+                            s.clip_id == indexed
+                                && s.phase == truongclips_core::ipc::SavePhase::Canceled
+                        })
+                    {
+                        continue;
+                    }
                     let (toast_enabled, toast_secs) =
                         match AppConfig::load_or_default(st.config_path()) {
                             Ok(c) => (
@@ -792,7 +801,14 @@ pub fn run() {
                     let newest_opt = tokio::task::spawn_blocking(move || {
                         let st = fetch_app.try_state::<AppState>()?;
                         let db = st.db().lock().ok()?;
-                        db.newest_active_clip().ok().flatten()
+                        if let Some(id) = indexed {
+                            db.get_clip(&id)
+                                .ok()
+                                .flatten()
+                                .filter(|c| c.deleted_at.is_none())
+                        } else {
+                            db.newest_active_clip().ok().flatten()
+                        }
                     })
                     .await
                     .ok()
@@ -838,6 +854,9 @@ pub fn run() {
             commands::ping_daemon,
             commands::trigger_save_replay,
             commands::toggle_recording,
+            commands::capture_control,
+            commands::clipboard_revision,
+            commands::preview_command,
             commands::set_replay_enabled,
             commands::set_privacy_mode,
             commands::drop_bookmark_live,
@@ -954,6 +973,9 @@ async fn clips_busy_reason(app: tauri::AppHandle) -> Option<String> {
     .await;
     match status {
         Ok(truongclips_core::IpcResponse::Status(status)) => {
+            if status.recording_transition {
+                return Some("A recording is starting or finishing".into());
+            }
             if status.saving_replay {
                 return Some("A replay clip is being saved".into());
             }

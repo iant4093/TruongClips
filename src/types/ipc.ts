@@ -90,7 +90,49 @@ export interface CompetingRecorderSummary {
   pid: number;
 }
 
+export type CaptureCommand = {
+  name: string;
+  enabled: boolean;
+  phrases: string[];
+  shortcut: string;
+  action: 'replay' | 'undo' | 'bookmark' | 'start' | 'stop' | 'mute';
+  before_secs: number;
+  after_secs: number;
+  offset_secs: number;
+  favorite: boolean;
+  collection_id: string | null;
+};
+
+export interface SaveStatus {
+  id: string;
+  game: string;
+  created_ms: number;
+  session: boolean;
+  phase:
+    | 'collecting'
+    | 'preparing'
+    | 'queued'
+    | 'saving'
+    | 'finishing'
+    | 'indexing'
+    | 'ready'
+    | 'failed'
+    | 'canceled';
+  requested_secs: number;
+  wait_ms: number;
+  remaining_ms: number;
+  can_undo: boolean;
+  clip_id: string | null;
+  file_path: string | null;
+  detail: string | null;
+}
 export interface DaemonStatus {
+  saves?: SaveStatus[];
+  recording_secs?: number | null;
+  recording_bytes?: number;
+  recording_transition?: boolean;
+  replay_pause?: string | null;
+  voice_test?: [number, string | null] | null;
   protocol_version: number;
   daemon_version: string;
   pid: number;
@@ -384,6 +426,8 @@ export interface AppConfig {
   last_page?: string | null;
   output_dir: string;
   naming_template: string;
+  separate_recordings?: boolean;
+  recording_name?: string;
   nvidia_folder_structure: boolean;
   trash_retention_days: number;
   recording: {
@@ -419,6 +463,8 @@ export interface AppConfig {
     music_apps: string[];
   };
   hotkeys: {
+    commands?: CaptureCommand[];
+    undo_seconds?: number;
     save_replay: string;
     toggle_recording: string;
     drop_bookmark: string;

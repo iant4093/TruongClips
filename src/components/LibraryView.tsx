@@ -1,3 +1,5 @@
+import { SaveCards, UndoVoiceSave, pending } from './SaveCards';
+import { Share2 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -365,6 +367,19 @@ export const LibraryView: React.FC = () => {
     })),
   );
 
+  const hasPending = useStudioStore(
+    (s) => s.pendingReplayRequests > 0 || s.daemonStatus?.saves?.some(pending) === true,
+  );
+  const share = (id: string) => {
+    const studio = useStudioStore.getState();
+    if (studio.shareClipId && studio.shareClipId !== id) {
+      studio.pushToast('info', 'Finish or cancel the current share first.');
+      return;
+    }
+    if (studio.daemonConnected && studio.config?.ai.wake_word_enabled)
+      void api.captureControl('protect', id).catch(() => {});
+    useStudioStore.setState({ shareClipId: id });
+  };
   const unseenSet = useMemo(() => new Set(unseenClipIds), [unseenClipIds]);
   const highlightedNewSet = useMemo(() => new Set(highlightedNewClipIds), [highlightedNewClipIds]);
   const [windowVisible, setWindowVisible] = useState(() => !document.hidden);
@@ -1575,40 +1590,47 @@ export const LibraryView: React.FC = () => {
         </div>
       )}
 
-      {filteredClips.length === 0 ? (
-        <div className="empty-state">
-          <Film size={28} />
-          <div className="empty-state-title">
-            {clips.length === 0
-              ? 'No clips yet'
-              : activeCollection && collectionIds?.size === 0
-                ? 'This collection is empty'
-                : favoritesOnly && !clips.some((c) => c.is_favorite)
-                  ? 'No favorites yet'
-                  : 'No clips match'}
-          </div>
-          <div className="empty-state-description">
-            {clips.length === 0
-              ? saveHint
-                ? `${saveHint}.`
-                : 'Press Save Replay to save what just happened.'
-              : activeCollection && collectionIds?.size === 0
-                ? 'Tick clips in Clips, then choose Add to collection.'
-                : favoritesOnly && !clips.some((c) => c.is_favorite)
-                  ? 'Star a clip to add it here.'
-                  : 'Try another search or adjust your filters.'}
-          </div>
-          {activeFilterChips.length > 0 && (
-            <button
-              type="button"
-              className="button"
-              style={{ marginTop: 12 }}
-              onClick={clearAllFilters}
-            >
-              <RotateCcw size={12} /> Reset filters
-            </button>
-          )}
+      {(filteredClips.length === 0 || groupBy !== 'none') && (
+        <div className="grid-3 saving-grid">
+          <SaveCards />
         </div>
+      )}
+      {filteredClips.length === 0 ? (
+        hasPending ? null : (
+          <div className="empty-state">
+            <Film size={28} />
+            <div className="empty-state-title">
+              {clips.length === 0
+                ? 'No clips yet'
+                : activeCollection && collectionIds?.size === 0
+                  ? 'This collection is empty'
+                  : favoritesOnly && !clips.some((c) => c.is_favorite)
+                    ? 'No favorites yet'
+                    : 'No clips match'}
+            </div>
+            <div className="empty-state-description">
+              {clips.length === 0
+                ? saveHint
+                  ? `${saveHint}.`
+                  : 'Press Save Replay to save what just happened.'
+                : activeCollection && collectionIds?.size === 0
+                  ? 'Tick clips in Clips, then choose Add to collection.'
+                  : favoritesOnly && !clips.some((c) => c.is_favorite)
+                    ? 'Star a clip to add it here.'
+                    : 'Try another search or adjust your filters.'}
+            </div>
+            {activeFilterChips.length > 0 && (
+              <button
+                type="button"
+                className="button"
+                style={{ marginTop: 12 }}
+                onClick={clearAllFilters}
+              >
+                <RotateCcw size={12} /> Reset filters
+              </button>
+            )}
+          </div>
+        )
       ) : (
         <div className="stack-md">
           {grouped.map(([sectionTitle, list]) => (
@@ -1619,6 +1641,7 @@ export const LibraryView: React.FC = () => {
                 </div>
               )}
               <div className="grid-3">
+                {groupBy === 'none' && <SaveCards />}
                 {list.map((clip) => {
                   const displayTitle = clip.title?.trim() || clip.game_name;
                   const isRenamed = Boolean(
@@ -1671,6 +1694,22 @@ export const LibraryView: React.FC = () => {
                         }}
                       >
                         {windowVisible && <ClipThumb clip={clip} />}
+                        {!inSelectMode && !isRenamingThis && (
+                          <>
+                            <button
+                              type="button"
+                              className="thumb-action share-action"
+                              aria-label={'Quick Share ' + displayTitle}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                share(clip.id);
+                              }}
+                            >
+                              <Share2 size={13} /> Quick Share
+                            </button>
+                            <UndoVoiceSave clipId={clip.id} />
+                          </>
+                        )}
                         {unseenSet.has(clip.id) && (
                           <NewClipSeenSentinel
                             clipId={clip.id}

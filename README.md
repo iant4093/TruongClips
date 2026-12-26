@@ -14,17 +14,34 @@ Instant replay, a clip library and a simple editor for games and your screen, on
 
 </div>
 
-TruongClips keeps the last few minutes of your screen and audio ready, so a hotkey or saying "clip that" saves what just happened. Recording runs in a small background helper (about 15–20 MB of RAM, almost no CPU when idle); the editor only opens when you want it. It only uses the system's own screen and audio capture, with no game hooks or drivers, so it is safe with anti-cheat.
+TruongClips keeps the last few minutes of your screen and audio ready. Press your replay shortcut or say “Clip that” to save what just happened. Voice activation is optional and runs locally.
 
-## Features
+## Using TruongClips 2.0
 
-- **Instant replay:** RAM or crash-safe disk buffer, screen-size recording up to 4K, true constant frame rate `.mp4`, and a pause when the disk runs low.
-- **Hardware encoding:** NVIDIA NVENC, AMD AMF, Intel QSV and Apple VideoToolbox, with a CPU fallback.
-- **Audio:** game, voice chat and mic on separate tracks, with per-track volume, mute, sync nudge, ducking, -14 LUFS normalize and a privacy mode.
-- **Library:** SQLite (WAL, FTS5) with sessions, collections, friend tags, drive matching and a Recently Deleted trash.
-- **Editor:** trim, middle cuts, bookmarks, crop presets, lossless Smart Cut and a montage stitcher.
-- **Export:** cancellable exports, Discord 10 / 25 / 50 MB presets with one-click copy even while a game is open, HDR to SDR.
-- **Voice and captions:** "Clip that" wake word and offline captions with Whisper (`whisper.cpp`), downloaded only if you want them.
+**Recorder** has separate controls for Instant Replay and Screen Recording. Use **Save last** for a moment that already happened. Choose **Start recording** for a new session and **Stop & Save** to finish it. On Mac, replay pauses during a session and resumes afterward if it was on. The two modes share the same source, audio, quality and HDR settings. Under **Settings → Screen Recording**, you can give sessions a separate folder and file name.
+
+**Settings → Commands** lets you add phrases, aliases and shortcuts. The existing phrase, post-roll and shortcuts carry over on upgrade. Add only the commands you want, then save the settings. You can test a typed phrase first. For a microphone test, turn on voice activation, wait for **Test active** and speak. Voice actions are suspended during the 12-second test.
+
+| Optional example | What happens |
+|---|---|
+| Save the clutch | Saves 45 seconds before the command and 5 seconds of reactions. You can mark the replay as a favorite or file it in a collection. |
+| Clip last 30 seconds | With the “Last duration” template, saves the 30 seconds ending at the command. |
+| Clip 30 seconds ago | With the “Earlier moment” template, saves from 45 seconds ago to 15 seconds ago. If the moment is outside the buffer, the app tells you. |
+| Scratch that | With Undo enabled, cancels the latest eligible voice replay or moves it to Recently Deleted. The default window is 15 seconds. |
+
+Other actions include bookmarks, separate start and stop commands and muting the microphone. Voice needs an active microphone feed. Use the app or a hotkey to unmute. Voice undo cannot delete a standalone recording, a manual save or a replay you have already opened for editing or sharing.
+
+**Clips** shows each save as it progresses. A countdown means the recorder is still capturing reactions. If the file is on disk but waiting for the library, use **Show file** to find it. Indexing retries automatically. You can cancel a replay independently while other saves finish.
+
+**Quick Share** opens from the clip card. Choose the full edit, the last 15 or 30 seconds, or a custom range. The range follows the saved trim and cuts. Select the tracks to include and choose 10, 25 or 50 MB. A combined track cannot isolate voices. Muting audio leaves captions visible. Choose **Copy for Discord** to prepare an MP4 for pasting, or **Save a copy** to pick a destination. Discord copies convert HDR to SDR and leave the original and your saved edit unchanged. If you copy something else during export, use **Copy again** when you're ready.
+
+## Capture and editing
+
+- Hardware encoding with NVIDIA NVENC, AMD AMF, Intel QSV and Apple VideoToolbox, plus a CPU fallback.
+- Replay buffering up to an hour with a disk space safeguard. Saving reuses the captured streams.
+- Separate game, voice chat, system and mic audio with per-track levels, mute, sync adjustment, ducking and loudness normalization.
+- Clip search, collections, tags, drive matching and Recently Deleted.
+- Trim, middle cuts, crop presets, lossless Smart Cut, offline captions and montage stitching.
 
 ## Install
 
@@ -53,6 +70,6 @@ npm test                         # Vitest
 cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
-CI runs the same checks and builds both installers on every push. Releases are published by running **CI** on `main` with **publish** on; installed apps update from that release.
+CI checks code changes on `main` and pull requests and builds both installers. Run **CI** on `main` with **publish** enabled to release the tested build to installed apps.
 
 TruongClips is licensed under the [GNU General Public License v3.0](LICENSE).

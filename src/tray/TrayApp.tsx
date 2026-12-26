@@ -8,7 +8,7 @@ import {
   toggleRecording,
   triggerSaveReplay,
 } from '../lib/tauri';
-import { formatSeconds } from '../lib/format';
+import { formatSeconds, formatClock } from '../lib/format';
 import type { DaemonConnectionResult } from '../types/ipc';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -105,7 +105,13 @@ export const TrayApp: React.FC = () => {
             <button
               type="button"
               className="button"
-              disabled={busy || !status || !replayOn || status.saving_replay === true}
+              disabled={
+                busy ||
+                !status ||
+                !replayOn ||
+                !!status.replay_pause ||
+                status.saving_replay === true
+              }
               onClick={() => void run(() => triggerSaveReplay())}
             >
               <Save size={13} />
@@ -125,11 +131,22 @@ export const TrayApp: React.FC = () => {
             <button
               type="button"
               className="button"
-              disabled={busy || !status}
-              onClick={() => void run(() => toggleRecording())}
+              disabled={
+                busy ||
+                !status ||
+                status.recording_transition ||
+                (!recording && (permBlocked || !!status.replay_pause))
+              }
+              onClick={() => void run(() => toggleRecording(!recording))}
             >
               {recording ? <Square size={13} /> : <Circle size={13} />}
-              <span>{recording ? 'Stop Recording' : 'Record Session'}</span>
+              <span>
+                {recording
+                  ? 'Stop & Save · ' + formatClock((status?.recording_secs ?? 0) * 1000)
+                  : status?.recording_transition
+                    ? 'Please wait…'
+                    : 'Start recording'}
+              </span>
             </button>
           </MiniActions>
         </>

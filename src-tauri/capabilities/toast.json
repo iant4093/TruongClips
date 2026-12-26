@@ -20,6 +20,7 @@
     "allow-enqueue-and-run-export",
     "allow-cancel-export",
     "allow-copy-file-to-clipboard",
+    "allow-clipboard-revision",
     "allow-get-theme",
     "allow-log-error"
   ]

@@ -1,3 +1,5 @@
+import { SaveActivity } from './components/SaveCards';
+import { QuickShareHost } from './components/QuickShare';
 import React, { useEffect } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
@@ -27,7 +29,7 @@ import {
   isWindowsPlatform,
   WindowsCaptionButtons,
 } from './components/WindowControls';
-import { displayHotkey, formatSeconds } from './lib/format';
+import { displayHotkey, formatSeconds, formatClock } from './lib/format';
 import * as api from './lib/tauri';
 import { isTauriRuntime } from './lib/tauri';
 import { useStudioStore, type StudioView } from './store/useStudioStore';
@@ -134,6 +136,8 @@ export const App: React.FC = () => {
     dismissMacPostUpdateModal,
     pushToast,
     triggerSaveReplay,
+    toggleRecording,
+    recordingBusy,
     config,
   } = useStudioStore();
 
@@ -226,6 +230,7 @@ export const App: React.FC = () => {
         syncHighlightedNewClips();
       } else {
         lastFocusRefresh = Date.now();
+        void refreshDaemon();
         void refreshLibrary();
         if (useStudioStore.getState().appInfo?.platform === 'mac_os') {
           void refreshMacPermissions();
@@ -238,7 +243,7 @@ export const App: React.FC = () => {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [refreshLibrary, refreshMacPermissions, syncHighlightedNewClips]);
+  }, [refreshDaemon, refreshLibrary, refreshMacPermissions, syncHighlightedNewClips]);
 
   // React immediately when the corner post-clip toast requests opening a clip or when background
   // saves finish while the main window is open.
@@ -507,9 +512,11 @@ export const App: React.FC = () => {
                         ? 'Off'
                         : permBlocked
                           ? 'Waiting'
-                          : !replayOn
-                            ? 'Off'
-                            : `Last ${formatSeconds(daemonStatus.buffer.target_secs)}`}
+                          : daemonStatus.replay_pause
+                            ? 'Paused'
+                            : !replayOn
+                              ? 'Off'
+                              : `Last ${formatSeconds(daemonStatus.buffer.target_secs)}`}
                     </span>
                   </div>
                   <div className="resource-row">
@@ -549,15 +556,25 @@ export const App: React.FC = () => {
                 Recorder off
               </button>
             )}
-            {daemonStatus?.saving_replay && (
-              <span className="badge badge-info" role="status" aria-live="polite">
-                Saving replay…
-              </span>
+            {daemonStatus?.state === 'recording_session' && (
+              <button
+                className="button stop-mini"
+                disabled={recordingBusy}
+                onClick={() => void toggleRecording()}
+              >
+                <span className="record-dot" />
+                {formatClock((daemonStatus.recording_secs ?? 0) * 1000)} · Stop &amp; Save
+              </button>
             )}
+            <SaveActivity />
             <button
               type="button"
               className="button button-primary"
-              disabled={!daemonConnected || daemonStatus?.replay_enabled === false}
+              disabled={
+                !daemonConnected ||
+                !!daemonStatus?.replay_pause ||
+                daemonStatus?.replay_enabled === false
+              }
               title={
                 daemonStatus?.replay_enabled === false
                   ? 'Turn Instant Replay on in the Recorder tab first'
@@ -587,6 +604,7 @@ export const App: React.FC = () => {
         </div>
       </div>
 
+      <QuickShareHost />
       {/* macOS Post-Update / Fresh-Install Ad-Hoc TCC Re-Grant Modal */}
       {macPermissions?.post_update_regrant_recommended && (
         <div

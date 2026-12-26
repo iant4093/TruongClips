@@ -3,8 +3,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Check, Copy, Film, Pencil, Scissors, Star, X } from 'lucide-react';
 import * as api from '../lib/tauri';
-import { useClipExport } from '../lib/useClipExport';
-import type { ClipEditPayload, ClipRecord, ClipTrackMeta } from '../types/ipc';
+import { copyPreparedFile, useClipExport } from '../lib/useClipExport';
+import type { ClipRecord } from '../types/ipc';
+import { parseClipTracks, defaultEdit, restoreEdit } from '../lib/clipEdit';
 
 interface ToastPayload {
   clip: ClipRecord;
@@ -17,41 +18,6 @@ function formatDuration(ms: number): string {
   return `${m}:${String(s % 60).padStart(2, '0')}`;
 }
 
-function defaultExportEdit(clip: ClipRecord): ClipEditPayload {
-  let tracks: ClipTrackMeta[] = [];
-  try {
-    const parsed: unknown = JSON.parse(clip.tracks_json);
-    if (Array.isArray(parsed)) tracks = parsed as ClipTrackMeta[];
-  } catch {
-    tracks = [];
-  }
-  const hasMix = tracks.some((t) => t.role === 'mix') && tracks.length > 1;
-  return {
-    trim_start_ms: 0,
-    trim_end_ms: clip.duration_ms > 0 ? clip.duration_ms : null,
-    middle_cuts: [],
-    tracks: tracks.map((t) => ({
-      track_index: t.index,
-      volume: 1.0,
-      muted: hasMix && t.role === 'mix',
-      sync_offset_ms: 0,
-      fade_in_ms: 0,
-      fade_out_ms: 0,
-      spot_mutes: [],
-    })),
-    crop: { preset: 'none', x: 0, y: 0, width: 1, height: 1, zoom: 1 },
-    auto_normalize_lufs: null,
-    ducking: {
-      enabled: false,
-      trigger_track_index: 0,
-      target_track_index: 0,
-      attenuation_db: -8,
-    },
-    hdr_to_sdr: clip.is_hdr,
-    burn_captions: false,
-  };
-}
-
 export const ClipToastApp: React.FC = () => {
   const [clip, setClip] = useState<ClipRecord | null>(null);
   const [durationMs, setDurationMs] = useState(6000);
@@ -60,7 +26,9 @@ export const ClipToastApp: React.FC = () => {
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
   const clipExport = useClipExport();
-  const [discordState, setDiscordState] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
+  const [discordState, setDiscordState] = useState<
+    'idle' | 'copying' | 'copied' | 'ready' | 'error'
+  >('idle');
   const [progress, setProgress] = useState(100);
   const remainingRef = useRef(6000);
   const retryFile = useRef<string | null>(null);
@@ -182,12 +150,26 @@ export const ClipToastApp: React.FC = () => {
     setDiscordState('copying');
     try {
       let file = retryFile.current;
+      let revision: number | null | undefined;
       if (!file) {
+        revision = await api.clipboardRevision().catch(() => null);
+        const tracks = parseClipTracks(clip.tracks_json);
+        const base = defaultEdit(clip.duration_ms, tracks);
+        const saved = await api.getClipEdit(clip.id);
+        const edit = saved ? restoreEdit(saved, tracks, base) : base;
         const out = await api.discordCopyPath(clip.game_name);
-        file = await clipExport.run(clip.id, 'discord10_mb', out, defaultExportEdit(clip));
+        if (seq !== payloadSeq.current) return;
+        file = await clipExport.run(clip.id, 'discord10_mb', out, edit);
       }
-      if (seq === payloadSeq.current) retryFile.current = file;
-      await api.copyFileToClipboard(file);
+      if (seq !== payloadSeq.current) return;
+      retryFile.current = file;
+      if (!(await copyPreparedFile(file, revision))) {
+        if (seq === payloadSeq.current) {
+          setDiscordState('ready');
+          remainingRef.current = 10000;
+        }
+        return;
+      }
       if (seq !== payloadSeq.current) return;
       retryFile.current = null;
       setDiscordState('copied');
@@ -310,9 +292,11 @@ export const ClipToastApp: React.FC = () => {
               ? 'Copying…'
               : discordState === 'copied'
                 ? 'Copied!'
-                : discordState === 'error'
-                  ? 'Retry'
-                  : 'Discord'}
+                : discordState === 'ready'
+                  ? 'Copy'
+                  : discordState === 'error'
+                    ? 'Retry'
+                    : 'Discord'}
         </button>
       </div>
 

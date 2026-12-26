@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 #[derive(Default, Copy, Clone, Debug)]
 pub struct Delivery {
     pub fps: Option<f32>,
+    pub bytes: u64,
     pub dropped: u64,
     pub duplicated: u64,
     pub stalled: bool,
@@ -23,6 +24,7 @@ struct Counters {
 struct History {
     samples: VecDeque<(Instant, Counters)>,
     last_advance: Option<Instant>,
+    bytes: u64,
 }
 impl History {
     fn push(&mut self, now: Instant, c: Counters) {
@@ -52,6 +54,7 @@ impl History {
         let dup = c.duplicated.saturating_sub(base.duplicated);
         let delivered = c.frames.saturating_sub(base.frames).saturating_sub(dup);
         Delivery {
+            bytes: self.bytes,
             fps: (secs >= 0.5).then(|| delivered as f32 / secs),
             dropped: c.dropped.saturating_sub(base.dropped),
             duplicated: dup,
@@ -78,6 +81,7 @@ impl Meter {
             .name("capture-progress".into())
             .spawn(move || {
                 let mut c = Counters::default();
+                let mut bytes = 0;
                 let mut reader = BufReader::new(pipe);
                 let mut buf = Vec::new();
                 loop {
@@ -93,10 +97,12 @@ impl Meter {
                     };
                     if key == "progress" {
                         if let Ok(mut h) = history.lock() {
+                            h.bytes = bytes;
                             h.push(Instant::now(), c);
                         }
                     } else if let Ok(n) = value.trim().parse::<u64>() {
                         match key {
+                            "total_size" => bytes = n,
                             "frame" => c.frames = n,
                             "dup_frames" => c.duplicated = n,
                             "drop_frames" => c.dropped = n,
