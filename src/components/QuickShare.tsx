@@ -7,8 +7,19 @@ import {
   pictureStyle,
 } from '../lib/framing';
 import { FacecamControls, FacecamLayer, useCameraSource } from './Facecam';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Clipboard, Download, Film, FolderOpen, Minus, Play, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  Clipboard,
+  Download,
+  Film,
+  FolderOpen,
+  Minus,
+  Pencil,
+  Play,
+  X,
+} from 'lucide-react';
 import { useStudioStore } from '../store/useStudioStore';
 import { parseClipTracks, shareEdit, shareTimeline } from '../lib/clipEdit';
 import * as api from '../lib/tauri';
@@ -44,7 +55,7 @@ export function QuickShareHost() {
     return (
       <button
         className="share-minimized button"
-        onClick={() => useStudioStore.setState({ shareClipId: null })}
+        onClick={() => useStudioStore.setState({ shareClipId: null, shareMinimized: false })}
       >
         Clip unavailable · Dismiss
       </button>
@@ -57,17 +68,19 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   const openClipInEditor = useStudioStore((s) => s.openClipInEditor);
   const fallback = useStudioStore((s) => s.config?.export.discord_default_target_mb ?? 10);
   const [size, setSize] = useState(() => initialSize(fallback));
-  const [minimized, setMinimized] = useState(false);
+  const minimized = useStudioStore((s) => s.shareMinimized);
+  const [positioning, setPositioning] = useState(false);
   const [edit, setEdit] = useState<ClipEditPayload | null>(null);
   const [from, setFrom] = useState(0);
   const [atEnd, setAtEnd] = useState(false);
   const [to, setTo] = useState(0);
-  const [piece, setPiece] = useState('Full edit');
+  const [piece, setPiece] = useState('Full clip');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
   const [prepared, setPrepared] = useState<(PreparedFile & { key: string }) | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [copyAttempted, setCopyAttempted] = useState(false);
   const inFlight = useRef(false);
   const tracks = useMemo(() => parseClipTracks(clip.tracks_json), [clip.tracks_json]);
   const timeline = useMemo(
@@ -85,8 +98,8 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   const key = JSON.stringify([clip.id, clip.file_size_bytes, preset, edit, from, to]);
   const file = prepared?.key === key ? prepared.path : null;
   const close = () => {
-    if (!inFlight.current) useStudioStore.setState({ shareClipId: null });
-    else setMinimized(true);
+    if (!inFlight.current) useStudioStore.setState({ shareClipId: null, shareMinimized: false });
+    else useStudioStore.setState({ shareMinimized: true });
   };
   const source = useRef<HTMLVideoElement>(null);
   const track = useMemo(() => cameraTrack(clip.health_json), [clip.health_json]);
@@ -102,7 +115,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     setError('');
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (minimized) return;
     const el = dialog.current;
     const layer = pushEscapeLayer();
@@ -152,15 +165,6 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
         ? cameraSample
         : firstMs;
   const sourceTime = sampleMs / 1000;
-  const previewButton = (
-    <button
-      className={track ? 'button' : 'thumb-action share-play'}
-      disabled={!!busy}
-      onClick={() => void run('preview')}
-    >
-      <Play size={14} /> {file ? 'Play export' : 'Prepare & preview'}
-    </button>
-  );
   useEffect(() => {
     if (source.current && !playing && timeline && !minimized)
       source.current.currentTime = sourceTime;
@@ -192,20 +196,19 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     });
   };
   const copy = async (ready: PreparedFile, revision?: number | null) => {
+    setCopyAttempted(true);
     setBusy('Copying to clipboard');
     try {
-      if (await copyPreparedFile(ready, revision)) setNote('Copied. Paste into Discord.');
-      else setNote('Export ready. Click Copy again to replace the current clipboard.');
+      if (await copyPreparedFile(ready, revision)) setNote('Copied to clipboard');
+      else setNote('Use Copy again to replace the current clipboard.');
     } catch (err) {
       if (preparedFileChanged(err)) {
         setPrepared(null);
         setPlaying(false);
-        setError(
-          'The exported file changed or is missing. Click Copy for Discord to prepare a new copy.',
-        );
+        setError('The exported file changed or is missing. Copy for Discord creates a new one.');
         return;
       }
-      setError('Clipboard unavailable. Your export is ready. Try Copy again.');
+      setError('Clipboard unavailable. Try Copy again.');
     }
   };
 
@@ -214,7 +217,8 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     inFlight.current = true;
     setError('');
     setNote('');
-    setBusy('Preparing share');
+    setPositioning(false);
+    setBusy('Preparing export');
     let exported = false;
     try {
       const selection = timeline.range(from, to);
@@ -235,9 +239,9 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
       exported = true;
       const ready = await exporter.run(clip.id, preset, output, selection, true);
       setPrepared({ ...ready, key });
+      setCopyAttempted(false);
       if (mode === 'preview') {
         setPlaying(true);
-        setNote('Preview ready. Copy uses this exact file.');
       }
       if (mode === 'save') setNote('Copy saved.');
       if (mode === 'copy') await copy(ready, revision);
@@ -257,25 +261,49 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     );
   if (minimized)
     return (
-      <button className="button share-minimized" onClick={() => setMinimized(false)}>
+      <button
+        className="button share-minimized"
+        onClick={() => useStudioStore.setState({ shareMinimized: false })}
+      >
         <Film size={14} /> Quick Share · {busy || error || note || clip.game_name}
       </button>
     );
+  const ranges = [
+    { name: 'Full clip', ms: length },
+    ...(length > 15000 ? [{ name: 'Last 15s', ms: 15000 }] : []),
+    ...(length > 30000 ? [{ name: 'Last 30s', ms: 30000 }] : []),
+  ];
+  const title = clip.title?.trim() || clip.game_name;
+  const editCamera = (enabled: boolean) => {
+    if (enabled) setPlaying(false);
+    setPositioning(enabled);
+  };
   return (
     <dialog
-      className="share-drawer"
+      className="share-dialog"
       ref={dialog}
       aria-labelledby="quick-share-title"
       onCancel={(e) => {
         e.preventDefault();
-        close();
+        if (positioning && !busy) setPositioning(false);
+        else close();
+      }}
+      onPointerDown={(e) => {
+        if (e.target !== e.currentTarget || e.button !== 0) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (
+          e.clientX < rect.left ||
+          e.clientX > rect.right ||
+          e.clientY < rect.top ||
+          e.clientY > rect.bottom
+        ) {
+          e.preventDefault();
+          close();
+        }
       }}
     >
-      <div className="share-top">
-        <div>
-          <h2 id="quick-share-title">Quick Share</h2>
-          <div className="path-label muted">{clip.title || clip.game_name}</div>
-        </div>
+      <header className="share-top">
+        <h2 id="quick-share-title">Quick Share</h2>
         <button
           className="icon-button"
           title={busy ? 'Minimize' : 'Close'}
@@ -284,21 +312,23 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
         >
           {busy ? <Minus size={16} /> : <X size={16} />}
         </button>
-      </div>
-      <div className="share-content stack-md">
-        {edit && timeline && (
+      </header>
+      <div className="share-content">
+        {edit && timeline ? (
           <>
-            <div className="share-preview">
-              {playing && file ? (
-                <video
-                  key={file}
-                  controls
-                  autoPlay
-                  src={api.toAssetUrl(file)}
-                  onError={() => setError('Cannot play this file here. Use Show file to open it.')}
-                />
-              ) : (
-                <>
+            <div className="share-media">
+              <div className="share-preview">
+                {playing && file ? (
+                  <video
+                    key={file}
+                    controls
+                    autoPlay
+                    src={api.toAssetUrl(file)}
+                    onError={() =>
+                      setError('Cannot play this file here. Use Show file to open it.')
+                    }
+                  />
+                ) : (
                   <div className="player-picture" style={fitPicture(box)}>
                     <video
                       style={pictureStyle(box, sizePx)}
@@ -316,6 +346,8 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                         key={track.id}
                         track={track}
                         size={box}
+                        editing={positioning}
+                        onEdit={editCamera}
                         url={camera.url}
                         source={source}
                         value={edit.facecam}
@@ -325,39 +357,179 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                       />
                     )}
                   </div>
-                  {!track && previewButton}
-                </>
-              )}
+                )}
+              </div>
+              <div className="share-caption">
+                <div>
+                  <strong className="path-label" title={title}>
+                    {title}
+                  </strong>
+                  <div className="muted tabular">
+                    {formatDuration(to - from)} · MP4{clip.is_hdr ? ' · HDR → SDR' : ''}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={!!busy}
+                  title={
+                    playing
+                      ? 'Return to the source frame'
+                      : file
+                        ? 'Play the exported file'
+                        : 'Save a preview in your Discord exports folder'
+                  }
+                  onClick={() => {
+                    if (playing) setPlaying(false);
+                    else void run('preview');
+                  }}
+                >
+                  {playing ? <ArrowLeft size={14} /> : <Play size={14} />}
+                  {playing ? 'Back' : file ? 'Play export' : 'Preview'}
+                </button>
+              </div>
+              {!playing &&
+                track &&
+                edit.facecam?.visible &&
+                (cameraSample === null ? (
+                  <span className="muted">No facecam in this range.</span>
+                ) : (
+                  sampleMs - firstMs >= 1000 &&
+                  !atEnd && <span className="muted">Showing the first facecam frame.</span>
+                ))}
             </div>
-            <div className={'muted share-tip' + (track ? ' share-layer-tip' : '')}>
-              {track &&
-                (playing ? (
+            <fieldset disabled={!!busy} className="share-controls">
+              <div className="share-option">
+                <div className="row-between">
+                  <strong id="share-range-title">Range</strong>
+                  {piece !== 'Custom' && (
+                    <span className="tabular muted">
+                      {formatClock(from)} – {formatClock(to)}
+                    </span>
+                  )}
+                </div>
+                <div className="segmented-control" role="group" aria-labelledby="share-range-title">
+                  {ranges.map(({ name, ms }) => (
+                    <button
+                      type="button"
+                      className="button"
+                      aria-pressed={piece === name}
+                      key={name}
+                      onClick={() => range(length - ms, length, name)}
+                    >
+                      {name}
+                    </button>
+                  ))}
                   <button
                     type="button"
                     className="button"
-                    disabled={!!busy}
-                    onClick={() => setPlaying(false)}
+                    aria-pressed={piece === 'Custom'}
+                    onClick={() => setPiece('Custom')}
                   >
-                    Back to framing
+                    Custom
                   </button>
+                </div>
+                {piece === 'Custom' && (
+                  <div className="share-sliders">
+                    <label>
+                      Start
+                      <input
+                        className="studio-range"
+                        type="range"
+                        min={0}
+                        max={length}
+                        step={1}
+                        value={from}
+                        onChange={(e) => range(Math.min(to - 200, Number(e.target.value)), to)}
+                      />
+                      <span>{(from / 1000).toFixed(1)}s</span>
+                    </label>
+                    <label>
+                      End
+                      <input
+                        className="studio-range"
+                        type="range"
+                        min={0}
+                        max={length}
+                        step={1}
+                        value={to}
+                        onChange={(e) => range(from, Math.max(from + 200, Number(e.target.value)))}
+                      />
+                      <span>{(to / 1000).toFixed(1)}s</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+              <div className="share-option">
+                <strong id="share-size-title">Size limit</strong>
+                <div className="segmented-control" aria-labelledby="share-size-title" role="group">
+                  {sizes.map((n) => (
+                    <button
+                      type="button"
+                      className="button"
+                      key={n}
+                      aria-pressed={size === n}
+                      onClick={() => {
+                        setSize(n);
+                        setPlaying(false);
+                        setNote('');
+                        setError('');
+                        try {
+                          localStorage.setItem(preference, String(n));
+                        } catch {
+                          /* optional preference */
+                        }
+                      }}
+                    >
+                      {n} MB
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="share-option">
+                {tracks.length > 1 && <strong>Audio</strong>}
+                {!tracks.length && <span className="muted">No audio</span>}
+                {mixActive ? (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked
+                      onChange={() => {
+                        const mix = tracks.find((t) => t.role === 'mix');
+                        if (mix) setTrack(mix.index, false);
+                      }}
+                    />
+                    Combined audio <span className="muted">Uncheck to pick tracks</span>
+                  </label>
                 ) : (
-                  previewButton
-                ))}
-              <span>
-                {playing
-                  ? 'Playing the exported copy.'
-                  : track && edit.facecam?.visible
-                    ? cameraSample === null
-                      ? 'No facecam footage in this range.'
-                      : sampleMs !== firstMs && !atEnd
-                        ? 'Showing the first facecam frame. The range is unchanged.'
-                        : 'Preview prepares a copy with this camera position.'
-                    : 'Source frame · Preview prepares a full copy in your Discord exports folder.'}
-              </span>
-            </div>
-            <fieldset disabled={!!busy} className="share-controls">
+                  <div className="share-audio">
+                    {tracks
+                      .filter((t) => !hasMix || t.role !== 'mix')
+                      .map((t) => {
+                        const item = edit.tracks.find((x) => x.track_index === t.index);
+                        return (
+                          <label key={t.index}>
+                            <input
+                              type="checkbox"
+                              disabled={!item}
+                              checked={!!item && !item.muted}
+                              onChange={(e) => setTrack(t.index, e.target.checked)}
+                            />
+                            {tracks.length === 1 ? 'Combined audio' : t.label}
+                          </label>
+                        );
+                      })}
+                  </div>
+                )}
+                {edit.burn_captions && (
+                  <span className="muted">Captions include muted tracks.</span>
+                )}
+              </div>
               {track && edit.facecam && (
                 <FacecamControls
+                  size={box}
+                  editing={positioning}
+                  onEdit={editCamera}
                   compact
                   disabled={!!busy}
                   value={edit.facecam}
@@ -365,145 +537,19 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                   onChange={changeCamera}
                 />
               )}
-              <div className="row-between">
-                <strong>Range</strong>
-                <span className="tabular">
-                  {formatClock(from)} – {formatClock(to)}
-                </span>
-              </div>
-              <div className="share-choices">
-                {['Full edit', 'Last 15s', 'Last 30s', 'Custom'].map((label, i) => (
-                  <button
-                    className="button"
-                    aria-pressed={piece === label}
-                    key={label}
-                    onClick={() =>
-                      i === 3
-                        ? setPiece(label)
-                        : range(Math.max(0, length - [length, 15000, 30000][i]), length, label)
-                    }
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              {piece === 'Custom' && (
-                <div className="share-sliders">
-                  <label>
-                    Start
-                    <input
-                      type="range"
-                      min={0}
-                      max={length}
-                      step={1}
-                      value={from}
-                      onChange={(e) => range(Math.min(to - 200, Number(e.target.value)), to)}
-                    />
-                    {(from / 1000).toFixed(1)}s
-                  </label>
-                  <label>
-                    End
-                    <input
-                      type="range"
-                      min={0}
-                      max={length}
-                      step={1}
-                      value={to}
-                      onChange={(e) => range(from, Math.max(from + 200, Number(e.target.value)))}
-                    />
-                    {(to / 1000).toFixed(1)}s
-                  </label>
-                </div>
-              )}
-              <strong>Include audio</strong>
-              {!tracks.length && <span className="muted">No separate tracks found.</span>}
-              {mixActive ? (
-                <label>
-                  <input
-                    type="checkbox"
-                    checked
-                    onChange={() => {
-                      const mix = tracks.find((t) => t.role === 'mix');
-                      if (mix) setTrack(mix.index, false);
-                    }}
-                  />{' '}
-                  Combined audio · Uncheck to choose separate tracks
-                </label>
-              ) : (
-                <div className="v2-wrap">
-                  {tracks
-                    .filter((t) => !hasMix || t.role !== 'mix')
-                    .map((t) => {
-                      const item = edit.tracks.find((x) => x.track_index === t.index);
-                      return (
-                        <label key={t.index}>
-                          <input
-                            type="checkbox"
-                            disabled={!item}
-                            checked={!!item && !item.muted}
-                            onChange={(e) => setTrack(t.index, e.target.checked)}
-                          />{' '}
-                          {tracks.length === 1 ? 'Combined audio' : t.label}
-                        </label>
-                      );
-                    })}
-                </div>
-              )}
-              {edit.burn_captions && (
-                <span className="muted">Saved captions are included even on muted tracks.</span>
-              )}
-              <strong>Discord size limit</strong>
-              <div className="share-choices">
-                {sizes.map((n) => (
-                  <button
-                    className="button"
-                    key={n}
-                    aria-pressed={size === n}
-                    onClick={() => {
-                      setSize(n);
-                      setPlaying(false);
-                      setNote('');
-                      setError('');
-                      try {
-                        localStorage.setItem(preference, String(n));
-                      } catch {
-                        /* optional preference */
-                      }
-                    }}
-                  >
-                    {n} MB
-                  </button>
-                ))}
-              </div>
-              <span className="muted">
-                {formatDuration(to - from)} · MP4 · {clip.is_hdr ? 'HDR → SDR' : 'SDR'} · Original
-                unchanged
-              </span>
             </fieldset>
           </>
-        )}
-        {error && (
-          <div role="alert" className="error-banner selectable">
-            {error}
-          </div>
-        )}
-        {note && (
-          <div role="status" className="v2-wrap">
-            <Check size={14} /> {note}
-          </div>
-        )}
-        {file && (
-          <button
-            className="capture-link"
-            onClick={() => void api.revealInFolder(file).catch((e) => setError(String(e)))}
-          >
-            <FolderOpen size={13} /> Show file
-          </button>
+        ) : (
+          !error && (
+            <div role="status" className="share-loading muted">
+              Loading clip…
+            </div>
+          )
         )}
       </div>
-      <div className="share-bottom">
+      <footer className="share-bottom">
         {busy ? (
-          <>
+          <div className="share-progress">
             <div className="row-between">
               <span role="status">
                 {exporter.stopping
@@ -521,32 +567,56 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
               )}
             </div>
             <progress aria-label="Preparing export" max={100} value={percent} />
-          </>
-        ) : (
-          <div className="share-choices">
-            <button
-              className="button button-primary"
-              disabled={!edit}
-              onClick={() => void run('copy')}
-            >
-              <Clipboard size={14} /> {file ? 'Copy again' : 'Copy for Discord'}
-            </button>
-            <button className="button" disabled={!edit} onClick={() => void run('save')}>
-              <Download size={14} /> Save a copy
-            </button>
           </div>
+        ) : (
+          <>
+            {(error || note || file) && (
+              <div className="share-feedback">
+                {error ? (
+                  <div role="alert" className="selectable">
+                    {error}
+                  </div>
+                ) : (
+                  note && (
+                    <span role="status">
+                      <Check size={14} /> {note}
+                    </span>
+                  )
+                )}
+                {file && (
+                  <button
+                    className="capture-link"
+                    onClick={() => void api.revealInFolder(file).catch((e) => setError(String(e)))}
+                  >
+                    <FolderOpen size={13} /> Show file
+                  </button>
+                )}
+              </div>
+            )}
+            <div className="share-actions">
+              <button
+                className="button button-quiet"
+                onClick={() => {
+                  close();
+                  openClipInEditor(clip.id);
+                }}
+              >
+                <Pencil size={13} /> Open editor
+              </button>
+              <button className="button" disabled={!edit} onClick={() => void run('save')}>
+                <Download size={14} /> Save a copy
+              </button>
+              <button
+                className="button button-primary"
+                disabled={!edit}
+                onClick={() => void run('copy')}
+              >
+                <Clipboard size={14} /> {file && copyAttempted ? 'Copy again' : 'Copy for Discord'}
+              </button>
+            </div>
+          </>
         )}
-        <button
-          className="capture-link"
-          disabled={!!busy}
-          onClick={() => {
-            close();
-            openClipInEditor(clip.id);
-          }}
-        >
-          Open full editor →
-        </button>
-      </div>
+      </footer>
     </dialog>
   );
 }

@@ -388,9 +388,13 @@ export const LibraryView: React.FC = () => {
       studio.pushToast('info', 'Finish or cancel the current share first.');
       return;
     }
+    if (studio.shareClipId === id) {
+      useStudioStore.setState({ shareMinimized: false });
+      return;
+    }
     if (studio.daemonConnected && studio.config?.ai.wake_word_enabled)
       void api.captureControl('protect', id).catch(() => {});
-    useStudioStore.setState({ shareClipId: id });
+    useStudioStore.setState({ shareClipId: id, shareMinimized: false });
   };
   const unseenSet = useMemo(() => new Set(unseenClipIds), [unseenClipIds]);
   const highlightedNewSet = useMemo(() => new Set(highlightedNewClipIds), [highlightedNewClipIds]);
@@ -1603,7 +1607,7 @@ export const LibraryView: React.FC = () => {
       )}
 
       {(filteredClips.length === 0 || groupBy !== 'none') && (
-        <div className="grid-3 saving-grid">
+        <div className="grid-3 clip-grid saving-grid">
           <SaveCards />
         </div>
       )}
@@ -1652,7 +1656,7 @@ export const LibraryView: React.FC = () => {
                   {groupBy === 'day' ? sessionTitle(sectionTitle) : sectionTitle}
                 </div>
               )}
-              <div className="grid-3">
+              <div className="grid-3 clip-grid">
                 {groupBy === 'none' && <SaveCards />}
                 {list.map((clip) => {
                   const displayTitle = clip.title?.trim() || clip.game_name;
@@ -1707,21 +1711,8 @@ export const LibraryView: React.FC = () => {
                         }}
                       >
                         {windowVisible && <ClipThumb clip={clip} paused={inGame} />}
-                        {!inSelectMode && !isRenamingThis && (
-                          <>
-                            <button
-                              type="button"
-                              className="thumb-action share-action"
-                              aria-label={'Quick Share ' + displayTitle}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                share(clip.id);
-                              }}
-                            >
-                              <Share2 size={13} /> Quick Share
-                            </button>
-                            {undoTarget?.clipId === clip.id && <UndoVoiceSave id={undoTarget.id} />}
-                          </>
+                        {!inSelectMode && !isRenamingThis && undoTarget?.clipId === clip.id && (
+                          <UndoVoiceSave id={undoTarget.id} />
                         )}
                         {unseenSet.has(clip.id) && (
                           <NewClipSeenSentinel
@@ -1749,7 +1740,7 @@ export const LibraryView: React.FC = () => {
                       </div>
 
                       <div className="row-between" style={{ gap: 6 }}>
-                        <div className="row" style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                        <div className="row clip-card-title">
                           <input
                             type="checkbox"
                             aria-label={`Select ${displayTitle}`}
@@ -1795,7 +1786,22 @@ export const LibraryView: React.FC = () => {
                             </strong>
                           )}
                         </div>
-                        <div className="row" style={{ gap: 2, flexShrink: 0 }}>
+                        <div className="row clip-card-actions">
+                          {!inSelectMode && !isRenamingThis && (
+                            <button
+                              type="button"
+                              className="icon-button"
+                              aria-label={`Quick Share ${displayTitle}`}
+                              aria-haspopup="dialog"
+                              title="Quick Share"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                share(clip.id);
+                              }}
+                            >
+                              <Share2 size={13} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="icon-button"

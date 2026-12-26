@@ -15,6 +15,9 @@ import {
   customCrop,
   defaultCamera,
   dragCrop,
+  dragCamera,
+  placeCamera,
+  sizeCamera,
   drawCrop,
   moveCamera,
   ratioBox,
@@ -236,7 +239,7 @@ it('only discovers a camera on request, never selects by default and separates b
   expect(calls).toHaveLength(0);
   fireEvent.click(screen.getByRole('button', { name: 'Find cameras' }));
   await screen.findByRole('option', { name: device.name });
-  const select = screen.getByLabelText('Facecam camera');
+  const select = screen.getByLabelText('Camera');
   expect(select).toHaveValue('');
   fireEvent.change(select, { target: { value: device.id } });
   expect(replay).not.toBeChecked();
@@ -253,32 +256,37 @@ it('only discovers a camera on request, never selects by default and separates b
   expect(record).not.toBeChecked();
   expect(calls.map((c) => c[0])).toEqual(['list_cameras']);
 });
+function renderPairedShare() {
+  mockConvertFileSrc('windows');
+  localStorage.clear();
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  useStudioStore.setState({
+    config: { export: { discord_default_target_mb: 10 } } as AppConfig,
+    clips: [paired],
+    shareClipId: paired.id,
+    refreshLibrary: vi.fn().mockResolvedValue(undefined),
+  });
+  const calls = mockCommands({
+    get_clip_edit: () => saved,
+    facecam_source: () => 'camera.mp4',
+    discord_copy_path: () => '/exports/copy.mp4',
+    clipboard_revision: () => 5,
+    enqueue_and_run_export: () => ({ status: 'completed' }),
+    copy_file_to_clipboard: () => {},
+  });
+  render(<QuickShareHost />);
+  return calls;
+}
+
 it.each([true, false])(
   'shares the edited crop with a one-off camera visibility of %s',
   async (include) => {
-    mockConvertFileSrc('windows');
-    localStorage.clear();
-    HTMLDialogElement.prototype.showModal = function () {
-      this.open = true;
-    };
-    HTMLDialogElement.prototype.close = function () {
-      this.open = false;
-    };
-    useStudioStore.setState({
-      config: { export: { discord_default_target_mb: 10 } } as AppConfig,
-      clips: [paired],
-      shareClipId: paired.id,
-      refreshLibrary: vi.fn().mockResolvedValue(undefined),
-    });
-    const calls = mockCommands({
-      get_clip_edit: () => saved,
-      facecam_source: () => 'camera.mp4',
-      discord_copy_path: () => '/exports/copy.mp4',
-      clipboard_revision: () => 5,
-      enqueue_and_run_export: () => ({ status: 'completed' }),
-      copy_file_to_clipboard: () => {},
-    });
-    render(<QuickShareHost />);
+    const calls = renderPairedShare();
     const checkbox = await screen.findByLabelText('Include facecam');
     expect(checkbox).toBeChecked();
     fireEvent.change(screen.getByLabelText('Facecam size'), { target: { value: '33' } });
@@ -296,3 +304,109 @@ it.each([true, false])(
     expect(calls.some(([c]) => c === 'save_clip_edit')).toBe(false);
   },
 );
+
+it('places the camera on exact even crop pixels after the exporter rounds normalized coordinates', () => {
+  for (const size of [
+    hd,
+    canvasSize(404, 720),
+    canvasSize(1262, 664),
+    canvasSize(3840, 2160),
+    canvasSize(16, 16),
+  ]) {
+    const scaled = sizeCamera(defaultCamera, size, size.width * 0.27);
+    const room = cameraBox(scaled, size);
+    for (let x = 0; x <= size.width - room.width; x += 14) {
+      const y = 2 * Math.floor(((size.height - room.height) * x) / (2 * size.width));
+      const placed = placeCamera(scaled, size, x, y);
+      const b = cameraBox(placed, size);
+      expect([b.x, b.y]).toEqual([x, y]);
+      const pixels = (scale: number, length: number) =>
+        2 * Math.floor((Number(Math.fround(scale).toFixed(7)) * length) / 2);
+      expect([
+        pixels(placed.x, size.width - b.width),
+        pixels(placed.y, size.height - b.height),
+      ]).toEqual([x, y]);
+    }
+  }
+});
+
+it('keeps the opposite facecam corner fixed and the camera inside landscape, square and portrait crops', () => {
+  for (const size of [
+    hd,
+    canvasSize(720, 720),
+    canvasSize(404, 720),
+    canvasSize(3100, 58),
+    canvasSize(20, 720),
+    canvasSize(16, 16),
+  ]) {
+    const start = { ...defaultCamera, x: 0.42, y: 0.57, mirror: true, sync_ms: -200 };
+    const before = cameraBox(start, size);
+    for (const handle of ['nw', 'ne', 'sw', 'se'] as const) {
+      for (const delta of [-5000, -72, -2, 0, 2, 84, 9000]) {
+        const result = dragCamera(start, size, handle, delta, delta / 2);
+        const b = cameraBox(result, size);
+        expect(result).toMatchObject({ visible: true, mirror: true, sync_ms: -200 });
+        expect(result.width).toBeGreaterThanOrEqual(0.1);
+        expect(result.width).toBeLessThanOrEqual(0.6);
+        expect(b.x).toBeGreaterThanOrEqual(0);
+        expect(b.y).toBeGreaterThanOrEqual(0);
+        expect(b.x + b.width).toBeLessThanOrEqual(size.width);
+        expect(b.y + b.height).toBeLessThanOrEqual(size.height);
+        expect(Math.abs(b.height - (b.width * 9) / 16)).toBeLessThanOrEqual(1.6);
+        expect(handle.endsWith('w') ? b.x + b.width : b.x).toBe(
+          handle.endsWith('w') ? before.x + before.width : before.x,
+        );
+        expect(handle.startsWith('n') ? b.y + b.height : b.y).toBe(
+          handle.startsWith('n') ? before.y + before.height : before.y,
+        );
+        if (!delta) expect(result).toEqual(start);
+      }
+    }
+  }
+});
+
+it('uses the same rounding for a height-constrained camera as the saved seven-decimal filter values', () => {
+  const p = {
+    ...defaultCamera,
+    x: 0.042528195488721804,
+    y: 0.7847222222222222,
+    width: 0.35436893203883496,
+  };
+  expect(cameraBox(p, canvasSize(3296, 730))).toEqual({ x: 90, y: 58, width: 1168, height: 656 });
+});
+
+it('can position a facecam precisely for one copy without changing the saved edit', async () => {
+  const calls = renderPairedShare();
+  const custom = await screen.findByRole('button', { name: 'Custom facecam position' });
+  expect(screen.queryByRole('button', { name: 'Last 15s' })).toBeNull();
+  fireEvent.click(custom);
+  const input = (field: string) => screen.getByLabelText('Facecam ' + field);
+  const set = (field: string, n: number) => {
+    fireEvent.change(input(field), { target: { value: String(n) } });
+    fireEvent.blur(input(field));
+  };
+  set('width', 320);
+  set('left', 128);
+  set('top', 84);
+  expect(input('height')).toHaveValue(180);
+  expect(await screen.findAllByRole('button', { name: /^Resize facecam / })).toHaveLength(4);
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Move facecam' }), {
+    key: 'ArrowDown',
+    shiftKey: true,
+  });
+  expect(input('top')).toHaveValue(104);
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Resize facecam bottom right' }), {
+    key: 'ArrowRight',
+  });
+  expect(input('width')).toHaveValue(322);
+  fireEvent.click(screen.getByRole('button', { name: 'Done positioning facecam' }));
+  expect(screen.queryByLabelText('Facecam width')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
+  await waitFor(() => expect(calls.some(([cmd]) => cmd === 'copy_file_to_clipboard')).toBe(true));
+  const args = calls.find(([cmd]) => cmd === 'enqueue_and_run_export')?.[1] as {
+    edit: ReturnType<typeof defaultEdit>;
+  };
+  expect(cameraBox(args.edit.facecam!, box)).toEqual({ x: 128, y: 104, width: 322, height: 182 });
+  expect(args.edit.facecam).toMatchObject({ mirror: true, sync_ms: -120 });
+  expect(calls.some(([c]) => c === 'save_clip_edit')).toBe(false);
+});

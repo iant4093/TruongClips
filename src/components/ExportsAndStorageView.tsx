@@ -72,13 +72,9 @@ export const ExportsAndStorageView: React.FC = () => {
   return (
     <div className="view-content">
       <div className="view-header">
-        <div>
-          <h2>Exports</h2>
-          <div className="view-subtitle">Exports and disk space</div>
-        </div>
+        <h2>Exports</h2>
       </div>
 
-      <div className="section-title">Exports</div>
       {exportJobs.length === 0 ? (
         <div className="empty-state">
           <Download size={26} />

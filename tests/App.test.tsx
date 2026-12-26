@@ -109,7 +109,17 @@ describe('TruongClips Studio Shell', () => {
     const thumbnail = vi.spyOn(api, 'clipThumbnail').mockResolvedValue('in-game.jpg');
     const view = render(<App />);
     try {
-      await waitFor(() => expect(screen.getByText('Quick Share')).toBeInTheDocument());
+      const share = await screen.findByRole('button', { name: /^Quick Share / });
+      expect(share).toHaveAttribute('aria-haspopup', 'dialog');
+      expect(share.textContent).toBe('');
+      expect(share.querySelector('svg')).toBeInTheDocument();
+      expect(share).toHaveClass('icon-button');
+      expect(share.parentElement).toBe(
+        screen.getByRole('button', { name: 'Favorite clip' }).parentElement,
+      );
+      expect(
+        share.closest('.selectable-card')?.querySelector('.thumb-action.share-action'),
+      ).toBeNull();
       expect(thumbnail).not.toHaveBeenCalled();
       act(() =>
         useStudioStore.setState({ daemonStatus: { ...inGame, game_in_foreground: false } }),
@@ -217,6 +227,8 @@ describe('TruongClips Studio Shell', () => {
     });
     expect(screen.getByText('Alt+F10')).toBeInTheDocument();
     expect(screen.getByText('HDR display color')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /commands & shortcuts|facecam ↓/i })).toBeNull();
+    expect(screen.queryByText('All changes saved')).toBeNull();
     expect(screen.getByText('Keep running in system tray when closed')).toBeInTheDocument();
     expect(screen.getByText('Replay Buffer & Cache')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Save backup/i })).toBeInTheDocument();
@@ -271,6 +283,9 @@ describe('TruongClips Studio Shell', () => {
     });
     expect(screen.getByText(/NVIDIA RTX 4080/)).toHaveTextContent('NVENC');
     expect(screen.getByRole('button', { name: 'Start recording' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /commands & shortcuts|^facecam/i })).toBeNull();
+    expect(screen.queryByText('Save what just happened')).toBeNull();
+    expect(screen.queryByText('Record from now until you stop')).toBeNull();
     expect(screen.getByRole('button', { name: 'Save last 12s' })).toBeEnabled();
     expect(screen.getByRole('progressbar', { name: 'Available replay' })).toHaveAttribute(
       'value',
@@ -409,7 +424,7 @@ describe('TruongClips Studio Shell', () => {
     await waitFor(() => {
       expect(screen.getByText('Voice activation')).toBeInTheDocument();
     });
-    expect(screen.getByLabelText('Voice chat apps (separated audio track)')).toBeInTheDocument();
+    expect(screen.getByLabelText('Voice chat apps (separate track)')).toBeInTheDocument();
   });
 
   it('collapses right-hand inspector modules independently while keeping timeline visible and displays separated audio tracks', async () => {

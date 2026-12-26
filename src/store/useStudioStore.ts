@@ -41,6 +41,7 @@ interface StudioState {
   pendingReplayRequests: number;
   recordingBusy: boolean;
   shareClipId: string | null;
+  shareMinimized: boolean;
   libraryScope: LibraryScope;
   selectedClipId: string | null;
   appInfo: AppInfo | null;
@@ -103,6 +104,7 @@ let macModalDismissed = false;
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeView: 'library',
   shareClipId: null,
+  shareMinimized: false,
   pendingReplayRequests: 0,
   recordingBusy: false,
   libraryScope: 'all',

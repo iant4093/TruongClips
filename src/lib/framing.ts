@@ -249,18 +249,90 @@ export function restoreCameraEdit(value: unknown, fallback?: FacecamEdit): Facec
   };
 }
 
+// The media filter receives Rust f32 values formatted to seven decimal
+// places. Match that rounding (ties to even) before snapping to video pixels.
+function cameraFraction(value: number) {
+  const scaled = Math.fround(value) * 1e7;
+  const floor = Math.floor(scaled);
+  return (scaled - floor === 0.5 && floor % 2 === 0 ? floor : Math.round(scaled)) / 1e7;
+}
+
 export function cameraBox(p: FacecamEdit, s: Size): Box {
-  const size = Math.min(s.width * clamp(p.width, 0.1, 0.6), s.height * 1.6);
+  const size = Math.min(s.width * cameraFraction(clamp(p.width, 0.1, 0.6)), s.height * 1.6);
   const width = Math.max(2, even(size));
   const height = Math.max(2, even((size * 9) / 16));
-  return { width, height, x: down((s.width - width) * p.x), y: down((s.height - height) * p.y) };
+  return {
+    width,
+    height,
+    x: down((s.width - width) * cameraFraction(p.x)),
+    y: down((s.height - height) * cameraFraction(p.y)),
+  };
+}
+
+export type CameraHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se';
+
+function cameraPosition(px: number, room: number) {
+  if (room <= 0 || px <= 0) return 0;
+  const target = even(px);
+  if (target >= room) return 1;
+  // The export filter floors positions to even pixels. Stay inside the
+  // requested pixel pair after the edit is serialized as a float.
+  return target === 0 ? 0 : (target + 0.5) / room;
+}
+
+export function placeCamera(p: FacecamEdit, s: Size, left: number, top: number): FacecamEdit {
+  const box = cameraBox(p, s);
+  return {
+    ...p,
+    x: cameraPosition(left, s.width - box.width),
+    y: cameraPosition(top, s.height - box.height),
+  };
 }
 
 export function moveCamera(p: FacecamEdit, s: Size, dx: number, dy: number): FacecamEdit {
   const b = cameraBox(p, s);
+  const next = placeCamera(p, s, b.x + dx, b.y + dy);
   return {
-    ...p,
-    x: clamp(p.x + dx / Math.max(1, s.width - b.width), 0, 1),
-    y: clamp(p.y + dy / Math.max(1, s.height - b.height), 0, 1),
+    ...next,
+    x: even(dx) ? next.x : p.x,
+    y: even(dy) ? next.y : p.y,
   };
+}
+
+// Camera footage is always 16:9. Width stays relative to the final crop,
+// so the same normalized placement works in the player and in Quick Share.
+export function sizeCamera(p: FacecamEdit, s: Size, pixels: number): FacecamEdit {
+  const width = clamp(even(pixels) + 0.01, s.width * 0.1, Math.min(s.height * 1.6, s.width * 0.6));
+  return { ...p, width: clamp(width / s.width, 0.1, 0.6) };
+}
+
+export function dragCamera(
+  p: FacecamEdit,
+  s: Size,
+  handle: CameraHandle,
+  dx: number,
+  dy: number,
+): FacecamEdit {
+  if (handle === 'move') return moveCamera(p, s, dx, dy);
+  const b = cameraBox(p, s);
+  const west = handle.endsWith('w');
+  const north = handle.startsWith('n');
+  const anchorX = west ? b.x + b.width : b.x;
+  const anchorY = north ? b.y + b.height : b.y;
+  const roomX = west ? anchorX : s.width - anchorX;
+  const roomY = north ? anchorY : s.height - anchorY;
+  const delta =
+    Math.abs(dx) >= (Math.abs(dy) * 16) / 9 ? (west ? -dx : dx) : ((north ? -dy : dy) * 16) / 9;
+  if (Math.abs(delta) < 1) return p;
+  // Stay below a rounding boundary when the opposite edge is flush.
+  const limit = Math.min(roomX, down(((roomY + 0.99) * 16) / 9));
+  const next = sizeCamera(p, s, Math.min(b.width + delta, limit));
+  const rect = cameraBox(next, s);
+  if (rect.width === b.width && rect.height === b.height) return p;
+  return placeCamera(
+    next,
+    s,
+    west ? anchorX - rect.width : anchorX,
+    north ? anchorY - rect.height : anchorY,
+  );
 }

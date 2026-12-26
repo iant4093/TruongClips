@@ -26,9 +26,9 @@ const template: CaptureCommand = {
   collection_id: null,
 };
 const examples: Partial<CaptureCommand>[] = [
-  { name: 'Last duration', phrases: ['Clip last {duration}'] },
+  { name: 'Clip last 30 seconds', phrases: ['Clip last {duration}'] },
   {
-    name: 'Earlier moment',
+    name: 'Clip 30 seconds ago',
     phrases: ['Clip {offset} ago'],
     before_secs: 15,
     after_secs: 15,
@@ -152,9 +152,7 @@ export function CommandSettings({
             <Plus size={14} /> Add command
           </button>
         </div>
-        <div className="muted">
-          Choose a starting point or build your own. Shortcuts work with voice off.
-        </div>
+        <div className="muted">Shortcuts work even when voice activation is off.</div>
         <div className="v2-wrap">
           {examples.map((ex) => (
             <button
@@ -428,7 +426,7 @@ export function CommandSettings({
           </select>
         </label>
         <div className="v2-divider" />
-        <strong>Test without saving a clip</strong>
+        <strong>Test a command</strong>
         <div className="command-line">
           <input
             aria-label="Test phrase"
@@ -461,8 +459,7 @@ export function CommandSettings({
               ? 'Test active · ' + Math.ceil((testStatus?.[0] ?? 0) / 1000) + 's left'
               : unsaved
                 ? 'Save changes before a mic test.'
-                : micUnavailable ||
-                  'Pauses voice actions for 12 seconds. Wait for Test active before speaking.'}
+                : micUnavailable || 'Pauses voice commands for 12 seconds. No clips are saved.'}
           </span>
         </div>
         {testStatus?.[1] && <div role="status">{testStatus[1]}</div>}

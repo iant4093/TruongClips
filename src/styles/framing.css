@@ -30,7 +30,7 @@
   inset:0;
   object-fit:fill;
 }
-.camera-drag,.crop-move,.crop-grip {
+.camera-drag,.camera-grip,.crop-move,.crop-grip {
   position:absolute;
   border:0;
   padding:0;
@@ -43,15 +43,34 @@
   pointer-events:auto;
 }
 .camera-drag,.crop-move {inset:0;width:100%;height:100%;cursor:move;z-index:2}
-.camera-drag:hover,.camera-drag:focus-visible,.camera-layer.moving .camera-drag {
+.camera-drag:hover,.camera-drag:focus-visible,.camera-layer[data-editing] .camera-drag,.camera-layer[data-moving] .camera-drag {
   box-shadow:inset 0 0 0 2px white,inset 0 0 0 3px #0006;
 }
 .camera-layer .gap-icon {display:none}
 .camera-layer.camera-gap {border:1px dashed #fffc;background:#10101070;display:grid;place-items:center}
 .camera-layer.camera-gap .gap-icon {display:block;color:white}
-.share-layer-tip {display:flex;align-items:center;gap:10px}
-.share-layer-tip .button {flex:none;font-size:12px;white-space:nowrap;padding:6px 9px}
-.camera-layer.moving,.camera-layer.moving .camera-drag,.crop-selection.is-dragging .crop-move{cursor:grabbing}
+.camera-layer[data-moving] .camera-drag,.crop-selection.is-dragging .crop-move {cursor:grabbing}
+.player-picture .camera-layer[data-editing] {overflow:visible}
+.camera-grip {
+  z-index: 3;
+  width: min(18px, 45%);
+  height: min(18px, 65%);
+  display: grid;
+  place-items: center;
+}
+.camera-grip::before {
+  content: '';
+  width: min(9px, 100%);
+  height: min(9px, 100%);
+  border-radius: 2px;
+  background: white;
+  box-shadow: 0 0 0 1px #0007, 0 2px 4px #0005;
+}
+.camera-grip:hover::before, .camera-grip:focus-visible::before {background: #a7d3ff}
+.camera-grip-nw {top:0;left:0;transform:translate(-40%,-40%);cursor:nwse-resize}
+.camera-grip-ne {top:0;right:0;transform:translate(40%,-40%);cursor:nesw-resize}
+.camera-grip-sw {bottom:0;left:0;transform:translate(-40%,40%);cursor:nesw-resize}
+.camera-grip-se {bottom:0;right:0;transform:translate(40%,40%);cursor:nwse-resize}
 
 .frame-toolbar,.frame-toolbar span,.camera-visible,.corner-options {
   display:flex;
@@ -190,7 +209,9 @@
 .camera-error,.camera-status.camera-unavailable {color:var(--warn-text)}
 .camera-error {overflow-wrap:anywhere;gap:12px}
 .camera-status.camera-live {color:var(--ok)}
-.share-controls .camera-controls {border-bottom:1px solid var(--border);padding-bottom:12px;gap:8px}
+.share-controls .camera-controls {border-top:1px solid var(--border);padding-top:12px}
+.share-controls .corner-options .button {padding:5px 7px}
+.share-controls .crop-numbers label {font-size:12px}
 .camera-setup {display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}
 .camera-setup .settings-field {margin:0;flex:1;min-width:min(100%,210px)}
 .camera-setup select {display:block;margin-top:4px}

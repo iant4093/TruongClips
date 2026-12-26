@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { PointerEvent, RefObject } from 'react';
+import type { KeyboardEvent, PointerEvent, RefObject } from 'react';
 import {
   ArrowDownLeft,
   ArrowDownRight,
@@ -9,8 +9,16 @@ import {
   RotateCcw,
   Video,
 } from 'lucide-react';
-import { cameraBox, defaultCamera, frameStyle, moveCamera } from '../lib/framing';
-import type { Size } from '../lib/framing';
+import { PixelField } from './PixelField';
+import {
+  cameraBox,
+  defaultCamera,
+  frameStyle,
+  dragCamera,
+  placeCamera,
+  sizeCamera,
+} from '../lib/framing';
+import type { Size, CameraHandle } from '../lib/framing';
 import type { CameraTrack, FacecamEdit } from '../types/ipc';
 import * as api from '../lib/tauri';
 
@@ -126,13 +134,15 @@ export function syncCamera(
 }
 
 type PlacementProps = {
+  editing: boolean;
+  onEdit: (value: boolean) => void;
+  size: Size;
   value: FacecamEdit;
   onChange: (p: FacecamEdit) => void;
   disabled?: boolean;
 };
 interface LayerProps extends PlacementProps {
   source: RefObject<HTMLVideoElement | null>;
-  size: Size;
   track: CameraTrack;
   url: string;
   onError: () => void;
@@ -144,6 +154,8 @@ export function FacecamLayer({
   onChange,
   track,
   size,
+  editing,
+  onEdit,
   disabled,
   onError,
 }: LayerProps) {
@@ -153,6 +165,7 @@ export function FacecamLayer({
     x: number;
     y: number;
     pointer: number;
+    handle: CameraHandle;
     w: number;
     h: number;
     value: FacecamEdit;
@@ -164,28 +177,95 @@ export function FacecamLayer({
       return syncCamera(main, cam, track.offset_ms + value.sync_ms, track.duration_ms);
   }, [source, url, value.sync_ms, track.offset_ms, track.duration_ms]);
   const active = draft ?? value;
-  const coords = (e: PointerEvent) => {
-    const d = drag.current;
-    if (!d || e.pointerId !== d.pointer) return null;
-    return moveCamera(
-      d.value,
-      size,
-      ((e.clientX - d.x) * size.width) / d.w,
-      ((e.clientY - d.y) * size.height) / d.h,
-    );
-  };
+  const mover = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (editing && !drag.current) mover.current?.focus({ preventScroll: true });
+  }, [editing]);
   const release = () => {
     drag.current = null;
     setDraft(null);
   };
+  const coords = (e: PointerEvent) => {
+    const d = drag.current;
+    if (!d || e.pointerId !== d.pointer) return null;
+    return dragCamera(
+      d.value,
+      size,
+      d.handle,
+      ((e.clientX - d.x) * size.width) / d.w,
+      ((e.clientY - d.y) * size.height) / d.h,
+    );
+  };
+  const handleEvents = (handle: CameraHandle) => ({
+    disabled,
+    onPointerDown: (e: PointerEvent<HTMLButtonElement>) => {
+      if (disabled || e.button !== 0 || drag.current) return;
+      const rect = e.currentTarget.parentElement?.parentElement?.getBoundingClientRect();
+      if (!rect?.height || !rect.width) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.focus({ preventScroll: true });
+      e.currentTarget.setPointerCapture(e.pointerId);
+      drag.current = {
+        pointer: e.pointerId,
+        handle,
+        x: e.clientX,
+        y: e.clientY,
+        w: rect.width,
+        h: rect.height,
+        value,
+      };
+    },
+    onPointerMove: (e: PointerEvent) => {
+      const next = coords(e);
+      if (next) setDraft(next);
+    },
+    onPointerUp: (e: PointerEvent) => {
+      const next = coords(e);
+      if (!next) return;
+      if (!disabled) {
+        if (next.x !== value.x || next.y !== value.y || next.width !== value.width) onChange(next);
+        else if (!editing) onEdit(true);
+      }
+      release();
+    },
+    onPointerCancel: release,
+    onLostPointerCapture: release,
+    onKeyDown: (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === 'Enter') {
+        if (!editing && !drag.current && e.key === 'Escape') return;
+        e.stopPropagation();
+        e.preventDefault();
+        if (drag.current) release();
+        else onEdit(!editing);
+        return;
+      }
+      if (!e.key.startsWith('Arrow')) return;
+      e.stopPropagation();
+      e.preventDefault();
+      if (!editing) onEdit(true);
+      const step = e.shiftKey ? 20 : 2;
+      onChange(
+        dragCamera(
+          value,
+          size,
+          handle,
+          e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0,
+          e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0,
+        ),
+      );
+    },
+  });
   return (
     <div
-      className={'camera-layer' + (draft ? ' moving' : '')}
+      className="camera-layer"
+      data-editing={(editing && !disabled) || undefined}
+      data-moving={!!draft || undefined}
       data-framing="camera"
       style={frameStyle(cameraBox(active, size), size)}
       role="group"
       aria-label="Facecam position"
-      title="Drag to move facecam. A camera icon marks a point outside its recorded time."
+      title="Drag to move facecam"
     >
       <video
         key={url}
@@ -202,66 +282,36 @@ export function FacecamLayer({
       <Video className="gap-icon" size={16} />
       <button
         type="button"
+        ref={mover}
         aria-label="Move facecam"
-        disabled={disabled}
         className="camera-drag"
-        onPointerDown={(e) => {
-          if (e.button !== 0 || drag.current) return;
-          const rect = e.currentTarget.parentElement?.parentElement?.getBoundingClientRect();
-          if (!rect?.height || !rect.width) return;
-          e.stopPropagation();
-          e.currentTarget.setPointerCapture(e.pointerId);
-          drag.current = {
-            pointer: e.pointerId,
-            x: e.clientX,
-            y: e.clientY,
-            w: rect.width,
-            h: rect.height,
-            value,
-          };
-        }}
-        onPointerMove={(e) => {
-          const p = coords(e);
-          if (p) setDraft(p);
-        }}
-        onPointerUp={(e) => {
-          const p = coords(e);
-          if (p) onChange(p);
-          release();
-        }}
-        onPointerCancel={release}
-        onLostPointerCapture={release}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') {
-            release();
-            return;
-          }
-          if (!e.key.startsWith('Arrow')) return;
-          e.stopPropagation();
-          e.preventDefault();
-          const step = e.shiftKey ? 20 : 2;
-          onChange(
-            moveCamera(
-              value,
-              size,
-              e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0,
-              e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0,
-            ),
-          );
-        }}
+        {...handleEvents('move')}
       />
+      {editing &&
+        corners.map(([, , label, , corner]) => (
+          <button
+            key={corner}
+            type="button"
+            aria-label={'Resize facecam ' + label}
+            className={'camera-grip camera-grip-' + corner}
+            {...handleEvents(corner)}
+          />
+        ))}
     </div>
   );
 }
 
 const corners = [
-  [0.03, 0.04, 'top left', ArrowUpLeft],
-  [0.97, 0.04, 'top right', ArrowUpRight],
-  [0.03, 0.96, 'bottom left', ArrowDownLeft],
-  [0.97, 0.96, 'bottom right', ArrowDownRight],
+  [0.03, 0.04, 'top left', ArrowUpLeft, 'nw'],
+  [0.97, 0.04, 'top right', ArrowUpRight, 'ne'],
+  [0.03, 0.96, 'bottom left', ArrowDownLeft, 'sw'],
+  [0.97, 0.96, 'bottom right', ArrowDownRight, 'se'],
 ] as const;
 
 export function FacecamControls({
+  size,
+  editing,
+  onEdit,
   value,
   onChange,
   error,
@@ -269,6 +319,12 @@ export function FacecamControls({
   hdr = false,
   disabled,
 }: PlacementProps & { error: string; compact?: boolean; hdr?: boolean }) {
+  const box = cameraBox(value, size);
+  const resize = (px: number) =>
+    onChange(placeCamera(sizeCamera(value, size, px), size, box.x, box.y));
+  const preset = corners.find(
+    ([x, y]) => Math.abs(value.x - x) < 0.001 && Math.abs(value.y - y) < 0.001,
+  );
   const patch = (diff: Partial<FacecamEdit>) => onChange({ ...value, ...diff });
   return (
     <div className="camera-controls stack-sm" data-framing="tools">
@@ -278,7 +334,10 @@ export function FacecamControls({
             type="checkbox"
             disabled={disabled}
             checked={value.visible}
-            onChange={(e) => patch({ visible: e.target.checked })}
+            onChange={(e) => {
+              onEdit(false);
+              patch({ visible: e.target.checked });
+            }}
           />{' '}
           {compact ? 'Include facecam' : 'Show facecam'}
         </label>
@@ -287,7 +346,10 @@ export function FacecamControls({
             className="capture-link"
             type="button"
             disabled={disabled}
-            onClick={() => onChange({ ...defaultCamera })}
+            onClick={() => {
+              onEdit(false);
+              onChange({ ...defaultCamera });
+            }}
           >
             <RotateCcw size={12} /> Reset
           </button>
@@ -310,12 +372,25 @@ export function FacecamControls({
                   title={label}
                   disabled={disabled}
                   className="button"
-                  aria-pressed={Math.abs(value.x - x) < 0.001 && Math.abs(value.y - y) < 0.001}
-                  onClick={() => patch({ x, y })}
+                  aria-pressed={!editing && preset?.[2] === label}
+                  onClick={() => {
+                    onEdit(false);
+                    patch({ x, y });
+                  }}
                 >
                   <Icon size={15} />
                 </button>
               ))}
+              <button
+                type="button"
+                className="button"
+                aria-label={editing ? 'Done positioning facecam' : 'Custom facecam position'}
+                aria-pressed={editing || !preset}
+                disabled={disabled}
+                onClick={() => onEdit(!editing)}
+              >
+                {editing ? 'Done' : 'Custom'}
+              </button>
             </div>
             <button
               type="button"
@@ -328,22 +403,51 @@ export function FacecamControls({
               Mirror
             </button>
           </div>
-          <label className="cam-range">
-            <span>Size</span>
-            <input
-              className="studio-range"
-              type="range"
-              min={10}
-              max={60}
-              disabled={disabled}
-              aria-label="Facecam size"
-              value={Math.round(value.width * 100)}
-              onChange={(e) => patch({ width: Number(e.target.value) / 100 })}
-            />
-            <span>{Math.round(value.width * 100)}%</span>
-          </label>
-          {!compact && (
+          {editing ? (
+            <div className="crop-numbers">
+              <PixelField
+                group="Facecam"
+                name="Width"
+                value={box.width}
+                onChange={(v) => resize(v)}
+              />
+              <PixelField
+                group="Facecam"
+                name="Height"
+                value={box.height}
+                onChange={(v) => resize((v * 16) / 9)}
+              />
+              <PixelField
+                group="Facecam"
+                name="Left"
+                value={box.x}
+                onChange={(v) => onChange(placeCamera(value, size, v, box.y))}
+              />
+              <PixelField
+                group="Facecam"
+                name="Top"
+                value={box.y}
+                onChange={(v) => onChange(placeCamera(value, size, box.x, v))}
+              />
+            </div>
+          ) : (
             <label className="cam-range">
+              <span>Size</span>
+              <input
+                className="studio-range"
+                type="range"
+                min={10}
+                max={60}
+                disabled={disabled}
+                aria-label="Facecam size"
+                value={Math.round(value.width * 100)}
+                onChange={(e) => patch({ width: Number(e.target.value) / 100 })}
+              />
+              <span>{Math.round(value.width * 100)}%</span>
+            </label>
+          )}
+          {!compact && (
+            <label className="cam-range" title="Positive values delay the camera">
               <span>Sync</span>
               <input
                 className="studio-range"
@@ -361,17 +465,8 @@ export function FacecamControls({
               </span>
             </label>
           )}
-          <div className="muted">
-            Drag the camera on the picture to position it.
-            {!compact ? ' Positive sync delays facecam.' : ''}
-            {hdr ? ' Facecam exports use SDR.' : ''}
-          </div>
+          {hdr && <div className="muted">Exports with facecam use SDR.</div>}
         </>
-      )}
-      {!value.visible && (
-        <div className="muted">
-          The camera stays out of this export. Its original track is kept.
-        </div>
       )}
     </div>
   );

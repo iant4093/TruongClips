@@ -45,7 +45,7 @@ type HdrMode = 'auto_sdr' | 'hdr' | 'off';
 
 const HDR_MODES: Array<[HdrMode, string]> = [
   ['off', 'Off (fastest)'],
-  ['auto_sdr', 'Convert HDR to normal color'],
+  ['auto_sdr', 'Convert HDR to SDR'],
   ['hdr', 'Record in HDR (10-bit)'],
 ];
 
@@ -470,25 +470,6 @@ export const SettingsView: React.FC = () => {
       <div className="view-header">
         <div>
           <h2>Settings</h2>
-          <button
-            type="button"
-            className="button button-quiet timeline-mini-btn"
-            onClick={() =>
-              document.getElementById('settings-commands')?.scrollIntoView({ block: 'start' })
-            }
-          >
-            Commands &amp; shortcuts ↓
-          </button>
-          <button
-            type="button"
-            className="button button-quiet timeline-mini-btn"
-            onClick={() =>
-              document.getElementById('settings-facecam')?.scrollIntoView({ block: 'start' })
-            }
-          >
-            Facecam ↓
-          </button>
-          <div className="view-subtitle">{unsaved ? 'Unsaved changes' : 'All changes saved'}</div>
         </div>
         {draft && (
           <div className="view-actions">
@@ -639,7 +620,7 @@ export const SettingsView: React.FC = () => {
       )}
 
       <div className="section-title" id="settings-quality">
-        Shared capture settings
+        Capture
       </div>
       <div className="card">
         <div className="card-body stack-md">
@@ -726,11 +707,11 @@ export const SettingsView: React.FC = () => {
               </div>
             )}
           </div>
-          {!isMac && (
+          {!isMac && hdrMode !== 'off' && (
             <div className="muted" style={{ fontSize: 12 }}>
               {hdrMode === 'auto_sdr'
-                ? 'Converts HDR to SDR in games and on the desktop. Uses more GPU resources.'
-                : 'For HDR displays. Uses more memory.'}
+                ? 'Color conversion uses more GPU power.'
+                : '10-bit recording uses more memory.'}
             </div>
           )}
 
@@ -740,11 +721,6 @@ export const SettingsView: React.FC = () => {
                 {isMac
                   ? 'Keep running in menu bar when closed'
                   : 'Keep running in system tray when closed'}
-              </div>
-              <div className="toggle-description">
-                {isMac
-                  ? 'Hides window to the menu bar and keeps recording.'
-                  : 'Hides window to the tray and keeps recording.'}
               </div>
             </div>
             <input
@@ -764,12 +740,10 @@ export const SettingsView: React.FC = () => {
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Show corner popup after clipping</div>
-              <div className="toggle-description">
-                {isMac
-                  ? 'Shows a popup when your clip is saved.'
-                  : 'Shows a compact confirmation in games. Exclusive fullscreen may hide it.'}
-              </div>
+              <div>Show a popup when saving clips</div>
+              {!isMac && draft?.daemon.borderless_toast_enabled !== false && (
+                <div className="toggle-description">Exclusive fullscreen games may hide it.</div>
+              )}
             </div>
             <input
               type="checkbox"
@@ -789,13 +763,13 @@ export const SettingsView: React.FC = () => {
           {draft?.daemon.borderless_toast_enabled !== false && (
             <div className="row-between" style={{ gap: 10 }}>
               <div>
-                <div style={{ fontSize: 13 }}>Popup auto-hide time</div>
+                <div style={{ fontSize: 13 }}>Popup duration</div>
                 <div className="muted" style={{ fontSize: 11.5 }}>
-                  Pauses automatically while hovering over the popup
+                  Hover to keep it open.
                 </div>
               </div>
               <Dropdown
-                label="Popup auto-hide time"
+                label="Popup duration"
                 className="dropdown-compact"
                 disabled={!draft}
                 value={draft?.daemon.borderless_toast_secs ?? 6}
@@ -823,8 +797,7 @@ export const SettingsView: React.FC = () => {
             <div>
               <div>Start when I log in</div>
               <div className="toggle-description">
-                Opens in the {isMac ? 'menu bar' : 'tray'} and starts recording{' '}
-                {draft?.daemon.startup_delay_secs ?? 20}s after login
+                Recording starts after {draft?.daemon.startup_delay_secs ?? 20} seconds.
               </div>
             </div>
             <input
@@ -879,8 +852,7 @@ export const SettingsView: React.FC = () => {
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Limit mic volume</div>
-              <div className="toggle-description">Stops shouts from distorting</div>
+              <div>Limit loud mic peaks</div>
             </div>
             <input
               type="checkbox"
@@ -898,10 +870,10 @@ export const SettingsView: React.FC = () => {
           </label>
 
           <label className="settings-field" style={{ marginBottom: 0 }}>
-            <span>Voice chat apps (separated audio track)</span>
+            <span>Voice chat apps (separate track)</span>
             <input
               type="text"
-              aria-label="Voice chat apps (separated audio track)"
+              aria-label="Voice chat apps (separate track)"
               className="text-input"
               disabled={!draft}
               placeholder="Discord, TeamSpeak, Mumble, Vesktop"
@@ -928,10 +900,7 @@ export const SettingsView: React.FC = () => {
 
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Pause on private windows</div>
-              <div className="toggle-description">
-                Pauses on the lock screen and password managers
-              </div>
+              <div>Pause on the lock screen and in password managers</div>
             </div>
             <input
               type="checkbox"
@@ -957,7 +926,7 @@ export const SettingsView: React.FC = () => {
         <div className="card-body stack-md">
           <div className="grid-2">
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Replay length (how far back to save)</span>
+              <span>Replay length</span>
               <Dropdown
                 label="Replay length"
                 disabled={!draft}
@@ -1026,7 +995,7 @@ export const SettingsView: React.FC = () => {
               />
             </div>
             <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Pause when drive has less than (GB)</span>
+              <span>Minimum free space (GB)</span>
               <input
                 type="number"
                 step={1}
@@ -1113,7 +1082,7 @@ export const SettingsView: React.FC = () => {
       </div>
 
       <div className="section-title" id="settings-files">
-        Clips folder and file names
+        Files
       </div>
       <div className="card">
         <div className="folder-row">
@@ -1147,7 +1116,7 @@ export const SettingsView: React.FC = () => {
         {api.isTauriRuntime() && (
           <div className="folder-row">
             <div className="stack" style={{ minWidth: 0, flex: 1 }}>
-              <strong>Moved clips or external drive</strong>
+              <strong>Missing files</strong>
             </div>
             <button type="button" className="button" onClick={() => setRelinkOpen(true)}>
               Locate Moved Clips…
@@ -1157,8 +1126,7 @@ export const SettingsView: React.FC = () => {
         <div className="card-body stack-md">
           <label className="toggle-row" style={{ marginBottom: 0 }}>
             <div>
-              <div>Folder per app</div>
-              <div className="toggle-description">Organize clips into app subfolders</div>
+              <div>Use a folder for each app</div>
             </div>
             <input
               type="checkbox"
@@ -1194,8 +1162,7 @@ export const SettingsView: React.FC = () => {
                 <div>
                   <div>Separate recordings folder</div>
                   <div className="toggle-description">
-                    Save standalone sessions in a Recordings subfolder inside your clips folder.
-                    Leave off to use the same folders as replays.
+                    Save to a Recordings subfolder inside your clips folder.
                   </div>
                 </div>
                 <input
@@ -1206,7 +1173,7 @@ export const SettingsView: React.FC = () => {
                 />
               </label>
               <label className="settings-field">
-                <span>Recording file name · Leave blank to use the clip file name above</span>
+                <span>Recording file name</span>
                 <input
                   type="text"
                   className="text-input mono"
@@ -1223,7 +1190,7 @@ export const SettingsView: React.FC = () => {
                   document.getElementById('recording-shortcut')?.scrollIntoView({ block: 'center' })
                 }
               >
-                Change recording shortcut · {displayHotkey(draft.hotkeys.toggle_recording, isMac)}
+                Shortcut · {displayHotkey(draft.hotkeys.toggle_recording, isMac)}
               </button>
             </div>
           </div>
@@ -1369,7 +1336,7 @@ export const SettingsView: React.FC = () => {
         <div className="card-body row" style={{ gap: 10 }}>
           <Shield size={16} />
           <span className="muted">
-            Safe with anti-cheat. TruongClips records the screen and never touches the game.
+            TruongClips captures your screen without hooking into the game.
           </span>
         </div>
       </div>
@@ -1379,7 +1346,7 @@ export const SettingsView: React.FC = () => {
 
       {unsaved && draft && (
         <div className="settings-sticky-save" role="region" aria-label="Unsaved settings">
-          <span>You have unsaved settings changes</span>
+          <span>Unsaved changes</span>
           <button
             type="button"
             className="button button-primary"
@@ -1482,7 +1449,7 @@ const VoiceSettings: React.FC<{
   let status: string | null = null;
   if (enabled) {
     if (changedNotSaved) status = 'Save to turn this on.';
-    else if (!daemonConnected) status = 'Not listening: the recorder is off.';
+    else if (!daemonConnected) status = 'Recorder off';
     else status = daemonStatus?.voice_trigger ?? null;
   }
 
@@ -1497,7 +1464,7 @@ const VoiceSettings: React.FC<{
             <div>
               <div>Voice activation</div>
               <div className="toggle-description">
-                Only while recording and unmuted. Stays on this computer.
+                Listens locally while the recorder is running and your mic is on.
               </div>
             </div>
             <input
@@ -1528,14 +1495,14 @@ const VoiceSettings: React.FC<{
           </label>
           <div className="settings-field" style={{ marginBottom: 0 }}>
             <div className="row-between" style={{ gap: 8 }}>
-              <span>Keep after phrase</span>
+              <span>Extra time after the command</span>
               <span className="badge tabular">
                 {postSecs === 0 ? 'Right after phrase' : `+${postSecs}s`}
               </span>
             </div>
             <input
               type="range"
-              aria-label="Keep after phrase"
+              aria-label="Extra time after the command"
               min={0}
               max={30}
               step={1}
@@ -1553,7 +1520,7 @@ const VoiceSettings: React.FC<{
           {!installed && (
             <div className="row-between" style={{ gap: 10 }}>
               <span className="muted" style={{ fontSize: 12 }}>
-                Needs a voice model{tiny ? ` (${tiny.size_mb} MB)` : ''}
+                Voice model required{tiny ? ` (${tiny.size_mb} MB)` : ''}
               </span>
               <button
                 type="button"

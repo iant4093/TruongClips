@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, RefreshCw, Video, VideoOff } from 'lucide-react';
+import { Camera, RefreshCw } from 'lucide-react';
 import type { CameraDevice, FacecamConfig, FacecamStatus } from '../types/ipc';
 import * as api from '../lib/tauri';
 
@@ -68,9 +68,9 @@ export function CameraSettings({
       if (seq.current !== id) return;
       setDevices(list);
       if (!list.length)
-        setMessage('No cameras found. Connect a camera and check camera access, then try again.');
+        setMessage('No cameras found. Check your connection and camera permissions.');
       else if (value.device && !list.some((d) => d.id === value.device?.id))
-        setMessage('The saved camera is disconnected. Choose another camera or reconnect it.');
+        setMessage('Camera disconnected. Reconnect it or choose another.');
     } catch (e) {
       if (seq.current === id) setMessage(String(e));
     } finally {
@@ -95,34 +95,23 @@ export function CameraSettings({
   }
   return (
     <>
-      <div className="section-title" id="settings-facecam">
+      <div className="section-title row-between" id="settings-facecam">
         Facecam
+        {(active || status?.state === 'unavailable') && (
+          <span className={'badge ' + (active ? 'badge-ok' : 'badge-warn')}>
+            {cameraLabel(status)}
+          </span>
+        )}
       </div>
       <section className="card camera-settings">
         <div className="card-body stack-md">
-          <div className="row-between">
-            <span className="v2-wrap">
-              {active ? <Video size={16} /> : <VideoOff size={16} />}{' '}
-              <strong>Separate camera track</strong>
-            </span>
-            <span
-              className={
-                'badge ' +
-                (active ? 'badge-ok' : status?.state === 'unavailable' ? 'badge-warn' : '')
-              }
-            >
-              {cameraLabel(status)}
-            </span>
-          </div>
           <div className="toggle-description">
-            Keep gameplay clean. A silent 640 × 360 camera track at 30 fps stays beside each clip.
-            Move or hide it later in the editor and Quick Share.
+            Saves a separate video you can move or hide in the editor and Quick Share.
           </div>
           <div className="camera-setup">
             <label className="settings-field">
-              Camera
               <select
-                aria-label="Facecam camera"
+                aria-label="Camera"
                 disabled={disabled || !choices.length}
                 value={value.device?.id ?? ''}
                 onChange={(e) => {
@@ -131,7 +120,7 @@ export function CameraSettings({
                 }}
               >
                 <option value="">
-                  {choices.length ? 'Select a camera' : 'Find a camera to get started'}
+                  {choices.length ? 'Select a camera' : 'No camera selected'}
                 </option>
                 {choices.map((d, i) => (
                   <option key={d.id} value={d.id}>
@@ -157,7 +146,7 @@ export function CameraSettings({
               title={
                 active
                   ? 'Stop facecam to test a different camera'
-                  : 'Capture a single preview frame'
+                  : 'Preview one frame without saving it'
               }
               onClick={() => void test()}
             >
@@ -180,7 +169,7 @@ export function CameraSettings({
           )}
           {status?.state === 'unavailable' && (
             <div className="row-between camera-error">
-              <span>{status.message || 'Check camera access.'} Gameplay is still recorded.</span>
+              <span>{status.message || 'Check camera access.'}</span>
               <button type="button" className="button" onClick={retry} disabled={disabled}>
                 Retry
               </button>
@@ -189,17 +178,18 @@ export function CameraSettings({
           {(['replay', 'recording'] as const).map((k) => (
             <label className="toggle-row" key={k}>
               <div>
-                <div>{k === 'replay' ? 'Instant Replay facecam' : 'Screen Recording facecam'}</div>
-                <div className="toggle-description">
-                  {k === 'replay'
-                    ? 'Camera stays on while replay buffers, including in the background.'
-                    : 'Include the camera while a standalone recording is running.'}
-                </div>
+                <div>{k === 'replay' ? 'Instant Replay' : 'Screen Recording'}</div>
+                {k === 'replay' && (
+                  <div className="toggle-description">
+                    Keeps the camera on while buffering, even in the background.
+                  </div>
+                )}
               </div>
               <input
                 className="toggle-switch"
                 type="checkbox"
                 disabled={disabled || !value.device}
+                aria-label={k === 'replay' ? 'Instant Replay facecam' : 'Screen Recording facecam'}
                 checked={value[k]}
                 onChange={(e) => onChange({ ...value, [k]: e.target.checked })}
               />
@@ -207,14 +197,12 @@ export function CameraSettings({
           ))}
           {inSession && (
             <div className="muted">
-              Turning off or changing the camera ends this recording’s camera track. Earlier footage
-              stays available. You can start another camera track on your next recording.
+              Turning off or switching cameras ends this track. Earlier footage is kept.
             </div>
           )}
-          <div className="muted">
-            Save Changes applies both switches. Mute Mic only affects audio. When recording pauses
-            for a sensitive window, the camera pauses too. Test frame saves nothing.
-          </div>
+          {(value.replay || value.recording) && (
+            <div className="muted">Muting the mic leaves the camera on.</div>
+          )}
         </div>
       </section>
     </>

@@ -49,15 +49,6 @@ const OTHER_NAV: Array<{
 
 const SETTINGS_NAV = { id: 'settings' as const, label: 'Settings', icon: Settings };
 
-const VIEW_TITLES: Record<StudioView, string> = {
-  library: 'Clips',
-  editor: 'Edit Clip',
-  live: 'Recorder',
-  exports: 'Exports',
-  trash: 'Recently Deleted',
-  settings: 'Settings',
-};
-
 function formatStateLabel(state: string | undefined): string {
   switch (state) {
     case 'buffering':
@@ -328,7 +319,6 @@ export const App: React.FC = () => {
   };
 
   const frameClass = `app-window-frame studio-shell ${isWin ? 'windows-caption' : 'native-titlebar'}`;
-  const currentTitle = VIEW_TITLES[activeView] ?? 'Clips';
   const favoriteCount = React.useMemo(
     () => clips.reduce((acc, c) => acc + (c.is_favorite ? 1 : 0), 0),
     [clips],
@@ -568,9 +558,11 @@ export const App: React.FC = () => {
 
       <div className="workspace">
         <header className="workspace-header" data-tauri-drag-region>
-          <div className="workspace-title" data-tauri-drag-region>
-            {currentTitle}
-          </div>
+          {activeView === 'editor' && (
+            <div className="workspace-title" data-tauri-drag-region>
+              Edit Clip
+            </div>
+          )}
           <div className="workspace-controls">
             {!daemonConnected && (
               <button

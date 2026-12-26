@@ -66,7 +66,7 @@ it('builds an opt-in offset rule and detects conflicting aliases and shortcuts',
       unsaved={false}
     />,
   );
-  fireEvent.click(screen.getByRole('button', { name: 'Earlier moment' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Clip 30 seconds ago' }));
   const cfg = change.mock.calls[0][0] as AppConfig;
   const rule = cfg.hotkeys.commands![0];
   expect(rule).toMatchObject({
@@ -209,7 +209,7 @@ it('keeps saved audio edits, excludes the composite and retries a locked clipboa
     },
   });
   fireEvent.click(screen.getByRole('button', { name: 'Copy again' }));
-  expect(await screen.findByText(/Copied. Paste/)).toBeInTheDocument();
+  expect(await screen.findByText('Copied to clipboard')).toBeInTheDocument();
   expect(calls.filter(([n]) => n === 'enqueue_and_run_export')).toHaveLength(1);
   expect(calls.find(([n]) => n === 'save_clip_edit')).toBeUndefined();
 });
@@ -260,7 +260,7 @@ it('minimizes one share, cancels that request and immediately permits a fresh ex
   expect(await screen.findByText('Export canceled.')).toBeInTheDocument();
   expect(calls.filter(([name]) => name === 'copy_file_to_clipboard')).toHaveLength(0);
   fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
-  await screen.findByText(/Copied. Paste/);
+  await screen.findByText('Copied to clipboard');
   expect(attempts).toBe(2);
   expect(calls).toContainEqual([
     'copy_file_to_clipboard',
@@ -286,7 +286,7 @@ it('labels a single combined track and never synthesizes separate mic controls',
   fireEvent.click(mixed);
   fireEvent.click(screen.getByRole('button', { name: '50 MB' }));
   fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
-  await screen.findByText(/Copied. Paste/);
+  await screen.findByText('Copied to clipboard');
   expect(calls.find(([n]) => n === 'enqueue_and_run_export')?.[1]).toMatchObject({
     preset: 'discord50_mb',
     edit: { tracks: [{ track_index: 0, muted: true }] },
@@ -395,10 +395,39 @@ it('discards an export that was moved or overwritten instead of retrying the sta
   expect(screen.queryByRole('button', { name: 'Copy again' })).not.toBeInTheDocument();
   expect(jobs).toBe(1);
   fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
-  await screen.findByText(/Copied. Paste/);
+  await screen.findByText('Copied to clipboard');
   expect(jobs).toBe(2);
   expect(calls).toContainEqual([
     'copy_file_to_clipboard',
     { path: '/exports/clutch.mp4', expected: 17, stamp: 'stamp-2' },
   ]);
+});
+
+it('opens one named Quick Share dialog and dismisses it without exporting', async () => {
+  const calls = mockCommands({ get_clip_edit: () => null });
+  render(<QuickShareHost />);
+  const dialog = await screen.findByRole('dialog', { name: 'Quick Share' });
+  await screen.findByRole('button', { name: 'Copy for Discord' });
+  expect(dialog).toHaveClass('share-dialog');
+  fireEvent(dialog, new Event('cancel', { cancelable: true }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(useStudioStore.getState().shareClipId).toBeNull();
+  expect(calls.some(([n]) => n === 'enqueue_and_run_export')).toBe(false);
+});
+
+it('previews once and offers the first clipboard copy with an accurate label', async () => {
+  const calls = mockCommands({
+    get_clip_edit: () => null,
+    discord_copy_path: () => '/exports/review.mp4',
+    enqueue_and_run_export: () => ({ status: 'completed' }),
+    copy_file_to_clipboard: () => {},
+  });
+  render(<QuickShareHost />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Preview' }));
+  await screen.findByRole('button', { name: 'Back' });
+  expect(calls.some(([name]) => name === 'copy_file_to_clipboard')).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
+  expect(await screen.findByText('Copied to clipboard')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Copy again' })).toBeEnabled();
+  expect(calls.filter(([name]) => name === 'enqueue_and_run_export')).toHaveLength(1);
 });

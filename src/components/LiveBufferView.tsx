@@ -182,7 +182,7 @@ export const LiveBufferView: React.FC = () => {
             {config?.recording.hdr_enabled
               ? 'HDR'
               : config?.recording.hdr_auto_tonemap
-                ? 'Auto HDR to SDR'
+                ? 'HDR → SDR'
                 : 'SDR'}
           </div>
         </div>
@@ -258,7 +258,6 @@ export const LiveBufferView: React.FC = () => {
               onChange={() => void toggleReplayEnabled()}
             />
           </div>
-          <div className="muted">Save what just happened</div>
           <div className="capture-time">
             {!daemonConnected ? (
               'Offline'
@@ -281,7 +280,7 @@ export const LiveBufferView: React.FC = () => {
             {screenPermissionMissing
               ? 'Screen recording permission needed'
               : !replayEnabled
-                ? 'Turn on to start buffering'
+                ? 'Enable Instant Replay to save clips'
                 : (pause ??
                   (available >= length
                     ? 'Ready to save'
@@ -316,9 +315,6 @@ export const LiveBufferView: React.FC = () => {
                 <Bookmark size={13} /> Mark
               </button>
             )}
-          </div>
-          <div className="muted">
-            {recording ? 'Recording to a separate file' : 'Record from now until you stop'}
           </div>
           <div className="capture-time">
             {recording ? duration : busy ? 'Please wait' : '0:00'}
@@ -373,40 +369,37 @@ export const LiveBufferView: React.FC = () => {
               ? ' · ' + daemonStatus.health.avg_fps.toFixed(1) + ' fps'
               : ''}
         </span>
-        <button
-          type="button"
-          className={'capture-link camera-status camera-' + (daemonStatus?.facecam?.state ?? 'off')}
-          onClick={() => settings('facecam')}
-        >
-          <Video size={14} /> Facecam · {cameraLabel(daemonStatus?.facecam)}
-        </button>
         {config?.facecam && (config.facecam.replay || config.facecam.recording) && (
-          <button
-            type="button"
-            className="capture-link"
-            title="Switch off facecam for both modes"
-            onClick={() =>
-              void saveConfig({
-                ...config,
-                facecam: {
-                  device: config.facecam?.device ?? null,
-                  replay: false,
-                  recording: false,
-                },
-              })
-            }
-          >
-            Turn camera off
-          </button>
+          <div className="capture-camera">
+            {daemonStatus?.facecam && daemonStatus.facecam.state !== 'off' && (
+              <span className={'camera-status camera-' + daemonStatus.facecam.state}>
+                <Video size={14} /> {cameraLabel(daemonStatus.facecam)}
+              </span>
+            )}
+            <button
+              type="button"
+              className="capture-link"
+              title="Switch off facecam for both modes"
+              onClick={() =>
+                void saveConfig({
+                  ...config,
+                  facecam: {
+                    device: config.facecam?.device ?? null,
+                    replay: false,
+                    recording: false,
+                  },
+                })
+              }
+            >
+              Turn camera off
+            </button>
+          </div>
         )}
-        <button className="capture-link" onClick={() => settings('commands')}>
-          <Mic size={13} /> Commands &amp; shortcuts
-        </button>
       </div>
 
       {daemonStatus?.facecam?.state === 'unavailable' && (
         <div className="warn-banner row-between" style={{ marginBottom: 14 }}>
-          <span>{daemonStatus.facecam.message} Gameplay recording is unaffected.</span>
+          <span>{daemonStatus.facecam.message || 'Camera unavailable.'}</span>
           <button type="button" className="button" onClick={() => settings('facecam')}>
             Camera settings
           </button>
@@ -456,7 +449,7 @@ export const LiveBufferView: React.FC = () => {
           <div className="card-body stack-md">
             <div className="row" style={{ gap: 6 }}>
               <Monitor size={14} />
-              <strong>What to record</strong>
+              <strong>Display</strong>
             </div>
             <div className="stack">
               <button
@@ -509,9 +502,10 @@ export const LiveBufferView: React.FC = () => {
                 type="button"
                 className="button"
                 disabled={!daemonConnected}
+                aria-label="Add bookmark"
                 onClick={() => void handleDropBookmark()}
               >
-                Add Bookmark
+                Add
               </button>
             </div>
             <div className="muted" style={{ fontSize: 12 }}>

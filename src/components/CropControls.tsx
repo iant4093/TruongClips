@@ -1,3 +1,4 @@
+import { PixelField } from './PixelField';
 import { useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent } from 'react';
 import { Check, Crop, Maximize2, RotateCcw } from 'lucide-react';
@@ -166,42 +167,6 @@ export function CropOverlay({
         </span>
       )}
     </div>
-  );
-}
-
-function PixelField({
-  name,
-  value,
-  onChange,
-}: {
-  name: string;
-  value: number;
-  onChange: (v: number) => void;
-}) {
-  const [draft, setDraft] = useState<string | null>(null);
-  return (
-    <label>
-      {name}
-      <input
-        type="number"
-        aria-label={'Crop ' + name.toLowerCase()}
-        min={0}
-        step={2}
-        value={draft ?? value}
-        onChange={(e) => setDraft(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') e.currentTarget.blur();
-          if (e.key === 'Escape') {
-            e.stopPropagation();
-            setDraft(null);
-          }
-        }}
-        onBlur={() => {
-          if (draft !== null && draft.trim() !== '' && Number.isFinite(+draft)) onChange(+draft);
-          setDraft(null);
-        }}
-      />
-    </label>
   );
 }
 

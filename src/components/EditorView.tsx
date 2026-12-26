@@ -344,6 +344,11 @@ export const EditorView: React.FC = () => {
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [edit, setEdit] = useState<ClipEditPayload>(() => defaultEdit(clipDurationMs, tracks));
   const [adjusting, setAdjusting] = useState(false);
+  const [positioning, setPositioning] = useState(false);
+  const editCamera = (enabled: boolean) => {
+    if (enabled) setAdjusting(false);
+    setPositioning(enabled);
+  };
   const [ratio, setRatio] = useState(0);
   const track = useMemo(() => cameraTrack(clip?.health_json), [clip?.health_json]);
   const [bookmarks, setBookmarks] = useState<BookmarkRecord[]>([]);
@@ -450,6 +455,7 @@ export const EditorView: React.FC = () => {
   );
   const toggleSection = (section: InspectorSectionKey) => {
     if (section === 'crop') setAdjusting(false);
+    if (section === 'facecam') setPositioning(false);
     setCollapsedSections((prev) => {
       const next = { ...prev, [section]: !prev[section] };
       try {
@@ -762,6 +768,7 @@ export const EditorView: React.FC = () => {
     const parsedTracks = parseClipTracks(clipTracksJson);
     const base = defaultEdit(clipDurationMs, parsedTracks);
     if (track) base.facecam = { ...defaultCamera };
+    setPositioning(false);
     setAdjusting(false);
     setRatio(0);
     setHydratedClipId(null);
@@ -1540,6 +1547,8 @@ export const EditorView: React.FC = () => {
           <FacecamLayer
             key={track.id}
             size={box}
+            editing={positioning}
+            onEdit={editCamera}
             source={videoRef}
             track={track}
             url={layer.url}
@@ -1682,14 +1691,6 @@ export const EditorView: React.FC = () => {
               </span>
               {isVerticalClip && <span className="badge">Vertical</span>}
               {clip.is_hdr && <span className="badge badge-info">HDR</span>}
-              {track && (
-                <span
-                  className="badge badge-info"
-                  title="The separate recording can be moved or hidden in the Facecam panel."
-                >
-                  Facecam {cameraOn ? 'on' : 'off'}
-                </span>
-              )}
             </div>
             <div className="editor-file-row">
               <span className="editor-filename mono muted" title={clip.file_path}>
@@ -2037,28 +2038,6 @@ export const EditorView: React.FC = () => {
                     }
                     return true;
                   });
-                  const hasDedicatedVoiceTrack = tracks.some((t) => t.role === 'voice');
-                  const hasDedicatedSystemTrack = tracks.some((t) => t.role === 'system_other');
-                  const trackHint = (role: ClipTrackMeta['role'] | undefined): string => {
-                    switch (role) {
-                      case 'game':
-                        return hasDedicatedVoiceTrack && hasDedicatedSystemTrack
-                          ? 'Game audio'
-                          : 'Game & desktop';
-                      case 'voice':
-                        return 'Discord & voice apps';
-                      case 'system_other':
-                        return 'Desktop & browser';
-                      case 'mic':
-                        return 'Your mic';
-                      case 'music':
-                        return 'Music';
-                      case 'mix':
-                        return 'Combined mix';
-                      default:
-                        return 'Audio track';
-                    }
-                  };
                   const trackIcon = (role: ClipTrackMeta['role'] | undefined) => {
                     switch (role) {
                       case 'game':
@@ -2087,11 +2066,12 @@ export const EditorView: React.FC = () => {
                             <span className="audio-track-icon" aria-hidden="true">
                               {trackIcon(meta?.role)}
                             </span>
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontWeight: 500, lineHeight: 1.25 }}>{trackLabel}</div>
-                              <div className="muted" style={{ fontSize: 11 }}>
-                                {trackHint(meta?.role)}
-                              </div>
+                            <div
+                              className="path-label"
+                              title={trackLabel}
+                              style={{ fontWeight: 500 }}
+                            >
+                              {trackLabel}
                             </div>
                           </div>
                           <div className="row" style={{ gap: 6, flexShrink: 0 }}>
@@ -2326,7 +2306,10 @@ export const EditorView: React.FC = () => {
                   editing={cropping}
                   ratio={ratio}
                   setRatio={setRatio}
-                  onEdit={setAdjusting}
+                  onEdit={(enabled) => {
+                    setPositioning(false);
+                    setAdjusting(enabled);
+                  }}
                   onChange={(crop) => setEdit((prev) => ({ ...prev, crop }))}
                 />
               </div>
@@ -2359,11 +2342,16 @@ export const EditorView: React.FC = () => {
                   <Camera size={14} />
                   <strong>Facecam</strong>
                 </button>
-                <span className="editor-card-summary">{cameraOn ? 'Visible' : 'Hidden'}</span>
+                {collapsedSections.facecam && (
+                  <span className="editor-card-summary">{cameraOn ? 'Visible' : 'Hidden'}</span>
+                )}
               </div>
               {!collapsedSections.facecam && (
                 <div className="card-body" id="inspector-facecam">
                   <FacecamControls
+                    size={box}
+                    editing={positioning}
+                    onEdit={editCamera}
                     value={edit.facecam}
                     hdr={clip.is_hdr}
                     error={layer.error}
