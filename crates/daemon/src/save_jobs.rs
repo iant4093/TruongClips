@@ -238,7 +238,10 @@ impl Saves {
     }
 
     pub fn snapshot(&self) -> Vec<SaveStatus> {
-        let now = Instant::now();
+        self.snapshot_at(Instant::now())
+    }
+
+    fn snapshot_at(&self, now: Instant) -> Vec<SaveStatus> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|e| {
             if e.status.phase == Phase::Indexing {
@@ -474,12 +477,16 @@ mod tests {
     #[test]
     fn historical_receipts_expire_from_indexing_and_late_failures_preserve_newer_undo() {
         let saves = Saves::default();
-        let now = Instant::now();
-        let past = now - Duration::from_secs(600);
+        // Advance the test clock. A newly booted host may have less uptime
+        // than the five-minute indexing window.
+        let past = Instant::now();
+        let now = past + Duration::from_millis(1);
         let earlier = saves
             .begin("Earlier".into(), 30, now, past, None, None)
             .unwrap();
+        let before_indexing = Instant::now();
         earlier.pending("earlier.mp4".into(), "Retrying".into());
+        let expire_at = Instant::now() + Duration::from_secs(300);
         assert_eq!(saves.snapshot()[0].phase, Phase::Indexing);
         let newer = saves
             .begin("Newer".into(), 30, now, now, Some(15), None)
@@ -488,9 +495,12 @@ mod tests {
         saves.undo(None, now).unwrap();
         assert!(newer.canceled());
         assert!(!earlier.canceled());
-        saves.change(&earlier.options.job_id, |e| e.indexing_since = Some(past));
+        assert!(saves
+            .snapshot_at(before_indexing + Duration::from_secs(299))
+            .iter()
+            .any(|s| s.id == earlier.options.job_id));
         assert!(!saves
-            .snapshot()
+            .snapshot_at(expire_at)
             .iter()
             .any(|s| s.id == earlier.options.job_id));
     }
