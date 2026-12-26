@@ -778,13 +778,14 @@ pub fn run() {
                     {
                         continue;
                     }
-                    let (toast_enabled, toast_secs) =
+                    let (toast_enabled, toast_secs, discord_mb) =
                         match AppConfig::load_or_default(st.config_path()) {
                             Ok(c) => (
                                 c.daemon.borderless_toast_enabled,
                                 c.daemon.borderless_toast_secs,
+                                c.export.discord_default_target_mb,
                             ),
-                            Err(_) => (false, 6),
+                            Err(_) => (false, 6, 10),
                         };
                     if !toast_enabled {
                         continue;
@@ -818,7 +819,12 @@ pub fn run() {
                     if let Some(newest) = newest_opt {
                         if last_toasted_clip_id.as_deref() != Some(newest.id.as_str()) {
                             last_toasted_clip_id = Some(newest.id.clone());
-                            clip_toast::show_clip_toast(&watcher_app, newest, toast_secs);
+                            clip_toast::show_clip_toast(
+                                &watcher_app,
+                                newest,
+                                toast_secs,
+                                discord_mb,
+                            );
                         }
                     }
                 }
@@ -881,6 +887,9 @@ pub fn run() {
             commands::dismiss_post_update_marker,
             commands::get_config,
             commands::set_last_page,
+            commands::set_caption_model,
+            commands::retry_camera,
+            commands::stop_camera,
             commands::update_config,
             commands::export_portable_config,
             commands::import_portable_config,
@@ -933,9 +942,11 @@ pub fn run() {
             commands::stitch_montage,
             commands::list_whisper_models,
             commands::download_whisper_model,
+            commands::has_captions,
             commands::get_transcript,
             commands::save_transcript,
             commands::generate_captions,
+            commands::cancel_captions,
         ])
         .build(tauri::generate_context!())
         .expect("error while building TruongClips")

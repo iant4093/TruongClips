@@ -30,6 +30,7 @@ const TOAST_IDLE_CLOSE: std::time::Duration = std::time::Duration::from_secs(60)
 pub struct ToastPayload {
     pub clip: ClipRecord,
     pub duration_secs: u32,
+    pub discord_mb: u32,
 }
 
 static TOAST_SHOWN: AtomicU64 = AtomicU64::new(0);
@@ -310,11 +311,12 @@ fn spawn_auto_hide_watchdog(app: AppHandle, shown_gen: u64, duration_secs: u32) 
     });
 }
 
-pub fn show_clip_toast(app: &AppHandle, clip: ClipRecord, duration_secs: u32) {
+pub fn show_clip_toast(app: &AppHandle, clip: ClipRecord, duration_secs: u32, discord_mb: u32) {
     let secs = duration_secs.clamp(2, 30);
     let payload = ToastPayload {
         clip,
         duration_secs: secs,
+        discord_mb,
     };
     *LATEST_TOAST_PAYLOAD.lock() = Some(payload.clone());
     let Some(toast) = toast_window(app) else {

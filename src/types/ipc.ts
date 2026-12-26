@@ -48,6 +48,9 @@ export interface HealthSnapshot {
   dropped_frames: number;
   avg_fps: number;
   fps_measured?: boolean;
+  recording_fps?: number | null;
+  recording_stalled?: boolean;
+  recent_low_fps?: number | null;
   duplicated_frames?: number;
   capture_stalled?: boolean;
   encoder_load_pct: number | null;
@@ -114,6 +117,7 @@ export interface SaveStatus {
     | 'queued'
     | 'saving'
     | 'finishing'
+    | 'finishing_facecam'
     | 'indexing'
     | 'ready'
     | 'failed'
@@ -139,7 +143,10 @@ export interface FacecamConfig {
 }
 
 export interface FacecamStatus {
-  state: 'off' | 'starting' | 'live' | 'unavailable';
+  state: 'off' | 'starting' | 'live' | 'stopping' | 'unavailable';
+  spool_bytes?: number;
+  input_fps?: number | null;
+  recording_ended?: boolean;
   replay: boolean;
   recording: boolean;
   message: string | null;
@@ -168,6 +175,8 @@ export interface DaemonStatus {
   recording_bytes?: number;
   recording_transition?: boolean;
   replay_pause?: string | null;
+  shortcut_states?: Record<string, 'registered' | 'fallback' | 'conflict' | 'unavailable'>;
+  shortcut_test?: [number, string | null] | null;
   voice_test?: [number, string | null] | null;
   protocol_version: number;
   daemon_version: string;
@@ -244,6 +253,7 @@ export interface ImportFolderResult {
 }
 
 export interface MissingClipsReport {
+  missing_cameras?: number;
   missing_count: number;
   missing_clip_ids: string[];
   sample_paths: string[];
@@ -257,6 +267,7 @@ export interface RelinkMatchItem {
 }
 
 export interface RelinkPreview {
+  incomplete_pairs?: number;
   folder_path: string;
   total_missing: number;
   matched_count: number;

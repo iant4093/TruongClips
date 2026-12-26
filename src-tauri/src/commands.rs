@@ -15,6 +15,7 @@ use truongclips_capture_traits::AppDetector;
 use truongclips_core::config::{
     has_unsafe_windows_component, has_windows_verbatim_or_device_prefix, is_unc_or_network_path,
 };
+use truongclips_core::facecam::CameraState;
 use truongclips_core::{
     normalize_clip_path, AppConfig, AudioDeviceSummary, BookmarkRecord, CaptionSegment,
     CaptureTarget, ClipEditPayload, ClipEditRecord, ClipRecord, CollectionRecord,
@@ -604,6 +605,8 @@ pub async fn capture_control(
         "start" => IpcRequest::SetRecording { enabled: true },
         "stop" => IpcRequest::SetRecording { enabled: false },
         "test" => IpcRequest::TestVoice,
+        "test_keys" => IpcRequest::TestShortcuts { active: true },
+        "end_test_keys" => IpcRequest::TestShortcuts { active: false },
         "undo" => IpcRequest::UndoSave {
             id: id.ok_or("Missing save id")?,
         },
@@ -779,7 +782,6 @@ pub async fn test_camera(
     state: State<'_, AppState>,
     device: truongclips_core::facecam::CameraDevice,
 ) -> Result<tauri::ipc::Response, String> {
-    use truongclips_core::facecam::CameraState;
     if state.is_quiescing_or_shutting_down() {
         return Err("TruongClips is closing.".into());
     }
@@ -795,7 +797,7 @@ pub async fn test_camera(
         }
         if matches!(
             status.facecam.state,
-            CameraState::Starting | CameraState::Live
+            CameraState::Starting | CameraState::Live | CameraState::Stopping
         ) {
             return Err("The recorder is using the camera. Switch off facecam and save before testing another frame.".into());
         }
@@ -872,19 +874,15 @@ pub async fn facecam_source(app: AppHandle, clip_id: String) -> Result<Option<St
     .map_err(|e| e.to_string())?
 }
 
-pub(crate) fn remove_camera_file(clip: &ClipRecord) -> Result<(), String> {
+fn remove_camera_file(clip: &ClipRecord) -> Result<(), String> {
     let Some(track) = truongclips_core::facecam::FacecamTrack::from_health(&clip.health_json)
     else {
         return Ok(());
     };
-    let Some(path) = track.path(Path::new(&clip.file_path)) else {
-        return Ok(());
-    };
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        if !meta.is_file() || meta.len() != track.bytes {
-            return Err("The camera file changed outside TruongClips, so it was kept.".into());
-        }
-    }
+    let path = track
+        .path(Path::new(&clip.file_path))
+        .ok_or("Invalid facecam path.")?;
+    let _camera = check_media_for_removal(&path, Some(track.bytes))?;
     remove_regular_file_if_exists(&path)
 }
 
@@ -1263,6 +1261,92 @@ pub fn set_last_page(state: State<'_, AppState>, page: Option<String>) -> Result
 }
 
 #[tauri::command]
+pub fn set_caption_model(state: State<'_, AppState>, model_id: String) -> Result<(), String> {
+    if !truongclips_ai_local::available_whisper_models(None)
+        .iter()
+        .any(|m| m.id == model_id)
+    {
+        return Err("Unknown caption model.".into());
+    }
+    let _lock = state
+        .config_lock()
+        .lock()
+        .map_err(|_| "Config mutex poisoned".to_string())?;
+    let mut cfg = AppConfig::load_or_default(state.config_path()).map_err(|e| e.to_string())?;
+    if cfg.ai.whisper_model != model_id {
+        cfg.ai.whisper_model = model_id;
+        cfg.save_atomic(state.config_path())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+async fn confirm_camera_off(endpoint: &str) -> Result<(), String> {
+    // Acknowledging a reload is different from releasing the camera.
+    // Wait outside the daemon and settings locks.
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match ipc_client::send_request(endpoint, &IpcRequest::GetStatus).await {
+            Ok(IpcResponse::Status(status)) if status.facecam.state == CameraState::Off => break,
+            Ok(IpcResponse::Status(status))
+                if status.facecam.state == CameraState::Stopping
+                    && tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await
+            }
+            _ => return Err("Camera shutdown could not be confirmed. Retry in Recorder.".into()),
+        }
+    }
+    Ok(())
+}
+
+// This is a privacy control. A disconnected output disk, a broken cache
+// path, or a busy monitor probe must not block the camera stop request.
+#[tauri::command]
+pub async fn stop_camera(app: AppHandle, state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let write = tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let _lock = st
+            .config_lock()
+            .lock()
+            .map_err(|_| "Settings are busy.".to_string())?;
+        let mut cfg = AppConfig::load_or_default(st.config_path()).map_err(|e| e.to_string())?;
+        cfg.facecam.replay = false;
+        cfg.facecam.recording = false;
+        cfg.save_atomic(st.config_path())
+            .map_err(|e| e.to_string())?;
+        Ok::<AppConfig, String>(cfg)
+    });
+    let endpoint = state.ipc_endpoint();
+    let first = ipc_client::send_request(endpoint, &IpcRequest::StopCamera).await;
+    let saved = write.await.map_err(|e| e.to_string()).and_then(|r| r);
+    if !matches!(first, Ok(IpcResponse::Ack { .. }))
+        && (saved.is_err()
+            || !matches!(
+                ipc_client::send_request(endpoint, &IpcRequest::ReloadConfig).await,
+                Ok(IpcResponse::Ack { .. })
+            ))
+    {
+        return Err("Camera shutdown could not be confirmed. Retry in Recorder.".into());
+    }
+    // Fence a settings reload started while the first stop was in flight.
+    if saved.is_ok() && matches!(first, Ok(IpcResponse::Ack { .. })) {
+        ipc_client::send_request(endpoint, &IpcRequest::StopCamera).await?;
+    }
+    confirm_camera_off(endpoint).await?;
+    saved.map_err(|e| format!("Camera stopped, but the startup settings could not be saved. {e}"))
+}
+
+#[tauri::command]
+pub async fn retry_camera(state: State<'_, AppState>) -> Result<(), String> {
+    match ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::RetryCamera).await? {
+        IpcResponse::Ack { .. } => Ok(()),
+        IpcResponse::Error { message, .. } => Err(message),
+        _ => Err("The recorder did not confirm the camera retry.".into()),
+    }
+}
+
+#[tauri::command]
 pub fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     let _lock = state
         .config_lock()
@@ -1450,6 +1534,7 @@ pub async fn update_config(
     app: AppHandle,
     state: State<'_, AppState>,
     config: AppConfig,
+    preserve_facecam: Option<bool>,
 ) -> Result<AppConfig, String> {
     config.validate().map_err(|e| e.to_string())?;
     verify_no_symlink_ancestors(&config.output_dir)?;
@@ -1494,6 +1579,10 @@ pub async fn update_config(
                 cfg_to_save.buffer.enabled = current.buffer.enabled;
                 cfg_to_save.last_page = current.last_page;
                 cfg_to_save.theme = current.theme;
+                cfg_to_save.ai.whisper_model = current.ai.whisper_model;
+                if preserve_facecam.unwrap_or(false) {
+                    cfg_to_save.facecam = current.facecam;
+                }
             }
             cfg_to_save
                 .save_atomic(st.config_path())
@@ -1520,12 +1609,20 @@ pub async fn update_config(
     let _ = app
         .asset_protocol_scope()
         .allow_directory(&resolved_out, true);
-    let _ = ipc_client::send_request_with_timeout(
+    let reload = ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
         &IpcRequest::ReloadConfig,
         std::time::Duration::from_secs(10),
     )
     .await;
+    match reload {
+        Ok(IpcResponse::Ack { .. }) => {}
+        Ok(IpcResponse::Error { message, .. }) => return Err(message),
+        _ => return Err("Preferences saved, but the recorder did not confirm them. Check camera status and retry.".into()),
+    }
+    if !saved.facecam.replay && !saved.facecam.recording {
+        confirm_camera_off(state.ipc_endpoint()).await?;
+    }
     Ok(saved)
 }
 
@@ -1772,6 +1869,7 @@ pub async fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MissingClipsReport {
+    pub missing_cameras: usize,
     pub missing_count: usize,
     pub missing_clip_ids: Vec<String>,
     pub sample_paths: Vec<String>,
@@ -1787,6 +1885,7 @@ pub struct RelinkMatchItem {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RelinkPreview {
+    pub incomplete_pairs: usize,
     pub folder_path: String,
     pub total_missing: usize,
     pub matched_count: usize,
@@ -1831,12 +1930,35 @@ fn validate_relink_folder(folder_path: &str, canon_data: &Path) -> Result<PathBu
     Ok(root)
 }
 
+fn camera_missing(clip: &ClipRecord) -> bool {
+    if !clip.health_json.contains("\"facecam\"") {
+        return false;
+    }
+    let Some(track) = truongclips_core::facecam::FacecamTrack::from_health(&clip.health_json)
+    else {
+        return false;
+    };
+    track.path(Path::new(&clip.file_path)).is_none_or(|p| {
+        !fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == track.bytes)
+    })
+}
+
+fn paired_relink_valid(clip: &ClipRecord, new_path: &Path) -> bool {
+    let mut moved = clip.clone();
+    moved.file_path = normalize_clip_path(new_path);
+    validate_media_input_path(&moved.file_path).is_ok()
+        && (clip.file_size_bytes <= 0
+            || fs::metadata(new_path).is_ok_and(|m| m.len() == clip.file_size_bytes as u64))
+        && matches!(verified_camera(&moved), Ok(Some(_)))
+}
+
 fn find_missing_clips_sync(clips: Vec<ClipRecord>) -> Vec<ClipRecord> {
     clips
         .into_iter()
         .filter(|clip| {
             let p = Path::new(&clip.file_path);
             !fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                || camera_missing(clip)
         })
         .collect()
 }
@@ -1846,7 +1968,7 @@ fn match_missing_clips_in_folder(
     root: &Path,
     canon_data: &Path,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Vec<(ClipRecord, PathBuf)> {
+) -> (Vec<(ClipRecord, PathBuf)>, usize) {
     let video_files = collect_video_files(root, canon_data, Some(cancel));
     let mut by_name: std::collections::HashMap<String, Vec<(PathBuf, u64)>> =
         std::collections::HashMap::new();
@@ -1863,6 +1985,7 @@ fn match_missing_clips_in_folder(
 
     let mut used_targets = std::collections::HashSet::new();
     let mut matched = Vec::new();
+    let mut incomplete = 0;
     for clip in missing {
         let Some(fname) = Path::new(&clip.file_path)
             .file_name()
@@ -1873,6 +1996,21 @@ fn match_missing_clips_in_folder(
         let Some(candidates) = by_name.get(&fname.to_ascii_lowercase()) else {
             continue;
         };
+        if truongclips_core::facecam::FacecamTrack::from_health(&clip.health_json).is_some() {
+            // Match a complete pair even when multiple gameplay files share
+            // the same name. A missing or ambiguous pair stays retryable.
+            let mut complete = candidates
+                .iter()
+                .filter(|(p, _)| !used_targets.contains(p) && paired_relink_valid(clip, p));
+            match (complete.next(), complete.next()) {
+                (Some((path, _)), None) => {
+                    used_targets.insert(path.clone());
+                    matched.push((clip.clone(), path.clone()));
+                }
+                _ => incomplete += 1,
+            }
+            continue;
+        }
         let exact_size = if clip.file_size_bytes > 0 {
             let want = clip.file_size_bytes as u64;
             let sized: Vec<&(PathBuf, u64)> = candidates
@@ -1903,7 +2041,7 @@ fn match_missing_clips_in_folder(
             matched.push((clip.clone(), new_pb));
         }
     }
-    matched
+    (matched, incomplete)
 }
 
 #[tauri::command]
@@ -1914,6 +2052,7 @@ pub async fn check_missing_clips(
     if state.is_quiescing_or_shutting_down() {
         return Ok(MissingClipsReport {
             missing_count: 0,
+            missing_cameras: 0,
             missing_clip_ids: Vec::new(),
             sample_paths: Vec::new(),
         });
@@ -1931,9 +2070,11 @@ pub async fn check_missing_clips(
             .take(5)
             .map(|c| c.file_path.clone())
             .collect();
+        let missing_cameras = missing.iter().filter(|c| camera_missing(c)).count();
         let missing_clip_ids = missing.into_iter().map(|c| c.id).collect::<Vec<_>>();
         Ok(MissingClipsReport {
             missing_count: missing_clip_ids.len(),
+            missing_cameras,
             missing_clip_ids,
             sample_paths,
         })
@@ -1960,7 +2101,8 @@ pub async fn preview_relink_folder(
         };
         let missing = find_missing_clips_sync(clips);
         let total_missing = missing.len();
-        let matched = match_missing_clips_in_folder(&missing, &root, &canon_data, &cancel_flag);
+        let (matched, incomplete_pairs) =
+            match_missing_clips_in_folder(&missing, &root, &canon_data, &cancel_flag);
         let sample_matches = matched
             .iter()
             .take(12)
@@ -1981,6 +2123,7 @@ pub async fn preview_relink_folder(
             folder_path: root.to_string_lossy().into_owned(),
             total_missing,
             matched_count: matched.len(),
+            incomplete_pairs,
             sample_matches,
         })
     })
@@ -2007,7 +2150,8 @@ pub async fn apply_relink_folder(
         };
         let missing = find_missing_clips_sync(clips);
         let total_missing = missing.len();
-        let matched = match_missing_clips_in_folder(&missing, &root, &canon_data, &cancel_flag);
+        let (matched, _) =
+            match_missing_clips_in_folder(&missing, &root, &canon_data, &cancel_flag);
         let drive_uuid = platform_detector()
             .resolve_volume_for_path(&root)
             .ok()
@@ -2019,6 +2163,18 @@ pub async fn apply_relink_folder(
         {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             for (clip, new_pb) in matched {
+                let Ok(_clip_guard) = st.try_lock_clip_op(&clip.id) else {
+                    continue;
+                };
+                if !db.get_clip(&clip.id).is_ok_and(|current| {
+                    current.is_some_and(|c| {
+                        c.deleted_at.is_none()
+                            && c.file_path == clip.file_path
+                            && c.health_json == clip.health_json
+                    })
+                }) {
+                    continue;
+                }
                 let norm = normalize_clip_path(&new_pb);
                 if db
                     .update_clip_path(&clip.id, &norm, drive_uuid.as_deref())
@@ -2387,7 +2543,55 @@ pub fn restore_clip(state: State<'_, AppState>, clip_id: String) -> Result<bool,
     db.restore_clip(&clip_id).map_err(|e| e.to_string())
 }
 
-fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
+// Check both members before deleting either one. On Windows hold a DELETE
+// handle through the unlink. A player with a sharing lock fails this check
+// before the other member is touched.
+fn check_media_for_removal(path: &Path, expected: Option<u64>) -> Result<Option<fs::File>, String> {
+    check_removal_path(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Can't check {}. {e}", path.display())),
+        Ok(meta) => meta,
+    };
+    if !meta.is_file() || expected.is_some_and(|size| size != meta.len()) {
+        return Err(
+            "A video changed outside TruongClips. It was kept. Check the file before retrying."
+                .into(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .open(path)
+            .map(Some)
+            .map_err(|e| {
+                format!(
+                    "Can't delete {}. Close any app using it and retry. {e}",
+                    path.display()
+                )
+            })
+    }
+    #[cfg(not(windows))]
+    Ok(None)
+}
+
+pub(crate) fn remove_clip_files(clip: &ClipRecord, keep_camera: bool) -> Result<(), String> {
+    let path = Path::new(&clip.file_path);
+    let size = (clip.file_size_bytes > 0).then_some(clip.file_size_bytes as u64);
+    let _game = check_media_for_removal(path, size)?;
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Err("Clip folder unavailable. Reconnect the drive and retry.".into());
+    }
+    if !keep_camera {
+        remove_camera_file(clip)?;
+    }
+    remove_regular_file_if_exists(path)
+}
+
+fn check_removal_path(path: &Path) -> Result<(), String> {
     if !path.is_absolute()
         || path.components().any(|c| matches!(c, Component::ParentDir))
         || is_unc_or_network_path(path)
@@ -2412,6 +2616,10 @@ fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
     }
     verify_no_symlink_ancestors(path)?;
     let _ = resolve_path_with_existing_ancestor(path)?;
+    Ok(())
+}
+fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
+    check_removal_path(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(format!(
             "Refusing to delete symlink target: {}",
@@ -2419,7 +2627,7 @@ fn remove_regular_file_if_exists(path: &Path) -> Result<(), String> {
         )),
         Ok(meta) if meta.is_file() => fs::remove_file(path)
             .map_err(|e| format!("Failed to delete file {}: {e}", path.display())),
-        Ok(_) => Ok(()),
+        Ok(_) => Err("Expected a video file. Nothing was removed.".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("Failed to inspect file {}: {e}", path.display())),
     }
@@ -2575,18 +2783,19 @@ pub async fn permanently_delete_clip(
         let st = app.state::<AppState>();
         let deleted = {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
-            db.permanently_delete_trashed_clip(&clip_id)
-                .map_err(|e| e.to_string())?
+            db.permanently_delete_trashed_clip(&clip_id, |clip, keep_camera| {
+                if delete_disk {
+                    remove_clip_files(clip, keep_camera)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|e| e.to_string())?
         };
-        let Some((clip, safe_to_unlink)) = deleted else {
-            return Ok(false);
-        };
-        remove_clip_thumbnails(st.cache_dir(), &clip.id);
-        if delete_disk && safe_to_unlink {
-            remove_camera_file(&clip)?;
-            remove_regular_file_if_exists(Path::new(&clip.file_path))?;
+        if deleted {
+            remove_clip_thumbnails(st.cache_dir(), &clip_id);
         }
-        Ok(true)
+        Ok(deleted)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2616,7 +2825,13 @@ pub async fn empty_trash(
             };
             let deleted = {
                 let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
-                match db.permanently_delete_trashed_clip(&clip.id) {
+                match db.permanently_delete_trashed_clip(&clip.id, |row, keep_camera| {
+                    if delete_disk {
+                        remove_clip_files(row, keep_camera)
+                    } else {
+                        Ok(())
+                    }
+                }) {
                     Ok(v) => v,
                     Err(e) => {
                         errors.push(e.to_string());
@@ -2624,16 +2839,9 @@ pub async fn empty_trash(
                     }
                 }
             };
-            if let Some((row, safe_to_unlink)) = deleted {
+            if deleted {
                 removed += 1;
-                remove_clip_thumbnails(st.cache_dir(), &row.id);
-                if delete_disk && safe_to_unlink {
-                    if let Err(err) = remove_camera_file(&row)
-                        .and_then(|_| remove_regular_file_if_exists(Path::new(&row.file_path)))
-                    {
-                        errors.push(err);
-                    }
-                }
+                remove_clip_thumbnails(st.cache_dir(), &clip.id);
             }
         }
 
@@ -4351,8 +4559,14 @@ pub fn list_whisper_models(state: State<'_, AppState>) -> Vec<WhisperModelSpec> 
 }
 
 #[tauri::command]
+pub fn cancel_captions(state: State<'_, AppState>, request_id: String) -> bool {
+    state.captions.cancel(&request_id)
+}
+
+#[tauri::command]
 pub async fn download_whisper_model(
     app: AppHandle,
+    request_id: Option<String>,
     state: State<'_, AppState>,
     model_id: String,
 ) -> Result<String, String> {
@@ -4363,7 +4577,15 @@ pub async fn download_whisper_model(
     let models_dir = state.data_dir().join("models");
     let emit_app = app.clone();
     let emit_id = model_id.clone();
-    let cancel_flag = state.cancel_flag();
+    let request = request_id
+        .map(|id| state.captions.register(id))
+        .transpose()?;
+    if state.is_quiescing_or_shutting_down() {
+        return Err("TruongClips is closing.".into());
+    }
+    let cancel_flag = request
+        .as_ref()
+        .map_or_else(|| state.cancel_flag(), |r| std::sync::Arc::clone(&r.flag));
     let dest = dl_whisper_model(
         &models_dir,
         &model_id,
@@ -4384,11 +4606,21 @@ pub async fn download_whisper_model(
     // The recorder's voice trigger waits for a model; let it pick up the new one now.
     let _ = ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
-        &IpcRequest::ReloadConfig,
+        &IpcRequest::RefreshVoiceModel,
         std::time::Duration::from_secs(5),
     )
     .await;
     Ok(dest.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn has_captions(state: State<'_, AppState>, clip_id: String) -> Result<bool, String> {
+    state
+        .db()
+        .lock()
+        .map_err(|_| "DB poisoned".to_string())?
+        .has_captions(&clip_id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -4474,6 +4706,7 @@ pub fn save_transcript(
 #[tauri::command]
 pub async fn generate_captions(
     app: AppHandle,
+    request_id: String,
     state: State<'_, AppState>,
     clip_id: String,
     track_index: u32,
@@ -4483,6 +4716,11 @@ pub async fn generate_captions(
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
+    let request = state.captions.register(request_id)?;
+    if state.is_quiescing_or_shutting_down() {
+        return Err("TruongClips is closing.".into());
+    }
+    let cancel_flag = std::sync::Arc::clone(&request.flag);
     let prep_app = app.clone();
     let prep_id = clip_id.clone();
     let (clip, clip_path) = tokio::task::spawn_blocking(move || {
@@ -4499,7 +4737,11 @@ pub async fn generate_captions(
     .await
     .map_err(|e| e.to_string())??;
 
-    let audio_tracks = resolve_clip_audio_tracks(&clip, &clip_path, state.cancel_flag()).await?;
+    let audio_tracks =
+        resolve_clip_audio_tracks(&clip, &clip_path, std::sync::Arc::clone(&cancel_flag)).await?;
+    if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Canceled.".into());
+    }
     if audio_tracks == 0 {
         return Err("This clip has no sound to caption.".into());
     }
@@ -4511,7 +4753,6 @@ pub async fn generate_captions(
 
     let models_dir = state.data_dir().join("models");
     let work_dir = state.data_dir().join("whisper_work");
-    let cancel_flag = state.cancel_flag();
     let emit_app = app.clone();
     let emit_clip_id = clip_id.clone();
 
@@ -4544,35 +4785,11 @@ pub async fn generate_captions(
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
 
-    let full_text = segments
-        .iter()
-        .map(|s| s.text.trim())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let done_clip_id = clip_id.clone();
-    let done_app = app.clone();
-    let record = TranscriptRecord {
-        clip_id,
-        segments_json: serde_json::to_string(&segments).map_err(|e| e.to_string())?,
-        full_text,
-        updated_at: Utc::now().timestamp(),
-    };
-    tokio::task::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        db.upsert_transcript(&record).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    let _ = done_app.emit(
-        "whisper-transcribe-progress",
-        serde_json::json!({
-            "clip_id": done_clip_id,
-            "stage": "done",
-            "progress_pct": 100,
-            "detail": "Captions ready.",
-        }),
-    );
+    // Generated lines are a draft. A silent track, canceled job, or a
+    // rejected replacement must never overwrite a corrected transcript.
+    if request.flag.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Canceled.".into());
+    }
     Ok(segments)
 }
 
@@ -4798,6 +5015,18 @@ mod tests {
             ..Default::default()
         };
         let preset = ExportPreset::OriginalQuality;
+        clip.file_size_bytes = 12;
+        let skip = root.join("private-data");
+        let match_pair = || {
+            match_missing_clips_in_folder(
+                std::slice::from_ref(&clip),
+                &root,
+                &skip,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+        };
+        assert!(camera_missing(&clip));
+        assert_eq!(match_pair(), (vec![], 1));
         assert!(camera_for_export(&clip, &edit, preset).is_err());
         assert!(
             camera_for_export(&clip, &ClipEditPayload::default(), preset)
@@ -4817,12 +5046,31 @@ mod tests {
         let layer = camera_for_export(&clip, &edit, preset).unwrap().unwrap();
         assert_eq!((layer.offset_ms, layer.duration_ms), (-125, 5125));
         assert_eq!(fs::read(layer.path).unwrap(), b"camera");
-        let skip = root.join("private-data");
+        assert!(!camera_missing(&clip));
+        assert_eq!(match_pair(), (vec![(clip.clone(), game.clone())], 0));
+        #[cfg(windows)]
+        for locked in [&path, &game] {
+            use std::os::windows::fs::OpenOptionsExt;
+            let hold = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(locked)
+                .unwrap();
+            assert!(remove_clip_files(&clip, false).is_err());
+            assert!(path.exists() && game.exists());
+            drop(hold);
+        }
+        fs::write(&game, b"replaced").unwrap();
+        assert!(remove_clip_files(&clip, false).is_err());
+        assert!(path.exists() && game.exists());
+        assert_eq!(match_pair(), (vec![], 1));
+        fs::write(&game, b"clean source").unwrap();
         assert_eq!(collect_video_files(&root, &skip, None), vec![game.clone()]);
         assert!(collect_video_files(&folder, &skip, None).is_empty());
         assert!(validate_output_path(path.to_str().unwrap(), &["mp4"], &skip).is_err());
         fs::write(&path, b"changed externally").unwrap();
         assert!(verified_camera(&clip).is_err());
+        assert_eq!(match_pair(), (vec![], 1));
         assert!(remove_camera_file(&clip).is_err());
         assert!(path.is_file());
         fs::write(&path, b"camera").unwrap();

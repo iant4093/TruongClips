@@ -49,10 +49,10 @@ const OTHER_NAV: Array<{
 
 const SETTINGS_NAV = { id: 'settings' as const, label: 'Settings', icon: Settings };
 
-function formatStateLabel(state: string | undefined): string {
+function formatStateLabel(state: string | undefined, filling: boolean): string {
   switch (state) {
     case 'buffering':
-      return 'Ready';
+      return filling ? 'Filling' : 'Ready';
     case 'recording_session':
       return 'Recording';
     case 'paused_afk':
@@ -113,6 +113,7 @@ export const App: React.FC = () => {
     refreshLibrary: reloadLibrary,
     appInfo,
     daemonConnected,
+    cameraUnconfirmed,
     daemonStatus,
     macPermissions,
     setActiveView,
@@ -218,6 +219,11 @@ export const App: React.FC = () => {
     };
     const onVisibilityChange = () => {
       if (document.hidden) {
+        // Minimized or hidden to tray. Losing focus on a second monitor
+        // keeps playback running. The player also pauses its synced stems.
+        document.querySelectorAll<HTMLMediaElement>('video,audio').forEach((media) => {
+          if (!media.paused) media.pause();
+        });
         syncHighlightedNewClips();
       } else {
         lastFocusRefresh = Date.now();
@@ -502,7 +508,11 @@ export const App: React.FC = () => {
                         ? 'Off'
                         : permBlocked
                           ? 'Needs permission'
-                          : formatStateLabel(st)}
+                          : formatStateLabel(
+                              st,
+                              !!daemonStatus &&
+                                daemonStatus.buffer.buffered_secs < daemonStatus.buffer.target_secs,
+                            )}
                     </span>
                   </div>
                   <div className="resource-row">
@@ -516,7 +526,15 @@ export const App: React.FC = () => {
                             ? 'Paused'
                             : !replayOn
                               ? 'Off'
-                              : `Last ${formatSeconds(daemonStatus.buffer.target_secs)}`}
+                              : formatClock(
+                                  1000 *
+                                    Math.min(
+                                      daemonStatus.buffer.target_secs,
+                                      Math.floor(daemonStatus.buffer.buffered_secs),
+                                    ),
+                                ) +
+                                ' / ' +
+                                formatClock(1000 * daemonStatus.buffer.target_secs)}
                     </span>
                   </div>
                   <div className="resource-row">
@@ -528,26 +546,32 @@ export const App: React.FC = () => {
                       {!daemonConnected ? 'Off' : micMuted ? 'Muted' : 'On'}
                     </span>
                   </div>
-                  {daemonConnected &&
-                    daemonStatus?.facecam &&
-                    daemonStatus.facecam.state !== 'off' && (
-                      <div className="resource-row">
-                        <span>Camera</span>
-                        <span className="resource-status">
-                          <span
-                            className={
-                              'ws-dot ' +
-                              (daemonStatus.facecam.state === 'live' ? 'is-connected' : 'is-warn')
-                            }
-                          />
-                          {daemonStatus.facecam.state === 'live'
-                            ? 'On'
-                            : daemonStatus.facecam.state === 'starting'
-                              ? 'Starting'
-                              : 'Unavailable'}
-                        </span>
-                      </div>
-                    )}
+                  {((daemonStatus?.facecam && daemonStatus?.facecam?.state !== 'off') ||
+                    (!daemonStatus?.facecam &&
+                      (cameraUnconfirmed ||
+                        config?.facecam?.replay ||
+                        config?.facecam?.recording))) && (
+                    <div className="resource-row">
+                      <span>Camera</span>
+                      <span className="resource-status">
+                        <span
+                          className={
+                            'ws-dot ' +
+                            (daemonStatus?.facecam?.state === 'live' ? 'is-connected' : 'is-warn')
+                          }
+                        />
+                        {daemonStatus?.facecam?.state === 'live'
+                          ? 'On'
+                          : daemonStatus?.facecam?.state === 'starting'
+                            ? 'Starting'
+                            : daemonStatus?.facecam?.state === 'stopping'
+                              ? 'Stopping'
+                              : !daemonStatus?.facecam
+                                ? 'Unknown'
+                                : 'Unavailable'}
+                      </span>
+                    </div>
+                  )}
                 </>
               );
             })()}

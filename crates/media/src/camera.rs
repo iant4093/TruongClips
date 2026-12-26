@@ -168,6 +168,22 @@ fn input_for(device: &CameraDevice, mac: bool) -> Vec<String> {
     args
 }
 
+/// Request the actual output format from DirectShow. This bounds USB and
+/// decode work even if the driver's default is e.g. 1080p60. Never resample
+/// below the stored 640x360 image. Some webcams support only 4:3 or MJPEG.
+pub fn native_camera_mode(input: &[String]) -> Option<Vec<String>> {
+    if !input.windows(2).any(|w| w == ["-f", "dshow"]) {
+        return None;
+    }
+    let pos = input.iter().position(|a| a == "-i")?;
+    let mut args = input.to_vec();
+    args.splice(
+        pos..pos,
+        ["-video_size", "640x360", "-framerate", "30"].map(String::from),
+    );
+    Some(args)
+}
+
 pub fn camera_input(
     device: &CameraDevice,
     cancel: Option<&AtomicBool>,
@@ -183,7 +199,16 @@ pub const CAMERA_FILTER: &str = "scale=640:360:force_original_aspect_ratio=incre
 
 /// One deliberate preview frame only. No cache file, camera audio, or recurring probe.
 pub fn test_frame(device: &CameraDevice, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, String> {
-    test_frame_from(camera_input(device, cancel)?, cancel)
+    let args = camera_input(device, cancel)?;
+    // Preview the same framing negotiated by live capture. A driver that
+    // rejects 360p gets its default mode, unless the preview was cancelled.
+    if let Some(native) = native_camera_mode(&args) {
+        let result = test_frame_from(native, cancel);
+        if result.is_ok() || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return result;
+        }
+    }
+    test_frame_from(args, cancel)
 }
 
 fn test_frame_from(mut args: Vec<String>, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, String> {
@@ -264,6 +289,17 @@ mod tests {
         assert_eq!(items[0].name, "Webcam");
         assert_eq!(items[1].id, "@device_pnp_B");
         let args = input_for(&items[0], false);
+        let native = native_camera_mode(&args).unwrap();
+        assert!(native.windows(6).any(|w| w
+            == [
+                "-video_size",
+                "640x360",
+                "-framerate",
+                "30",
+                "-i",
+                "video=@device_pnp_A"
+            ]));
+        assert!(native.iter().any(|s| s == "-an"));
         assert!(args.iter().any(|s| s == "video=@device_pnp_A"));
         assert!(!args.iter().any(|s| s.contains("audio=")));
         assert!(args.iter().any(|s| s == "-an"));
@@ -274,6 +310,7 @@ mod tests {
         let items=parse_devices("[AVFoundation indev @ 0] AVFoundation video devices:\n[AVFoundation indev @ 0] [0] iPhone Camera\n[AVFoundation indev @ 0] [1] USB\n[AVFoundation indev @ 0] [2] USB\n[AVFoundation indev @ 0] [3] Capture screen 0\n[AVFoundation indev @ 0] [4] 1\n[AVFoundation indev @ 0] AVFoundation audio devices:\n[AVFoundation indev @ 0] [0] Mic",true);
         assert_eq!(items.len(), 1);
         let args = input_for(&items[0], true);
+        assert!(native_camera_mode(&args).is_none());
         assert!(args.iter().any(|s| s == "iPhone Camera:none"));
     }
 }

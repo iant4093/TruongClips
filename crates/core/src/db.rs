@@ -1286,33 +1286,50 @@ impl Database {
         Ok(updated > 0)
     }
 
-    /// Atomically verifies `deleted_at IS NOT NULL`, deletes the trashed DB row and its FTS
-    /// entries, and returns `(deleted_clip, safe_to_unlink_disk)` where `safe_to_unlink_disk`
-    /// is `true` only if no other remaining clip row references the same file path.
+    /// Keep the trashed row (and its FTS/edits) as the retry record until
+    /// cleanup succeeds. Hold the write transaction across the local unlink so
+    /// a competing restore or import cannot acquire this path in between.
     pub fn permanently_delete_trashed_clip(
         &self,
         clip_id: &str,
-    ) -> Result<Option<(ClipRecord, bool)>, DbError> {
+        cleanup: impl FnOnce(&ClipRecord, bool) -> Result<(), String>,
+    ) -> Result<bool, DbError> {
         self.with_immediate_tx(|| {
             let Some(clip) = self.get_clip(clip_id)? else {
-                return Ok(None);
+                return Ok(false);
             };
             if clip.deleted_at.is_none() {
-                return Ok(None);
+                return Ok(false);
             }
             let deleted = self.conn.execute(
                 "DELETE FROM clips WHERE id = ?1 AND deleted_at IS NOT NULL",
                 params![clip_id],
             )?;
             if deleted == 0 {
-                return Ok(None);
+                return Ok(false);
             }
             self.conn.execute(
                 "DELETE FROM transcripts_fts WHERE clip_id = ?1",
                 params![clip_id],
             )?;
-            let still_referenced = self.path_exists_in_db(&clip.file_path)?;
-            Ok(Some((clip, !still_referenced)))
+            if !self.path_exists_in_db(&clip.file_path)? {
+                // A recovered/imported copy may name the same companion even
+                // when its gameplay path differs. Never remove its footage.
+                let keep_camera = if let Some(track) =
+                    crate::facecam::FacecamTrack::from_health(&clip.health_json)
+                {
+                    let path = track
+                        .path(Path::new(&clip.file_path))
+                        .ok_or_else(|| DbError::InvalidInput("Invalid facecam folder.".into()))?;
+                    self.path_exists_in_db(&path.to_string_lossy())? || self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM clips WHERE instr(lower(health_json),?1)>0)",
+                        [track.id.to_string()], |row| row.get::<_,bool>(0))?
+                } else {
+                    false
+                };
+                cleanup(&clip, keep_camera).map_err(DbError::InvalidInput)?;
+            }
+            Ok(true)
         })
     }
 
@@ -1326,42 +1343,6 @@ impl Database {
                 params![clip_id],
             )?;
             Ok(deleted > 0)
-        })
-    }
-
-    /// Purges expired trashed clips and returns `(clip, safe_to_unlink_disk)` where
-    /// `safe_to_unlink_disk` is `true` only if no remaining DB row references the same file path.
-    pub fn purge_expired_trash(
-        &self,
-        cutoff_deleted_at: i64,
-    ) -> Result<Vec<(ClipRecord, bool)>, DbError> {
-        self.with_immediate_tx(|| {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
-                        duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                        cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at, title
-                 FROM clips
-                 WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
-            )?;
-            let expired: Vec<ClipRecord> = stmt
-                .query_map(params![cutoff_deleted_at], map_clip_row)?
-                .collect::<Result<_, _>>()?;
-            drop(stmt);
-
-            for clip in &expired {
-                self.conn
-                    .execute("DELETE FROM clips WHERE id = ?1", params![clip.id])?;
-                self.conn.execute(
-                    "DELETE FROM transcripts_fts WHERE clip_id = ?1",
-                    params![clip.id],
-                )?;
-            }
-            let mut out = Vec::with_capacity(expired.len());
-            for clip in expired {
-                let safe_to_unlink = !self.path_exists_in_db(&clip.file_path)?;
-                out.push((clip, safe_to_unlink));
-            }
-            Ok(out)
         })
     }
 
@@ -1488,6 +1469,14 @@ impl Database {
             )?;
             Ok(deleted > 0)
         })
+    }
+
+    pub fn has_captions(&self, clip_id: &str) -> Result<bool, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transcripts WHERE clip_id=?1 AND full_text <> '')",
+            [clip_id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn get_transcript(&self, clip_id: &str) -> Result<Option<TranscriptRecord>, DbError> {
@@ -2249,6 +2238,42 @@ mod tests {
             tracks_json: r#"[{"index":0,"role":"game","label":"Game"}]"#.into(),
             health_json: r#"{"dropped_frames":0,"avg_fps":60.0}"#.into(),
         }
+    }
+
+    #[test]
+    fn trash_cleanup_failure_preserves_row_and_shared_camera() {
+        let db = Database::open_in_memory().unwrap();
+        let mut input = sample_clip();
+        input.file_path = "C:/clips/one.mp4".into();
+        input.health_json=r#"{"facecam":{"id":"03d0a3ff-e466-4d0e-a153-20efce57685a","offset_ms":-125,"duration_ms":5125,"bytes":6}}"#.into();
+        let clip = db.insert_clip(&input).unwrap();
+        assert!(!db
+            .permanently_delete_trashed_clip(&clip.id, |_, _| panic!("active clip"))
+            .unwrap());
+        db.soft_delete_clip(&clip.id, 42).unwrap();
+        assert!(db
+            .permanently_delete_trashed_clip(&clip.id, |_, keep| {
+                assert!(!keep);
+                Err("locked".into())
+            })
+            .is_err());
+        assert_eq!(db.list_trashed_clips().unwrap()[0].id, clip.id);
+        input.file_path = "C:/clips/two.mp4".into();
+        let copy = db.insert_clip(&input).unwrap();
+        assert!(db
+            .permanently_delete_trashed_clip(&clip.id, |_, keep| {
+                assert!(keep);
+                Ok(())
+            })
+            .unwrap());
+        db.soft_delete_clip(&copy.id, 43).unwrap();
+        assert!(db
+            .permanently_delete_trashed_clip(&copy.id, |_, keep| {
+                assert!(!keep);
+                Ok(())
+            })
+            .unwrap());
+        assert!(db.list_trashed_clips().unwrap().is_empty());
     }
 
     #[test]

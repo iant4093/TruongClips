@@ -1,3 +1,5 @@
+import { openActionMenu, type ContextMenuItem } from './ContextMenu';
+import { Ellipsis } from 'lucide-react';
 import { CropControls, CropOverlay } from './CropControls';
 import { FacecamControls, FacecamLayer, useCameraSource } from './Facecam';
 import {
@@ -37,12 +39,12 @@ import {
   Sparkles,
   Subtitles,
   Trash2,
-  Upload,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
+import { discordPreset, discordSize, hasExcludedSpeech } from '../lib/shareOptions';
 import {
   copyPreparedFile,
   preparedFileChanged,
@@ -56,7 +58,6 @@ import {
   CAPTION_STYLES,
   ensureCustomCaptionFontLoaded,
   forgetCustomCaptionFont,
-  getCaptionFontOption,
   loadPreviewMuted,
   loadPreviewVolume,
   saveCaptionFont,
@@ -159,70 +160,26 @@ function friendlyWhisperTitle(m: Pick<WhisperModelSpec, 'id' | 'label' | 'instal
     'parakeet-tdt-0.6b-v2': 'Balanced',
     'parakeet-tdt-0.6b-v3': 'Most accurate',
   };
-  const name = friendly[m.id] ?? m.label;
-  return m.installed ? `${name} ✓` : name;
+  const family = engineForModelId(m.id) === 'parakeet' ? 'Parakeet' : 'Whisper';
+  return family + ' · ' + (friendly[m.id] ?? m.label);
 }
 
-function whisperModelDetails(
-  id: string,
-  spec?: Pick<WhisperModelSpec, 'size_mb' | 'installed' | 'multilingual'>,
-): { title: string; meta: string; description: string } {
-  const map: Record<string, { title: string; lang: string; description: string }> = {
-    'tiny.en': {
-      title: 'Whisper · Fastest',
-      lang: 'English only',
-      description: 'Quickest Whisper option for clear English speech. Uses very little disk space.',
-    },
-    base: {
-      title: 'Whisper · Fast',
-      lang: 'Any language',
-      description:
-        'Fast GPU-accelerated Whisper model that also understands non-English languages.',
-    },
-    'small.en': {
-      title: 'Whisper · Balanced',
-      lang: 'English only',
-      description:
-        'Solid everyday balance of speed and accuracy for English clips (GPU-accelerated).',
-    },
-    'large-v3-turbo-q5_0': {
-      title: 'Whisper · Most accurate',
-      lang: 'Any language',
-      description:
-        'Highest-accuracy Whisper model for noisy games, fast speech, or other languages (GPU-accelerated).',
-    },
-    'parakeet-tdt-110m-en': {
-      title: 'NVIDIA Parakeet · Fast',
-      lang: 'English only',
-      description:
-        'Ultra-fast lightweight NVIDIA Parakeet 110M model with tight native word-level timing.',
-    },
-    'parakeet-tdt-0.6b-v2': {
-      title: 'NVIDIA Parakeet · Balanced',
-      lang: 'English only',
-      description:
-        'NVIDIA Parakeet TDT 0.6B v2 — top open-source English accuracy with punctuation and crisp timestamps.',
-    },
-    'parakeet-tdt-0.6b-v3': {
-      title: 'NVIDIA Parakeet · Most accurate',
-      lang: '25 languages',
-      description:
-        'NVIDIA Parakeet TDT 0.6B v3 — top accuracy across 25 languages with fast native timing.',
-    },
-  };
-  const info = map[id] ?? {
-    title: id,
-    lang: spec?.multilingual ? 'Any language' : 'English',
-    description: 'Runs completely offline on this computer.',
-  };
-  const parts = [info.lang];
-  if (spec?.size_mb) parts.push(`${spec.size_mb} MB`);
-  if (spec) parts.push(spec.installed ? 'Downloaded' : 'Download required');
-  return {
-    title: info.title,
-    meta: parts.join(' · '),
-    description: info.description,
-  };
+const captionTrackPref = 'truongclips.captionTrack';
+function captionTrack(tracks: ClipTrackMeta[]) {
+  let role: string | null = null;
+  try {
+    role = localStorage.getItem(captionTrackPref);
+  } catch {
+    /* optional */
+  }
+  return (
+    (
+      tracks.find((t) => t.role === role) ??
+      tracks.find((t) => t.role === 'mic') ??
+      tracks.find((t) => t.role === 'voice') ??
+      tracks[0]
+    )?.index ?? 0
+  );
 }
 
 function fileBasename(filePath: string): string {
@@ -277,7 +234,7 @@ function loadCollapsedSections(): Record<InspectorSectionKey, boolean> {
   }
 }
 
-export const EditorView: React.FC = () => {
+export const EditorView: React.FC = React.memo(function EditorView() {
   const {
     appInfo,
     clips,
@@ -289,7 +246,6 @@ export const EditorView: React.FC = () => {
     refreshLibrary,
     renameClip,
     refreshWhisperModels,
-    saveConfig,
     pushToast,
   } = useStudioStore(
     useShallow((s) => ({
@@ -303,7 +259,6 @@ export const EditorView: React.FC = () => {
       refreshLibrary: s.refreshLibrary,
       renameClip: s.renameClip,
       refreshWhisperModels: s.refreshWhisperModels,
-      saveConfig: s.saveConfig,
       pushToast: s.pushToast,
     })),
   );
@@ -346,7 +301,10 @@ export const EditorView: React.FC = () => {
   const [adjusting, setAdjusting] = useState(false);
   const [positioning, setPositioning] = useState(false);
   const editCamera = (enabled: boolean) => {
-    if (enabled) setAdjusting(false);
+    if (enabled) {
+      setAdjusting(false);
+      focusFraming('facecam');
+    }
     setPositioning(enabled);
   };
   const [ratio, setRatio] = useState(0);
@@ -354,6 +312,24 @@ export const EditorView: React.FC = () => {
   const [bookmarks, setBookmarks] = useState<BookmarkRecord[]>([]);
   const [bookmarkNote, setBookmarkNote] = useState('');
   const [captions, setCaptions] = useState<CaptionSegment[]>([]);
+  const [replacement, setReplacement] = useState<CaptionSegment[] | null>(null);
+  const [previousCaptions, setPreviousCaptions] = useState<CaptionSegment[] | null>(null);
+  const [captionNotice, setCaptionNotice] = useState('');
+  const [captionReadError, setCaptionReadError] = useState(false);
+  const captionRequest = useRef<{ id: string; canceled: boolean } | null>(null);
+  const [cancelingCaptions, setCancelingCaptions] = useState(false);
+  const modelWrites = useRef(Promise.resolve());
+
+  useEffect(
+    () => () => {
+      const job = captionRequest.current;
+      if (job) {
+        job.canceled = true;
+        void api.cancelCaptions(job.id).catch(() => {});
+      }
+    },
+    [clipId],
+  );
   const [customFonts, setCustomFonts] = useState<CustomCaptionFont[]>([]);
   const [selectedWhisperModel, setSelectedWhisperModel] = useState(
     config?.ai.whisper_model ?? 'small.en',
@@ -453,6 +429,15 @@ export const EditorView: React.FC = () => {
   const [collapsedSections, setCollapsedSections] = useState<Record<InspectorSectionKey, boolean>>(
     () => loadCollapsedSections(),
   );
+
+  function focusFraming(section: 'crop' | 'facecam') {
+    setCollapsedSections((prev) => (prev[section] ? { ...prev, [section]: false } : prev));
+    window.requestAnimationFrame(() => {
+      document
+        .getElementById(section === 'crop' ? 'inspector-section-crop' : 'inspector-facecam')
+        ?.parentElement?.scrollIntoView?.({ block: 'nearest' });
+    });
+  }
   const toggleSection = (section: InspectorSectionKey) => {
     if (section === 'crop') setAdjusting(false);
     if (section === 'facecam') setPositioning(false);
@@ -518,6 +503,7 @@ export const EditorView: React.FC = () => {
     clipId: string;
     edit: ClipEditPayload;
     normalized: ClipEditPayload;
+    captionReadError: boolean;
     captions: CaptionSegment[];
   } | null>(null);
 
@@ -781,11 +767,11 @@ export const EditorView: React.FC = () => {
     setMediaDurationMs(0);
     setBookmarks([]);
     setCaptions([]);
-    setWhisperTrackIdx(
-      parsedTracks.find((t) => t.role === 'mic' || t.role === 'voice')?.index ??
-        parsedTracks[0]?.index ??
-        0,
-    );
+    setReplacement(null);
+    setPreviousCaptions(null);
+    setCaptionReadError(false);
+    setCaptionNotice('');
+    setWhisperTrackIdx(captionTrack(parsedTracks));
 
     if (!api.isTauriRuntime()) {
       setHydratedClipId(clipId);
@@ -795,7 +781,7 @@ export const EditorView: React.FC = () => {
     void Promise.all([
       api.getClipEdit(clipId).catch(() => undefined),
       api.listBookmarks(clipId).catch(() => []),
-      api.getTranscript(clipId).catch(() => null),
+      api.getTranscript(clipId).catch(() => undefined),
     ]).then(([savedEdit, bms, tr]) => {
       if (cancelled) return;
       // Never flash a saved hidden layer while loading, or expose it if
@@ -820,6 +806,7 @@ export const EditorView: React.FC = () => {
         );
       }
       setBookmarks(Array.isArray(bms) ? bms : []);
+      if (tr === undefined) setCaptionReadError(true);
       if (tr) {
         try {
           const parsedCaps: unknown = JSON.parse(tr.segments_json);
@@ -833,9 +820,12 @@ export const EditorView: React.FC = () => {
                   typeof (seg as { text?: unknown }).text === 'string',
               )
             : [];
+          if (!Array.isArray(parsedCaps) || parsedCaps.length !== loadedCaps.length)
+            throw new Error('Invalid transcript');
           savedCaptionsJsonRef.current = JSON.stringify(loadedCaps);
           setCaptions(loadedCaps);
         } catch {
+          setCaptionReadError(true);
           setCaptions([]);
         }
       } else {
@@ -907,6 +897,7 @@ export const EditorView: React.FC = () => {
             trim_end_ms: trimEndUnbounded ? null : trimEnd,
           },
           captions,
+          captionReadError,
         }
       : null;
   });
@@ -924,7 +915,7 @@ export const EditorView: React.FC = () => {
       savedEditJsonRef.current = editJson;
       jobs.push(api.saveClipEdit(targetClipId, latest.normalized));
     }
-    if (captionsJson !== savedCaptionsJsonRef.current) {
+    if (!latest.captionReadError && captionsJson !== savedCaptionsJsonRef.current) {
       savedCaptionsJsonRef.current = captionsJson;
       jobs.push(api.saveTranscript(targetClipId, latest.captions));
     }
@@ -1178,6 +1169,7 @@ export const EditorView: React.FC = () => {
 
   const normalizedEdit: ClipEditPayload = {
     ...edit,
+    burn_captions: edit.burn_captions && captions.some((s) => !!s.text.trim()),
     trim_start_ms: trimStart,
     trim_end_ms: trimEndUnbounded ? null : trimEnd,
   };
@@ -1191,7 +1183,7 @@ export const EditorView: React.FC = () => {
     try {
       await Promise.all([
         api.saveClipEdit(savedClipId, normalizedEdit),
-        api.saveTranscript(savedClipId, captions),
+        captionReadError ? Promise.resolve() : api.saveTranscript(savedClipId, captions),
       ]);
       if (activeClipIdRef.current === savedClipId) {
         savedEditJsonRef.current = editJson;
@@ -1255,35 +1247,22 @@ export const EditorView: React.FC = () => {
 
   const handleSelectWhisperModel = (modelId: string) => {
     setSelectedWhisperModel(modelId);
-    if (config && config.ai.whisper_model !== modelId && api.isTauriRuntime()) {
-      void saveConfig(
-        {
-          ...config,
-          ai: { ...config.ai, whisper_model: modelId },
-        },
-        { silent: true },
-      );
-    }
+    setCaptionNotice('');
+    if (!api.isTauriRuntime()) return;
+    // Save just the editor preference. Never reconfigure voice or hotkeys here.
+    useStudioStore.setState((s) =>
+      s.config ? { config: { ...s.config, ai: { ...s.config.ai, whisper_model: modelId } } } : {},
+    );
+    modelWrites.current = modelWrites.current
+      .then(async () => {
+        await api.setCaptionModel(modelId);
+      })
+      .catch((e) => pushToast('error', String(e)));
   };
 
   const allCaptionModels = whisperModels.length > 0 ? whisperModels : FALLBACK_CAPTION_MODELS;
-  const selectedEngine: CaptionEngine = engineForModelId(selectedWhisperModel);
-  const engineModels = allCaptionModels.filter(
-    (m) => (m.engine ?? engineForModelId(m.id)) === selectedEngine,
-  );
-  const handleSelectCaptionEngine = (nextEngine: CaptionEngine) => {
-    if (nextEngine === selectedEngine) return;
-    const candidates = allCaptionModels.filter(
-      (m) => (m.engine ?? engineForModelId(m.id)) === nextEngine,
-    );
-    const preferredDefault = nextEngine === 'parakeet' ? 'parakeet-tdt-0.6b-v2' : 'small.en';
-    const nextModel =
-      candidates.find((m) => m.installed)?.id ??
-      candidates.find((m) => m.id === preferredDefault)?.id ??
-      candidates[0]?.id ??
-      preferredDefault;
-    handleSelectWhisperModel(nextModel);
-  };
+  const selectedEngine = engineForModelId(selectedWhisperModel);
+  const captionBusy = busyAction === 'whisper' || busyAction === 'whisper-dl';
 
   const handleRevealFile = async () => {
     if (!api.isTauriRuntime()) return;
@@ -1400,7 +1379,9 @@ export const EditorView: React.FC = () => {
   // Exports at Discord's size and puts the file on the clipboard, ready to paste into a chat.
   const handleCopyForDiscord = async () => {
     if (!ready || busyAction !== null) return;
-    const preset: ExportPreset = exportPreset.startsWith('discord') ? exportPreset : 'discord10_mb';
+    const preset: ExportPreset = exportPreset.startsWith('discord')
+      ? exportPreset
+      : discordPreset(discordSize(config?.export.discord_default_target_mb));
     setBusyAction('discord');
     let startedExport = false;
     try {
@@ -1421,64 +1402,125 @@ export const EditorView: React.FC = () => {
     }
   };
 
-  const handleDownloadWhisperModel = async () => {
-    setBusyAction('whisper-dl');
-    setWhisperDlText('0%');
-    setWhisperDlPct(0);
-    try {
-      await api.downloadWhisperModel(selectedWhisperModel);
-      pushToast('success', 'Captions model downloaded.');
-      await refreshWhisperModels();
-    } catch (err) {
-      pushToast('error', `Download failed: ${String(err)}`);
-    } finally {
-      setBusyAction(null);
-      setWhisperDlText(null);
-      setWhisperDlPct(null);
-    }
+  const cancelCaptions = () => {
+    const request = captionRequest.current;
+    if (!request) return;
+    request.canceled = true;
+    setCancelingCaptions(true);
+    void api.cancelCaptions(request.id).catch(() => {});
   };
 
   const handleGenerateCaptions = async () => {
-    const targetClipId = clip.id;
-    setBusyAction('whisper');
-    setTranscribeProgress({
-      stage: 'extracting',
-      pct: 4,
-      detail: 'Preparing audio…',
-      startedAt: Date.now(),
-      elapsedSec: 0,
-    });
+    if (
+      busyAction ||
+      captionRequest.current ||
+      !ready ||
+      !selectedModelSpec ||
+      captionReadError ||
+      selectedEngineUnavailable
+    )
+      return;
+    const target = clip.id;
+    const request = { id: crypto.getRandomValues(new Uint32Array(4)).join('-'), canceled: false };
+    captionRequest.current = request;
+    setCancelingCaptions(false);
+    setCaptionNotice('');
+    const stale = () => request.canceled || activeClipIdRef.current !== target;
     try {
-      const segs = await api.generateCaptions(targetClipId, whisperTrackIdx, selectedWhisperModel);
-      if (activeClipIdRef.current === targetClipId) {
-        // generate_captions already stores the transcript in SQLite
-        savedCaptionsJsonRef.current = JSON.stringify(segs);
-        setCaptions(segs);
-        setShowCaptions(true);
-        setSaveStatus('saved');
+      if (!selectedModelSpec.installed) {
+        setBusyAction('whisper-dl');
+        setWhisperDlText('0%');
+        setWhisperDlPct(0);
+        await api.downloadWhisperModel(selectedWhisperModel, request.id);
+        await refreshWhisperModels();
+        if (stale()) return;
       }
-      pushToast(
-        'success',
-        segs.length > 0
-          ? `Made ${segs.length} caption${segs.length === 1 ? '' : 's'}.`
-          : 'No speech detected on that track.',
+      setBusyAction('whisper');
+      setTranscribeProgress({
+        stage: 'extracting',
+        pct: 4,
+        detail: 'Preparing audio…',
+        startedAt: Date.now(),
+        elapsedSec: 0,
+      });
+      const lines = await api.generateCaptions(
+        target,
+        whisperTrackIdx,
+        selectedWhisperModel,
+        request.id,
       );
+      if (stale()) return;
+      if (!lines.some((s) => s.text.trim())) {
+        setCaptionNotice(
+          tracks.length > 1 ? 'No speech found. Try another track.' : 'No speech found.',
+        );
+      } else if (captions.length) {
+        setReplacement(lines);
+      } else {
+        setCaptions(lines);
+        setShowCaptions(true);
+      }
     } catch (err) {
-      pushToast('error', String(err));
+      if (!stale()) pushToast('error', String(err));
     } finally {
-      setBusyAction(null);
-      setTranscribeProgress(null);
+      if (captionRequest.current === request) {
+        captionRequest.current = null;
+        setBusyAction(null);
+        setCancelingCaptions(false);
+        setTranscribeProgress(null);
+        setWhisperDlText(null);
+        setWhisperDlPct(null);
+      }
     }
   };
 
   const updateTrack = (idx: number, patch: Partial<TrackEditSettings>) => {
+    const before = edit.tracks.find((t) => t.track_index === idx);
+    const excludesAudio =
+      patch.muted ||
+      patch.volume === 0 ||
+      (patch.spot_mutes?.length ?? 0) > (before?.spot_mutes.length ?? 0);
+    // Captions may be from this source. Keep the transcript editable,
+    // but require a fresh opt-in before sharing its text with muted audio.
+    if (excludesAudio && edit.burn_captions && captions.length) {
+      pushToast('info', 'Captions excluded from export after muting audio.');
+    }
     setEdit((prev) => ({
       ...prev,
+      burn_captions: excludesAudio ? false : prev.burn_captions,
       tracks: prev.tracks.map((t) => (t.track_index === idx ? { ...t, ...patch } : t)),
     }));
   };
 
-  const canDuck = tracks.length >= 2;
+  const canDuck =
+    edit.ducking.enabled ||
+    (tracks.some((t) => t.role === 'game') &&
+      tracks.some((t) => t.role === 'mic' || t.role === 'voice'));
+  function clipActions(button: HTMLElement) {
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Save Frame',
+        icon: <Camera size={14} />,
+        disabled: busyAction !== null,
+        run: handleGrabFrame,
+      },
+      { label: 'Set thumbnail', icon: <ImageIcon size={14} />, run: handleSetCoverFrame },
+    ];
+    if (api.isTauriRuntime())
+      items.push({
+        label: 'Open file location',
+        icon: <FolderOpen size={14} />,
+        run: handleRevealFile,
+      });
+    if (!track)
+      items.push({
+        label: 'Trim File',
+        icon: <Scissors size={14} />,
+        disabled: busyAction !== null,
+        run: () => setConfirmReplace(true),
+      });
+    openActionMenu(button, items);
+  }
 
   const isVerticalClip = clip.height > clip.width && clip.width > 0;
   const displayResP = isVerticalClip ? clip.width : clip.height;
@@ -1554,7 +1596,11 @@ export const EditorView: React.FC = () => {
             url={layer.url}
             value={edit.facecam}
             onError={layer.onError}
-            onChange={(facecam) => setEdit((prev) => ({ ...prev, facecam }))}
+
+            onChange={(facecam) => {
+              if (!positioning) editCamera(true);
+              setEdit((prev) => ({ ...prev, facecam }));
+            }}
           />
         )}
     </>
@@ -1609,9 +1655,10 @@ export const EditorView: React.FC = () => {
   const activeFontId = (edit.caption_font ?? 'sans') as CaptionFontId;
   const activeCaptionStyle = edit.caption_style ?? 'classic';
   const activeCustomFont = customFonts.find((f) => f.id === activeFontId) ?? null;
-  const fontDropdownOptions: Array<readonly [CaptionFontId, string]> = [
+  const fontDropdownOptions: Array<readonly [CaptionFontId | 'import', string]> = [
     ...CAPTION_FONTS.map((f) => [f.id as CaptionFontId, f.label] as const),
-    ...customFonts.map((f) => [f.id as CaptionFontId, `${f.family} (Imported)`] as const),
+    ...customFonts.map((f) => [f.id as CaptionFontId, f.family] as const),
+    ['import', 'Import font…'],
   ];
 
   return (
@@ -1696,16 +1743,6 @@ export const EditorView: React.FC = () => {
               <span className="editor-filename mono muted" title={clip.file_path}>
                 {fileBasename(clip.file_path)}
               </span>
-              {api.isTauriRuntime() && (
-                <button
-                  type="button"
-                  className="button button-quiet timeline-mini-btn editor-open-loc-btn"
-                  title="Show clip in folder"
-                  onClick={() => void handleRevealFile()}
-                >
-                  <FolderOpen size={12} /> Open Location
-                </button>
-              )}
               {api.isTauriRuntime() && (
                 <div ref={collectionsPopoverRef} style={{ position: 'relative' }}>
                   <button
@@ -1795,26 +1832,10 @@ export const EditorView: React.FC = () => {
           <button
             type="button"
             className="button"
-            disabled={busyAction !== null}
-            onClick={() => void handleGrabFrame()}
+            aria-haspopup="menu"
+            onClick={(e) => clipActions(e.currentTarget)}
           >
-            <Camera size={14} /> Save Frame
-          </button>
-          <button type="button" className="button" onClick={() => void handleSetCoverFrame()}>
-            <ImageIcon size={14} /> Thumbnail
-          </button>
-          <button
-            type="button"
-            className="button"
-            disabled={busyAction !== null || !!track}
-            title={
-              track
-                ? 'Keep the separate camera in sync by using saved trims or Export Clip.'
-                : undefined
-            }
-            onClick={() => setConfirmReplace(true)}
-          >
-            <Scissors size={14} /> Trim File
+            <Ellipsis size={15} /> Clip options
           </button>
           {saveStatus === 'error' ? (
             <button
@@ -2145,7 +2166,7 @@ export const EditorView: React.FC = () => {
                               })
                             }
                           >
-                            <VolumeX size={11} /> Bleep 1.5s Here
+                            <VolumeX size={11} /> Mute 1.5s
                           </button>
                           <label
                             className="row muted"
@@ -2216,54 +2237,44 @@ export const EditorView: React.FC = () => {
                   });
                 })()}
 
-                <div className="editor-audio-toggles">
-                  <label className="toggle-row" style={{ marginBottom: 0 }}>
-                    <div>
-                      <div>Lower game volume when speaking</div>
-                      {!canDuck && (
-                        <div className="toggle-description">
-                          Needs separate game &amp; mic tracks
+                {tracks.length > 0 && (
+                  <div className="editor-audio-toggles">
+                    {canDuck && (
+                      <label className="toggle-row" style={{ marginBottom: 0 }}>
+                        <div>
+                          <div>Lower game volume when speaking</div>
                         </div>
-                      )}
-                    </div>
-                    <input
-                      type="checkbox"
-                      className="toggle-switch"
-                      disabled={!canDuck}
-                      checked={canDuck && edit.ducking.enabled}
-                      onChange={(e) =>
-                        setEdit((prev) => ({
-                          ...prev,
-                          ducking: { ...prev.ducking, enabled: e.target.checked },
-                        }))
-                      }
-                    />
-                  </label>
-
-                  <label
-                    className="toggle-row"
-                    style={{
-                      marginBottom: 0,
-                      cursor: tracks.length > 0 ? 'pointer' : 'not-allowed',
-                    }}
-                  >
-                    <div>
-                      <div>Normalize audio</div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      className="toggle-switch"
-                      disabled={tracks.length === 0}
-                      checked={tracks.length > 0 && edit.auto_normalize_lufs !== null}
-                      onChange={(e) =>
-                        setEdit((prev) => ({
-                          ...prev,
-                          auto_normalize_lufs: e.target.checked ? -14.0 : null,
-                        }))
-                      }
-                    />
-                  </label>
-                </div>
+                        <input
+                          type="checkbox"
+                          className="toggle-switch"
+                          checked={canDuck && edit.ducking.enabled}
+                          onChange={(e) =>
+                            setEdit((prev) => ({
+                              ...prev,
+                              ducking: { ...prev.ducking, enabled: e.target.checked },
+                            }))
+                          }
+                        />
+                      </label>
+                    )}
+                    <label className="toggle-row" style={{ marginBottom: 0 }}>
+                      <div>
+                        <div>Normalize audio</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        className="toggle-switch"
+                        checked={tracks.length > 0 && edit.auto_normalize_lufs !== null}
+                        onChange={(e) =>
+                          setEdit((prev) => ({
+                            ...prev,
+                            auto_normalize_lufs: e.target.checked ? -14.0 : null,
+                          }))
+                        }
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -2307,6 +2318,7 @@ export const EditorView: React.FC = () => {
                   ratio={ratio}
                   setRatio={setRatio}
                   onEdit={(enabled) => {
+                    if (enabled) focusFraming('crop');
                     setPositioning(false);
                     setAdjusting(enabled);
                   }}
@@ -2389,191 +2401,37 @@ export const EditorView: React.FC = () => {
                 <strong>Captions</strong>
                 {captions.length > 0 && <span className="editor-tab-count">{captions.length}</span>}
               </button>
-              {collapsedSections.captions && (
-                <span className="editor-card-summary">
-                  {CAPTION_STYLES.find(([id]) => id === activeCaptionStyle)?.[1] ?? 'Classic'} ·{' '}
-                  {getCaptionFontOption(activeFontId, customFonts).label}
-                </span>
+              {collapsedSections.captions && captions.length > 0 && edit.burn_captions && (
+                <span className="editor-card-summary">Included in export</span>
               )}
             </div>
             {!collapsedSections.captions && (
-              <div id="inspector-section-captions" className="card-body stack-md">
-                <div className="row-wrap" style={{ gap: 6, alignItems: 'center' }}>
-                  <Dropdown
-                    label="Caption style"
-                    className="dropdown-compact"
-                    value={activeCaptionStyle}
-                    options={CAPTION_STYLES}
-                    onChange={(style) => {
-                      saveCaptionStyle(style);
-                      setEdit((prev) => ({ ...prev, caption_style: style }));
-                    }}
-                  />
-                  <Dropdown
-                    label="Caption font"
-                    className="dropdown-compact"
-                    value={activeFontId}
-                    options={fontDropdownOptions}
-                    onChange={(fontId) => {
-                      saveCaptionFont(fontId);
-                      setEdit((prev) => ({ ...prev, caption_font: fontId }));
-                    }}
-                  />
-                  {activeCustomFont && api.isTauriRuntime() && (
-                    <button
-                      type="button"
-                      className="icon-button"
-                      style={{ width: 28, height: 28, flexShrink: 0 }}
-                      title={`Remove imported font "${activeCustomFont.family}"`}
-                      aria-label="Remove imported font"
-                      onClick={() => void handleDeleteCustomFont(activeCustomFont.id)}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="button timeline-mini-btn"
-                    style={{ height: 28, whiteSpace: 'nowrap', flexShrink: 0 }}
-                    disabled={!api.isTauriRuntime() || busyAction !== null}
-                    title="Import a .ttf or .otf font file for captions"
-                    onClick={() => void handleImportCaptionFont()}
-                  >
-                    <Upload size={11} /> Import Font
-                  </button>
-                </div>
-                <div className="stack" style={{ gap: 8 }}>
-                  <div className="row-wrap" style={{ gap: 8 }}>
-                    {tracks.length > 1 && (
-                      <Dropdown
-                        label="Audio track for captions"
-                        className="dropdown-compact"
-                        value={whisperTrackIdx}
-                        options={tracks.map((t) => [t.index, t.label] as const)}
-                        onChange={setWhisperTrackIdx}
-                      />
-                    )}
-                    <Dropdown
-                      label="Caption engine"
-                      className="dropdown-compact"
-                      disabled={busyAction === 'whisper-dl' || busyAction === 'whisper'}
-                      value={selectedEngine}
-                      options={[
-                        ['whisper', 'Whisper'] as const,
-                        ['parakeet', 'NVIDIA Parakeet'] as const,
-                      ]}
-                      onChange={handleSelectCaptionEngine}
-                    />
-                    <Dropdown
-                      label="Caption accuracy tier"
-                      className="dropdown-compact"
-                      disabled={busyAction === 'whisper-dl' || busyAction === 'whisper'}
-                      value={selectedWhisperModel}
-                      options={engineModels.map((m) => [m.id, friendlyWhisperTitle(m)] as const)}
-                      onChange={handleSelectWhisperModel}
-                    />
-                    {!selectedModelSpec?.installed && (
+              <div id="inspector-section-captions" className="card-body caption-panel">
+                {captions.length > 0 && (
+                  <>
+                    <div className="row-between">
+                      <label className="caption-switch">
+                        <input
+                          type="checkbox"
+                          checked={edit.burn_captions}
+                          onChange={(e) =>
+                            setEdit((prev) => ({ ...prev, burn_captions: e.target.checked }))
+                          }
+                        />
+                        Include in export
+                      </label>
                       <button
                         type="button"
-                        className="button"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleDownloadWhisperModel()}
+                        className="capture-link"
+                        aria-pressed={showCaptions}
+                        onClick={() => setShowCaptions((v) => !v)}
                       >
-                        <Download size={13} />{' '}
-                        {whisperDlText
-                          ? `Downloading ${whisperDlText}`
-                          : `Download${selectedModelSpec ? ` (${selectedModelSpec.size_mb} MB)` : ''}`}
+                        {showCaptions ? 'Hide preview' : 'Show preview'}
                       </button>
+                    </div>
+                    {edit.burn_captions && hasExcludedSpeech(edit, tracks) && (
+                      <span className="muted">Captions may show words from muted audio.</span>
                     )}
-                    <button
-                      type="button"
-                      className="button button-primary"
-                      disabled={busyAction !== null || tracks.length === 0}
-                      title={tracks.length === 0 ? 'No sound to caption' : undefined}
-                      onClick={() => void handleGenerateCaptions()}
-                    >
-                      <Sparkles size={13} />{' '}
-                      {busyAction === 'whisper' ? 'Transcribing…' : 'Generate'}
-                    </button>
-                  </div>
-                  {(() => {
-                    const details = whisperModelDetails(selectedWhisperModel, selectedModelSpec);
-                    return (
-                      <div className="caption-model-detail">
-                        <div className="row-wrap" style={{ gap: 6 }}>
-                          <strong style={{ fontSize: 12 }}>{details.title}</strong>
-                          <span className="muted" style={{ fontSize: 11 }}>
-                            {details.meta}
-                          </span>
-                        </div>
-                        <div className="muted" style={{ fontSize: 11.5 }}>
-                          {details.description}
-                        </div>
-                      </div>
-                    );
-                  })()}
-                  {busyAction === 'whisper-dl' && (
-                    <div className="caption-progress-box" role="status" aria-live="polite">
-                      <div className="row-between" style={{ fontSize: 12 }}>
-                        <span>Downloading captions model…</span>
-                        <span className="muted tabular">{whisperDlText ?? 'Starting…'}</span>
-                      </div>
-                      <div className="caption-progress-track">
-                        <div
-                          className={`caption-progress-fill ${whisperDlPct === null ? 'is-indeterminate' : ''}`}
-                          style={whisperDlPct !== null ? { width: `${whisperDlPct}%` } : undefined}
-                        />
-                      </div>
-                    </div>
-                  )}
-                  {busyAction === 'whisper' && transcribeProgress && (
-                    <div className="caption-progress-box" role="status" aria-live="polite">
-                      <div className="row-between" style={{ fontSize: 12 }}>
-                        <span>{transcribeProgress.detail}</span>
-                        <span className="muted tabular">
-                          {transcribeProgress.pct}% · {transcribeProgress.elapsedSec}s
-                        </span>
-                      </div>
-                      <div
-                        className="caption-progress-track"
-                        role="progressbar"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={transcribeProgress.pct}
-                      >
-                        <div
-                          className="caption-progress-fill is-active"
-                          style={{ width: `${Math.max(4, transcribeProgress.pct)}%` }}
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {tracks.length === 0 && (
-                  <div className="muted" style={{ fontSize: 11 }}>
-                    Captions need a clip with sound.
-                  </div>
-                )}
-
-                {selectedEngineUnavailable && (
-                  <div className="muted" style={{ fontSize: 11 }}>
-                    {selectedEngine === 'parakeet'
-                      ? "NVIDIA Parakeet runtime isn't available. Reinstall TruongClips or switch to Whisper."
-                      : "Whisper runtime isn't available. Reinstall TruongClips to fix this."}
-                  </div>
-                )}
-
-                {captions.length === 0 ? (
-                  <div className="muted" style={{ fontSize: 12 }}>
-                    Click Generate to transcribe speech offline.
-                  </div>
-                ) : (
-                  <div className="stack" style={{ gap: 6 }}>
-                    <div className="row-between muted" style={{ fontSize: 11.5 }}>
-                      <span>Click a time to jump · auto-saves</span>
-                      <span className="tabular">{captions.length} lines</span>
-                    </div>
                     <div className="editor-captions-list">
                       {captions.map((seg, i) => (
                         <div key={`${seg.id}-${i}`} className="row" style={{ gap: 6 }}>
@@ -2590,6 +2448,7 @@ export const EditorView: React.FC = () => {
                             type="text"
                             aria-label={`Caption at ${formatMs(seg.start_ms)}`}
                             className="text-input"
+                            disabled={captionBusy || !!replacement}
                             value={seg.text}
                             onChange={(e) => {
                               const text = e.target.value;
@@ -2604,6 +2463,7 @@ export const EditorView: React.FC = () => {
                             type="button"
                             className="icon-button"
                             style={{ width: 26, height: 26, flexShrink: 0 }}
+                            disabled={captionBusy || !!replacement}
                             title="Remove caption line"
                             aria-label={`Remove caption ${i + 1}`}
                             onClick={() =>
@@ -2615,7 +2475,233 @@ export const EditorView: React.FC = () => {
                         </div>
                       ))}
                     </div>
+
+                    {previousCaptions && !replacement && !captionBusy && (
+                      <button
+                        type="button"
+                        className="capture-link"
+                        onClick={() => {
+                          setCaptions(previousCaptions);
+                          setPreviousCaptions(null);
+                        }}
+                      >
+                        Undo replacement
+                      </button>
+                    )}
+                    <details className="inspector-more">
+                      <summary>Style</summary>
+                      <div className="row-wrap" style={{ gap: 6, alignItems: 'center' }}>
+                        <Dropdown
+                          label="Caption style"
+                          className="dropdown-compact"
+                          value={activeCaptionStyle}
+                          options={CAPTION_STYLES}
+                          onChange={(style) => {
+                            saveCaptionStyle(style);
+                            setEdit((prev) => ({ ...prev, caption_style: style }));
+                          }}
+                        />
+                        <Dropdown
+                          label="Caption font"
+                          className="dropdown-compact"
+                          value={activeFontId}
+                          options={fontDropdownOptions}
+                          onChange={(fontId) => {
+                            if (fontId === 'import') {
+                              void handleImportCaptionFont();
+                              return;
+                            }
+                            saveCaptionFont(fontId);
+                            setEdit((prev) => ({ ...prev, caption_font: fontId }));
+                          }}
+                        />
+                        {activeCustomFont && api.isTauriRuntime() && (
+                          <button
+                            type="button"
+                            className="icon-button"
+                            style={{ width: 28, height: 28, flexShrink: 0 }}
+                            title={`Remove imported font "${activeCustomFont.family}"`}
+                            aria-label="Remove imported font"
+                            onClick={() => void handleDeleteCustomFont(activeCustomFont.id)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </details>
+                  </>
+                )}
+                {captionReadError ? (
+                  <span role="alert">
+                    Couldn't load your saved captions. Reopen this clip to try again.
+                  </span>
+                ) : replacement ? (
+                  <div className="caption-replacement">
+                    <strong>Replace the current captions?</strong>
+                    <span className="muted">
+                      {replacement.length} new lines · {replacement[0].text.slice(0, 90)}
+                    </span>
+                    <div className="row-wrap">
+                      <button type="button" className="button" onClick={() => setReplacement(null)}>
+                        Keep current
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        onClick={() => {
+                          setPreviousCaptions(captions);
+                          setCaptions(replacement);
+                          setReplacement(null);
+                          setShowCaptions(true);
+                        }}
+                      >
+                        Replace
+                      </button>
+                    </div>
                   </div>
+                ) : tracks.length === 0 ? (
+                  <span className="muted">This clip has no audio.</span>
+                ) : (
+                  <>
+                    {tracks.length > 1 && (
+                      <div className="row-between">
+                        <span>Audio</span>
+                        <Dropdown
+                          label="Audio track for captions"
+                          className="dropdown-compact"
+                          disabled={captionBusy}
+                          value={whisperTrackIdx}
+                          options={tracks.map(
+                            (t) => [t.index, t.role === 'mic' ? 'My mic' : t.label] as const,
+                          )}
+                          onChange={(idx) => {
+                            setWhisperTrackIdx(idx);
+                            setCaptionNotice('');
+                            const track = tracks.find((t) => t.index === idx);
+                            try {
+                              if (track) localStorage.setItem(captionTrackPref, track.role);
+                            } catch {
+                              /* optional */
+                            }
+                          }}
+                        />
+                      </div>
+                    )}
+                    {captionBusy ? (
+                      <>
+                        {busyAction === 'whisper-dl' && (
+                          <div className="caption-progress-box" role="status" aria-live="polite">
+                            <div className="row-between" style={{ fontSize: 12 }}>
+                              <span>Downloading captions model…</span>
+                              <span className="muted tabular">{whisperDlText ?? 'Starting…'}</span>
+                            </div>
+                            <div className="caption-progress-track">
+                              <div
+                                className={`caption-progress-fill ${whisperDlPct === null ? 'is-indeterminate' : ''}`}
+                                style={
+                                  whisperDlPct !== null ? { width: `${whisperDlPct}%` } : undefined
+                                }
+                              />
+                            </div>
+                          </div>
+                        )}
+                        {busyAction === 'whisper' && transcribeProgress && (
+                          <div className="caption-progress-box" role="status" aria-live="polite">
+                            <div className="row-between" style={{ fontSize: 12 }}>
+                              <span>{transcribeProgress.detail}</span>
+                              <span className="muted tabular">
+                                {transcribeProgress.pct}% · {transcribeProgress.elapsedSec}s
+                              </span>
+                            </div>
+                            <div
+                              className="caption-progress-track"
+                              role="progressbar"
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={transcribeProgress.pct}
+                            >
+                              <div
+                                className="caption-progress-fill is-active"
+                                style={{ width: `${Math.max(4, transcribeProgress.pct)}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          className="button"
+                          disabled={cancelingCaptions}
+                          onClick={cancelCaptions}
+                        >
+                          {cancelingCaptions ? 'Canceling…' : 'Cancel'}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className={captions.length ? 'button' : 'button button-primary'}
+                        disabled={
+                          !ready ||
+                          busyAction !== null ||
+                          selectedEngineUnavailable ||
+                          !selectedModelSpec
+                        }
+                        onClick={() => void handleGenerateCaptions()}
+                      >
+                        {selectedModelSpec?.installed ? (
+                          <Sparkles size={13} />
+                        ) : (
+                          <Download size={13} />
+                        )}
+                        {selectedModelSpec?.installed
+                          ? captions.length
+                            ? 'Regenerate…'
+                            : 'Generate captions'
+                          : selectedModelSpec
+                            ? 'Download & generate · ' + selectedModelSpec.size_mb + ' MB'
+                            : 'Choose a model'}
+                      </button>
+                    )}
+                    {captionNotice && (
+                      <span role="status" className="muted">
+                        {captionNotice}
+                      </span>
+                    )}
+                    {(selectedEngineUnavailable || !selectedModelSpec) && (
+                      <span role="alert">
+                        Choose another available model or reinstall TruongClips.
+                      </span>
+                    )}
+                    <details
+                      className="inspector-more"
+                      key={String(selectedEngineUnavailable || !selectedModelSpec)}
+                      open={selectedEngineUnavailable || !selectedModelSpec || undefined}
+                    >
+                      <summary>Advanced</summary>
+                      <div className="stack">
+                        <Dropdown
+                          label="Caption model"
+                          value={selectedWhisperModel}
+                          options={allCaptionModels.map(
+                            (m) => [m.id, friendlyWhisperTitle(m)] as const,
+                          )}
+                          disabled={captionBusy}
+                          onChange={handleSelectWhisperModel}
+                        />
+                        {selectedModelSpec && (
+                          <span className="muted">
+                            {selectedWhisperModel === 'parakeet-tdt-0.6b-v3'
+                              ? '25 languages'
+                              : selectedModelSpec.multilingual
+                                ? 'Multilingual'
+                                : 'English'}
+                            {selectedModelSpec.installed ? ' · Installed' : ''}
+                          </span>
+                        )}
+                      </div>
+                    </details>
+                  </>
                 )}
               </div>
             )}
@@ -2820,25 +2906,6 @@ export const EditorView: React.FC = () => {
                   </label>
                 )}
 
-                <label className="toggle-row" style={{ marginBottom: 0 }}>
-                  <div>
-                    <div>Burn captions into export</div>
-                    <div className="toggle-description">
-                      {captions.length > 0
-                        ? `Draws captions onto the video using ${getCaptionFontOption(activeFontId, customFonts).label}`
-                        : 'Generate captions first'}
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    className="toggle-switch"
-                    checked={edit.burn_captions}
-                    onChange={(e) =>
-                      setEdit((prev) => ({ ...prev, burn_captions: e.target.checked }))
-                    }
-                  />
-                </label>
-
                 <div className="stack" style={{ gap: 8 }}>
                   <button
                     type="button"
@@ -2934,4 +3001,4 @@ export const EditorView: React.FC = () => {
       )}
     </div>
   );
-};
+});

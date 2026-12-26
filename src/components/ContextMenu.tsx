@@ -18,6 +18,22 @@ export interface ContextMenuItem {
   disabled?: boolean;
 }
 
+type ActionMenu = { x: number; y: number; items: ContextMenuItem[]; trigger: HTMLElement };
+const actions = new EventTarget();
+/** Share the window's keyboard navigation, positioning and dismissal logic. */
+export function openActionMenu(
+  trigger: HTMLElement,
+  items: ContextMenuItem[],
+  point?: { x: number; y: number },
+) {
+  const rect = trigger.getBoundingClientRect();
+  actions.dispatchEvent(
+    new CustomEvent<ActionMenu>('open', {
+      detail: { trigger, items, x: point?.x ?? rect.left, y: point?.y ?? rect.bottom + 4 },
+    }),
+  );
+}
+
 type Editable = HTMLInputElement | HTMLTextAreaElement;
 
 const TEXT_INPUT_TYPES = new Set([
@@ -131,10 +147,20 @@ export const ContextMenuHost: React.FC<{
     y: number;
     items: ContextMenuItem[];
     split: number;
+    trigger?: HTMLElement;
   } | null>(null);
   const [highlight, setHighlight] = useState(-1);
   const listRef = useRef<HTMLUListElement>(null);
   const close = useCallback(() => setMenu(null), []);
+  useEffect(() => {
+    const open = (e: Event) => {
+      const data = (e as CustomEvent<ActionMenu>).detail;
+      setMenu({ ...data, split: 0 });
+      setHighlight(data.items.findIndex((i) => !i.disabled));
+    };
+    actions.addEventListener('open', open);
+    return () => actions.removeEventListener('open', open);
+  }, []);
 
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
@@ -187,6 +213,7 @@ export const ContextMenuHost: React.FC<{
   const run = (item: ContextMenuItem) => {
     if (item.disabled) return;
     close();
+    menu.trigger?.focus({ preventScroll: true });
     void Promise.resolve(item.run()).catch((err) =>
       onError?.(err, `Could not ${item.label.toLowerCase()}`),
     );
@@ -195,7 +222,13 @@ export const ContextMenuHost: React.FC<{
     // Keys the menu uses stop here, so a viewer or dialog behind it doesn't react too.
     if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key))
       event.stopPropagation();
+    if (event.key === 'Tab') {
+      close();
+      menu.trigger?.focus({ preventScroll: true });
+      return;
+    }
     if (event.key === 'Escape') {
+      menu.trigger?.focus({ preventScroll: true });
       event.preventDefault();
       close();
       return;
@@ -215,6 +248,7 @@ export const ContextMenuHost: React.FC<{
     <ul
       ref={listRef}
       role="menu"
+      aria-activedescendant={highlight >= 0 ? 'action-menu-' + highlight : undefined}
       aria-label="Context menu"
       tabIndex={-1}
       className="dropdown-menu context-menu"
@@ -226,6 +260,7 @@ export const ContextMenuHost: React.FC<{
           {i === menu.split && i > 0 && <li role="separator" className="context-menu-separator" />}
           <li
             role="menuitem"
+            id={'action-menu-' + i}
             aria-disabled={item.disabled || undefined}
             className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
             onMouseEnter={() => setHighlight(item.disabled ? -1 : i)}

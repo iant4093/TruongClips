@@ -92,6 +92,8 @@ fn all_bindings(cfg: &HotkeyConfig) -> impl Iterator<Item = (&str, HotkeyAction)
 #[derive(Default)]
 pub struct HotkeyController {
     #[cfg(target_os = "windows")]
+    states: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    #[cfg(target_os = "windows")]
     reload_tx: Option<std::sync::mpsc::Sender<Option<HotkeyConfig>>>,
     #[cfg(target_os = "windows")]
     thread_id: Arc<AtomicU32>,
@@ -104,6 +106,19 @@ pub struct HotkeyController {
 }
 
 impl HotkeyController {
+    pub(crate) fn states(&self) -> std::collections::BTreeMap<String, String> {
+        #[cfg(windows)]
+        {
+            self.states.lock().map(|s| s.clone()).unwrap_or_default()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.as_ref().map(|m| m.states()).unwrap_or_default()
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        std::collections::BTreeMap::new()
+    }
+
     pub fn reload(&self, config: HotkeyConfig) {
         #[cfg(target_os = "windows")]
         {
@@ -216,6 +231,8 @@ pub fn spawn_global_hotkeys(
         let (tid_tx, tid_rx) = std::sync::mpsc::sync_channel::<u32>(1);
         let shared_tid = Arc::new(AtomicU32::new(0));
         let thread_tid = Arc::clone(&shared_tid);
+        let states = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let worker_states = Arc::clone(&states);
 
         let join_handle = std::thread::spawn(move || {
             use tracing::{info, warn};
@@ -297,6 +314,28 @@ pub fn spawn_global_hotkeys(
             }
             win_hook::set(hook_bindings(&hotkeys), tx.clone());
             let hook = win_hook::install();
+            let publish = |cfg: &HotkeyConfig, registered: &[(i32, HotkeyAction)]| {
+                let mut seen = std::collections::HashSet::new();
+                let entries = all_bindings(cfg).enumerate().map(|(i, (combo, _))| {
+                    let state = match parse_windows_hotkey(combo) {
+                        Some(key) if seen.insert(key) => {
+                            if registered.iter().any(|(id, _)| *id == i as i32 + 1) {
+                                "registered"
+                            } else if hook.is_some() {
+                                "fallback"
+                            } else {
+                                "conflict"
+                            }
+                        }
+                        _ => "conflict",
+                    };
+                    (combo.to_owned(), state.to_owned())
+                });
+                if let Ok(mut states) = worker_states.lock() {
+                    *states = entries.collect();
+                }
+            };
+            publish(&hotkeys, &registered);
             if hook.is_none() {
                 warn!(
                     "Could not watch the keyboard in fullscreen games; using standard hotkeys only"
@@ -354,6 +393,7 @@ pub fn spawn_global_hotkeys(
                     if let Some(new_cfg) = latest {
                         unregister_all(&mut registered);
                         registered = register_all(&new_cfg);
+                        publish(&new_cfg, &registered);
                         win_hook::set(hook_bindings(&new_cfg), tx.clone());
                     }
                 }
@@ -481,6 +521,7 @@ pub fn spawn_global_hotkeys(
 
         let _ = tid_rx.recv_timeout(std::time::Duration::from_secs(2));
         HotkeyController {
+            states,
             reload_tx: Some(reload_tx),
             thread_id: shared_tid,
             handle: std::sync::Mutex::new(Some(join_handle)),
@@ -927,6 +968,7 @@ mod mac {
 
     pub struct MacHotkeys {
         bindings: Bindings,
+        config: Mutex<HotkeyConfig>,
         run_loop: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
         handle: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1026,13 +1068,35 @@ mod mac {
                 .ok();
             Self {
                 bindings,
+                config: Mutex::new(cfg.clone()),
                 run_loop,
                 stop,
                 handle: Mutex::new(handle),
             }
         }
 
+        pub fn states(&self) -> std::collections::BTreeMap<String, String> {
+            let (Ok(cfg), Ok(active)) = (self.config.lock(), self.bindings.lock()) else {
+                return Default::default();
+            };
+            let running = self.run_loop.load(Ordering::SeqCst) != 0;
+            let states = super::all_bindings(&cfg)
+                .map(|(combo, action)| {
+                    let state = if running && active.iter().any(|(_, _, a)| *a == action) {
+                        "registered"
+                    } else {
+                        "unavailable"
+                    };
+                    (combo.to_owned(), state.to_owned())
+                })
+                .collect();
+            states
+        }
+
         pub fn reload(&self, cfg: &HotkeyConfig) {
+            if let Ok(mut current) = self.config.lock() {
+                *current = cfg.clone();
+            }
             if let Ok(mut b) = self.bindings.lock() {
                 *b = build_bindings(cfg);
             }

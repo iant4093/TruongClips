@@ -13,11 +13,16 @@ use std::time::{Duration, Instant};
 use truongclips_core::facecam::{
     CameraDevice, CameraState, FacecamConfig, FacecamStatus, FacecamTrack, CAMERA_FOLDER,
 };
-use truongclips_media::camera::{background_ffmpeg, camera_input, CAMERA_FILTER};
+use truongclips_media::camera::{
+    background_ffmpeg, camera_input, native_camera_mode, CAMERA_FILTER,
+};
 
 #[derive(Default)]
 pub(crate) struct Facecam {
     worker: Option<Worker>,
+    // Remain visibly "stopping" until the process has been reaped. Do not
+    // let a fast device change race the old driver handle.
+    retiring: Weak<Stream>,
     replay_since: Option<Instant>,
 }
 
@@ -52,6 +57,8 @@ struct History {
     // A pending replay pins the requested moment before it waits for disk.
     // A recording pins its own start independently of the replay switch.
     leases: Vec<Weak<Instant>>,
+    spool_bytes: u64,
+    input_rate: Option<(Instant, u32)>,
 }
 
 #[derive(Clone)]
@@ -106,9 +113,13 @@ impl Stream {
             .front()
             .is_some_and(|front| Some(front.end) <= cutoff)
         {
-            retired.push(history.chunks.pop_front());
+            if let Some(c) = history.chunks.pop_front() {
+                history.spool_bytes = history.spool_bytes.saturating_sub(c.len);
+                retired.push(c);
+            }
         }
         history.recent = Some(Instant::now());
+        history.spool_bytes = history.spool_bytes.saturating_add(chunk.len);
         history.chunks.push_back(chunk);
         drop(history);
         self.signal.notify_all();
@@ -124,6 +135,19 @@ impl Stream {
 }
 
 impl Facecam {
+    pub(crate) fn detach(&mut self) {
+        self.replay_since = None;
+        if let Some(old) = self.worker.take() {
+            self.retiring = Arc::downgrade(&old.stream);
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.retiring
+            .upgrade()
+            .is_some_and(|stream| !stream.lock().done)
+    }
+
     pub(crate) fn sync(
         &mut self,
         config: &FacecamConfig,
@@ -139,8 +163,7 @@ impl Facecam {
             .as_ref()
             .filter(|_| (replay || recording) && config.valid());
         let Some(device) = requested else {
-            self.worker = None;
-            self.replay_since = None;
+            self.detach();
             return;
         };
         let retain = Duration::from_secs(if replay {
@@ -153,8 +176,10 @@ impl Facecam {
             .as_ref()
             .is_none_or(|w| w.device.id != device.id)
         {
-            self.worker = None;
-            self.replay_since = None;
+            self.detach();
+            if self.stopping() {
+                return;
+            }
             let stream = Arc::new(Stream::default());
             stream.lock().retain = retain;
             let input_device = device.clone();
@@ -216,9 +241,34 @@ impl Facecam {
         self.worker.as_ref().is_some_and(|w| w.stream.lock().done)
     }
 
+    pub(crate) fn status_with_recording(&self, window: Option<&Window>) -> FacecamStatus {
+        let mut status = self.status(window.is_some_and(Window::is_open));
+        if let Some(w) = window {
+            status.recording_ended = !w.is_open()
+                || (status.state == CameraState::Unavailable && !w.failed_before_capture());
+            if status.recording_ended {
+                status.recording = false;
+            }
+            if self
+                .worker
+                .as_ref()
+                .is_none_or(|worker| !Arc::ptr_eq(&worker.stream, &w.stream))
+            {
+                status.spool_bytes = status.spool_bytes.saturating_add(w.spool_bytes());
+            }
+        }
+        status
+    }
     pub(crate) fn status(&self, recording: bool) -> FacecamStatus {
         let Some(w) = &self.worker else {
-            return FacecamStatus::default();
+            return if self.stopping() {
+                FacecamStatus {
+                    state: CameraState::Stopping,
+                    ..FacecamStatus::default()
+                }
+            } else {
+                FacecamStatus::default()
+            };
         };
         let history = w.stream.lock();
         let state = if history.done {
@@ -233,6 +283,15 @@ impl Facecam {
             replay: self.replay_since.is_some(),
             recording,
             message: history.error.clone(),
+            recording_ended: false,
+            spool_bytes: history.spool_bytes,
+            input_fps: history.input_rate.map(|(t, n)| {
+                if t.elapsed() > Duration::from_secs(3) {
+                    0
+                } else {
+                    n
+                }
+            }),
         }
     }
 }
@@ -273,6 +332,10 @@ impl Window {
         self.cutoff = media_end;
     }
 
+    pub(crate) fn spool_bytes(&self) -> u64 {
+        self.stream.lock().spool_bytes
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.cutoff.is_none()
     }
@@ -296,7 +359,7 @@ impl Window {
         if self.stream.stop.load(Ordering::Acquire) {
             return;
         }
-        let frozen = {
+        let mut frozen = {
             let h = self.stream.lock();
             History {
                 chunks: h
@@ -310,6 +373,7 @@ impl Window {
                 ..History::default()
             }
         };
+        frozen.spool_bytes = frozen.chunks.iter().map(|chunk| chunk.len).sum();
         self.stream = Arc::new(Stream {
             history: Mutex::new(frozen),
             ..Stream::default()
@@ -456,8 +520,8 @@ fn write_track(
         "-1",
         "-t",
         &format!("{:.6}", duration.as_secs_f64()),
-        "-movflags",
-        "+faststart",
+        // Local companion files are seekable. Leave the index at the end
+        // to avoid rewriting the entire camera recording on stop.
         "-f",
         "mp4",
     ])
@@ -512,9 +576,30 @@ fn run_camera(
     if stop() {
         return Ok(());
     }
-    let mut args = input()?;
+    let args = input()?;
+    if let Some(native) = native_camera_mode(&args) {
+        let result = capture_camera(shared, folder, native);
+        // A failed format negotiation produces no frames. Retry that
+        // exact device once using its driver defaults. Never reopen a
+        // disconnected live stream or retry after consent was withdrawn.
+        if result.is_ok() || stop() || shared.lock().origin.is_some() {
+            return result;
+        }
+    }
+    if stop() {
+        return Ok(());
+    }
+    capture_camera(shared, folder, args)
+}
+
+fn capture_camera(
+    shared: &Arc<Stream>,
+    folder: &Path,
+    mut args: Vec<String>,
+) -> Result<(), String> {
+    let stop = || shared.stop.load(Ordering::Acquire);
     let filter = format!(
-        r"metadata=mode=add:key=tc:value=start:enable='eq(n,0)',metadata=mode=print:key=tc:file='pipe\:2':direct=1:enable='eq(n,0)',setpts=PTS-STARTPTS,fps=30,{CAMERA_FILTER}"
+        r"metadata=mode=add:key=tc:value=start:enable='not(mod(n,30))',metadata=mode=print:key=tc:file='pipe\:2':direct=1:enable='not(mod(n,30))',setpts=PTS-STARTPTS,fps=30,{CAMERA_FILTER}"
     );
     // A single low-priority x264 thread at 360p avoids competing for a
     // hardware encoding session. Closed, half-second GOPs can be copied.
@@ -568,6 +653,9 @@ fn run_camera(
     let time = std::thread::Builder::new()
         .name("facecam-clock".into())
         .spawn(move || {
+            // Sample every 30th input frame before the constant-rate filter.
+            // Only the elapsed interval reaches the UI, never device details.
+            let mut previous: Option<Instant> = None;
             let mut lines = BufReader::new(err);
             let mut line = Vec::new();
             while let Ok(n) = lines.read_until(b'\n', &mut line) {
@@ -575,13 +663,18 @@ fn run_camera(
                     break;
                 }
                 if line.starts_with(b"tc=start") {
-                    clock.lock().origin.get_or_insert_with(Instant::now);
-                    break;
+                    let now = Instant::now();
+                    let mut h = clock.lock();
+                    h.origin.get_or_insert(now);
+                    if let Some(prev) = previous.replace(now) {
+                        let secs = now.duration_since(prev).as_secs_f64();
+                        if secs >= 0.05 {
+                            h.input_rate = Some((now, (30.0 / secs).round() as u32));
+                        }
+                    }
                 }
                 line.clear();
             }
-            // Discard detailed driver errors rather than logging device identifiers.
-            let _ = io::copy(&mut lines, &mut io::sink());
         })
         .map_err(|_| failure)?;
     let stream = Arc::clone(shared);
@@ -749,6 +842,7 @@ mod tests {
                 stream: stream.clone(),
             }),
             replay_since: Some(start),
+            retiring: Weak::new(),
         }
     }
 
@@ -774,9 +868,10 @@ mod tests {
         assert!(!s.stop.load(Ordering::Acquire));
         bus.sync(&opts, false, false, 20, Path::new("."));
         assert!(s.stop.load(Ordering::Acquire));
-        assert_eq!(bus.status(false), FacecamStatus::default());
+        assert_eq!(bus.status(false).state, CameraState::Stopping);
         assert!(!session.failed_before_capture());
         s.finished(Some("disconnected".into()));
+        assert_eq!(bus.status(false), FacecamStatus::default());
         assert!(session.failed_before_capture());
     }
 
@@ -786,6 +881,36 @@ mod tests {
         assert!(read_box(&mut &b"\x00\x00\x00\x01mdat"[..]).is_err());
         assert!(read_box(&mut &b"\x00\x00\x00\x0cmdat1"[..]).is_err());
         assert!(timing(&[0; 16]).is_none());
+    }
+
+    #[test]
+    fn reaction_window_holds_the_complete_camera_until_a_fresh_lease_takes_over() {
+        let t = Instant::now();
+        let s = Arc::new(Stream::default());
+        let file = Arc::new(Mutex::new(tempfile::tempfile().unwrap()));
+        let cam = fake(&s, t);
+        s.lock().retain = Duration::from_secs(72);
+        let at = |i: u64| t + Duration::from_secs(i);
+        let push = |i: u64| {
+            s.push(Chunk {
+                file: file.clone(),
+                pos: 0,
+                len: 10,
+                start: at(i),
+                end: at(i + 1),
+            })
+        };
+        (0..60).for_each(&push);
+        let lease = cam.replay(at(90), 90).unwrap();
+        (60..90).for_each(&push);
+        let snapshot = cam.replay(at(90), 90).unwrap();
+        drop(lease);
+        assert_eq!(s.lock().chunks.front().unwrap().start, t);
+        assert_eq!(cam.status(false).spool_bytes, 900);
+        drop(snapshot);
+        push(90);
+        assert_eq!(s.lock().chunks.len(), 72);
+        assert_eq!(cam.status(false).spool_bytes, 720);
     }
 
     #[test]
@@ -902,6 +1027,38 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_before_first_frame_allows_retry_but_later_keeps_the_recorded_part() {
+        let start = Instant::now() - Duration::from_secs(5);
+        for arrived in [false, true] {
+            let stream = Arc::new(Stream::default());
+            let mut bus = fake(&stream, start);
+            let mut recording = stream.window(start, start, Some(MediaClock::with_origin(start)));
+            if arrived {
+                stream.push(Chunk {
+                    file: Arc::new(Mutex::new(tempfile::tempfile().unwrap())),
+                    pos: 0,
+                    len: 11,
+                    start,
+                    end: start + Duration::from_millis(500),
+                });
+            }
+            stream.finished(Some("Camera disconnected.".into()));
+            let status = bus.status_with_recording(Some(&recording));
+            assert_eq!(status.state, CameraState::Unavailable);
+            assert_eq!(status.recording_ended, arrived);
+            assert_eq!(recording.failed_before_capture(), !arrived);
+            if arrived {
+                bus.detach();
+                recording.seal();
+                let replay = fake(&Arc::new(Stream::default()), Instant::now());
+                let status = replay.status_with_recording(Some(&recording));
+                assert!(status.replay && status.recording_ended && !status.recording);
+                assert_eq!(status.spool_bytes, 11);
+            }
+        }
+    }
+
+    #[test]
     fn stopping_a_camera_mid_recording_preserves_earlier_frames_without_pinning_replay() {
         let s = Arc::new(Stream::default());
         let start = Instant::now() - Duration::from_secs(60);
@@ -929,26 +1086,10 @@ mod tests {
         );
     }
 
-    // Run with TRUONGCLIPS_CAMERA_TEST_SECS=120 for a longer soak. This
-    // exercises the real pipe, storage and cancellation paths without opening
-    // any camera, microphone, game or desktop.
-    #[test]
-    #[ignore = "real-time synthetic camera and concurrent remuxes, requires FFmpeg"]
-    fn live_camera_saves_during_recording_without_stalling_or_leaking_frames() {
-        let seconds = std::env::var("TRUONGCLIPS_CAMERA_TEST_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10)
-            .clamp(8, 300);
-        let dir = tempfile::tempdir().unwrap();
-        let s = Arc::new(Stream::default());
-        s.lock().retain = Duration::from_secs(3);
-        let before = Instant::now();
-        let cam = fake(&s, before);
-        let session = cam.recording(MediaClock::with_origin(before)).unwrap();
+    fn realtime_source(s: &Arc<Stream>, dir: &Path) -> std::thread::JoinHandle<Result<(), String>> {
         let stream = s.clone();
-        let folder = dir.path().to_owned();
-        let worker = std::thread::spawn(move || {
+        let folder = dir.to_owned();
+        std::thread::spawn(move || {
             let outcome = run_camera(&stream, &folder, || {
                 Ok([
                     "-hide_banner",
@@ -976,7 +1117,87 @@ mod tests {
             });
             stream.finished(outcome.as_ref().err().cloned());
             outcome
-        });
+        })
+    }
+
+    #[test]
+    #[ignore = "92 second real-time synthetic replay, requires FFmpeg and ffprobe"]
+    fn full_reaction_save_keeps_the_first_minute_without_a_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Stream::default());
+        s.lock().retain = Duration::from_secs(72);
+        let cam = fake(&s, Instant::now());
+        let worker = realtime_source(&s, dir.path());
+        let (guard, _) = s
+            .signal
+            .wait_timeout_while(s.lock(), Duration::from_secs(12), |h| {
+                h.recent.is_none() && !h.done
+            })
+            .unwrap();
+        let t = guard.origin.unwrap();
+        drop(guard);
+        let at = |sec| t + Duration::from_secs(sec);
+        let wait = |sec| std::thread::sleep(at(sec).saturating_duration_since(Instant::now()));
+        let dest = dir.path().join("source.mp4");
+        std::fs::write(&dest, b"clean gameplay").unwrap();
+        wait(61);
+        // The trigger must protect the full interval, including the time
+        // spent waiting for the end of post-roll.
+        let lease = cam.replay(at(91), 90).unwrap();
+        let cancelled = cam.replay(at(61), 60).unwrap();
+        let flag = AtomicBool::new(true);
+        assert!(cancelled
+            .save(&dest, at(61), 60000, Some(&flag))
+            .unwrap()
+            .is_none());
+        drop(cancelled);
+        // A second command arrives during post-roll. Cover past footage.
+        wait(71);
+        let past = cam.replay(at(41), 10).unwrap();
+        let track = past.save(&dest, at(41), 10000, None).unwrap().unwrap();
+        assert!((track.duration_ms + track.offset_ms - 10000).abs() < 80);
+        drop(past);
+        wait(91);
+        let snapshot = cam.replay(at(91), 90).unwrap();
+        drop(lease);
+        let started = Instant::now();
+        let track = snapshot.save(&dest, at(91), 90000, None).unwrap().unwrap();
+        let elapsed = started.elapsed();
+        let info = truongclips_media::probe_clip(&track.path(&dest).unwrap()).unwrap();
+        eprintln!("Full reaction: {} ms, offset {} ms, {} fps, {} bytes, finalized in {:?}, camera input {:?} fps, retained {} bytes",
+            info.duration_ms, track.offset_ms, info.fps, track.bytes, elapsed, cam.status(false).input_fps, snapshot.spool_bytes());
+        assert!((info.duration_ms + track.offset_ms - 90000).abs() < 80);
+        assert!(track.offset_ms <= 0 && track.offset_ms >= -500);
+        assert_eq!((info.width, info.height), (640, 360));
+        assert!((info.fps - 30.0).abs() < 0.1);
+        assert!(info.tracks.is_empty());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"clean gameplay");
+        drop(snapshot);
+        wait(93);
+        assert!(s.lock().chunks.len() <= 146);
+        drop(cam);
+        worker.join().unwrap().unwrap();
+        assert!(s.lock().done);
+    }
+
+    // Run with TRUONGCLIPS_CAMERA_TEST_SECS=120 for a longer soak. This
+    // exercises the real pipe, storage and cancellation paths without opening
+    // any camera, microphone, game or desktop.
+    #[test]
+    #[ignore = "real-time synthetic camera and concurrent remuxes, requires FFmpeg"]
+    fn live_camera_saves_during_recording_without_stalling_or_leaking_frames() {
+        let seconds = std::env::var("TRUONGCLIPS_CAMERA_TEST_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10)
+            .clamp(8, 300);
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Stream::default());
+        s.lock().retain = Duration::from_secs(3);
+        let before = Instant::now();
+        let cam = fake(&s, before);
+        let session = cam.recording(MediaClock::with_origin(before)).unwrap();
+        let worker = realtime_source(&s, dir.path());
         let (guard, _) = s
             .signal
             .wait_timeout_while(s.lock(), Duration::from_secs(12), |h| {

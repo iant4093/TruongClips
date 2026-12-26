@@ -171,6 +171,7 @@ it('keeps saved audio edits, excludes the composite and retries a locked clipboa
   saved.burn_captions = true;
   let copies = 0;
   const calls = mockCommands({
+    has_captions: () => true,
     get_clip_edit: () => ({
       trim_start_ms: 3000,
       trim_end_ms: 58000,
@@ -187,7 +188,12 @@ it('keeps saved audio edits, excludes the composite and retries a locked clipboa
   });
   render(<QuickShareHost />);
   fireEvent.click(await screen.findByRole('button', { name: 'Last 15s' }));
+  expect(screen.getByLabelText('Include captions')).not.toBeChecked();
+  expect(screen.getByText(/Captions may show words from muted audio/)).toBeInTheDocument();
+  fireEvent.click(screen.getByLabelText('Include captions'));
+  expect(screen.getByLabelText('Include captions')).toBeChecked();
   fireEvent.click(screen.getByLabelText('Voice chat'));
+  expect(screen.getByLabelText('Include captions')).not.toBeChecked();
   fireEvent.click(screen.getByRole('button', { name: '25 MB' }));
   fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
   expect(await screen.findByText(/Clipboard unavailable/)).toBeInTheDocument();
@@ -198,7 +204,7 @@ it('keeps saved audio edits, excludes the composite and retries a locked clipboa
     edit: {
       trim_start_ms: 40000,
       trim_end_ms: 58000,
-      burn_captions: true,
+      burn_captions: false,
       tracks: [
         { muted: true },
         { sync_offset_ms: -35 },
@@ -423,7 +429,7 @@ it('previews once and offers the first clipboard copy with an accurate label', a
     copy_file_to_clipboard: () => {},
   });
   render(<QuickShareHost />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Preview' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Preview export' }));
   await screen.findByRole('button', { name: 'Back' });
   expect(calls.some(([name]) => name === 'copy_file_to_clipboard')).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));

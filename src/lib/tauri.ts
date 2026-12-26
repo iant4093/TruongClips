@@ -114,7 +114,7 @@ export const triggerSaveReplay = (tag?: string) =>
 export const previewCommand = (config: AppConfig, text: string) =>
   invoke<string>('preview_command', { config, text });
 export const captureControl = (
-  action: 'start' | 'stop' | 'undo' | 'protect' | 'test',
+  action: 'start' | 'stop' | 'undo' | 'protect' | 'test' | 'test_keys' | 'end_test_keys',
   id?: string,
 ) => invoke<string>('capture_control', { action, id: id ?? null });
 export const toggleRecording = (enabled?: boolean) =>
@@ -154,7 +154,11 @@ export const getConfig = () =>
   isTauriRuntime() ? invoke<AppConfig>('get_config') : Promise.resolve(null);
 export const setLastPage = (page: string | null) =>
   isTauriRuntime() ? invoke<void>('set_last_page', { page }) : Promise.resolve();
-export const updateConfig = (config: AppConfig) => invoke<AppConfig>('update_config', { config });
+export const setCaptionModel = (modelId: string) => invoke<void>('set_caption_model', { modelId });
+export const retryCamera = () => invoke<void>('retry_camera');
+export const stopCamera = () => invoke<AppConfig>('stop_camera');
+export const updateConfig = (config: AppConfig, preserveFacecam = false) =>
+  invoke<AppConfig>('update_config', { config, preserveFacecam });
 export const exportPortableConfig = () => invoke<string>('export_portable_config');
 export const importPortableConfig = (rawJson: string) =>
   invoke<AppConfig>('import_portable_config', { rawJson });
@@ -302,14 +306,21 @@ export const stitchMontage = (
 
 export const listWhisperModels = () =>
   isTauriRuntime() ? invoke<WhisperModelSpec[]>('list_whisper_models') : Promise.resolve([]);
-export const downloadWhisperModel = (modelId: string) =>
-  invoke<string>('download_whisper_model', { modelId });
+export const downloadWhisperModel = (modelId: string, requestId?: string) =>
+  invoke<string>('download_whisper_model', { modelId, requestId: requestId ?? null });
+export const cancelCaptions = (requestId: string) =>
+  invoke<boolean>('cancel_captions', { requestId });
+export const hasCaptions = (clipId: string) => invoke<boolean>('has_captions', { clipId });
 export const getTranscript = (clipId: string) =>
   invoke<TranscriptRecord | null>('get_transcript', { clipId });
 export const saveTranscript = (clipId: string, segments: CaptionSegment[]) =>
   invoke<TranscriptRecord>('save_transcript', { clipId, segments });
-export const generateCaptions = (clipId: string, trackIndex: number, modelId: string) =>
-  invoke<CaptionSegment[]>('generate_captions', { clipId, trackIndex, modelId });
+export const generateCaptions = (
+  clipId: string,
+  trackIndex: number,
+  modelId: string,
+  requestId: string,
+) => invoke<CaptionSegment[]>('generate_captions', { clipId, trackIndex, modelId, requestId });
 export const listCustomCaptionFonts = () =>
   isTauriRuntime() ? invoke<CustomCaptionFont[]>('list_custom_caption_fonts') : Promise.resolve([]);
 export const importCaptionFont = (sourcePath: string) =>

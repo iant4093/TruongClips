@@ -545,7 +545,7 @@ impl MediaClock {
         self.0.get().copied()
     }
 
-    fn start(&self) -> Instant {
+    pub(crate) fn start(&self) -> Instant {
         *self.0.get_or_init(Instant::now)
     }
 }

@@ -64,7 +64,7 @@ impl ExportRequests {
     pub fn register(&self, id: String) -> Result<ExportRequest, String> {
         let mut requests = self.0.lock().map_err(|_| "Export lock poisoned")?;
         if id.is_empty() || id.len() > 128 || requests.contains_key(&id) {
-            return Err("Invalid or duplicate export request.".into());
+            return Err("Invalid or duplicate request.".into());
         }
         let flag = Arc::new(AtomicBool::new(false));
         requests.insert(id.clone(), Arc::clone(&flag));
@@ -104,6 +104,7 @@ impl Drop for ExportRequest {
 
 pub struct AppState {
     pub exports: ExportRequests,
+    pub captions: ExportRequests,
     data_dir: PathBuf,
     cache_dir: PathBuf,
     home_dir: PathBuf,
@@ -391,46 +392,52 @@ impl AppState {
             }
         }
         let _ = db.reset_stuck_export_jobs(now);
-        if let Ok(expired) = db.purge_expired_trash(now - retention_days * 86_400) {
-            for (clip, _) in &expired {
-                crate::commands::remove_clip_thumbnails(&cache_dir, &clip.id);
-            }
-            if let Ok(canonical_out) = fs::canonicalize(&cfg.output_dir) {
-                if !truongclips_core::config::is_unc_or_network_path(&canonical_out) {
-                    for (clip, safe_to_unlink) in expired {
-                        if !safe_to_unlink {
-                            continue;
-                        }
-                        let p = Path::new(&clip.file_path);
-                        if !p.is_absolute()
-                            || truongclips_core::config::is_unc_or_network_path(p)
-                            || truongclips_core::config::has_windows_verbatim_or_device_prefix(p)
-                            || truongclips_core::config::has_unsafe_windows_component(p)
-                        {
-                            continue;
-                        }
-                        let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                            matches!(
-                                e.to_ascii_lowercase().as_str(),
-                                "mp4" | "mkv" | "mov" | "webm"
-                            )
-                        });
-                        if !ext_ok || !has_no_symlink_ancestors(p) {
-                            continue;
-                        }
-                        if let Ok(meta) = fs::symlink_metadata(p) {
-                            if meta.is_file() && !meta.file_type().is_symlink() {
-                                if let Ok(canon_clip) = fs::canonicalize(p) {
-                                    if !truongclips_core::config::is_unc_or_network_path(
-                                        &canon_clip,
-                                    ) && path_is_within_canonical(&canon_clip, &canonical_out)
-                                    {
-                                        let _ = crate::commands::remove_camera_file(&clip);
-                                        let _ = fs::remove_file(p);
-                                    }
-                                }
+        let cutoff = now - retention_days * 86_400;
+        if let (Ok(trashed), Ok(out)) = (db.list_trashed_clips(), fs::canonicalize(&cfg.output_dir))
+        {
+            if !truongclips_core::config::is_unc_or_network_path(&out) {
+                for clip in trashed
+                    .into_iter()
+                    .filter(|c| c.deleted_at.is_some_and(|at| at <= cutoff))
+                {
+                    // Recheck in the same transaction as the unlink. A lock,
+                    // detached drive or modified file leaves the row for retry.
+                    let deleted =
+                        db.permanently_delete_trashed_clip(&clip.id, |row, keep_camera| {
+                            let p = Path::new(&row.file_path);
+                            if row.deleted_at.is_none_or(|at| at > cutoff)
+                                || !p.is_absolute()
+                                || truongclips_core::config::is_unc_or_network_path(p)
+                                || truongclips_core::config::has_windows_verbatim_or_device_prefix(
+                                    p,
+                                )
+                                || truongclips_core::config::has_unsafe_windows_component(p)
+                                || !has_no_symlink_ancestors(p)
+                            {
+                                return Err("Skipped unavailable clip.".into());
                             }
-                        }
+                            let folder = p
+                                .parent()
+                                .and_then(|dir| fs::canonicalize(dir).ok())
+                                .ok_or("Folder unavailable.")?;
+                            if !path_is_within_canonical(&folder, &out) && folder != out {
+                                // External imports are only removed from the library.
+                                if truongclips_core::facecam::FacecamTrack::from_health(
+                                    &row.health_json,
+                                )
+                                .is_some()
+                                {
+                                    return Err(
+                                        "Confirm deletion from this folder in Recently Deleted."
+                                            .into(),
+                                    );
+                                }
+                                return Ok(());
+                            }
+                            crate::commands::remove_clip_files(row, keep_camera)
+                        });
+                    if matches!(deleted, Ok(true)) {
+                        crate::commands::remove_clip_thumbnails(&cache_dir, &clip.id);
                     }
                 }
             }
@@ -453,6 +460,7 @@ impl AppState {
             autostart_lock: Mutex::new(()),
             daemon_start_lock: tokio::sync::Mutex::new(()),
             exports: ExportRequests::default(),
+            captions: ExportRequests::default(),
             active_clip_ops: Arc::new(Mutex::new(HashSet::new())),
             active_model_downloads: Arc::new(Mutex::new(HashSet::new())),
             active_bg_ops: Arc::new(Mutex::new(0)),
@@ -599,6 +607,7 @@ impl UpdaterAppState for AppState {
             &self.shutting_down,
         );
         self.exports.cancel_all();
+        self.captions.cancel_all();
         guard
     }
 
@@ -606,6 +615,7 @@ impl UpdaterAppState for AppState {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.cancel_flag.store(true, Ordering::SeqCst);
         self.exports.cancel_all();
+        self.captions.cancel_all();
     }
 
     fn cancel_all_and_wait(&self, timeout: std::time::Duration) -> bool {

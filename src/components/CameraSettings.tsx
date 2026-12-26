@@ -5,7 +5,9 @@ import * as api from '../lib/tauri';
 
 const empty: FacecamConfig = { device: null, replay: false, recording: false };
 export function cameraLabel(status?: FacecamStatus) {
-  if (status?.state === 'unavailable') return 'Camera unavailable';
+  if (!status) return 'Camera status unknown';
+  if (status.state === 'stopping') return 'Stopping camera…';
+  if (status.state === 'unavailable') return 'Camera unavailable';
   if (status?.state === 'starting') return 'Starting camera…';
   if (status?.state !== 'live') return 'Camera off';
   return status.replay && status.recording
@@ -20,6 +22,7 @@ export function CameraSettings({
   status,
   onChange,
   retry,
+  retryBlocked,
   blocked,
   inSession,
 }: {
@@ -27,6 +30,7 @@ export function CameraSettings({
   status?: FacecamStatus;
   onChange: (v: FacecamConfig) => void;
   retry: () => void;
+  retryBlocked?: boolean;
   blocked: boolean;
   inSession?: boolean;
 }) {
@@ -35,7 +39,8 @@ export function CameraSettings({
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState('');
   const seq = useRef(0);
-  const active = status?.state === 'live' || status?.state === 'starting';
+  const active =
+    status?.state === 'live' || status?.state === 'starting' || status?.state === 'stopping';
   const disabled = !!busy || blocked;
   const choices = [...(devices ?? [])];
   if (value.device && !choices.some((d) => d.id === value.device?.id))
@@ -100,6 +105,9 @@ export function CameraSettings({
         {(active || status?.state === 'unavailable') && (
           <span className={'badge ' + (active ? 'badge-ok' : 'badge-warn')}>
             {cameraLabel(status)}
+            {status?.state === 'live' &&
+              status.input_fps != null &&
+              ' · ' + status.input_fps.toFixed(1) + ' fps'}
           </span>
         )}
       </div>
@@ -167,10 +175,19 @@ export function CameraSettings({
               {message}
             </div>
           )}
-          {status?.state === 'unavailable' && (
+          {status?.state === 'unavailable' && (!status.recording_ended || status.replay) && (
             <div className="row-between camera-error">
-              <span>{status.message || 'Check camera access.'}</span>
-              <button type="button" className="button" onClick={retry} disabled={disabled}>
+              <span>
+                {retryBlocked
+                  ? 'Save camera changes to use this device.'
+                  : status.message || 'Check camera access.'}
+              </span>
+              <button
+                type="button"
+                className="button"
+                onClick={retry}
+                disabled={disabled || retryBlocked}
+              >
                 Retry
               </button>
             </div>
@@ -197,7 +214,9 @@ export function CameraSettings({
           ))}
           {inSession && (
             <div className="muted">
-              Turning off or switching cameras ends this track. Earlier footage is kept.
+              {status?.recording_ended
+                ? 'The camera track ended. Start a new recording to capture facecam again.'
+                : 'Turning off or switching cameras ends this track. Earlier footage is kept.'}
             </div>
           )}
           {(value.replay || value.recording) && (

@@ -216,6 +216,21 @@ function keyboardEventToHotkey(
   return { combo: [...mods, primaryKey].join('+') };
 }
 
+const SECTIONS = ['Capture', 'Audio & camera', 'Commands', 'Storage', 'App'] as const;
+type SettingsSection = (typeof SECTIONS)[number];
+const targetSections: Record<string, SettingsSection> = {
+  facecam: 'Audio & camera',
+  commands: 'Commands',
+  files: 'Storage',
+  recording: 'Storage',
+  shortcuts: 'Commands',
+};
+const registrationLabels = {
+  registered: 'Registered',
+  fallback: 'Fallback only',
+  conflict: 'Conflict',
+  unavailable: 'Unavailable',
+};
 export const SettingsView: React.FC = () => {
   const {
     appInfo,
@@ -231,12 +246,20 @@ export const SettingsView: React.FC = () => {
     refreshLibrary,
     pushToast,
   } = useStudioStore();
+
+  const [section, setSection] = useState<SettingsSection>(
+    () => targetSections[useStudioStore.getState().settingsTarget ?? ''] ?? 'Capture',
+  );
+  const [jump, setJump] = useState(useStudioStore.getState().settingsTarget);
+  const header = useRef<HTMLDivElement>(null);
   React.useLayoutEffect(() => {
-    const { settingsTarget } = useStudioStore.getState();
-    if (!settingsTarget) return;
-    document.getElementById('settings-' + settingsTarget)?.scrollIntoView?.({ block: 'start' });
-    useStudioStore.setState({ settingsTarget: undefined });
-  }, []);
+    if (!jump) return;
+    if (jump === 'top') header.current?.scrollIntoView?.({ block: 'start' });
+    else document.getElementById('settings-' + jump)?.scrollIntoView?.({ block: 'start' });
+    if (useStudioStore.getState().settingsTarget)
+      useStudioStore.setState({ settingsTarget: undefined });
+    setJump(undefined);
+  }, [section, jump]);
   const hasBluetoothHfp = audioDevices.some((d) => d.is_bluetooth_hfp);
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [numDrafts, setNumDrafts] = useState({
@@ -251,7 +274,9 @@ export const SettingsView: React.FC = () => {
 
   const isMac = appInfo?.platform === 'mac_os';
 
-  useEffect(() => {
+  const revert = React.useCallback(() => {
+    setRecordingHotkey(null);
+    setHotkeyError(null);
     setDraft(config);
     if (config) {
       setNumDrafts({
@@ -262,30 +287,58 @@ export const SettingsView: React.FC = () => {
     }
   }, [config]);
 
+  useEffect(revert, [revert]);
+
+  const testing = daemonStatus?.shortcut_test;
+  const testStarted = useRef(false);
+  const [testPending, setTestPending] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const stopTest = React.useCallback(() => {
+    if (!testStarted.current) return;
+    testStarted.current = false;
+    void api
+      .captureControl('end_test_keys')
+      .catch(() => {})
+      .finally(() => useStudioStore.getState().refreshDaemon());
+  }, []);
+  useEffect(() => {
+    const stopWhenHidden = () => {
+      if (document.hidden) stopTest();
+    };
+    document.addEventListener('visibilitychange', stopWhenHidden);
+    return () => {
+      document.removeEventListener('visibilitychange', stopWhenHidden);
+      stopTest();
+    };
+  }, [stopTest]);
+  async function toggleTest() {
+    if (testing) {
+      testStarted.current = true;
+      stopTest();
+      return;
+    }
+    setRecordingHotkey(null);
+    setTestPending(true);
+    testStarted.current = true;
+    try {
+      await api.captureControl('test_keys');
+      if (!testStarted.current) await api.captureControl('end_test_keys');
+      await useStudioStore.getState().refreshDaemon();
+    } catch (e) {
+      pushToast('error', String(e));
+    } finally {
+      setTestPending(false);
+    }
+  }
+  function navigate(to: SettingsSection, anchor = 'top') {
+    if (section === 'Commands') stopTest();
+    setRecordingHotkey(null);
+    setHotkeyError(null);
+    setSection(to);
+    setJump(anchor);
+  }
   const draftRef = useRef<AppConfig | null>(draft);
   draftRef.current = draft;
-
-  const persistHotkeysImmediately = React.useCallback(
-    async (nextHotkeys: AppConfig['hotkeys']) => {
-      const vals = bindings(nextHotkeys);
-      if (new Set(vals).size !== vals.length) return;
-      const base = draftRef.current ?? config;
-      if (!base) return;
-      // A shortcut recording must never grant camera consent as a side effect.
-      if (JSON.stringify(base.facecam) !== JSON.stringify(config?.facecam)) return;
-      const nextCfg: AppConfig = { ...base, hotkeys: nextHotkeys };
-      setSaving(true);
-      try {
-        await saveConfig(nextCfg);
-      } finally {
-        setSaving(false);
-      }
-    },
-    [config, saveConfig],
-  );
-
-  // Capture a custom hotkey cleanly while a hotkey button is armed and persist it immediately
-  // so hotkeys are never lost on navigation or app updates.
   useEffect(() => {
     if (!recordingHotkey) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -307,7 +360,6 @@ export const SettingsView: React.FC = () => {
         if (current) {
           const nextHotkeys = { ...current.hotkeys, [recordingHotkey]: res.combo };
           setDraft({ ...current, hotkeys: nextHotkeys });
-          void persistHotkeysImmediately(nextHotkeys);
         }
         setRecordingHotkey(null);
         setHotkeyError(null);
@@ -315,7 +367,7 @@ export const SettingsView: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recordingHotkey, isMac, config, persistHotkeysImmediately]);
+  }, [recordingHotkey, isMac, config]);
 
   const clampInt = (raw: string, min: number, max: number, fallback: number): number => {
     const trimmed = raw.trim();
@@ -362,7 +414,9 @@ export const SettingsView: React.FC = () => {
     });
     setSaving(true);
     try {
-      await saveConfig(normalized);
+      await saveConfig(normalized, {
+        preserveFacecam: JSON.stringify(config?.facecam) === JSON.stringify(normalized.facecam),
+      });
     } finally {
       setSaving(false);
     }
@@ -465,26 +519,25 @@ export const SettingsView: React.FC = () => {
     return new Set(vals).size !== vals.length;
   })();
 
+  const shortcutsChanged = JSON.stringify(draft?.hotkeys) !== JSON.stringify(config?.hotkeys);
+  const cameraChanged = JSON.stringify(draft?.facecam) !== JSON.stringify(config?.facecam);
   return (
-    <div className="settings-view">
+    <div className="settings-view" ref={header}>
       <div className="view-header">
-        <div>
-          <h2>Settings</h2>
-        </div>
-        {draft && (
-          <div className="view-actions">
-            <button
-              type="button"
-              className="button button-primary"
-              disabled={saving || !unsaved || duplicateHotkeys}
-              onClick={() => void handleSave()}
-            >
-              <Save size={14} /> {saving ? 'Saving…' : unsaved ? 'Save Changes' : 'Saved'}
-            </button>
-          </div>
-        )}
+        <h2>Settings</h2>
       </div>
-
+      <nav className="settings-sections" aria-label="Settings sections">
+        {SECTIONS.map((name) => (
+          <button
+            type="button"
+            key={name}
+            aria-current={section === name ? 'page' : undefined}
+            onClick={() => navigate(name)}
+          >
+            {name}
+          </button>
+        ))}
+      </nav>
       {/* Only shown when a bundled tool is missing */}
       {appInfo && (!appInfo.ffmpeg_available || !appInfo.ffprobe_available) && (
         <div className="card" style={{ marginBottom: 14 }}>
@@ -505,856 +558,961 @@ export const SettingsView: React.FC = () => {
         </div>
       )}
 
-      {/* macOS Ad-Hoc TCC Permissions Health */}
-      {macPermissions && macPermissions.screen_recording !== 'not_applicable' && (
+      {section === 'Capture' && (
         <>
-          <div className="row-between" style={{ marginTop: 20, marginBottom: 8 }}>
-            <div className="section-title" style={{ margin: 0 }}>
-              Mac Permissions
-            </div>
-            <div className="row" style={{ gap: 6 }}>
-              <button
-                type="button"
-                className="button button-quiet timeline-mini-btn"
-                title="Clear stale macOS permission entries from previous updates so they can be re-granted cleanly"
-                onClick={() => void resetMacPermissions()}
-              >
-                <RotateCcw size={11} /> Reset Permissions
-              </button>
-              {(macPermissions.screen_recording !== 'granted' ||
-                macPermissions.input_monitoring === 'denied_or_stale' ||
-                daemonStatus?.screen_permission_missing) && (
-                <button
-                  type="button"
-                  className="button timeline-mini-btn"
-                  onClick={() => void restartApp()}
-                >
-                  Restart TruongClips
-                </button>
-              )}
-            </div>
-          </div>
-          <div className="card">
-            {(
-              [
-                [
-                  'screen',
-                  'Screen Recording',
-                  'Video',
-                  macPermissions.screen_recording,
-                  macPermissions.screen_settings_url,
-                ],
-                [
-                  'audio',
-                  'System Audio',
-                  'Game & voice apps',
-                  macPermissions.system_audio,
-                  macPermissions.audio_settings_url,
-                ],
-                [
-                  'microphone',
-                  'Microphone',
-                  'Your voice',
-                  macPermissions.microphone,
-                  macPermissions.mic_settings_url,
-                ],
-                [
-                  'input_monitoring',
-                  'Input Monitoring',
-                  'Global hotkeys',
-                  macPermissions.input_monitoring ?? 'granted',
-                  macPermissions.input_monitoring_settings_url || INPUT_MONITORING_SETTINGS_URL,
-                ],
-              ] as const
-            ).map(([kind, title, sub, state, url]) => (
-              <div key={title} className="folder-row">
-                <div className="stack">
-                  <div className="row" style={{ gap: 8 }}>
-                    <strong>{title}</strong>
-                    <span className={`badge ${state === 'granted' ? 'badge-ok' : 'badge-warn'}`}>
-                      {state === 'granted' ? 'On' : 'Needed'}
-                    </span>
-                  </div>
-                  <span className="muted">{sub}</span>
-                </div>
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => {
-                    if (state === 'granted') {
-                      openMacSetting(url);
-                      return;
-                    }
-                    void (async () => {
-                      const updated = await requestMacPermission(kind);
-                      const nextState =
-                        kind === 'screen'
-                          ? updated?.screen_recording
-                          : kind === 'audio'
-                            ? updated?.system_audio
-                            : kind === 'microphone'
-                              ? updated?.microphone
-                              : updated?.input_monitoring;
-                      if (nextState !== 'granted') {
-                        openMacSetting(url);
-                      }
-                    })();
-                  }}
-                >
-                  <ExternalLink size={13} /> {state === 'granted' ? 'Open Settings' : 'Allow'}
-                </button>
-              </div>
-            ))}
-            {(macPermissions.screen_recording !== 'granted' ||
-              macPermissions.system_audio !== 'granted' ||
-              macPermissions.microphone !== 'granted' ||
-              macPermissions.input_monitoring === 'denied_or_stale') && (
-              <div className="card-body muted" style={{ fontSize: 12 }}>
-                Clicking Allow clears any stale entry left from a previous update. After turning
-                Screen Recording or Input Monitoring on in System Settings, click Restart
-                TruongClips so macOS applies it immediately.
-              </div>
-            )}
-          </div>
-        </>
-      )}
-
-      <div className="section-title" id="settings-quality">
-        Capture
-      </div>
-      <div className="card">
-        <div className="card-body stack-md">
-          <div className="grid-2">
-            <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Size</span>
-              <Dropdown
-                label="Size"
-                disabled={!draft}
-                value={resId}
-                options={[
-                  ...RESOLUTIONS.map((r) => [r.id, r.label] as const),
-                  ...(resId === 'custom' && draft
-                    ? [['custom', `${draft.recording.width}×${draft.recording.height}`] as const]
-                    : []),
-                ]}
-                onChange={(id) => {
-                  if (!draft) return;
-                  const pick = RESOLUTIONS.find((r) => r.id === id);
-                  if (!pick) return;
-                  setDraft({
-                    ...draft,
-                    recording: pick.size
-                      ? {
-                          ...draft.recording,
-                          gpu_downscale: true,
-                          width: pick.size[0],
-                          height: pick.size[1],
-                        }
-                      : { ...draft.recording, gpu_downscale: false },
-                  });
-                }}
-              />
-            </div>
-            <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Frame rate</span>
-              <Dropdown
-                label="Frame rate"
-                disabled={!draft}
-                value={draft?.recording.fps ?? 60}
-                options={fpsOptions.map((f) => [f, `${f} fps`] as const)}
-                onChange={(fps) =>
-                  draft && setDraft({ ...draft, recording: { ...draft.recording, fps } })
-                }
-              />
-            </div>
-            <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Quality</span>
-              <Dropdown
-                label="Quality"
-                disabled={!draft}
-                value={draft?.recording.cqp ?? 20}
-                options={[
-                  ...QUALITIES.map((q) => [q.cqp, q.label] as const),
-                  ...(draft && !QUALITIES.some((q) => q.cqp === draft.recording.cqp)
-                    ? [[draft.recording.cqp, `Custom (${draft.recording.cqp})`] as const]
-                    : []),
-                ]}
-                onChange={(cqp) =>
-                  draft && setDraft({ ...draft, recording: { ...draft.recording, cqp } })
-                }
-              />
-            </div>
-            {!isMac && (
-              <div className="settings-field" style={{ marginBottom: 0 }}>
-                <span>HDR display color</span>
-                <Dropdown
-                  label="HDR display color"
-                  disabled={!draft}
-                  value={hdrMode}
-                  options={HDR_MODES}
-                  onChange={(mode) =>
-                    draft &&
-                    setDraft({
-                      ...draft,
-                      recording: {
-                        ...draft.recording,
-                        hdr_enabled: mode === 'hdr',
-                        hdr_auto_tonemap: mode === 'auto_sdr',
-                      },
-                    })
-                  }
-                />
-              </div>
-            )}
-          </div>
-          {!isMac && hdrMode !== 'off' && (
-            <div className="muted" style={{ fontSize: 12 }}>
-              {hdrMode === 'auto_sdr'
-                ? 'Color conversion uses more GPU power.'
-                : '10-bit recording uses more memory.'}
-            </div>
-          )}
-
-          <label className="toggle-row" style={{ marginBottom: 0 }}>
-            <div>
-              <div>
-                {isMac
-                  ? 'Keep running in menu bar when closed'
-                  : 'Keep running in system tray when closed'}
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              className="toggle-switch"
-              disabled={!draft}
-              checked={draft?.daemon.close_to_tray ?? true}
-              onChange={(e) =>
-                draft &&
-                setDraft({
-                  ...draft,
-                  daemon: { ...draft.daemon, close_to_tray: e.target.checked },
-                })
-              }
-            />
-          </label>
-
-          <label className="toggle-row" style={{ marginBottom: 0 }}>
-            <div>
-              <div>Show a popup when saving clips</div>
-              {!isMac && draft?.daemon.borderless_toast_enabled !== false && (
-                <div className="toggle-description">Exclusive fullscreen games may hide it.</div>
-              )}
-            </div>
-            <input
-              type="checkbox"
-              className="toggle-switch"
-              disabled={!draft}
-              checked={draft?.daemon.borderless_toast_enabled ?? true}
-              onChange={(e) =>
-                draft &&
-                setDraft({
-                  ...draft,
-                  daemon: { ...draft.daemon, borderless_toast_enabled: e.target.checked },
-                })
-              }
-            />
-          </label>
-
-          {draft?.daemon.borderless_toast_enabled !== false && (
-            <div className="row-between" style={{ gap: 10 }}>
-              <div>
-                <div style={{ fontSize: 13 }}>Popup duration</div>
-                <div className="muted" style={{ fontSize: 11.5 }}>
-                  Hover to keep it open.
-                </div>
-              </div>
-              <Dropdown
-                label="Popup duration"
-                className="dropdown-compact"
-                disabled={!draft}
-                value={draft?.daemon.borderless_toast_secs ?? 6}
-                options={[
-                  [3, '3 seconds'] as const,
-                  [5, '5 seconds'] as const,
-                  [6, '6 seconds (default)'] as const,
-                  [8, '8 seconds'] as const,
-                  [10, '10 seconds'] as const,
-                  [15, '15 seconds'] as const,
-                  [20, '20 seconds'] as const,
-                ]}
-                onChange={(secs) =>
-                  draft &&
-                  setDraft({
-                    ...draft,
-                    daemon: { ...draft.daemon, borderless_toast_secs: secs },
-                  })
-                }
-              />
-            </div>
-          )}
-
-          <label className="toggle-row" style={{ marginBottom: 0 }}>
-            <div>
-              <div>Start when I log in</div>
-              <div className="toggle-description">
-                Recording starts after {draft?.daemon.startup_delay_secs ?? 20} seconds.
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              className="toggle-switch"
-              disabled={!draft}
-              checked={draft?.daemon.autostart ?? true}
-              onChange={(e) =>
-                draft &&
-                setDraft({
-                  ...draft,
-                  daemon: { ...draft.daemon, autostart: e.target.checked },
-                })
-              }
-            />
-          </label>
-
-          <div className="settings-field" style={{ marginBottom: 0 }}>
-            <span>Microphone</span>
-            {(() => {
-              const mics = audioDevices.filter((d) => d.is_input);
-              const defMic = mics.find((d) => d.is_default);
-              const curId = draft?.audio.mic_device_id ?? '__default__';
-              const val =
-                curId !== '__default__' && mics.some((m) => m.id === curId) ? curId : '__default__';
-              return (
-                <Dropdown
-                  label="Microphone"
-                  disabled={!draft}
-                  value={val}
-                  options={[
-                    [
-                      '__default__',
-                      defMic ? `System Default (${defMic.name})` : 'System Default',
-                    ] as const,
-                    ...mics.map((m) => [m.id, m.name] as const),
-                  ]}
-                  onChange={(next) =>
-                    draft &&
-                    setDraft({
-                      ...draft,
-                      audio: {
-                        ...draft.audio,
-                        mic_device_id: next === '__default__' ? null : next,
-                      },
-                    })
-                  }
-                />
-              );
-            })()}
-          </div>
-
-          <label className="toggle-row" style={{ marginBottom: 0 }}>
-            <div>
-              <div>Limit loud mic peaks</div>
-            </div>
-            <input
-              type="checkbox"
-              className="toggle-switch"
-              disabled={!draft}
-              checked={draft?.audio.mic_soft_limiter ?? true}
-              onChange={(e) =>
-                draft &&
-                setDraft({
-                  ...draft,
-                  audio: { ...draft.audio, mic_soft_limiter: e.target.checked },
-                })
-              }
-            />
-          </label>
-
-          <label className="settings-field" style={{ marginBottom: 0 }}>
-            <span>Voice chat apps (separate track)</span>
-            <input
-              type="text"
-              aria-label="Voice chat apps (separate track)"
-              className="text-input"
-              disabled={!draft}
-              placeholder="Discord, TeamSpeak, Mumble, Vesktop"
-              value={voiceAppsText}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setVoiceAppsText(raw);
-                if (!draft) return;
-                const parsed = raw
-                  .split(',')
-                  .map((s) => s.trim())
-                  .filter(Boolean);
-                setDraft({
-                  ...draft,
-                  audio: { ...draft.audio, voice_apps: parsed },
-                });
-              }}
-              onBlur={() => {
-                if (!draft) return;
-                setVoiceAppsText((draft.audio.voice_apps ?? []).join(', '));
-              }}
-            />
-          </label>
-
-          <label className="toggle-row" style={{ marginBottom: 0 }}>
-            <div>
-              <div>Pause on the lock screen and in password managers</div>
-            </div>
-            <input
-              type="checkbox"
-              className="toggle-switch"
-              disabled={!draft}
-              checked={draft?.daemon.sensitive_window_auto_pause ?? true}
-              onChange={(e) =>
-                draft &&
-                setDraft({
-                  ...draft,
-                  daemon: { ...draft.daemon, sensitive_window_auto_pause: e.target.checked },
-                })
-              }
-            />
-          </label>
-        </div>
-      </div>
-
-      <div className="section-title" id="settings-replay">
-        Replay Buffer &amp; Cache
-      </div>
-      <div className="card">
-        <div className="card-body stack-md">
-          <div className="grid-2">
-            <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Replay length</span>
-              <Dropdown
-                label="Replay length"
-                disabled={!draft}
-                value={replayPresetValue}
-                options={[
-                  ...REPLAY_PRESETS.map(([s, label]) => [String(s), label] as const),
-                  ['custom', 'Custom seconds…'] as const,
-                ]}
-                onChange={(val) => {
-                  if (!draft || val === 'custom') return;
-                  const secs = Number(val);
-                  setNumDrafts((prev) => ({ ...prev, duration_secs: String(secs) }));
-                  setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: secs } });
-                }}
-              />
-            </div>
-            <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Exact length (5–3600 sec)</span>
-              <input
-                type="number"
-                step={1}
-                min={5}
-                max={3600}
-                disabled={!draft}
-                className="text-input"
-                value={numDrafts.duration_secs}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setNumDrafts((prev) => ({ ...prev, duration_secs: raw }));
-                  if (/^\d+$/.test(raw.trim())) {
-                    const n = Math.trunc(Number(raw));
-                    if (draft && n >= 5 && n <= 3600) {
-                      setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: n } });
-                    }
-                  }
-                }}
-                onBlur={(e) => {
-                  if (!draft) return;
-                  const val = clampInt(e.target.value, 5, 3600, draft.buffer.duration_secs);
-                  setNumDrafts((prev) => ({ ...prev, duration_secs: String(val) }));
-                  setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: val } });
-                }}
-              />
-            </label>
-            <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Maximum cache size</span>
-              <Dropdown
-                label="Maximum cache size"
-                disabled={!draft}
-                value={currentCacheMb}
-                options={[
-                  ...CACHE_SIZE_PRESETS,
-                  ...(CACHE_SIZE_PRESETS.some(([mb]) => mb === currentCacheMb)
-                    ? []
-                    : [
-                        [
-                          currentCacheMb,
-                          `${(currentCacheMb / 1024).toFixed(1)} GB (custom)`,
-                        ] as const,
-                      ]),
-                ]}
-                onChange={(mb) =>
-                  draft &&
-                  setDraft({ ...draft, buffer: { ...draft.buffer, max_disk_cache_mb: mb } })
-                }
-              />
-            </div>
-            <label className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Minimum free space (GB)</span>
-              <input
-                type="number"
-                step={1}
-                min={1}
-                max={1024}
-                disabled={!draft}
-                className="text-input"
-                value={numDrafts.low_disk_threshold_gb}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setNumDrafts((prev) => ({ ...prev, low_disk_threshold_gb: raw }));
-                  if (/^\d+$/.test(raw.trim())) {
-                    const n = Math.trunc(Number(raw));
-                    if (draft && n >= 1 && n <= 1024) {
-                      setDraft({
-                        ...draft,
-                        buffer: { ...draft.buffer, low_disk_threshold_gb: n },
-                      });
-                    }
-                  }
-                }}
-                onBlur={(e) => {
-                  if (!draft) return;
-                  const val = clampInt(e.target.value, 1, 1024, draft.buffer.low_disk_threshold_gb);
-                  setNumDrafts((prev) => ({ ...prev, low_disk_threshold_gb: String(val) }));
-                  setDraft({
-                    ...draft,
-                    buffer: { ...draft.buffer, low_disk_threshold_gb: val },
-                  });
-                }}
-              />
-            </label>
-          </div>
-        </div>
-        <div className="folder-row">
-          <div className="stack" style={{ minWidth: 0, flex: 1 }}>
-            <div className="row" style={{ gap: 8 }}>
-              <strong>Cache folder</strong>
-              {daemonStatus && (
-                <span className="badge tabular">
-                  Using {formatBytes(daemonStatus.buffer.disk_bytes)}
-                </span>
-              )}
-            </div>
-            <span className="mono muted" style={{ overflowWrap: 'anywhere' }}>
-              {effectiveCacheDir}
-            </span>
-          </div>
-          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-            {api.isTauriRuntime() && (
-              <button
-                type="button"
-                className="button button-quiet"
-                title="Open cache folder"
-                onClick={() => void handleRevealFolder(effectiveCacheDir)}
-              >
-                <FolderOpen size={13} /> Open
-              </button>
-            )}
-            <button
-              type="button"
-              className="button"
-              disabled={!draft}
-              onClick={() => void handlePickCacheDir()}
-            >
-              Change…
-            </button>
-            {draft?.buffer.cache_dir && (
-              <button
-                type="button"
-                className="button button-quiet"
-                title="Use default cache location"
-                onClick={() =>
-                  setDraft((prev) =>
-                    prev ? { ...prev, buffer: { ...prev.buffer, cache_dir: null } } : prev,
-                  )
-                }
-              >
-                Reset
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      <div className="section-title" id="settings-files">
-        Files
-      </div>
-      <div className="card">
-        <div className="folder-row">
-          <div className="stack" style={{ minWidth: 0, flex: 1 }}>
-            <strong>Clips folder</strong>
-            <span className="mono muted" style={{ overflowWrap: 'anywhere' }}>
-              {draft?.output_dir ?? (isMac ? 'Movies/TruongClips' : 'Videos/TruongClips')}
-            </span>
-          </div>
-          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-            {api.isTauriRuntime() && draft?.output_dir && (
-              <button
-                type="button"
-                className="button button-quiet"
-                title="Open clips folder"
-                onClick={() => void handleRevealFolder(draft.output_dir)}
-              >
-                <FolderOpen size={13} /> Open
-              </button>
-            )}
-            <button
-              type="button"
-              className="button"
-              disabled={!draft}
-              onClick={() => void handlePickOutputDir()}
-            >
-              Choose Folder
-            </button>
-          </div>
-        </div>
-        {api.isTauriRuntime() && (
-          <div className="folder-row">
-            <div className="stack" style={{ minWidth: 0, flex: 1 }}>
-              <strong>Missing files</strong>
-            </div>
-            <button type="button" className="button" onClick={() => setRelinkOpen(true)}>
-              Locate Moved Clips…
-            </button>
-          </div>
-        )}
-        <div className="card-body stack-md">
-          <label className="toggle-row" style={{ marginBottom: 0 }}>
-            <div>
-              <div>Use a folder for each app</div>
-            </div>
-            <input
-              type="checkbox"
-              className="toggle-switch"
-              disabled={!draft}
-              checked={draft?.nvidia_folder_structure ?? true}
-              onChange={(e) =>
-                draft && setDraft({ ...draft, nvidia_folder_structure: e.target.checked })
-              }
-            />
-          </label>
-          <label className="settings-field" style={{ marginBottom: 0 }}>
-            <span>File name ({`{game} {date} {time} {ms} {tag}`})</span>
-            <input
-              type="text"
-              className="text-input mono"
-              disabled={!draft}
-              value={draft?.naming_template ?? '{game} {date} - {time}.{ms}.DVR.mp4'}
-              onChange={(e) => draft && setDraft({ ...draft, naming_template: e.target.value })}
-            />
-          </label>
-        </div>
-      </div>
-
-      {draft && (
-        <>
-          <div className="section-title" id="settings-recording">
-            Screen Recording
+          {' '}
+          <div className="section-title" id="settings-quality">
+            Video
           </div>
           <div className="card">
             <div className="card-body stack-md">
-              <label className="toggle-row">
+              <div className="grid-2">
+                <div className="settings-field" style={{ marginBottom: 0 }}>
+                  <span>Size</span>
+                  <Dropdown
+                    label="Size"
+                    disabled={!draft}
+                    value={resId}
+                    options={[
+                      ...RESOLUTIONS.map((r) => [r.id, r.label] as const),
+                      ...(resId === 'custom' && draft
+                        ? [
+                            [
+                              'custom',
+                              `${draft.recording.width}×${draft.recording.height}`,
+                            ] as const,
+                          ]
+                        : []),
+                    ]}
+                    onChange={(id) => {
+                      if (!draft) return;
+                      const pick = RESOLUTIONS.find((r) => r.id === id);
+                      if (!pick) return;
+                      setDraft({
+                        ...draft,
+                        recording: pick.size
+                          ? {
+                              ...draft.recording,
+                              gpu_downscale: true,
+                              width: pick.size[0],
+                              height: pick.size[1],
+                            }
+                          : { ...draft.recording, gpu_downscale: false },
+                      });
+                    }}
+                  />
+                </div>
+                <div className="settings-field" style={{ marginBottom: 0 }}>
+                  <span>Frame rate</span>
+                  <Dropdown
+                    label="Frame rate"
+                    disabled={!draft}
+                    value={draft?.recording.fps ?? 60}
+                    options={fpsOptions.map((f) => [f, `${f} fps`] as const)}
+                    onChange={(fps) =>
+                      draft && setDraft({ ...draft, recording: { ...draft.recording, fps } })
+                    }
+                  />
+                </div>
+                <div className="settings-field" style={{ marginBottom: 0 }}>
+                  <span>Quality</span>
+                  <Dropdown
+                    label="Quality"
+                    disabled={!draft}
+                    value={draft?.recording.cqp ?? 20}
+                    options={[
+                      ...QUALITIES.map((q) => [q.cqp, q.label] as const),
+                      ...(draft && !QUALITIES.some((q) => q.cqp === draft.recording.cqp)
+                        ? [[draft.recording.cqp, `Custom (${draft.recording.cqp})`] as const]
+                        : []),
+                    ]}
+                    onChange={(cqp) =>
+                      draft && setDraft({ ...draft, recording: { ...draft.recording, cqp } })
+                    }
+                  />
+                </div>
+                {!isMac && (
+                  <div className="settings-field" style={{ marginBottom: 0 }}>
+                    <span>HDR display color</span>
+                    <Dropdown
+                      label="HDR display color"
+                      disabled={!draft}
+                      value={hdrMode}
+                      options={HDR_MODES}
+                      onChange={(mode) =>
+                        draft &&
+                        setDraft({
+                          ...draft,
+                          recording: {
+                            ...draft.recording,
+                            hdr_enabled: mode === 'hdr',
+                            hdr_auto_tonemap: mode === 'auto_sdr',
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+              {!isMac && hdrMode !== 'off' && (
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {hdrMode === 'auto_sdr'
+                    ? 'Color conversion uses more GPU power.'
+                    : '10-bit recording uses more memory.'}
+                </div>
+              )}
+
+              <label className="toggle-row" style={{ marginBottom: 0 }}>
                 <div>
-                  <div>Separate recordings folder</div>
-                  <div className="toggle-description">
-                    Save to a Recordings subfolder inside your clips folder.
+                  <div>Pause on the lock screen and in password managers</div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  disabled={!draft}
+                  checked={draft?.daemon.sensitive_window_auto_pause ?? true}
+                  onChange={(e) =>
+                    draft &&
+                    setDraft({
+                      ...draft,
+                      daemon: { ...draft.daemon, sensitive_window_auto_pause: e.target.checked },
+                    })
+                  }
+                />
+              </label>
+            </div>
+          </div>
+          <div className="section-title" id="settings-replay">
+            Instant Replay
+          </div>
+          <div className="card">
+            <div className="card-body stack-md">
+              <div className="grid-2">
+                <div className="settings-field" style={{ marginBottom: 0 }}>
+                  <span>Replay length</span>
+                  <Dropdown
+                    label="Replay length"
+                    disabled={!draft}
+                    value={replayPresetValue}
+                    options={[
+                      ...REPLAY_PRESETS.map(([s, label]) => [String(s), label] as const),
+                      ['custom', 'Custom seconds…'] as const,
+                    ]}
+                    onChange={(val) => {
+                      if (!draft || val === 'custom') return;
+                      const secs = Number(val);
+                      setNumDrafts((prev) => ({ ...prev, duration_secs: String(secs) }));
+                      setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: secs } });
+                    }}
+                  />
+                </div>
+                <label className="settings-field" style={{ marginBottom: 0 }}>
+                  <span>Exact length (5–3600 sec)</span>
+                  <input
+                    type="number"
+                    step={1}
+                    min={5}
+                    max={3600}
+                    disabled={!draft}
+                    className="text-input"
+                    value={numDrafts.duration_secs}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setNumDrafts((prev) => ({ ...prev, duration_secs: raw }));
+                      if (/^\d+$/.test(raw.trim())) {
+                        const n = Math.trunc(Number(raw));
+                        if (draft && n >= 5 && n <= 3600) {
+                          setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: n } });
+                        }
+                      }
+                    }}
+                    onBlur={(e) => {
+                      if (!draft) return;
+                      const val = clampInt(e.target.value, 5, 3600, draft.buffer.duration_secs);
+                      setNumDrafts((prev) => ({ ...prev, duration_secs: String(val) }));
+                      setDraft({ ...draft, buffer: { ...draft.buffer, duration_secs: val } });
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+      {section === 'Audio & camera' && (
+        <>
+          <div className="section-title">Audio</div>
+          <div className="card">
+            <div className="card-body stack-md">
+              {' '}
+              <div className="settings-field" style={{ marginBottom: 0 }}>
+                <span>Microphone</span>
+                {(() => {
+                  const mics = audioDevices.filter((d) => d.is_input);
+                  const defMic = mics.find((d) => d.is_default);
+                  const curId = draft?.audio.mic_device_id ?? '__default__';
+                  const val =
+                    curId !== '__default__' && mics.some((m) => m.id === curId)
+                      ? curId
+                      : '__default__';
+                  return (
+                    <Dropdown
+                      label="Microphone"
+                      disabled={!draft}
+                      value={val}
+                      options={[
+                        [
+                          '__default__',
+                          defMic ? `System Default (${defMic.name})` : 'System Default',
+                        ] as const,
+                        ...mics.map((m) => [m.id, m.name] as const),
+                      ]}
+                      onChange={(next) =>
+                        draft &&
+                        setDraft({
+                          ...draft,
+                          audio: {
+                            ...draft.audio,
+                            mic_device_id: next === '__default__' ? null : next,
+                          },
+                        })
+                      }
+                    />
+                  );
+                })()}
+              </div>
+              <label className="toggle-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div>Limit loud mic peaks</div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  disabled={!draft}
+                  checked={draft?.audio.mic_soft_limiter ?? true}
+                  onChange={(e) =>
+                    draft &&
+                    setDraft({
+                      ...draft,
+                      audio: { ...draft.audio, mic_soft_limiter: e.target.checked },
+                    })
+                  }
+                />
+              </label>
+              <label className="settings-field" style={{ marginBottom: 0 }}>
+                <span>Voice chat apps (separate track)</span>
+                <input
+                  type="text"
+                  aria-label="Voice chat apps (separate track)"
+                  className="text-input"
+                  disabled={!draft}
+                  placeholder="Discord, TeamSpeak, Mumble, Vesktop"
+                  value={voiceAppsText}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setVoiceAppsText(raw);
+                    if (!draft) return;
+                    const parsed = raw
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    setDraft({
+                      ...draft,
+                      audio: { ...draft.audio, voice_apps: parsed },
+                    });
+                  }}
+                  onBlur={() => {
+                    if (!draft) return;
+                    setVoiceAppsText((draft.audio.voice_apps ?? []).join(', '));
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+          {hasBluetoothHfp && (
+            <div className="warn-banner" style={{ marginTop: 14 }}>
+              <span className="row" style={{ gap: 6 }}>
+                <AlertTriangle size={14} /> Recording a Bluetooth headset mic makes game sound
+                worse. A wired or USB mic avoids this.
+              </span>
+            </div>
+          )}
+
+          {draft && (
+            <CameraSettings
+              status={daemonStatus?.facecam}
+              inSession={daemonStatus?.state === 'recording_session'}
+              value={draft.facecam}
+              blocked={saving || retrying}
+              retryBlocked={cameraChanged}
+
+              retry={() => {
+                setRetrying(true);
+                void api
+                  .retryCamera()
+                  .then(() => useStudioStore.getState().refreshDaemon())
+                  .catch((e) => pushToast('error', String(e)))
+                  .finally(() => setRetrying(false));
+              }}
+              onChange={(facecam) => setDraft({ ...draft, facecam })}
+            />
+          )}
+        </>
+      )}
+      {section === 'Commands' && (
+        <>
+          {' '}
+          <VoiceSettings draft={draft} setDraft={setDraft} saved={config} />
+          {draft && (
+            <CommandSettings
+              draft={draft}
+              change={setDraft}
+              readKeys={keyboardEventToHotkey}
+              isMac={isMac}
+              unsaved={unsaved}
+            />
+          )}
+          <div
+            id="settings-shortcuts"
+            className="row-between"
+            style={{ marginTop: 20, marginBottom: 8 }}
+          >
+            <div className="section-title" style={{ margin: 0 }}>
+              Keyboard shortcuts
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                className="button"
+                disabled={
+                  testPending || (!testing && (shortcutsChanged || !daemonStatus || saving))
+                }
+                title={
+                  shortcutsChanged
+                    ? 'Save shortcut changes to test them'
+                    : 'Press a saved shortcut without running its action'
+                }
+                onClick={() => void toggleTest()}
+              >
+                {testing ? 'End test' : 'Test shortcuts'}
+              </button>
+              {draft && (
+                <button
+                  type="button"
+                  disabled={!!testing}
+                  className="button button-quiet timeline-mini-btn"
+                  onClick={() => {
+                    setRecordingHotkey(null);
+                    setHotkeyError(null);
+                    const nextHotkeys = { ...draft.hotkeys, ...defaultHotkeys(isMac) };
+                    setDraft({ ...draft, hotkeys: nextHotkeys });
+                  }}
+                >
+                  <RotateCcw size={11} /> Reset defaults
+                </button>
+              )}
+            </div>
+          </div>
+          {testing && (
+            <div className="shortcut-test" role="status">
+              <strong>
+                {testing[1]
+                  ? displayHotkey(testing[1], isMac) + ' detected'
+                  : 'Press a saved shortcut'}
+              </strong>
+              <span>Keyboard actions paused · {Math.ceil(testing[0] / 1000)}s left</span>
+            </div>
+          )}
+          <div className="card">
+            {HOTKEY_ROWS.map(({ field, label }) => {
+              const armed = recordingHotkey === field;
+              const combo = draft?.hotkeys[field] ?? defaultHotkeys(isMac)[field];
+
+              const status =
+                combo === config?.hotkeys[field]
+                  ? daemonStatus?.shortcut_states?.[combo]
+                  : undefined;
+              return (
+                <div key={field} className="folder-row">
+                  <span>{label}</span>
+
+                  {status && (
+                    <span className={'shortcut-state ' + status}>{registrationLabels[status]}</span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!draft || !!testing || testPending}
+                    id={field === 'toggle_recording' ? 'recording-shortcut' : undefined}
+                    className={`hotkey-capture-btn mono ${armed ? 'is-recording' : ''}`}
+                    title="Click and press your desired shortcut (Esc to cancel)"
+                    onClick={() => {
+                      setHotkeyError(null);
+                      setRecordingHotkey(armed ? null : field);
+                    }}
+                  >
+                    {armed ? 'Press keys… (Esc to cancel)' : displayHotkey(combo, isMac)}
+                  </button>
+                </div>
+              );
+            })}
+            {hotkeyError && (
+              <div className="card-body" style={{ color: '#f3b778', fontSize: 12 }}>
+                {hotkeyError}
+              </div>
+            )}
+            {duplicateHotkeys && (
+              <div className="card-body" style={{ color: '#f3b778', fontSize: 12 }}>
+                Each hotkey action needs a different shortcut before you can save.
+              </div>
+            )}
+
+            {isMac && <div className="card-body muted">Hold Fn for F-keys on laptops.</div>}
+          </div>
+        </>
+      )}
+      {section === 'Storage' && (
+        <>
+          {' '}
+          <div className="section-title" id="settings-files">
+            Files
+          </div>
+          <div className="card">
+            <div className="folder-row">
+              <div className="stack" style={{ minWidth: 0, flex: 1 }}>
+                <strong>Clips folder</strong>
+                <span className="mono muted" style={{ overflowWrap: 'anywhere' }}>
+                  {draft?.output_dir ?? (isMac ? 'Movies/TruongClips' : 'Videos/TruongClips')}
+                </span>
+              </div>
+              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                {api.isTauriRuntime() && draft?.output_dir && (
+                  <button
+                    type="button"
+                    className="button button-quiet"
+                    title="Open clips folder"
+                    onClick={() => void handleRevealFolder(draft.output_dir)}
+                  >
+                    <FolderOpen size={13} /> Open
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="button"
+                  disabled={!draft}
+                  onClick={() => void handlePickOutputDir()}
+                >
+                  Choose Folder
+                </button>
+              </div>
+            </div>
+            {api.isTauriRuntime() && (
+              <div className="folder-row">
+                <div className="stack" style={{ minWidth: 0, flex: 1 }}>
+                  <strong>Missing files</strong>
+                </div>
+                <button type="button" className="button" onClick={() => setRelinkOpen(true)}>
+                  Locate Moved Clips…
+                </button>
+              </div>
+            )}
+            <div className="card-body stack-md">
+              <label className="toggle-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div>Use a folder for each app</div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  disabled={!draft}
+                  checked={draft?.nvidia_folder_structure ?? true}
+                  onChange={(e) =>
+                    draft && setDraft({ ...draft, nvidia_folder_structure: e.target.checked })
+                  }
+                />
+              </label>
+              <label className="settings-field" style={{ marginBottom: 0 }}>
+                <span>File name ({`{game} {date} {time} {ms} {tag}`})</span>
+                <input
+                  type="text"
+                  className="text-input mono"
+                  disabled={!draft}
+                  value={draft?.naming_template ?? '{game} {date} - {time}.{ms}.DVR.mp4'}
+                  onChange={(e) => draft && setDraft({ ...draft, naming_template: e.target.value })}
+                />
+              </label>
+            </div>
+          </div>
+          {draft && (
+            <>
+              <div className="section-title" id="settings-recording">
+                Screen Recording
+              </div>
+              <div className="card">
+                <div className="card-body stack-md">
+                  <label className="toggle-row">
+                    <div>
+                      <div>Separate recordings folder</div>
+                      <div className="toggle-description">
+                        Save to a Recordings subfolder inside your clips folder.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="toggle-switch"
+                      checked={draft.separate_recordings ?? false}
+                      onChange={(e) =>
+                        setDraft({ ...draft, separate_recordings: e.target.checked })
+                      }
+                    />
+                  </label>
+                  <label className="settings-field">
+                    <span>Recording file name</span>
+                    <input
+                      type="text"
+                      className="text-input mono"
+                      maxLength={160}
+                      value={draft.recording_name ?? ''}
+                      placeholder={draft.naming_template}
+                      onChange={(e) => setDraft({ ...draft, recording_name: e.target.value })}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="capture-link"
+                    onClick={() => navigate('Commands', 'shortcuts')}
+                  >
+                    Shortcut · {displayHotkey(draft.hotkeys.toggle_recording, isMac)}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+          <div className="section-title">Replay cache</div>
+          <div className="card">
+            <div className="card-body stack-md">
+              <div className="grid-2">
+                <div className="settings-field" style={{ marginBottom: 0 }}>
+                  <span>Maximum cache size</span>
+                  <Dropdown
+                    label="Maximum cache size"
+                    disabled={!draft}
+                    value={currentCacheMb}
+                    options={[
+                      ...CACHE_SIZE_PRESETS,
+                      ...(CACHE_SIZE_PRESETS.some(([mb]) => mb === currentCacheMb)
+                        ? []
+                        : [
+                            [
+                              currentCacheMb,
+                              `${(currentCacheMb / 1024).toFixed(1)} GB (custom)`,
+                            ] as const,
+                          ]),
+                    ]}
+                    onChange={(mb) =>
+                      draft &&
+                      setDraft({ ...draft, buffer: { ...draft.buffer, max_disk_cache_mb: mb } })
+                    }
+                  />
+                </div>
+                <label className="settings-field" style={{ marginBottom: 0 }}>
+                  <span>Minimum free space (GB)</span>
+                  <input
+                    type="number"
+                    step={1}
+                    min={1}
+                    max={1024}
+                    disabled={!draft}
+                    className="text-input"
+                    value={numDrafts.low_disk_threshold_gb}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setNumDrafts((prev) => ({ ...prev, low_disk_threshold_gb: raw }));
+                      if (/^\d+$/.test(raw.trim())) {
+                        const n = Math.trunc(Number(raw));
+                        if (draft && n >= 1 && n <= 1024) {
+                          setDraft({
+                            ...draft,
+                            buffer: { ...draft.buffer, low_disk_threshold_gb: n },
+                          });
+                        }
+                      }
+                    }}
+                    onBlur={(e) => {
+                      if (!draft) return;
+                      const val = clampInt(
+                        e.target.value,
+                        1,
+                        1024,
+                        draft.buffer.low_disk_threshold_gb,
+                      );
+                      setNumDrafts((prev) => ({ ...prev, low_disk_threshold_gb: String(val) }));
+                      setDraft({
+                        ...draft,
+                        buffer: { ...draft.buffer, low_disk_threshold_gb: val },
+                      });
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="folder-row">
+              <div className="stack" style={{ minWidth: 0, flex: 1 }}>
+                <div className="row-wrap" style={{ gap: 8 }}>
+                  <strong>Cache folder</strong>
+                  {daemonStatus && (
+                    <span className="badge tabular">
+                      Replay · {formatBytes(daemonStatus.buffer.disk_bytes)}
+                    </span>
+                  )}
+
+                  {!!daemonStatus?.facecam?.spool_bytes && (
+                    <span className="badge tabular">
+                      Facecam · {formatBytes(daemonStatus.facecam.spool_bytes)}
+                    </span>
+                  )}
+                </div>
+                <span className="mono muted" style={{ overflowWrap: 'anywhere' }}>
+                  {effectiveCacheDir}
+                </span>
+              </div>
+              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                {api.isTauriRuntime() && (
+                  <button
+                    type="button"
+                    className="button button-quiet"
+                    title="Open cache folder"
+                    onClick={() => void handleRevealFolder(effectiveCacheDir)}
+                  >
+                    <FolderOpen size={13} /> Open
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="button"
+                  disabled={!draft}
+                  onClick={() => void handlePickCacheDir()}
+                >
+                  Change…
+                </button>
+                {draft?.buffer.cache_dir && (
+                  <button
+                    type="button"
+                    className="button button-quiet"
+                    title="Use default cache location"
+                    onClick={() =>
+                      setDraft((prev) =>
+                        prev ? { ...prev, buffer: { ...prev.buffer, cache_dir: null } } : prev,
+                      )
+                    }
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+      {section === 'App' && (
+        <>
+          {' '}
+          {/* macOS Ad-Hoc TCC Permissions Health */}
+          {macPermissions && macPermissions.screen_recording !== 'not_applicable' && (
+            <>
+              <div className="row-between" style={{ marginTop: 20, marginBottom: 8 }}>
+                <div className="section-title" style={{ margin: 0 }}>
+                  Mac Permissions
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="button button-quiet timeline-mini-btn"
+                    title="Clear stale macOS permission entries from previous updates so they can be re-granted cleanly"
+                    onClick={() => void resetMacPermissions()}
+                  >
+                    <RotateCcw size={11} /> Reset Permissions
+                  </button>
+                  {(macPermissions.screen_recording !== 'granted' ||
+                    macPermissions.input_monitoring === 'denied_or_stale' ||
+                    daemonStatus?.screen_permission_missing) && (
+                    <button
+                      type="button"
+                      className="button timeline-mini-btn"
+                      onClick={() => void restartApp()}
+                    >
+                      Restart TruongClips
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="card">
+                {(
+                  [
+                    [
+                      'screen',
+                      'Screen Recording',
+                      'Video',
+                      macPermissions.screen_recording,
+                      macPermissions.screen_settings_url,
+                    ],
+                    [
+                      'audio',
+                      'System Audio',
+                      'Game & voice apps',
+                      macPermissions.system_audio,
+                      macPermissions.audio_settings_url,
+                    ],
+                    [
+                      'microphone',
+                      'Microphone',
+                      'Your voice',
+                      macPermissions.microphone,
+                      macPermissions.mic_settings_url,
+                    ],
+                    [
+                      'input_monitoring',
+                      'Input Monitoring',
+                      'Global hotkeys',
+                      macPermissions.input_monitoring ?? 'granted',
+                      macPermissions.input_monitoring_settings_url || INPUT_MONITORING_SETTINGS_URL,
+                    ],
+                  ] as const
+                ).map(([kind, title, sub, state, url]) => (
+                  <div key={title} className="folder-row">
+                    <div className="stack">
+                      <div className="row" style={{ gap: 8 }}>
+                        <strong>{title}</strong>
+                        <span
+                          className={`badge ${state === 'granted' ? 'badge-ok' : 'badge-warn'}`}
+                        >
+                          {state === 'granted' ? 'On' : 'Needed'}
+                        </span>
+                      </div>
+                      <span className="muted">{sub}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="button"
+                      onClick={() => {
+                        if (state === 'granted') {
+                          openMacSetting(url);
+                          return;
+                        }
+                        void (async () => {
+                          const updated = await requestMacPermission(kind);
+                          const nextState =
+                            kind === 'screen'
+                              ? updated?.screen_recording
+                              : kind === 'audio'
+                                ? updated?.system_audio
+                                : kind === 'microphone'
+                                  ? updated?.microphone
+                                  : updated?.input_monitoring;
+                          if (nextState !== 'granted') {
+                            openMacSetting(url);
+                          }
+                        })();
+                      }}
+                    >
+                      <ExternalLink size={13} /> {state === 'granted' ? 'Open Settings' : 'Allow'}
+                    </button>
+                  </div>
+                ))}
+                {(macPermissions.screen_recording !== 'granted' ||
+                  macPermissions.system_audio !== 'granted' ||
+                  macPermissions.microphone !== 'granted' ||
+                  macPermissions.input_monitoring === 'denied_or_stale') && (
+                  <div className="card-body muted" style={{ fontSize: 12 }}>
+                    Clicking Allow clears any stale entry left from a previous update. After turning
+                    Screen Recording or Input Monitoring on in System Settings, click Restart
+                    TruongClips so macOS applies it immediately.
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+          <div className="section-title">General</div>
+          <div className="card">
+            <div className="card-body stack-md">
+              {' '}
+              <label className="toggle-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div>
+                    {isMac
+                      ? 'Keep running in menu bar when closed'
+                      : 'Keep running in system tray when closed'}
                   </div>
                 </div>
                 <input
                   type="checkbox"
                   className="toggle-switch"
-                  checked={draft.separate_recordings ?? false}
-                  onChange={(e) => setDraft({ ...draft, separate_recordings: e.target.checked })}
+                  disabled={!draft}
+                  checked={draft?.daemon.close_to_tray ?? true}
+                  onChange={(e) =>
+                    draft &&
+                    setDraft({
+                      ...draft,
+                      daemon: { ...draft.daemon, close_to_tray: e.target.checked },
+                    })
+                  }
                 />
               </label>
-              <label className="settings-field">
-                <span>Recording file name</span>
+              <label className="toggle-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div>Show a popup when saving clips</div>
+                  {!isMac && draft?.daemon.borderless_toast_enabled !== false && (
+                    <div className="toggle-description">
+                      Exclusive fullscreen games may hide it.
+                    </div>
+                  )}
+                </div>
                 <input
-                  type="text"
-                  className="text-input mono"
-                  maxLength={160}
-                  value={draft.recording_name ?? ''}
-                  placeholder={draft.naming_template}
-                  onChange={(e) => setDraft({ ...draft, recording_name: e.target.value })}
+                  type="checkbox"
+                  className="toggle-switch"
+                  disabled={!draft}
+                  checked={draft?.daemon.borderless_toast_enabled ?? true}
+                  onChange={(e) =>
+                    draft &&
+                    setDraft({
+                      ...draft,
+                      daemon: { ...draft.daemon, borderless_toast_enabled: e.target.checked },
+                    })
+                  }
                 />
               </label>
-              <button
-                type="button"
-                className="capture-link"
-                onClick={() =>
-                  document.getElementById('recording-shortcut')?.scrollIntoView({ block: 'center' })
-                }
-              >
-                Shortcut · {displayHotkey(draft.hotkeys.toggle_recording, isMac)}
-              </button>
+              {draft?.daemon.borderless_toast_enabled !== false && (
+                <div className="row-between" style={{ gap: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 13 }}>Popup duration</div>
+                    <div className="muted" style={{ fontSize: 11.5 }}>
+                      Hover to keep it open.
+                    </div>
+                  </div>
+                  <Dropdown
+                    label="Popup duration"
+                    className="dropdown-compact"
+                    disabled={!draft}
+                    value={draft?.daemon.borderless_toast_secs ?? 6}
+                    options={[
+                      [3, '3 seconds'] as const,
+                      [5, '5 seconds'] as const,
+                      [6, '6 seconds (default)'] as const,
+                      [8, '8 seconds'] as const,
+                      [10, '10 seconds'] as const,
+                      [15, '15 seconds'] as const,
+                      [20, '20 seconds'] as const,
+                    ]}
+                    onChange={(secs) =>
+                      draft &&
+                      setDraft({
+                        ...draft,
+                        daemon: { ...draft.daemon, borderless_toast_secs: secs },
+                      })
+                    }
+                  />
+                </div>
+              )}
+              <label className="toggle-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div>Start when I log in</div>
+                  <div className="toggle-description">
+                    Recording starts after {draft?.daemon.startup_delay_secs ?? 20} seconds.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-switch"
+                  disabled={!draft}
+                  checked={draft?.daemon.autostart ?? true}
+                  onChange={(e) =>
+                    draft &&
+                    setDraft({
+                      ...draft,
+                      daemon: { ...draft.daemon, autostart: e.target.checked },
+                    })
+                  }
+                />
+              </label>
             </div>
+          </div>
+          <div className="section-title">Theme</div>
+          <div className="card">
+            <div className="card-body">
+              <ThemePicker />
+            </div>
+          </div>
+          <div className="section-title">Backup &amp; restore</div>
+          <div className="card">
+            <div className="card-body stack-md">
+              <span className="muted" style={{ fontSize: 13 }}>
+                Settings and hotkeys in one file. Clips aren't included.
+              </span>
+              <div className="row-wrap" style={{ gap: 8 }}>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={!api.isTauriRuntime() || saving}
+                  onClick={() => void handleSaveBackupFile()}
+                >
+                  <Download size={13} /> Save backup…
+                </button>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={!api.isTauriRuntime() || saving}
+                  onClick={() => void handleRestoreBackupFile()}
+                >
+                  <Upload size={13} /> Restore from backup…
+                </button>
+              </div>
+            </div>
+          </div>
+          <div className="section-title">Updates</div>
+          <div style={{ marginBottom: 10 }}>
+            <UpdateSettingsCard
+              appName={appInfo?.name ?? 'TruongClips'}
+              currentVersion={appInfo?.version ?? '0.1.0'}
+              releasesUrl={
+                appInfo?.releases_url ?? 'https://github.com/iant4093/TruongClips/releases'
+              }
+              onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)}
+            />
+          </div>
+          <div className="section-title">About</div>
+          <div className="card" style={{ marginBottom: 10 }}>
+            <div className="card-body row" style={{ gap: 10 }}>
+              <Shield size={16} />
+              <span className="muted">
+                TruongClips captures your screen without hooking into the game.
+              </span>
+            </div>
+          </div>
+          <div style={{ marginTop: 10 }}>
+            <AboutCard onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)} />
           </div>
         </>
       )}
-
-      {draft && (
-        <CameraSettings
-          status={daemonStatus?.facecam}
-          inSession={daemonStatus?.state === 'recording_session'}
-          value={draft.facecam}
-          blocked={saving}
-          retry={() => {
-            if (config) void saveConfig(config, { silent: true });
-          }}
-          onChange={(facecam) => setDraft({ ...draft, facecam })}
-        />
-      )}
-      <VoiceSettings draft={draft} setDraft={setDraft} saved={config} />
-      {draft && (
-        <CommandSettings
-          draft={draft}
-          change={setDraft}
-          readKeys={keyboardEventToHotkey}
-          isMac={isMac}
-          unsaved={unsaved}
-        />
-      )}
-
-      <div className="row-between" style={{ marginTop: 20, marginBottom: 8 }}>
-        <div className="section-title" style={{ margin: 0 }}>
-          Hotkeys
-        </div>
-        {draft && (
-          <button
-            type="button"
-            className="button button-quiet timeline-mini-btn"
-            onClick={() => {
-              setRecordingHotkey(null);
-              setHotkeyError(null);
-              const nextHotkeys = { ...draft.hotkeys, ...defaultHotkeys(isMac) };
-              setDraft({ ...draft, hotkeys: nextHotkeys });
-              void persistHotkeysImmediately(nextHotkeys);
-            }}
-          >
-            <RotateCcw size={11} /> Reset defaults
-          </button>
-        )}
-      </div>
-      <div className="card">
-        {HOTKEY_ROWS.map(({ field, label }) => {
-          const armed = recordingHotkey === field;
-          const combo = draft?.hotkeys[field] ?? defaultHotkeys(isMac)[field];
-          return (
-            <div key={field} className="folder-row">
-              <span>{label}</span>
-              <button
-                type="button"
-                disabled={!draft}
-                id={field === 'toggle_recording' ? 'recording-shortcut' : undefined}
-                className={`hotkey-capture-btn mono ${armed ? 'is-recording' : ''}`}
-                title="Click and press your desired shortcut (Esc to cancel)"
-                onClick={() => {
-                  setHotkeyError(null);
-                  setRecordingHotkey(armed ? null : field);
-                }}
-              >
-                {armed ? 'Press keys… (Esc to cancel)' : displayHotkey(combo, isMac)}
-              </button>
-            </div>
-          );
-        })}
-        {hotkeyError && (
-          <div className="card-body" style={{ color: '#f3b778', fontSize: 12 }}>
-            {hotkeyError}
-          </div>
-        )}
-        {duplicateHotkeys && (
-          <div className="card-body" style={{ color: '#f3b778', fontSize: 12 }}>
-            Each hotkey action needs a different shortcut before you can save.
-          </div>
-        )}
-        <div className="card-body muted" style={{ fontSize: 12 }}>
-          Click a shortcut to change it.
-          {isMac ? ' Hold Fn for F-keys on laptops.' : ''}
-        </div>
-      </div>
-
-      {hasBluetoothHfp && (
-        <div className="warn-banner" style={{ marginTop: 14 }}>
-          <span className="row" style={{ gap: 6 }}>
-            <AlertTriangle size={14} /> Recording a Bluetooth headset mic makes game sound worse. A
-            wired or USB mic avoids this.
-          </span>
-        </div>
-      )}
-
-      <div className="section-title">Theme</div>
-      <div className="card">
-        <div className="card-body">
-          <ThemePicker />
-        </div>
-      </div>
-
-      <div className="section-title">Backup &amp; restore</div>
-      <div className="card">
-        <div className="card-body stack-md">
-          <span className="muted" style={{ fontSize: 13 }}>
-            Settings and hotkeys in one file. Clips aren't included.
-          </span>
-          <div className="row-wrap" style={{ gap: 8 }}>
-            <button
-              type="button"
-              className="button"
-              disabled={!api.isTauriRuntime() || saving}
-              onClick={() => void handleSaveBackupFile()}
-            >
-              <Download size={13} /> Save backup…
-            </button>
-            <button
-              type="button"
-              className="button"
-              disabled={!api.isTauriRuntime() || saving}
-              onClick={() => void handleRestoreBackupFile()}
-            >
-              <Upload size={13} /> Restore from backup…
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div className="section-title">Updates</div>
-      <div style={{ marginBottom: 10 }}>
-        <UpdateSettingsCard
-          appName={appInfo?.name ?? 'TruongClips'}
-          currentVersion={appInfo?.version ?? '0.1.0'}
-          releasesUrl={appInfo?.releases_url ?? 'https://github.com/iant4093/TruongClips/releases'}
-          onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)}
-        />
-      </div>
-      <div className="section-title">About</div>
-      <div className="card" style={{ marginBottom: 10 }}>
-        <div className="card-body row" style={{ gap: 10 }}>
-          <Shield size={16} />
-          <span className="muted">
-            TruongClips captures your screen without hooking into the game.
-          </span>
-        </div>
-      </div>
-      <div style={{ marginTop: 10 }}>
-        <AboutCard onError={(err, ctx) => pushToast('error', `${ctx}: ${String(err)}`)} />
-      </div>
-
       {unsaved && draft && (
         <div className="settings-sticky-save" role="region" aria-label="Unsaved settings">
           <span>Unsaved changes</span>
-          <button
-            type="button"
-            className="button button-primary"
-            disabled={saving || duplicateHotkeys}
-            onClick={() => void handleSave()}
-          >
-            <Save size={14} /> {saving ? 'Saving…' : 'Save Changes'}
-          </button>
+
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="button button-quiet"
+              disabled={saving}
+              onClick={revert}
+            >
+              Revert
+            </button>
+            <button
+              type="button"
+              className="button button-primary"
+              disabled={saving || duplicateHotkeys || !!testing}
+              onClick={() => void handleSave()}
+            >
+              <Save size={14} /> {saving ? 'Saving…' : 'Save Changes'}
+            </button>
+          </div>
         </div>
       )}
       {relinkOpen && (

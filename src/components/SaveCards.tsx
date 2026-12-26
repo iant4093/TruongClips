@@ -37,6 +37,7 @@ const stages: Record<SaveStatus['phase'], string> = {
   queued: 'Queued',
   saving: 'Saving replay',
   finishing: 'Finalizing',
+  finishing_facecam: 'Finishing facecam',
   indexing: 'Saved · Adding to library',
   ready: 'Saved',
   failed: 'Save failed',

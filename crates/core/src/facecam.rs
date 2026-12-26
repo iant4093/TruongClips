@@ -38,6 +38,7 @@ pub enum CameraState {
     #[default]
     Off,
     Starting,
+    Stopping,
     Live,
     Unavailable,
 }
@@ -48,6 +49,16 @@ pub struct FacecamStatus {
     pub replay: bool,
     pub recording: bool,
     pub message: Option<String>,
+    /// This recording already has a closed camera track. Replay can still
+    /// reconnect independently without appending unrelated camera frames.
+    #[serde(default)]
+    pub recording_ended: bool,
+    /// Active spool payload. A recording can keep more than the replay limit.
+    #[serde(default)]
+    pub spool_bytes: u64,
+    /// Recent source delivery, before the 30 fps output filter.
+    #[serde(default)]
+    pub input_fps: Option<u32>,
 }
 
 /// Normalized to remaining travel in the final cropped frame. For example,

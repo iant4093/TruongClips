@@ -47,6 +47,7 @@ interface StudioState {
   appInfo: AppInfo | null;
   daemonConnected: boolean;
   daemonStatus: DaemonStatus | null;
+  cameraUnconfirmed: boolean;
   daemonError: string | null;
   monitors: MonitorSummary[];
   audioDevices: AudioDeviceSummary[];
@@ -84,7 +85,11 @@ interface StudioState {
   toggleReplayEnabled: () => Promise<void>;
   togglePrivacyMode: () => Promise<void>;
   stopCompetingRecorder: (pid: number) => Promise<void>;
-  saveConfig: (next: AppConfig, options?: { silent?: boolean }) => Promise<void>;
+  saveConfig: (
+    next: AppConfig,
+    options?: { silent?: boolean; preserveFacecam?: boolean },
+  ) => Promise<boolean>;
+  stopCamera: () => Promise<void>;
   importConfig: (rawJson: string) => Promise<AppConfig>;
   importConfigFromFile: (inputPath: string) => Promise<AppConfig>;
   refreshMacPermissions: () => Promise<MacPermissionStatus | null>;
@@ -112,6 +117,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   appInfo: null,
   daemonConnected: false,
   daemonStatus: null,
+  cameraUnconfirmed: false,
   daemonError: null,
   monitors: [],
   audioDevices: [],
@@ -397,10 +403,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       // has already reset to zero or a status poll briefly disconnected.
       const restarted = prevStatus && prevStatus.pid !== daemon.status?.pid;
       const changed = restarted || recovered || added > 0 || (prevStatus && newlyUndone?.length);
-      const competingRecorders = daemon.status?.competing_recorders ?? get().competingRecorders;
+      const recorders = daemon.status?.competing_recorders;
+      const current = get().competingRecorders;
+      // Keep the memoized library out of the recorder's heartbeat.
+      const competingRecorders =
+        recorders &&
+        (recorders.length !== current.length ||
+          recorders.some((r, i) => JSON.stringify(r) !== JSON.stringify(current[i])))
+          ? recorders
+          : current;
       set({
         daemonConnected: daemon.connected,
         daemonStatus: daemon.status,
+        cameraUnconfirmed: daemon.status?.facecam
+          ? false
+          : get().cameraUnconfirmed ||
+            !!(prevStatus?.facecam && prevStatus.facecam.state !== 'off'),
         daemonError: daemon.error,
         competingRecorders,
       });
@@ -439,6 +457,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       set({
         daemonConnected: false,
         daemonStatus: null,
+        cameraUnconfirmed:
+          get().cameraUnconfirmed ||
+          !!(get().daemonStatus?.facecam && get().daemonStatus?.facecam?.state !== 'off'),
         daemonError: String(err),
       });
     }
@@ -565,10 +586,25 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
+  stopCamera: async () => {
+    const seq = ++configReqSeq;
+    set({ cameraUnconfirmed: true });
+    try {
+      const saved = await api.stopCamera();
+      if (seq === configReqSeq) set({ config: saved, cameraUnconfirmed: false });
+    } catch (err) {
+      get().pushToast('error', String(err));
+      const saved = await api.getConfig().catch(() => null);
+      if (saved && seq === configReqSeq) set({ config: saved });
+    } finally {
+      await get().refreshDaemon();
+    }
+  },
+
   saveConfig: async (next, options) => {
     const cSeq = ++configReqSeq;
     try {
-      const saved = await api.updateConfig(next);
+      const saved = await api.updateConfig(next, options?.preserveFacecam);
       if (cSeq === configReqSeq) {
         set({ config: saved });
       }
@@ -576,8 +612,21 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         get().pushToast('success', 'Settings saved.');
       }
       await get().refreshDaemon();
+      return true;
     } catch (err) {
-      get().pushToast('error', `Couldn't save settings: ${String(err)}`);
+      get().pushToast('error', String(err));
+      // A write can succeed before the recorder times out. Never re-enable
+      // the camera from a stale copy on a later microphone change.
+      const saved = await api.getConfig().catch(() => null);
+      if (
+        saved &&
+        cSeq === configReqSeq &&
+        JSON.stringify(saved.facecam) !== JSON.stringify(get().config?.facecam)
+      ) {
+        set({ config: saved, cameraUnconfirmed: true });
+      }
+      await get().refreshDaemon();
+      return false;
     }
   },
 

@@ -30,6 +30,7 @@ export const LiveBufferView: React.FC = () => {
     config,
     daemonConnected,
     daemonStatus,
+    cameraUnconfirmed,
     daemonError,
     macPermissions,
     monitors,
@@ -70,11 +71,11 @@ export const LiveBufferView: React.FC = () => {
       nextId === null
         ? 'System Default'
         : (micDevices.find((d) => d.id === nextId)?.name ?? 'Selected microphone');
-    await saveConfig(
+    const ok = await saveConfig(
       { ...config, audio: { ...config.audio, mic_device_id: nextId } },
-      { silent: true },
+      { silent: true, preserveFacecam: true },
     );
-    pushToast('success', `Microphone set to ${chosenName}.`);
+    if (ok) pushToast('success', `Microphone set to ${chosenName}.`);
   };
 
   const handleRefreshAudioDevices = async () => {
@@ -171,6 +172,61 @@ export const LiveBufferView: React.FC = () => {
   const shortcut = (k: string | undefined) => (k ? <kbd>{displayHotkey(k, mac)}</kbd> : null);
   const duration = formatClock(1000 * (daemonStatus?.recording_secs ?? 0));
   const quality = config?.recording.gpu_downscale ? config.recording.height + 'p' : 'Native';
+
+  const cam = daemonStatus?.facecam;
+  const [stopping, setStopping] = useState(false);
+  const wanted = !!(config?.facecam?.replay || config?.facecam?.recording);
+  const cameraUnknown = !cam && (wanted || cameraUnconfirmed);
+  const showStop = stopping || wanted || cameraUnknown || (cam && cam.state !== 'off');
+  async function stopCamera() {
+    if (stopping) return;
+    setStopping(true);
+    try {
+      await useStudioStore.getState().stopCamera();
+    } finally {
+      setStopping(false);
+    }
+  }
+  function modeStatus(mode: 'replay' | 'recording') {
+    const active = mode === 'replay' ? replayEnabled && !pause && !blocked : recording;
+    const health = daemonStatus?.health;
+    const fps =
+      mode === 'replay' ? (health?.fps_measured ? health.avg_fps : null) : health?.recording_fps;
+    const stalled = mode === 'replay' ? health?.capture_stalled : health?.recording_stalled;
+    const ended = mode === 'recording' && recording && cam?.recording_ended;
+    const on = !ended && cam?.[mode] && cam.state === 'live';
+    return (
+      <div className="mode-status tabular">
+        {active &&
+          (stalled ? (
+            <span className="camera-unavailable">Capture stalled</span>
+          ) : (
+            fps != null && <span>{fps.toFixed(1)} fps</span>
+          ))}
+        {!stopping &&
+          cam?.state !== 'stopping' &&
+          !cameraUnknown &&
+          (ended || on || config?.facecam?.[mode]) && (
+            <span
+              className={
+                'camera-status camera-' +
+                (ended ? 'unavailable' : on ? 'live' : cam?.state === 'live' ? 'off' : cam?.state)
+              }
+            >
+              <Video size={13} />
+              {ended
+                ? 'Camera track ended'
+                : on
+                  ? 'Camera on'
+                  : cam?.state === 'starting' || cam?.state === 'unavailable'
+                    ? cameraLabel(cam)
+                    : 'Camera enabled'}
+            </span>
+          )}
+      </div>
+    );
+  }
+  const showDisplays = monitors.length > 1 || daemonStatus?.capture_target.kind === 'monitor';
   return (
     <div className="view-content">
       <div className="view-header">
@@ -243,6 +299,16 @@ export const LiveBufferView: React.FC = () => {
         </div>
       )}
 
+      {!blocked &&
+        !pause &&
+        (recording || replayEnabled) &&
+        daemonStatus?.health.recent_low_fps != null && (
+          <div className="warn-banner" style={{ marginBottom: 16 }}>
+            Capture dropped to {daemonStatus.health.recent_low_fps} of {config?.recording.fps ?? 60}{' '}
+            fps during gameplay. If GPU usage is high, try setting a frame rate limit in the game.
+          </div>
+        )}
+
       <div className="capture-pair">
         <section className="card capture-pane">
           <div className="row-between">
@@ -283,11 +349,13 @@ export const LiveBufferView: React.FC = () => {
                 ? 'Enable Instant Replay to save clips'
                 : (pause ??
                   (available >= length
-                    ? 'Ready to save'
+                    ? 'Replay ready'
                     : blocked
                       ? 'Start the capture service'
-                      : 'Filling buffer'))}
+                      : 'Filling replay'))}
           </div>
+
+          {modeStatus('replay')}
           <button
             className="button button-primary capture-action"
             disabled={blocked || !replayEnabled || !!pause || available < 1}
@@ -337,6 +405,8 @@ export const LiveBufferView: React.FC = () => {
                   ? 'No microphone input'
                   : 'Microphone on'}
           </div>
+
+          {modeStatus('recording')}
           <button
             className="button capture-action record-button"
             disabled={(blocked && !recording) || busy || (!recording && !!pause)}
@@ -363,35 +433,30 @@ export const LiveBufferView: React.FC = () => {
         <span>
           {daemonStatus?.gpu.adapter_name ?? 'No active encoder'} ·{' '}
           {daemonStatus?.health.active_encoder?.toUpperCase() ?? 'Idle'}
-          {daemonStatus?.health.capture_stalled
-            ? ' · Capture stalled'
-            : daemonStatus?.health.fps_measured
-              ? ' · ' + daemonStatus.health.avg_fps.toFixed(1) + ' fps'
-              : ''}
+          {!showDisplays &&
+            monitors.length === 1 &&
+            ' · ' + monitors[0].width + '×' + monitors[0].height}
         </span>
-        {config?.facecam && (config.facecam.replay || config.facecam.recording) && (
+        {showStop && (
           <div className="capture-camera">
-            {daemonStatus?.facecam && daemonStatus.facecam.state !== 'off' && (
-              <span className={'camera-status camera-' + daemonStatus.facecam.state}>
-                <Video size={14} /> {cameraLabel(daemonStatus.facecam)}
+            {(stopping ||
+              cam?.state === 'stopping' ||
+              cameraUnknown ||
+              (!wanted && cam && cam.state !== 'off')) && (
+              <span className="camera-status camera-unavailable" role="status">
+                {stopping ? 'Stopping camera…' : cameraLabel(cam)}
               </span>
             )}
             <button
               type="button"
               className="capture-link"
               title="Switch off facecam for both modes"
-              onClick={() =>
-                void saveConfig({
-                  ...config,
-                  facecam: {
-                    device: config.facecam?.device ?? null,
-                    replay: false,
-                    recording: false,
-                  },
-                })
-              }
+              disabled={stopping}
+              onClick={() => void stopCamera()}
             >
-              Turn camera off
+              {cameraUnknown || cam?.state === 'stopping' || (!wanted && cam?.state !== 'off')
+                ? 'Retry camera stop'
+                : 'Turn camera off'}
             </button>
           </div>
         )}
@@ -399,7 +464,11 @@ export const LiveBufferView: React.FC = () => {
 
       {daemonStatus?.facecam?.state === 'unavailable' && (
         <div className="warn-banner row-between" style={{ marginBottom: 14 }}>
-          <span>{daemonStatus.facecam.message || 'Camera unavailable.'}</span>
+          <span>
+            {cam?.recording_ended && !cam.replay
+              ? 'Camera disconnected. Start a new recording to capture facecam again.'
+              : daemonStatus.facecam.message || 'Camera unavailable.'}
+          </span>
           <button type="button" className="button" onClick={() => settings('facecam')}>
             Camera settings
           </button>
@@ -444,45 +513,49 @@ export const LiveBufferView: React.FC = () => {
         </div>
       )}
 
-      <div className="grid-2">
-        <div className="card">
-          <div className="card-body stack-md">
-            <div className="row" style={{ gap: 6 }}>
-              <Monitor size={14} />
-              <strong>Display</strong>
-            </div>
-            <div className="stack">
-              <button
-                type="button"
-                className={`button ${daemonStatus?.capture_target.kind === 'active_game_or_display' ? 'button-primary' : ''}`}
-                disabled={!daemonConnected}
-                onClick={() => void handlePinMonitor({ kind: 'active_game_or_display' })}
-              >
-                Main screen
-              </button>
-              {monitors.map((m) => {
-                const isPinned =
-                  daemonStatus?.capture_target.kind === 'monitor' &&
-                  daemonStatus.capture_target.id === m.id;
-                return (
+      <div className="grid-2 recorder-inputs">
+        {showDisplays && (
+          <>
+            {' '}
+            <div className="card" style={{ gridColumn: '1 / -1' }}>
+              <div className="card-body stack-md">
+                <div className="row" style={{ gap: 6 }}>
+                  <Monitor size={14} />
+                  <strong>Display</strong>
+                </div>
+                <div className="stack">
                   <button
-                    key={m.id}
                     type="button"
-                    className={`button ${isPinned ? 'button-primary' : ''}`}
-                    aria-pressed={isPinned}
+                    className={`button ${daemonStatus?.capture_target.kind === 'active_game_or_display' ? 'button-primary' : ''}`}
                     disabled={!daemonConnected}
-                    onClick={() =>
-                      void handlePinMonitor({ kind: 'monitor', id: m.id, name: m.name })
-                    }
+                    onClick={() => void handlePinMonitor({ kind: 'active_game_or_display' })}
                   >
-                    {m.name} ({m.width}×{m.height} · {m.refresh_hz}Hz)
+                    Main screen
                   </button>
-                );
-              })}
+                  {monitors.map((m) => {
+                    const isPinned =
+                      daemonStatus?.capture_target.kind === 'monitor' &&
+                      daemonStatus.capture_target.id === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`button ${isPinned ? 'button-primary' : ''}`}
+                        aria-pressed={isPinned}
+                        disabled={!daemonConnected}
+                        onClick={() =>
+                          void handlePinMonitor({ kind: 'monitor', id: m.id, name: m.name })
+                        }
+                      >
+                        {m.name} ({m.width}×{m.height} · {m.refresh_hz}Hz)
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
-
+          </>
+        )}
         <div className="card">
           <div className="card-body stack-md">
             <div className="row" style={{ gap: 6 }}>
@@ -508,13 +581,15 @@ export const LiveBufferView: React.FC = () => {
                 Add
               </button>
             </div>
-            <div className="muted" style={{ fontSize: 12 }}>
-              Saved with the next clip.
-            </div>
+            <span className="muted">Saved with the next clip.</span>
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-body stack-md">
             <div className="row-between" style={{ marginTop: 6 }}>
               <div className="row" style={{ gap: 6 }}>
                 <Mic size={14} />
-                <strong>Audio</strong>
+                <strong>Microphone</strong>
               </div>
               <button
                 type="button"
@@ -527,7 +602,6 @@ export const LiveBufferView: React.FC = () => {
               </button>
             </div>
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <span>Microphone</span>
               <Dropdown
                 label="Microphone"
                 disabled={!config}
@@ -552,8 +626,7 @@ export const LiveBufferView: React.FC = () => {
               <Volume2 size={14} style={{ marginTop: 2, flexShrink: 0 }} className="muted" />
               <div className="stack" style={{ gap: 2 }}>
                 <div style={{ fontSize: 12.5 }}>
-                  Game &amp; desktop audio:{' '}
-                  <strong>{defaultOutput ? defaultOutput.name : 'Automatic'}</strong>
+                  Output · <strong>{defaultOutput ? defaultOutput.name : 'Automatic'}</strong>
                 </div>
               </div>
             </div>

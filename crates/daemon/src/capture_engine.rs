@@ -6,6 +6,7 @@ use crate::audio_feed::{AudioAnchor, AudioFeeds, MediaClock};
 mod metrics;
 #[cfg(windows)]
 mod ring_cache;
+mod shared_capture;
 pub use metrics::Delivery;
 use std::collections::HashMap;
 use std::fs;
@@ -83,6 +84,11 @@ impl PreprobedCaptureDevices {
 
 pub(crate) type SessionProcess = (Child, PathBuf, PathBuf, String);
 
+pub(crate) struct SessionSource {
+    pub profile: Option<CaptureProfile>,
+    pub replay_dir: Option<PathBuf>,
+}
+
 /// Spawns the full-session FFmpeg recording child completely off-lock inside `spawn_blocking`
 /// so directory creation, binary lookup, and process spawning never stall `DaemonState` locks.
 /// It records with the same capture method as the replay buffer (`profile`, when the buffer is
@@ -90,12 +96,12 @@ pub(crate) type SessionProcess = (Child, PathBuf, PathBuf, String);
 pub(crate) fn spawn_session_recording_off_lock(
     dest_mp4: PathBuf,
     game_name: String,
-    profile: Option<CaptureProfile>,
+    source: SessionSource,
     config: &AppConfig,
     gpu: &GpuCapabilities,
     monitors: &[MonitorInfo],
     preprobed: &PreprobedCaptureDevices,
-) -> Result<(SessionProcess, MediaClock), String> {
+) -> Result<(SessionProcess, MediaClock, Option<String>), String> {
     #[cfg(target_os = "macos")]
     if !truongclips_platform_mac::has_screen_recording_permission() {
         return Err(
@@ -106,7 +112,7 @@ pub(crate) fn spawn_session_recording_off_lock(
     let Some(ffmpeg) = locate_binary("ffmpeg") else {
         return Err("FFmpeg binary not found for full-session recording.".into());
     };
-    let Some(profile) = profile.or_else(|| {
+    let Some(profile) = source.profile.or_else(|| {
         build_capture_profiles(config, gpu, monitors, preprobed)
             .into_iter()
             .next()
@@ -118,6 +124,11 @@ pub(crate) fn spawn_session_recording_off_lock(
     }
 
     let temp_mkv = dest_mp4.with_extension("session.mkv");
+    // A stalled recording volume must never hold up replay on a faster disk.
+    let can_share = config.buffer.enabled
+        && profile.anchor == AudioAnchor::FfmpegStart
+        && is_hardware_encoder_backend(profile.backend)
+        && shared_capture::compatible_storage(source.replay_dir.as_deref(), &dest_mp4);
     let feeds = AudioFeeds::start(profile.anchor)
         .map_err(|e| format!("Couldn't start recording sound: {e}"))?;
     let mut args = vec!["-y".to_string()];
@@ -126,7 +137,12 @@ pub(crate) fn spawn_session_recording_off_lock(
         feeds.input_args(),
         config.audio.bitrate_kbps,
     ));
-    args.push(temp_mkv.to_string_lossy().into_owned());
+    // Only the Windows hardware path can share a live recording. Independent
+    // recording and macOS continue to use the original Matroska output.
+    let shared = can_share && shared_capture::add_output(&mut args, &temp_mkv);
+    if !shared {
+        args.push(temp_mkv.to_string_lossy().into_owned());
+    }
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args(&args)
@@ -146,10 +162,16 @@ pub(crate) fn spawn_session_recording_off_lock(
         feeds.stop();
         format!("Couldn't start recording: {e}")
     })?;
-    if let Some(pipe) = child.stdout.take() {
-        feeds.watch_video_start(pipe);
+    if !shared {
+        if let Some(pipe) = child.stdout.take() {
+            feeds.watch_video_start(pipe);
+        }
     }
-    Ok(((child, temp_mkv, dest_mp4, game_name), feeds.media_clock()))
+    Ok((
+        (child, temp_mkv, dest_mp4, game_name),
+        feeds.media_clock(),
+        shared.then(|| profile.signature(config.audio.bitrate_kbps)),
+    ))
 }
 
 /// Probes platform capture device indices (AVFoundation on macOS; no-op elsewhere).
@@ -319,6 +341,7 @@ pub struct LiveCaptureSupervisor {
     paused: bool,
     #[cfg(target_os = "macos")]
     screen_permission_blocked: bool,
+    sharing: bool,
     ring_meter: metrics::Meter,
     session_meter: metrics::Meter,
     session_child: Option<(Child, PathBuf, PathBuf, String)>,
@@ -372,6 +395,7 @@ impl LiveCaptureSupervisor {
             paused: false,
             #[cfg(target_os = "macos")]
             screen_permission_blocked: false,
+            sharing: false,
             ring_meter: metrics::Meter::default(),
             session_meter: metrics::Meter::default(),
             session_child: None,
@@ -411,6 +435,7 @@ impl LiveCaptureSupervisor {
     /// Detaches the active ring-capture child so callers can stop it off-lock in `spawn_blocking`.
     /// Increments `stopping_ring_children` until the returned `DetachedRingChild` is stopped/dropped.
     pub fn take_ring_child(&mut self) -> Option<DetachedRingChild> {
+        self.sharing = false;
         self.started_at = None;
         self.last_segment_progress_at = None;
         self.last_seen_newest_seq = None;
@@ -622,12 +647,11 @@ impl LiveCaptureSupervisor {
                     // last scan, before the watcher ever saw it running.
                     let produced =
                         self.produced_finalized_segment || has_completed_segment(&current_gen_segs);
-                    warn!(
-                        "Capture worker exited ({status}) after {:.1}s (produced_segment={produced}) on profile '{}'",
-                        ran_for.as_secs_f32(),
-                        self.active_profile()
-                            .map_or("unknown", |p| p.label.as_str())
-                    );
+                    let shared = std::mem::take(&mut self.sharing);
+                    if !shared || !status.success() {
+                        warn!("Capture worker exited ({status}) after {:.1}s (produced_segment={produced}) on profile '{}'",
+                            ran_for.as_secs_f32(), self.active_profile().map_or("unknown", |p| p.label.as_str()));
+                    }
                     self.child = None;
                     self.started_at = None;
                     self.last_segment_progress_at = None;
@@ -640,7 +664,11 @@ impl LiveCaptureSupervisor {
                         stop.store(true, Ordering::Relaxed);
                     }
 
-                    self.handle_capture_exit(status.code(), ran_for, produced);
+                    // End of a recording is an expected EOF for the copy
+                    // worker. Never blacklist the hardware capture method.
+                    if !shared {
+                        self.handle_capture_exit(status.code(), ran_for, produced);
+                    }
                 }
                 Ok(None) => {
                     // Capture the first segment's initial PTS once per generation so voice cutoff
@@ -678,22 +706,35 @@ impl LiveCaptureSupervisor {
                                     >= Duration::from_secs(u64::from(self.segment_secs * 5).max(16))
                             });
 
+                    // A stalled relay never changes the hardware profile. Start
+                    // independent replay immediately. This worker is only a
+                    // packet copier, so no DXGI or audio device must be released.
+                    if self.shared_output_stalled() {
+                        warn!("Shared output stopped advancing. Resuming independent replay.");
+                        orphaned_child = self.take_ring_child();
+                        self.spawn_ring_capture();
+                        return orphaned_child;
+                    }
+
                     // WGC can stop delivering frames for several seconds, then
                     // advance several segments at once with CFR duplicates. This
                     // evades the normal 16s hang timeout. Only intervene in a
                     // foreground game when we have a DXGI alternative.
-                    if self.recover_stalled_game_fallback(game_in_foreground) {
+                    if !self.sharing && self.recover_stalled_game_fallback(game_in_foreground) {
                         orphaned_child = self.take_ring_child();
                         return orphaned_child;
                     }
                     if startup_stall || runtime_stall {
+                        let shared_copy = self.sharing;
                         let reason = if startup_stall {
                             "startup stall (no finalized segments)"
                         } else {
                             "runtime stall (segments stopped advancing)"
                         };
                         orphaned_child = self.take_ring_child();
-                        self.record_profile_failure(reason);
+                        if !shared_copy {
+                            self.record_profile_failure(reason);
+                        }
                         return orphaned_child;
                     }
 
@@ -709,7 +750,11 @@ impl LiveCaptureSupervisor {
                         && self
                             .active_profile()
                             .is_some_and(|p| !p.separate_d3d_input() && p.uses_source("ddagrab="));
-                    if self.active_profile_idx > 0 && !game_in_foreground && !normal_dxgi {
+                    if !self.sharing
+                        && self.active_profile_idx > 0
+                        && !game_in_foreground
+                        && !normal_dxgi
+                    {
                         self.failed_profiles
                             .retain(|_, at| at.elapsed() < FAILED_PROFILE_RETRY);
                         let preferred_ready = self
@@ -915,6 +960,7 @@ impl LiveCaptureSupervisor {
     }
 
     pub fn stop_ring_capture(&mut self) {
+        self.sharing = false;
         if let Some(mut child) = self.child.take() {
             graceful_stop_ffmpeg(&mut child);
         }
@@ -1106,9 +1152,33 @@ impl LiveCaptureSupervisor {
     pub fn session_health(&self) -> Delivery {
         self.session_meter.read(None)
     }
-    pub fn replay_health(&self) -> Delivery {
-        self.ring_meter.read(Some(self.max_duration_secs))
+    pub(crate) fn replay_health_reader(
+        &self,
+    ) -> impl FnOnce(Instant, u32) -> Delivery + Send + 'static {
+        let meter = self.ring_meter.clone();
+        move |end, secs| meter.between(end, secs)
     }
+
+    pub(crate) fn live_session_health(&self) -> Delivery {
+        if self.session_child.is_some() {
+            self.session_meter.read(Some(5))
+        } else {
+            Delivery::default()
+        }
+    }
+    pub(crate) fn slow_delivery(&self, target: u32) -> Option<f32> {
+        let ring = self
+            .child
+            .as_ref()
+            .and_then(|_| self.ring_meter.slow_delivery(target));
+        if self.sharing || self.session_child.is_none() {
+            return ring;
+        }
+        ring.into_iter()
+            .chain(self.session_meter.slow_delivery(target))
+            .reduce(f32::min)
+    }
+
     pub fn live_health(&self) -> Delivery {
         if self.child.is_some() {
             self.ring_meter.read(Some(5))
@@ -1119,17 +1189,28 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    pub fn install_session_recording(
+    pub(crate) fn install_session_recording(
         &mut self,
-        handle: (Child, PathBuf, PathBuf, String),
-    ) -> Result<(), Box<(Child, PathBuf, PathBuf, String)>> {
+        mut handle: SessionProcess,
+        shared: Option<(String, MediaClock)>,
+    ) -> Result<Option<DetachedRingChild>, Box<SessionProcess>> {
         if self.session_child.is_some() {
             return Err(Box::new(handle));
         }
-        let mut handle = handle;
-        self.session_meter.start(&mut handle.0);
+        let old = if let Some((sig, clock)) = shared {
+            self.session_meter
+                .start_with_clock(&mut handle.0, Some((clock.clone(), handle.1.clone())));
+            handle
+                .0
+                .stdout
+                .take()
+                .and_then(|pipe| self.share_recording(pipe, clock, sig))
+        } else {
+            self.session_meter.start(&mut handle.0);
+            None
+        };
         self.session_child = Some(handle);
-        Ok(())
+        Ok(old)
     }
 
     pub fn take_session_recording(&mut self) -> Option<(Child, PathBuf, PathBuf, String)> {
@@ -2021,6 +2102,13 @@ pub fn finalize_session_recording(
 }
 
 fn graceful_stop_ffmpeg(child: &mut Child) {
+    if child.stdin.is_none() {
+        // A relay takes media on stdin, not commands. A deliberate replay
+        // pause must disconnect it immediately, even during a long recording.
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
     if let Some(ref mut stdin) = child.stdin {
         let _ = stdin.write_all(b"q\n");
         let _ = stdin.flush();

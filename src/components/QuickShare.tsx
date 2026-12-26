@@ -18,6 +18,7 @@ import {
   Minus,
   Pencil,
   Play,
+  Pause,
   X,
 } from 'lucide-react';
 import { useStudioStore } from '../store/useStudioStore';
@@ -29,21 +30,17 @@ import {
   type PreparedFile,
   useClipExport,
 } from '../lib/useClipExport';
+import {
+  discordPreset,
+  discordSize,
+  discordSizes as sizes,
+  hasExcludedSpeech,
+  rememberDiscordSize,
+  sourcePreview,
+} from '../lib/shareOptions';
 import { formatClock, formatDuration } from '../lib/format';
 import { pushEscapeLayer, popEscapeLayer } from '../lib/escapeStack';
-import type { ClipEditPayload, ClipRecord, ExportPreset } from '../types/ipc';
-
-const sizes = [10, 25, 50];
-const preference = 'truongclips.quickShareSize';
-function initialSize(fallback: number) {
-  try {
-    const saved = Number(localStorage.getItem(preference));
-    if (sizes.includes(saved)) return saved;
-  } catch {
-    /* optional preference */
-  }
-  return sizes.includes(fallback) ? fallback : 10;
-}
+import type { ClipEditPayload, ClipRecord } from '../types/ipc';
 
 export function QuickShareHost() {
   const id = useStudioStore((s) => s.shareClipId);
@@ -67,7 +64,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const openClipInEditor = useStudioStore((s) => s.openClipInEditor);
   const fallback = useStudioStore((s) => s.config?.export.discord_default_target_mb ?? 10);
-  const [size, setSize] = useState(() => initialSize(fallback));
+  const [size, setSize] = useState(() => discordSize(fallback));
   const minimized = useStudioStore((s) => s.shareMinimized);
   const [positioning, setPositioning] = useState(false);
   const [edit, setEdit] = useState<ClipEditPayload | null>(null);
@@ -80,6 +77,9 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   const [note, setNote] = useState('');
   const [prepared, setPrepared] = useState<(PreparedFile & { key: string }) | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [playingSource, setPlayingSource] = useState(false);
+  const [hasCaptions, setHasCaptions] = useState(false);
+  const [sourceFailed, setSourceFailed] = useState(false);
   const [copyAttempted, setCopyAttempted] = useState(false);
   const inFlight = useRef(false);
   const tracks = useMemo(() => parseClipTracks(clip.tracks_json), [clip.tracks_json]);
@@ -93,8 +93,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     exporter.elapsedMs === null
       ? undefined
       : Math.min(99, Math.floor((exporter.elapsedMs * 100) / Math.max(1, to - from)));
-  const preset: ExportPreset =
-    size === 50 ? 'discord50_mb' : size === 25 ? 'discord25_mb' : 'discord10_mb';
+  const preset = discordPreset(size);
   const key = JSON.stringify([clip.id, clip.file_size_bytes, preset, edit, from, to]);
   const file = prepared?.key === key ? prepared.path : null;
   const close = () => {
@@ -129,13 +128,18 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   useEffect(() => {
     let stopped = false;
     const load = async () => {
-      const saved = await api.getClipEdit(clip.id);
+      const [saved, captionsAvailable] = await Promise.all([
+        api.getClipEdit(clip.id),
+        api.hasCaptions(clip.id).catch(() => false),
+      ]);
       if (stopped) return;
       const current = shareEdit(
         { duration_ms: clip.duration_ms, tracks_json: clip.tracks_json },
         tracks,
         saved,
       );
+      setHasCaptions(!!captionsAvailable);
+      if (!captionsAvailable || hasExcludedSpeech(current, tracks)) current.burn_captions = false;
       if (track) current.facecam ??= { ...defaultCamera };
       else delete current.facecam;
       const span = shareTimeline(current, clip.duration_ms);
@@ -165,13 +169,57 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
         ? cameraSample
         : firstMs;
   const sourceTime = sampleMs / 1000;
+  const playable = !sourceFailed && edit && sourcePreview(edit, tracks, clip.is_hdr);
+  const stopAt = (timeline?.sourceAt(to, true) ?? 0) / 1000;
+  const pauseSource = () => {
+    const video = source.current;
+    if (video && !video.paused) video.pause();
+  };
+  // A quick preview never decodes hidden tracks or plays past the selection.
   useEffect(() => {
-    if (source.current && !playing && timeline && !minimized)
-      source.current.currentTime = sourceTime;
-  }, [timeline, sourceTime, minimized, playing]);
+    if (!playingSource || minimized) return;
+    const video = source.current;
+    if (!video) return;
+    let frame = 0;
+    const check = () => {
+      if (video.paused) return;
+      if (video.currentTime >= stopAt || document.hidden) video.pause();
+      else frame = requestAnimationFrame(check);
+    };
+    frame = requestAnimationFrame(check);
+    return () => cancelAnimationFrame(frame);
+  }, [playingSource, minimized, stopAt]);
+
+  const playSource = async () => {
+    const video = source.current;
+    if (!video || !playable || busy) return;
+    if (!video.paused) {
+      video.pause();
+      return;
+    }
+    if (
+      video.currentTime * 1000 < firstMs ||
+      video.currentTime >= stopAt - 0.04 ||
+      Math.abs(video.currentTime - sourceTime) < 0.001
+    )
+      video.currentTime = firstMs / 1000;
+    if (document.hidden) return;
+    setAtEnd(false);
+    video.muted = playable === 'silent';
+    try {
+      await video.play();
+    } catch (e) {
+      if ((e as Error).name !== 'AbortError') setSourceFailed(true);
+    }
+  };
+  useEffect(() => {
+    const video = source.current;
+    if (video && !playing && !minimized && video.paused) video.currentTime = sourceTime;
+  }, [sourceTime, minimized, playing]);
 
   const range = (a: number, b: number, label = 'Custom') => {
     setPlaying(false);
+    pauseSource();
     setAtEnd(label === 'Custom' && a === from && b !== to);
     setFrom(a);
     setTo(b);
@@ -181,11 +229,13 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   };
   const setTrack = (index: number, include: boolean) => {
     if (!edit) return;
+    pauseSource();
     setNote('');
     setError('');
     setPlaying(false);
     setEdit({
       ...edit,
+      burn_captions: include && edit.burn_captions,
       tracks: edit.tracks.map((t) => {
         if (t.track_index === index) return { ...t, muted: !include };
         // An enabled composite would leak the voices just excluded from a stem.
@@ -214,6 +264,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
 
   const run = async (mode: 'copy' | 'preview' | 'save') => {
     if (inFlight.current || !timeline || !edit) return;
+    pauseSource();
     inFlight.current = true;
     setError('');
     setNote('');
@@ -333,7 +384,14 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                     <video
                       style={pictureStyle(box, sizePx)}
                       ref={source}
-                      muted
+                      muted={playable !== 'audio'}
+                      onPlay={(e) => {
+                        if (document.hidden) e.currentTarget.pause();
+                        else setPlayingSource(true);
+                      }}
+                      onPause={() => setPlayingSource(false)}
+                      onEnded={() => setPlayingSource(false)}
+                      onError={() => setSourceFailed(true)}
                       playsInline
                       preload="metadata"
                       src={api.toAssetUrl(clip.file_path)}
@@ -368,24 +426,39 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                     {formatDuration(to - from)} · MP4{clip.is_hdr ? ' · HDR → SDR' : ''}
                   </div>
                 </div>
+                {!!playable && !playing && !file && (
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={!!busy}
+                    onClick={() => void playSource()}
+                  >
+                    {playingSource ? <Pause size={14} /> : <Play size={14} />}
+                    {playingSource ? 'Pause' : 'Play'}
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="button"
+                  className={playable && !playing && !file ? 'capture-link' : 'button'}
                   disabled={!!busy}
                   title={
                     playing
-                      ? 'Return to the source frame'
+                      ? 'Return to the clip'
                       : file
                         ? 'Play the exported file'
-                        : 'Save a preview in your Discord exports folder'
+                        : 'Render once and reuse for Discord'
                   }
                   onClick={() => {
                     if (playing) setPlaying(false);
                     else void run('preview');
                   }}
                 >
-                  {playing ? <ArrowLeft size={14} /> : <Play size={14} />}
-                  {playing ? 'Back' : file ? 'Play export' : 'Preview'}
+                  {playing ? (
+                    <ArrowLeft size={14} />
+                  ) : !playable || file ? (
+                    <Play size={14} />
+                  ) : null}
+                  {playing ? 'Back' : file ? 'Play export' : 'Preview export'}
                 </button>
               </div>
               {!playing &&
@@ -474,11 +547,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                         setPlaying(false);
                         setNote('');
                         setError('');
-                        try {
-                          localStorage.setItem(preference, String(n));
-                        } catch {
-                          /* optional preference */
-                        }
+                        rememberDiscordSize(n);
                       }}
                     >
                       {n} MB
@@ -521,8 +590,26 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                       })}
                   </div>
                 )}
-                {edit.burn_captions && (
-                  <span className="muted">Captions include muted tracks.</span>
+                {hasCaptions && (
+                  <>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={edit.burn_captions}
+                        onChange={(e) => {
+                          pauseSource();
+                          setPlaying(false);
+                          setNote('');
+                          setError('');
+                          setEdit({ ...edit, burn_captions: e.target.checked });
+                        }}
+                      />
+                      Include captions
+                    </label>
+                    {hasExcludedSpeech(edit, tracks) && (
+                      <span className="muted">Captions may show words from muted audio.</span>
+                    )}
+                  </>
                 )}
               </div>
               {track && edit.facecam && (

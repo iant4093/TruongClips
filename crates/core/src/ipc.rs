@@ -51,6 +51,13 @@ pub struct HealthSnapshot {
     #[serde(default)]
     pub fps_measured: bool,
     #[serde(default)]
+    pub recording_fps: Option<f32>,
+    #[serde(default)]
+    pub recording_stalled: bool,
+    /// Recent severely degraded gameplay capture, retained briefly across Alt+Tab.
+    #[serde(default)]
+    pub recent_low_fps: Option<u32>,
+    #[serde(default)]
     pub duplicated_frames: u64,
     #[serde(default)]
     pub capture_stalled: bool,
@@ -108,6 +115,7 @@ pub enum SavePhase {
     Queued,
     Saving,
     Finishing,
+    FinishingFacecam,
     Indexing,
     Ready,
     Failed,
@@ -181,6 +189,10 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub replay_pause: Option<String>,
     #[serde(default)]
+    pub shortcut_states: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub shortcut_test: Option<(u64, Option<String>)>,
+    #[serde(default)]
     pub voice_test: Option<(u64, Option<String>)>,
     /// True on macOS when the daemon lacks Screen Recording permission and is waiting before
     /// starting capture (so the UI can explain why the buffer is empty instead of looking stuck).
@@ -202,12 +214,16 @@ pub enum IpcRequest {
     Ping { client_version: String },
     GetStatus,
     ReloadConfig,
+    RetryCamera,
+    StopCamera,
+    RefreshVoiceModel,
     TriggerSaveReplay { tag: Option<String> },
     ToggleRecording,
     SetRecording { enabled: bool },
     UndoSave { id: String },
     ProtectSave { clip_id: String },
     TestVoice,
+    TestShortcuts { active: bool },
     SetReplayEnabled { enabled: bool },
     SetPrivacyMode { enabled: bool },
     DropBookmark { note: String, source: String },

@@ -1,6 +1,7 @@
 import { cameraTrack, clipStorageBytes } from '../lib/framing';
 import { SaveCards, UndoVoiceSave, pending } from './SaveCards';
-import { Share2 } from 'lucide-react';
+import { CheckSquare, Ellipsis, Share2 } from 'lucide-react';
+import { openActionMenu, type ContextMenuItem } from './ContextMenu';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -243,10 +244,12 @@ function captureWarning(healthJson: string): string | null {
       duplicated_frames?: number;
       stalled?: boolean;
       facecam_missing?: boolean;
+      facecam_partial?: boolean;
     };
     const drops = parsed.dropped_frames ?? 0;
     const repeats = parsed.duplicated_frames ?? 0;
     if (parsed.facecam_missing) return 'Camera track unavailable';
+    if (parsed.facecam_partial) return 'Facecam covers part of this clip';
     if (parsed.stalled) return 'Capture stalled';
     if (drops > 0) return drops + ' dropped frames';
     if (repeats > 0) return repeats + ' repeated frames';
@@ -325,7 +328,7 @@ const NewClipSeenSentinel: React.FC<{
   );
 };
 
-export const LibraryView: React.FC = () => {
+export const LibraryView: React.FC = React.memo(function LibraryView() {
   const {
     clips,
     unseenClipIds,
@@ -440,7 +443,24 @@ export const LibraryView: React.FC = () => {
   const [savingSmartFilterName, setSavingSmartFilterName] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const inSelectMode = selectedIds.length > 0;
+
+  const [selecting, setSelecting] = useState(false);
+  const inSelectMode = selecting || selectedIds.length > 0;
+  const clearSelection = React.useCallback(() => {
+    setSelecting(false);
+    setSelectedIds([]);
+    setNewCollectionForSelection(null);
+    lastSelectedIdRef.current = null;
+  }, []);
+  useEffect(() => {
+    if (!inSelectMode) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !(e.target instanceof HTMLInputElement))
+        clearSelection();
+    };
+    document.addEventListener('keydown', escape);
+    return () => document.removeEventListener('keydown', escape);
+  }, [inSelectMode, clearSelection]);
   const lastSelectedIdRef = useRef<string | null>(null);
   // Cards are drawn a page at a time as you scroll, so a library of thousands stays quick.
   const [renderLimit, setRenderLimit] = useState(CLIPS_PER_PAGE);
@@ -904,9 +924,8 @@ export const LibraryView: React.FC = () => {
   const filteredCountLabel = `${shownCount} ${shownCount === 1 ? 'clip' : 'clips'}`;
 
   useEffect(() => {
-    setSelectedIds([]);
-    setNewCollectionForSelection(null);
-  }, [libraryScope]);
+    clearSelection();
+  }, [libraryScope, clearSelection]);
 
   useEffect(() => {
     setRenderLimit(CLIPS_PER_PAGE);
@@ -987,8 +1006,7 @@ export const LibraryView: React.FC = () => {
     }
   };
 
-  const handleDelete = async (e: React.MouseEvent, clipId: string) => {
-    e.stopPropagation();
+  const handleDelete = async (clipId: string) => {
     try {
       await api.softDeleteClip(clipId);
       // Remove from the visible list and selection in the same render frame so cards never flash.
@@ -1009,8 +1027,7 @@ export const LibraryView: React.FC = () => {
       await Promise.all(idsToDelete.map((clipId) => api.softDeleteClip(clipId)));
       // Clear selection and remove all deleted cards atomically in one frame (zero flash).
       removeClipsLocally(idsToDelete);
-      setSelectedIds([]);
-      setNewCollectionForSelection(null);
+      clearSelection();
       pushToast('info', `Moved ${count} ${count === 1 ? 'clip' : 'clips'} to Recently Deleted.`);
       void refreshLibrary();
     } catch (err) {
@@ -1019,8 +1036,7 @@ export const LibraryView: React.FC = () => {
     }
   };
 
-  const handleRevealFile = async (e: React.MouseEvent, filePath: string) => {
-    e.stopPropagation();
+  const handleRevealFile = async (filePath: string) => {
     if (!api.isTauriRuntime()) return;
     try {
       await api.revealInFolder(filePath);
@@ -1029,6 +1045,35 @@ export const LibraryView: React.FC = () => {
     }
   };
 
+  function rename(clip: ClipRecord) {
+    setRenamingClipId(clip.id);
+    setRenameClipDraft(clip.title?.trim() || clip.game_name);
+  }
+  function clipMenu(clip: ClipRecord, trigger: HTMLElement, point?: { x: number; y: number }) {
+    const items: ContextMenuItem[] = [
+      { label: 'Quick Share', icon: <Share2 size={14} />, run: () => share(clip.id) },
+      { label: 'Rename', icon: <Pencil size={14} />, run: () => rename(clip) },
+      { label: 'Select', icon: <CheckSquare size={14} />, run: () => toggleSelectClip(clip.id) },
+    ];
+    if (api.isTauriRuntime())
+      items.push({
+        label: 'Open file location',
+        icon: <FolderOpen size={14} />,
+        run: () => handleRevealFile(clip.file_path),
+      });
+    if (activeCollection)
+      items.push({
+        label: 'Remove from collection',
+        icon: <FolderMinus size={14} />,
+        run: () => handleRemoveFromCollection([clip.id]),
+      });
+    items.push({
+      label: 'Move to Recently Deleted',
+      icon: <Trash2 size={14} />,
+      run: () => handleDelete(clip.id),
+    });
+    openActionMenu(trigger, items, point);
+  }
   const commitClipRename = async (clip: ClipRecord) => {
     const trimmed = renameClipDraft.trim();
     const next = trimmed.length === 0 || trimmed === clip.game_name ? null : trimmed;
@@ -1073,6 +1118,16 @@ export const LibraryView: React.FC = () => {
           </div>
         </div>
         <div className="view-actions">
+          {(shownCount > 0 || inSelectMode) && (
+            <button
+              type="button"
+              className="button"
+              aria-pressed={inSelectMode}
+              onClick={() => (inSelectMode ? clearSelection() : setSelecting(true))}
+            >
+              <CheckSquare size={14} /> {inSelectMode ? 'Done' : 'Select'}
+            </button>
+          )}
           {activeCollection ? (
             <>
               <button
@@ -1151,7 +1206,9 @@ export const LibraryView: React.FC = () => {
             <strong>
               {missingReport.missing_count} {missingReport.missing_count === 1 ? 'clip' : 'clips'}
             </strong>{' '}
-            couldn&apos;t be found on disk (moved folder or external drive changed).
+            {missingReport.missing_count === 1 ? 'has' : 'have'} missing files.
+            {!!missingReport.missing_cameras &&
+              ' Missing facecam files · ' + missingReport.missing_cameras}
           </span>
           <div className="row" style={{ gap: 6 }}>
             <button
@@ -1249,14 +1306,7 @@ export const LibraryView: React.FC = () => {
             >
               <Trash2 size={13} /> Delete ({selectedIds.length})
             </button>
-            <button
-              type="button"
-              className="button"
-              onClick={() => {
-                setSelectedIds([]);
-                setNewCollectionForSelection(null);
-              }}
-            >
+            <button type="button" className="button" onClick={clearSelection}>
               Clear
             </button>
           </div>
@@ -1676,25 +1726,20 @@ export const LibraryView: React.FC = () => {
                     <div
                       key={clip.id}
                       className={`selectable-card ${selectedSet.has(clip.id) ? 'is-selected' : ''} ${inSelectMode ? 'is-select-mode' : ''}`}
-                      role="button"
-                      tabIndex={0}
+                      role="group"
+                      aria-label={displayTitle}
+                      tabIndex={-1}
+                      onContextMenu={(e) => {
+                        if (isRenamingThis || inSelectMode) return;
+                        e.preventDefault();
+                        clipMenu(clip, e.currentTarget, { x: e.clientX, y: e.clientY });
+                      }}
                       onClick={(e) => {
                         if (isRenamingThis) return;
                         if (inSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
                           toggleSelectClip(clip.id, e.shiftKey);
                         } else {
                           openClipInEditor(clip.id);
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (isRenamingThis || e.target !== e.currentTarget) return;
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          if (inSelectMode) {
-                            toggleSelectClip(clip.id, e.shiftKey);
-                          } else {
-                            openClipInEditor(clip.id);
-                          }
                         }
                       }}
                     >
@@ -1710,7 +1755,42 @@ export const LibraryView: React.FC = () => {
                           justifyContent: 'center',
                         }}
                       >
-                        {windowVisible && <ClipThumb clip={clip} paused={inGame} />}
+                        <div
+                          className="clip-thumb-open"
+                          role="button"
+                          tabIndex={0}
+                          aria-label={
+                            (inSelectMode ? 'Toggle selection for ' : 'Open ') + displayTitle
+                          }
+                          aria-pressed={inSelectMode ? selectedSet.has(clip.id) : undefined}
+                          onKeyDown={(e) => {
+                            if (isRenamingThis || e.target !== e.currentTarget) return;
+
+                            if (
+                              !inSelectMode &&
+                              (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))
+                            ) {
+                              e.preventDefault();
+                              clipMenu(clip, e.currentTarget);
+                              return;
+                            }
+                            if (!inSelectMode && e.key === 'F2') {
+                              e.preventDefault();
+                              rename(clip);
+                              return;
+                            }
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              if (inSelectMode) {
+                                toggleSelectClip(clip.id, e.shiftKey);
+                              } else {
+                                openClipInEditor(clip.id);
+                              }
+                            }
+                          }}
+                        >
+                          {windowVisible && <ClipThumb clip={clip} paused={inGame} />}
+                        </div>
                         {!inSelectMode && !isRenamingThis && undoTarget?.clipId === clip.id && (
                           <UndoVoiceSave id={undoTarget.id} />
                         )}
@@ -1741,14 +1821,16 @@ export const LibraryView: React.FC = () => {
 
                       <div className="row-between" style={{ gap: 6 }}>
                         <div className="row clip-card-title">
-                          <input
-                            type="checkbox"
-                            aria-label={`Select ${displayTitle}`}
-                            title="Select"
-                            checked={selectedSet.has(clip.id)}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={() => toggleSelectClip(clip.id)}
-                          />
+                          {inSelectMode && (
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${displayTitle}`}
+                              title="Select"
+                              checked={selectedSet.has(clip.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={() => toggleSelectClip(clip.id)}
+                            />
+                          )}{' '}
                           {isRenamingThis ? (
                             <input
                               autoFocus
@@ -1788,80 +1870,61 @@ export const LibraryView: React.FC = () => {
                         </div>
                         <div className="row clip-card-actions">
                           {!inSelectMode && !isRenamingThis && (
-                            <button
-                              type="button"
-                              className="icon-button"
-                              aria-label={`Quick Share ${displayTitle}`}
-                              aria-haspopup="dialog"
-                              title="Quick Share"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                share(clip.id);
-                              }}
-                            >
-                              <Share2 size={13} />
-                            </button>
+                            <>
+                              {' '}
+                              <button
+                                type="button"
+                                className="icon-button"
+                                aria-label={`Quick Share ${displayTitle}`}
+                                aria-haspopup="dialog"
+                                title="Quick Share"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  share(clip.id);
+                                }}
+                              >
+                                <Share2 size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-button"
+                                aria-label={'Edit ' + displayTitle}
+                                title="Edit clip"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openClipInEditor(clip.id);
+                                }}
+                              >
+                                <Pencil size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-button"
+                                aria-label="Favorite clip"
+                                aria-pressed={clip.is_favorite}
+                                onClick={(e) => void handleToggleFav(e, clip.id)}
+                              >
+                                <Star
+                                  size={13}
+                                  fill={clip.is_favorite ? '#ededed' : 'none'}
+                                  color={clip.is_favorite ? '#ededed' : 'currentColor'}
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-button"
+                                aria-label={'More options for ' + displayTitle}
+                                title="More options"
+                                aria-haspopup="menu"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  clipMenu(clip, e.currentTarget);
+                                }}
+                              >
+                                <Ellipsis size={15} />
+                              </button>
+                            </>
                           )}
-                          <button
-                            type="button"
-                            className="icon-button"
-                            aria-label={`Rename ${displayTitle}`}
-                            title="Rename clip"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setRenamingClipId(clip.id);
-                              setRenameClipDraft(clip.title?.trim() || clip.game_name);
-                            }}
-                          >
-                            <Pencil size={12} />
-                          </button>
-                          {api.isTauriRuntime() && (
-                            <button
-                              type="button"
-                              className="icon-button"
-                              aria-label="Open file location"
-                              title="Open file location"
-                              onClick={(e) => void handleRevealFile(e, clip.file_path)}
-                            >
-                              <FolderOpen size={13} />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="icon-button"
-                            aria-label="Favorite clip"
-                            aria-pressed={clip.is_favorite}
-                            onClick={(e) => void handleToggleFav(e, clip.id)}
-                          >
-                            <Star
-                              size={13}
-                              fill={clip.is_favorite ? '#ededed' : 'none'}
-                              color={clip.is_favorite ? '#ededed' : 'currentColor'}
-                            />
-                          </button>
-                          {activeCollection && (
-                            <button
-                              type="button"
-                              className="icon-button"
-                              aria-label="Remove from collection"
-                              title="Remove from collection"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleRemoveFromCollection([clip.id]);
-                              }}
-                            >
-                              <FolderMinus size={13} />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="icon-button"
-                            aria-label="Move to Recently Deleted"
-                            title="Delete"
-                            onClick={(e) => void handleDelete(e, clip.id)}
-                          >
-                            <Trash2 size={13} />
-                          </button>
                         </div>
                       </div>
 
@@ -1944,4 +2007,4 @@ export const LibraryView: React.FC = () => {
       )}
     </div>
   );
-};
+});

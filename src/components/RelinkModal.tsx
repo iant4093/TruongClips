@@ -127,8 +127,14 @@ export const RelinkModal: React.FC<RelinkModalProps> = ({
               <strong>
                 {missingCount} {missingCount === 1 ? 'clip' : 'clips'}
               </strong>{' '}
-              could not be found at their saved path (for example, if a drive letter changed or you
-              moved your clips folder). Pick the new folder to relink them automatically.
+              {missingCount === 1 ? 'has' : 'have'} missing files. Choose the new clips folder.
+              {!!report?.missing_cameras && (
+                <p>
+                  {report.missing_cameras} missing facecam{' '}
+                  {report.missing_cameras === 1 ? 'file' : 'files'}. Keep the .truongclips-facecam
+                  folder beside your gameplay videos.
+                </p>
+              )}
             </div>
 
             {!preview && report && report.sample_paths.length > 0 && (
@@ -165,6 +171,14 @@ export const RelinkModal: React.FC<RelinkModalProps> = ({
                     ? 'No matching clips found in that folder.'
                     : `Found ${preview.matched_count} of ${preview.total_missing} missing ${preview.total_missing === 1 ? 'clip' : 'clips'}`}
                 </div>
+                {!!preview.incomplete_pairs && (
+                  <div role="status" className="camera-error">
+                    {preview.incomplete_pairs}{' '}
+                    {preview.incomplete_pairs === 1 ? 'clip needs' : 'clips need'} a matching
+                    gameplay and facecam file. Copy the original .truongclips-facecam folder
+                    alongside the videos and try again.
+                  </div>
+                )}
                 {preview.sample_matches.length > 0 && (
                   <div className="stack" style={{ gap: 4, maxHeight: 170, overflowY: 'auto' }}>
                     {preview.sample_matches.map((m) => (

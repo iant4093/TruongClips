@@ -380,6 +380,7 @@ it('can position a facecam precisely for one copy without changing the saved edi
   const custom = await screen.findByRole('button', { name: 'Custom facecam position' });
   expect(screen.queryByRole('button', { name: 'Last 15s' })).toBeNull();
   fireEvent.click(custom);
+  fireEvent.click(screen.getByText('Fine tune'));
   const input = (field: string) => screen.getByLabelText('Facecam ' + field);
   const set = (field: string, n: number) => {
     fireEvent.change(input(field), { target: { value: String(n) } });
@@ -400,7 +401,8 @@ it('can position a facecam precisely for one copy without changing the saved edi
   });
   expect(input('width')).toHaveValue(322);
   fireEvent.click(screen.getByRole('button', { name: 'Done positioning facecam' }));
-  expect(screen.queryByLabelText('Facecam width')).toBeNull();
+  fireEvent.click(screen.getByText('Fine tune'));
+  expect(screen.getByText('Fine tune').parentElement?.hasAttribute('open')).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
   await waitFor(() => expect(calls.some(([cmd]) => cmd === 'copy_file_to_clipboard')).toBe(true));
   const args = calls.find(([cmd]) => cmd === 'enqueue_and_run_export')?.[1] as {

@@ -2,8 +2,8 @@ use crate::capture_engine::{
     finalize_session_recording, probe_capture_devices, remux_preview_segments_to_mp4,
     remux_staged_segments_to_mp4_with_tail_trim, salvage_session_mkv,
     spawn_session_recording_off_lock, stage_remux_segments_off_lock_limited,
-    stage_remux_segments_with_timing, stop_child_blocking, CaptureProfile, Delivery,
-    DetachedRingChild, LiveCaptureSupervisor, PreprobedCaptureDevices,
+    stage_remux_segments_with_timing, stop_child_blocking, Delivery, DetachedRingChild,
+    LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
 use crate::facecam::{Facecam, Window as CameraWindow};
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
@@ -149,6 +149,8 @@ pub struct DaemonState {
     active_game: Option<String>,
     game_history: std::collections::VecDeque<(Instant, Option<String>)>,
     game_in_foreground: bool,
+    recent_slow_capture: Option<(Instant, u32, u32)>,
+    camera_stop_generation: u64,
     pause_recovery: Arc<AtomicBool>,
     last_game_seen_at: Option<Instant>,
     capture_target: CaptureTarget,
@@ -156,6 +158,7 @@ pub struct DaemonState {
     gpu: GpuCapabilities,
     sleep_guard: Option<SleepGuard>,
     hotkey_controller: Option<HotkeyController>,
+    shortcut_test: Option<(Instant, Option<String>)>,
     capture: LiveCaptureSupervisor,
     facecam: Facecam,
     competing_recorders: Vec<CompetingRecorderSummary>,
@@ -320,6 +323,8 @@ impl DaemonState {
             active_game: None,
             game_history: Default::default(),
             game_in_foreground: false,
+            recent_slow_capture: None,
+            camera_stop_generation: 0,
             pause_recovery: Arc::new(AtomicBool::new(false)),
             last_game_seen_at: None,
             capture_target,
@@ -327,6 +332,7 @@ impl DaemonState {
             gpu,
             sleep_guard: None,
             hotkey_controller: None,
+            shortcut_test: None,
             capture,
             facecam: Facecam::default(),
             competing_recorders: Vec::new(),
@@ -484,17 +490,21 @@ impl DaemonState {
         // 2. Low-Disk Safety Brake (uses Option<u64> so 0 bytes free stays paused!)
         // Both the drive clips are saved to and the drive that holds the replay cache count: a
         // full system drive makes all of Windows stall.
-        let free = [probe.volume.as_ref(), probe.cache_volume.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.available_bytes)
-            .min();
-        if let Some(avail) = free {
+        let out = probe.volume.as_ref().and_then(|v| v.available_bytes);
+        let cache = probe.cache_volume.as_ref().and_then(|v| v.available_bytes);
+        if out.is_some() || cache.is_some() {
             let threshold_bytes =
                 u64::from(self.config.buffer.low_disk_threshold_gb) * 1024 * 1024 * 1024;
-            let now_low = avail < threshold_bytes;
+            // The temporary recording and its final MP4 coexist during
+            // remux. Keep the user's free-space floor on each volume.
+            let recording = self.session_dest_reservation.as_ref();
+            let game = recording.map_or(0, |_| self.capture.session_health().bytes);
+            let camera = recording
+                .and_then(|r| r.camera.as_ref())
+                .map_or(0, CameraWindow::spool_bytes);
+            let now_low = low_space(out, cache, threshold_bytes, game, camera);
             if now_low && !self.low_disk_paused {
-                warn!("Low-disk safety brake triggered ({avail} bytes free); pausing capture.");
+                warn!("Low disk while reserving space for the finished recording, pausing capture");
                 self.play_chime(ChimeKind::Warning);
             }
             if now_low != self.low_disk_paused {
@@ -609,8 +619,29 @@ impl DaemonState {
 
     fn tick_capture(&mut self) -> Option<DetachedRingChild> {
         let previous = self.capture.tick(self.game_in_foreground);
+        if self.game_in_foreground && !self.sensitive_paused {
+            let target = self.config.recording.fps.clamp(15, 240);
+            if let Some(actual) = self.capture.slow_delivery(target) {
+                self.recent_slow_capture = Some((Instant::now(), target, actual.round() as u32));
+            }
+        }
         self.sync_facecam();
         previous
+    }
+
+    fn detach_camera(&mut self) {
+        self.facecam.detach();
+        if let Some(res) = &mut self.session_dest_reservation {
+            if res
+                .camera
+                .as_ref()
+                .is_some_and(CameraWindow::failed_before_capture)
+            {
+                res.camera = None;
+            } else if let Some(camera) = &mut res.camera {
+                camera.seal();
+            }
+        }
     }
 
     fn sync_facecam(&mut self) {
@@ -682,6 +713,7 @@ impl DaemonState {
             .or_else(|| self.gpu.supported_codecs.first().copied());
 
         let delivery = self.capture.live_health();
+        let recording = self.capture.live_session_health();
         DaemonStatus {
             protocol_version: IPC_PROTOCOL_VERSION,
             daemon_version: DAEMON_BUILD_VERSION.to_string(),
@@ -706,6 +738,15 @@ impl DaemonState {
                 duplicated_frames: delivery.duplicated,
                 capture_stalled: delivery.stalled,
                 fps_measured: delivery.fps.is_some(),
+                recording_fps: recording.fps,
+                recording_stalled: recording.stalled,
+                recent_low_fps: self
+                    .recent_slow_capture
+                    .filter(|(when, target, _)| {
+                        when.elapsed() < Duration::from_secs(30)
+                            && *target == self.config.recording.fps
+                    })
+                    .map(|(_, _, fps)| fps),
                 avg_fps: delivery.fps.unwrap_or_default(),
                 encoder_load_pct: None,
                 active_encoder: active_enc,
@@ -736,10 +777,10 @@ impl DaemonState {
                 })
                 .or_else(|| self.voice_trigger_note.clone()),
             replay_enabled: self.replay_enabled,
-            facecam: self.facecam.status(
+            facecam: self.facecam.status_with_recording(
                 self.session_dest_reservation
                     .as_ref()
-                    .is_some_and(|r| r.camera.as_ref().is_some_and(CameraWindow::is_open)),
+                    .and_then(|r| r.camera.as_ref()),
             ),
             saves: self.saves.snapshot(),
             last_indexed_id: self.saves.last_indexed(),
@@ -762,6 +803,16 @@ impl DaemonState {
             } else {
                 None
             },
+            shortcut_states: self
+                .hotkey_controller
+                .as_ref()
+                .map(HotkeyController::states)
+                .unwrap_or_default(),
+            shortcut_test: self.shortcut_test.as_ref().and_then(|(until, combo)| {
+                until
+                    .checked_duration_since(Instant::now())
+                    .map(|t| (t.as_millis() as u64, combo.clone()))
+            }),
             voice_test: if self.privacy_mode || self.sensitive_paused {
                 None
             } else {
@@ -809,6 +860,12 @@ struct DestReservation {
     clock: Option<crate::audio_feed::MediaClock>,
     camera: Option<CameraWindow>,
     reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+}
+
+fn low_space(output: Option<u64>, cache: Option<u64>, floor: u64, game: u64, camera: u64) -> bool {
+    let reserve = game.saturating_add(camera);
+    let required = floor.saturating_add(reserve).saturating_add(reserve / 100);
+    output.is_some_and(|n| n < required) || cache.is_some_and(|n| n < floor)
 }
 
 impl Drop for DestReservation {
@@ -998,8 +1055,19 @@ fn index_saved_clip_detached(
         "stalled": delivery.stalled,
     });
     if let Some(camera) = camera {
+        if let Some(ticket) = ticket {
+            ticket.phase(SavePhase::FinishingFacecam);
+        }
         match camera.save(path, saved_at, duration_ms, cancel) {
-            Ok(Some(track)) => health["facecam"] = serde_json::json!(track),
+            Ok(Some(track)) => {
+                // Ignore normal startup / fragment rounding at the edges.
+                if track.offset_ms > 1000
+                    || track.offset_ms.saturating_add(track.duration_ms) < duration_ms - 1000
+                {
+                    health["facecam_partial"] = true.into();
+                }
+                health["facecam"] = serde_json::json!(track);
+            }
             error => {
                 if let Err(e) = error {
                     warn!("Could not save optional facecam layer: {e}");
@@ -1707,6 +1775,9 @@ async fn accept_replay(
         _job: JobGuard::acquire(&guard.in_flight_jobs),
         _saving: SavingInFlightGuard::acquire(),
         plan: ReplayPlan {
+            // Lease before post-roll so the camera ring cannot prune the
+            // start of a long reaction. Recheck consent at snapshot time.
+            camera_lease: guard.facecam.replay(cutoff, limit),
             saved_at: cutoff,
             game,
             limit,
@@ -1744,6 +1815,7 @@ async fn finish_replay(
 }
 
 struct ReplayPlan {
+    camera_lease: Option<CameraWindow>,
     saved_at: Instant,
     game: String,
     limit: u32,
@@ -1778,6 +1850,7 @@ async fn write_replay(
     ticket: &Arc<Ticket>,
 ) -> (IpcResponse, bool) {
     let ReplayPlan {
+        camera_lease,
         saved_at,
         game,
         limit,
@@ -1795,7 +1868,7 @@ async fn write_replay(
         }
     }
     ticket.phase(SavePhase::Preparing);
-    let (snap, cancel_remux, mut camera) = {
+    let (snap, cancel_remux, mut camera, measure) = {
         let guard = state.read().await;
         if ticket.canceled()
             || guard.shutting_down
@@ -1808,8 +1881,12 @@ async fn write_replay(
             guard.capture.remux_snapshot(),
             Arc::clone(&guard.cancel_remux),
             guard.facecam.replay(saved_at, limit),
+            guard.capture.replay_health_reader(),
         )
     };
+    // The snapshot now owns its own lease. A toggle or a display reset
+    // must never attach footage from a previous consent interval.
+    drop(camera_lease);
     let camera_origin = snap.media_clock_origin;
     let multiple_generations = snap.generations.len() > 1;
     let active_codec = snap.active_codec;
@@ -1828,7 +1905,7 @@ async fn write_replay(
         stage_remux_segments_with_timing(&snap, true, tail, target_media_end_secs)
     })
     .await;
-    let (stage_dir, segments, trim_tail_secs) = match staged_res {
+    let (stage_dir, segments, trim_tail_secs, delivery) = match staged_res {
         Ok(Ok(staged)) => {
             let trim_tail = match (target_media_end_secs, staged.last_segment_media_end_secs) {
                 (Some(target), Some(seg_end)) if seg_end > target => Some(seg_end - target),
@@ -1848,7 +1925,19 @@ async fn write_replay(
                     multiple_generations,
                 );
             }
-            (staged.stage_dir, staged.segments, trim_tail)
+            let end = camera_origin
+                .and_then(|origin| {
+                    origin.checked_add(
+                        Duration::try_from_secs_f64(staged.last_segment_media_end_secs?).ok()?,
+                    )
+                })
+                .map_or(saved_at, |t| saved_at.min(t));
+            let delivery = if multiple_generations && staged.last_segment_media_end_secs.is_none() {
+                Delivery::default()
+            } else {
+                measure(end, limit)
+            };
+            (staged.stage_dir, staged.segments, trim_tail, delivery)
         }
         Ok(Err(err)) => {
             state.read().await.play_chime(ChimeKind::Warning);
@@ -1872,7 +1961,7 @@ async fn write_replay(
         }
     };
 
-    let (raw_dest, reserved, w, h, fps, delivery, bookmarks) = {
+    let (raw_dest, reserved, w, h, fps, bookmarks) = {
         let mut guard = state.write().await;
         if guard.shutting_down || ticket.canceled() {
             drop(guard);
@@ -1908,7 +1997,6 @@ async fn write_replay(
             guard.config.recording.width,
             guard.config.recording.height,
             guard.config.recording.fps,
-            guard.capture.replay_health(),
             bookmarks,
         )
     };
@@ -2269,8 +2357,46 @@ async fn dispatch_request(
                 )
             }
         }
+        IpcRequest::StopCamera => {
+            let mut guard = state.write().await;
+            guard.camera_stop_generation = guard.camera_stop_generation.wrapping_add(1);
+            guard.config.facecam.replay = false;
+            guard.config.facecam.recording = false;
+            guard.detach_camera();
+            (
+                IpcResponse::Ack {
+                    message: "Camera stop requested.".into(),
+                },
+                false,
+            )
+        }
+        IpcRequest::RetryCamera => {
+            let mut guard = state.write().await;
+            if !guard.shutting_down && guard.facecam.failed() {
+                guard.detach_camera();
+                guard.sync_facecam();
+            }
+            (
+                IpcResponse::Ack {
+                    message: "Camera checked.".into(),
+                },
+                false,
+            )
+        }
+        IpcRequest::RefreshVoiceModel => {
+            let mut guard = state.write().await;
+            if !guard.shutting_down && guard.wake_listener.is_none() {
+                guard.apply_wake_word();
+            }
+            (
+                IpcResponse::Ack {
+                    message: "Voice model checked.".into(),
+                },
+                false,
+            )
+        }
         IpcRequest::ReloadConfig => {
-            let (cfg_path, _probe_job, cancel_probe) = {
+            let (cfg_path, _probe_job, cancel_probe, stop_generation) = {
                 let guard = state.read().await;
                 if guard.shutting_down {
                     return (
@@ -2285,6 +2411,7 @@ async fn dispatch_request(
                     guard.config_path.clone(),
                     JobGuard::acquire(&guard.in_flight_jobs),
                     Arc::clone(&guard.cancel_snapshots),
+                    guard.camera_stop_generation,
                 )
             };
             let loaded = tokio::task::spawn_blocking(move || {
@@ -2299,7 +2426,7 @@ async fn dispatch_request(
                 (cfg, mons, preprobed)
             })
             .await;
-            let Ok((Ok(cfg), mons, preprobed)) = loaded else {
+            let Ok((Ok(mut cfg), mons, preprobed)) = loaded else {
                 let msg = match loaded {
                     Ok((Err(e), _, _)) => e.to_string(),
                     Err(e) => e.to_string(),
@@ -2324,7 +2451,19 @@ async fn dispatch_request(
                         false,
                     );
                 }
-                guard.voice_since = Instant::now();
+                // An older reload can finish probing monitors after a camera
+                // stop. Don't reopen a device on the strength of its stale copy.
+                if stop_generation != guard.camera_stop_generation {
+                    cfg.facecam = guard.config.facecam.clone();
+                }
+                let voice_changed = guard.privacy_mode != cfg.audio.privacy_mode_active
+                    || guard.config.audio.mic_device_id != cfg.audio.mic_device_id
+                    || guard.config.ai.wake_word_enabled != cfg.ai.wake_word_enabled
+                    || guard.config.ai.wake_word_phrase != cfg.ai.wake_word_phrase
+                    || guard.config.hotkeys.commands != cfg.hotkeys.commands;
+                if voice_changed || guard.replay_enabled != cfg.buffer.enabled {
+                    guard.voice_since = Instant::now();
+                }
                 if guard.replay_enabled != cfg.buffer.enabled {
                     guard.replay_boundary = Some(guard.voice_since);
                     guard.saves.interrupt(false);
@@ -2339,8 +2478,10 @@ async fn dispatch_request(
                 crate::audio_feed::set_voice_apps(cfg.audio.voice_apps.clone());
                 guard.capture_target = cfg.recording.capture_target.clone();
                 guard.monitors_cached = mons;
-                if let Some(ref hk) = guard.hotkey_controller {
-                    hk.reload(cfg.hotkeys.clone());
+                if guard.config.hotkeys != cfg.hotkeys {
+                    if let Some(ref hk) = guard.hotkey_controller {
+                        hk.reload(cfg.hotkeys.clone());
+                    }
                 }
                 let gpu = guard.gpu.clone();
                 let mons_cached = guard.monitors_cached.clone();
@@ -2358,22 +2499,13 @@ async fn dispatch_request(
                     guard.recorder_state = RecorderState::Buffering;
                 }
                 if guard.config.facecam.device != cfg.facecam.device || guard.facecam.failed() {
-                    guard.facecam = Facecam::default();
-                    if let Some(res) = &mut guard.session_dest_reservation {
-                        if res
-                            .camera
-                            .as_ref()
-                            .is_some_and(CameraWindow::failed_before_capture)
-                        {
-                            res.camera = None;
-                        } else if let Some(camera) = &mut res.camera {
-                            camera.seal();
-                        }
-                    }
+                    guard.detach_camera();
                 }
                 guard.config = cfg;
                 guard.sync_facecam();
-                guard.apply_wake_word();
+                if voice_changed || guard.wake_listener.is_none() {
+                    guard.apply_wake_word();
+                }
                 let job = (prev.is_some() || paused_child.is_some())
                     .then(|| JobGuard::acquire(&guard.in_flight_jobs));
                 (prev, paused_child, job)
@@ -2612,6 +2744,16 @@ async fn dispatch_request(
                 false,
             )
         }
+        IpcRequest::TestShortcuts { active } => {
+            state.write().await.shortcut_test =
+                active.then(|| (Instant::now() + Duration::from_secs(10), None));
+            (
+                IpcResponse::Ack {
+                    message: "OK".into(),
+                },
+                false,
+            )
+        }
         IpcRequest::TestVoice => {
             let mut guard = state.write().await;
             if let Some(listener) = guard.wake_listener.as_ref().filter(|_| {
@@ -2780,7 +2922,7 @@ async fn dispatch_request(
                     raw_dest: PathBuf,
                     reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
                     game: String,
-                    profile: Option<CaptureProfile>,
+                    profile: crate::capture_engine::SessionSource,
                     config: Box<AppConfig>,
                     gpu: GpuCapabilities,
                     monitors: Vec<MonitorInfo>,
@@ -2882,7 +3024,13 @@ async fn dispatch_request(
                         // On macOS, ScreenCaptureKit (`SLSDisplayStreamCreateProxying`) stalls when
                         // two AVFoundation screen captures from the same app bundle run at once;
                         // pause and release the ring capture before spawning the session recorder.
-                        let profile = guard.capture.active_profile().cloned();
+                        let profile = crate::capture_engine::SessionSource {
+                            profile: guard.capture.active_profile().cloned(),
+                            replay_dir: guard
+                                .capture
+                                .ring_running()
+                                .then(|| guard.capture.ring_dir().to_path_buf()),
+                        };
                         let ring_child_to_stop = if cfg!(target_os = "macos") {
                             guard.saves.interrupt(false);
                             guard.replay_boundary = Some(Instant::now());
@@ -2952,7 +3100,7 @@ async fn dispatch_request(
                                     "Close the private window before recording.".to_string()
                                 );
                             }
-                            let (handle, clock) = spawn_session_recording_off_lock(
+                            let (handle, clock, shared) = spawn_session_recording_off_lock(
                                 dest_res.path.clone(),
                                 game,
                                 profile,
@@ -2961,8 +3109,8 @@ async fn dispatch_request(
                                 &monitors,
                                 &preprobed,
                             )?;
-                            dest_res.clock = Some(clock);
-                            Some(handle)
+                            dest_res.clock = Some(clock.clone());
+                            Some((handle, shared.map(|sig| (sig, clock))))
                         };
                         let sleep_guard =
                             SleepGuard::acquire(prevent_sleep, "TruongClips active recording");
@@ -3027,27 +3175,35 @@ async fn dispatch_request(
                                     )
                                 },
                             ))
-                        } else if let Some(h) = handle {
-                            if let Err(dup) = guard.capture.install_session_recording(h) {
-                                Some((
-                                    Some(*dup),
+                        } else if let Some((h, shared)) = handle {
+                            match guard.capture.install_session_recording(h, shared) {
+                                Err(dup) => Some((
+                                    Some((*dup, None)),
                                     sleep_guard,
                                     dest_res,
                                     (
                                         "session_start_failed",
                                         "A full-session recording is already active.",
                                     ),
-                                ))
-                            } else {
-                                guard.session_started = Some(Instant::now());
-                                guard.saves.disarm();
-                                guard.recorder_state = RecorderState::RecordingSession;
-                                guard.session_dest_reservation = Some(dest_res);
-                                guard.sync_facecam();
-                                guard.sleep_guard = Some(sleep_guard);
-                                guard.play_chime(ChimeKind::RecordingStarted);
-                                drop(start_guard.take());
-                                None
+                                )),
+                                Ok(old) => {
+                                    if let Some(old) = old {
+                                        let job = JobGuard::acquire(&guard.in_flight_jobs);
+                                        tokio::task::spawn_blocking(move || {
+                                            let _job = job;
+                                            old.stop_blocking();
+                                        });
+                                    }
+                                    guard.session_started = Some(Instant::now());
+                                    guard.saves.disarm();
+                                    guard.recorder_state = RecorderState::RecordingSession;
+                                    guard.session_dest_reservation = Some(dest_res);
+                                    guard.sync_facecam();
+                                    guard.sleep_guard = Some(sleep_guard);
+                                    guard.play_chime(ChimeKind::RecordingStarted);
+                                    drop(start_guard.take());
+                                    None
+                                }
                             }
                         } else {
                             guard.session_started = Some(Instant::now());
@@ -3064,7 +3220,7 @@ async fn dispatch_request(
 
                     if let Some((handle_opt, sg, res_guard, (code, msg))) = abort_payload {
                         let _ = tokio::task::spawn_blocking(move || {
-                            if let Some((child, temp_mkv, _, _)) = handle_opt {
+                            if let Some(((child, temp_mkv, _, _), _)) = handle_opt {
                                 stop_child_blocking(child);
                                 let _ = std::fs::remove_file(&temp_mkv);
                             }
@@ -3426,11 +3582,46 @@ async fn handle_connection<S>(
     }
 }
 
+/// Test only already bound shortcuts. Never retain keystrokes or suppress voice commands.
+fn test_shortcut(state: &mut DaemonState, action: HotkeyAction) -> bool {
+    let Some((until, result)) = state.shortcut_test.as_mut() else {
+        return false;
+    };
+    if *until <= Instant::now() {
+        state.shortcut_test = None;
+        return false;
+    }
+    let h = &state.config.hotkeys;
+    let combo = match action {
+        HotkeyAction::SaveReplay => &h.save_replay,
+        HotkeyAction::ToggleRecording => &h.toggle_recording,
+        HotkeyAction::DropBookmark => &h.drop_bookmark,
+        HotkeyAction::TogglePrivacyMode => &h.toggle_privacy_mode,
+        HotkeyAction::Command {
+            index,
+            voice_at: None,
+            ..
+        } => {
+            let Some(command) = h.commands.get(index) else {
+                return true;
+            };
+            &command.shortcut
+        }
+        _ => return false,
+    };
+    *result = Some(combo.clone());
+    true
+}
+
 async fn handle_hotkey(
     state: &Arc<RwLock<DaemonState>>,
     action: HotkeyAction,
     session_slot: &Arc<Semaphore>,
 ) {
+    let testing = state.read().await.shortcut_test.is_some();
+    if testing && test_shortcut(&mut *state.write().await, action) {
+        return;
+    }
     let mut at = Instant::now();
     let mut voice = false;
     let mut custom = None;
@@ -4257,6 +4448,41 @@ mod tests {
     use truongclips_core::{read_frame, write_frame};
 
     #[tokio::test]
+    async fn camera_stop_does_not_probe_storage_or_stop_other_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut cfg = AppConfig::default();
+        cfg.buffer.cache_dir = Some(dir.path().join("ring"));
+        cfg.save_atomic(&path).unwrap();
+        let mut st = DaemonState::new(path);
+        st.config.output_dir = dir.path().join("no-longer-mounted");
+        st.config.facecam.replay = true;
+        st.config.facecam.recording = true;
+        st.recorder_state = RecorderState::RecordingSession;
+        let before = st.voice_since;
+        let state = Arc::new(RwLock::new(st));
+        for _ in 0..2 {
+            let (result, shutdown) = dispatch_request(&state, IpcRequest::StopCamera).await;
+            assert!(matches!(result, IpcResponse::Ack { .. }) && !shutdown);
+            let guard = state.read().await;
+            assert!(!guard.config.facecam.replay && !guard.config.facecam.recording);
+            assert_eq!(guard.recorder_state, RecorderState::RecordingSession);
+            assert_eq!(guard.voice_since, before);
+            assert!(!guard.config.output_dir.exists());
+        }
+    }
+
+    #[test]
+    fn output_reserves_space_for_game_and_camera_without_charging_a_separate_cache() {
+        assert!(!low_space(Some(1000), Some(101), 100, 700, 100));
+        assert!(low_space(Some(900), Some(101), 100, 700, 100));
+        assert!(!low_space(Some(900), None, 100, 700, 0));
+        assert!(low_space(Some(1000), Some(99), 100, 0, 0));
+        assert!(low_space(Some(0), None, 100, 0, 0));
+        assert!(low_space(None, Some(0), 100, 0, 0));
+    }
+
+    #[tokio::test]
     async fn stale_commands_cannot_cross_settings_privacy_or_session_boundaries() {
         let root = std::env::temp_dir().join(format!("tc-controls-{}", uuid::Uuid::new_v4()));
         let config_path = root.join("settings.json");
@@ -4291,8 +4517,25 @@ mod tests {
             offset: false,
             voice_at: Some(at),
         };
+        st.shortcut_test = Some((at + Duration::from_secs(10), None));
+        assert!(!test_shortcut(&mut st, spoken));
+        assert!(test_shortcut(&mut st, HotkeyAction::SaveReplay));
+        assert_eq!(
+            st.shortcut_test.as_ref().unwrap().1.as_ref().unwrap(),
+            &st.config.hotkeys.save_replay
+        );
         let state = Arc::new(RwLock::new(st));
         let slot = Arc::new(Semaphore::new(1));
+        handle_hotkey(&state, now, &slot).await;
+        {
+            let mut guard = state.write().await;
+            assert!(guard.session_bookmarks.is_empty());
+            assert_eq!(
+                guard.shortcut_test.as_ref().unwrap().1.as_deref(),
+                Some("Alt+F6")
+            );
+            guard.shortcut_test = Some((at, None));
+        }
         handle_hotkey(&state, now, &slot).await;
         {
             let mut st = state.write().await;

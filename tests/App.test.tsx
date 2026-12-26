@@ -35,6 +35,7 @@ const sampleClip = {
 
 describe('TruongClips Studio Shell', () => {
   beforeEach(() => {
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
     window.localStorage.removeItem('truongclips.clips.seen.v1');
     useStudioStore.setState({
       activeView: 'library',
@@ -61,6 +62,7 @@ describe('TruongClips Studio Shell', () => {
       whisperModels: [],
       hydrate: vi.fn().mockResolvedValue(undefined),
     });
+    return () => canvas.mockRestore();
   });
 
   it('renders Codex Dark shell with primary navigation and empty clip library', async () => {
@@ -86,16 +88,14 @@ describe('TruongClips Studio Shell', () => {
     expect(screen.getByText('Discord 10 MB')).toBeInTheDocument();
     expect(screen.getByText('Vertical (Center)')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Generate/i })).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: 'Caption font' })).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: 'Caption engine' })).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: 'Caption accuracy tier' })).toBeInTheDocument();
-
-    // Switching Caption font persists selection and switching engine to Parakeet updates tier details
-    fireEvent.click(screen.getByRole('combobox', { name: 'Caption font' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Bold Impact' }));
-    fireEvent.click(screen.getByRole('combobox', { name: 'Caption engine' }));
-    fireEvent.click(screen.getByRole('option', { name: 'NVIDIA Parakeet' }));
-    expect(screen.getByText('NVIDIA Parakeet · Balanced')).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Audio track for captions' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Caption font')).toBeNull();
+    expect(screen.queryByLabelText('Caption engine')).toBeNull();
+    fireEvent.click(screen.getByText('Advanced'));
+    fireEvent.click(screen.getByRole('combobox', { name: 'Caption model' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Parakeet · Most accurate' }));
+    expect(screen.getByText('25 languages')).toBeInTheDocument();
+    expect(screen.getByText(/Download & generate · 465 MB/i)).toBeInTheDocument();
   });
 
   it('holds new thumbnail work while a game is in front and resumes on return', async () => {
@@ -225,12 +225,16 @@ describe('TruongClips Studio Shell', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Settings' })).toBeInTheDocument();
     });
-    expect(screen.getByText('Alt+F10')).toBeInTheDocument();
+
     expect(screen.getByText('HDR display color')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /commands & shortcuts|facecam ↓/i })).toBeNull();
     expect(screen.queryByText('All changes saved')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Commands' }));
+    expect(screen.getByText('Alt+F10')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Storage' }));
+    expect(screen.getByText('Replay cache')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'App' }));
     expect(screen.getByText('Keep running in system tray when closed')).toBeInTheDocument();
-    expect(screen.getByText('Replay Buffer & Cache')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Save backup/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Restore from backup/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Check for Updates/i })).toBeInTheDocument();
@@ -325,8 +329,8 @@ describe('TruongClips Studio Shell', () => {
     await waitFor(() => {
       expect(screen.getByText('Zoom')).toBeInTheDocument();
     });
-    expect(screen.getByLabelText('Caption font')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Import Font/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Caption font')).toBeNull();
+    expect(screen.getByRole('button', { name: /generate/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Export Clip/i })).toBeInTheDocument();
     fireEvent.click(screen.getByText('Zoom'));
     expect(screen.getByText(/Zoom Level/i)).toBeInTheDocument();
@@ -336,7 +340,8 @@ describe('TruongClips Studio Shell', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Remove cut 1' }));
     expect(screen.queryByRole('button', { name: 'Remove cut 1' })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Trim File/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Clip options' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Trim File/i }));
     expect(screen.getByText('Trim the original file?')).toBeInTheDocument();
   });
 
@@ -345,6 +350,8 @@ describe('TruongClips Studio Shell', () => {
       clips: [sampleClip, { ...sampleClip, id: 'clip-2', game_name: 'CS2' }],
     });
     render(<App />);
+    expect(screen.queryByLabelText('Select Valorant')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }));
     fireEvent.click(screen.getByLabelText('Select Valorant'));
     fireEvent.click(screen.getByLabelText('Select CS2'));
     await waitFor(() => {
@@ -421,9 +428,11 @@ describe('TruongClips Studio Shell', () => {
   it('offers the voice phrase and voice chat app separation in Settings', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Commands' }));
     await waitFor(() => {
       expect(screen.getByText('Voice activation')).toBeInTheDocument();
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Audio & camera' }));
     expect(screen.getByLabelText('Voice chat apps (separate track)')).toBeInTheDocument();
   });
 
@@ -554,7 +563,13 @@ describe('TruongClips Studio Shell', () => {
     expect(screen.getByText('Muted')).toBeInTheDocument();
 
     // Rename clip inline from Library card -> shows custom title + source app pill
-    fireEvent.click(screen.getByRole('button', { name: 'Rename Valorant' }));
+    expect(screen.getByRole('button', { name: 'Edit Valorant' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Move to Recently Deleted')).toBeNull();
+    fireEvent.contextMenu(screen.getByText('Valorant', { selector: 'strong' }));
+    expect(screen.getByRole('menuitem', { name: 'Move to Recently Deleted' })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+    fireEvent.click(screen.getByRole('button', { name: 'More options for Valorant' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
     const input = screen.getByLabelText('Clip name');
     fireEvent.change(input, { target: { value: 'Clutch Ace' } });
     fireEvent.keyDown(input, { key: 'Enter' });

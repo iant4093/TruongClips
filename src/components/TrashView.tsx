@@ -1,3 +1,4 @@
+import { cameraTrack } from '../lib/framing';
 import React, { useEffect, useState } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
 import * as api from '../lib/tauri';
@@ -34,6 +35,13 @@ export const TrashView: React.FC = () => {
     }
   };
 
+  const hasCamera =
+    !!confirmAction &&
+    trashedClips.some(
+      (c) =>
+        (confirmAction.kind === 'all' || c.id === confirmAction.clipId) &&
+        !!cameraTrack(c.health_json),
+    );
   const handleConfirm = async () => {
     if (!confirmAction || busy) return;
     const target = confirmAction;
@@ -48,7 +56,7 @@ export const TrashView: React.FC = () => {
         if (deleted) {
           pushToast(
             'info',
-            removeDisk ? 'Clip deleted.' : 'Removed from TruongClips. The file is still on disk.',
+            removeDisk ? 'Clip deleted.' : 'Removed from TruongClips. Files kept on disk.',
           );
         } else {
           pushToast('info', 'That clip is already gone.');
@@ -160,7 +168,13 @@ export const TrashView: React.FC = () => {
                 checked={deleteFilesOnDisk}
                 onChange={(e) => setDeleteFilesOnDisk(e.target.checked)}
               />
-              <span>Also delete the video file</span>
+              <span>
+                {hasCamera
+                  ? 'Delete gameplay and facecam files'
+                  : confirmAction.kind === 'all'
+                    ? 'Also delete video files'
+                    : 'Also delete the video file'}
+              </span>
             </label>
             <div className="confirm-actions">
               <button

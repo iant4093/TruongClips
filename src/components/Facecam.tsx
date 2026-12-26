@@ -403,68 +403,70 @@ export function FacecamControls({
               Mirror
             </button>
           </div>
-          {editing ? (
-            <div className="crop-numbers">
-              <PixelField
-                group="Facecam"
-                name="Width"
-                value={box.width}
-                onChange={(v) => resize(v)}
-              />
-              <PixelField
-                group="Facecam"
-                name="Height"
-                value={box.height}
-                onChange={(v) => resize((v * 16) / 9)}
-              />
-              <PixelField
-                group="Facecam"
-                name="Left"
-                value={box.x}
-                onChange={(v) => onChange(placeCamera(value, size, v, box.y))}
-              />
-              <PixelField
-                group="Facecam"
-                name="Top"
-                value={box.y}
-                onChange={(v) => onChange(placeCamera(value, size, box.x, v))}
-              />
+          <label className="cam-range">
+            <span>Size</span>
+            <input
+              className="studio-range"
+              type="range"
+              min={10}
+              max={60}
+              disabled={disabled}
+              aria-label="Facecam size"
+              value={Math.round(value.width * 100)}
+              onChange={(e) => patch({ width: Number(e.target.value) / 100 })}
+            />
+            <span>{Math.round(value.width * 100)}%</span>
+          </label>
+          <details className="inspector-more">
+            <summary>Fine tune</summary>
+            <div className="stack-md">
+              <div className="crop-numbers">
+                <PixelField
+                  group="Facecam"
+                  name="Width"
+                  value={box.width}
+                  onChange={(v) => resize(v)}
+                />
+                <PixelField
+                  group="Facecam"
+                  name="Height"
+                  value={box.height}
+                  onChange={(v) => resize((v * 16) / 9)}
+                />
+                <PixelField
+                  group="Facecam"
+                  name="Left"
+                  value={box.x}
+                  onChange={(v) => onChange(placeCamera(value, size, v, box.y))}
+                />
+                <PixelField
+                  group="Facecam"
+                  name="Top"
+                  value={box.y}
+                  onChange={(v) => onChange(placeCamera(value, size, box.x, v))}
+                />
+              </div>
+              {!compact && (
+                <label className="cam-range" title="Positive values delay the camera">
+                  <span>Sync</span>
+                  <input
+                    className="studio-range"
+                    type="range"
+                    min={-2000}
+                    max={2000}
+                    step={10}
+                    aria-label="Facecam sync"
+                    value={value.sync_ms}
+                    onChange={(e) => patch({ sync_ms: Number(e.target.value) })}
+                  />
+                  <span>
+                    {value.sync_ms > 0 ? '+' : ''}
+                    {value.sync_ms} ms
+                  </span>
+                </label>
+              )}
             </div>
-          ) : (
-            <label className="cam-range">
-              <span>Size</span>
-              <input
-                className="studio-range"
-                type="range"
-                min={10}
-                max={60}
-                disabled={disabled}
-                aria-label="Facecam size"
-                value={Math.round(value.width * 100)}
-                onChange={(e) => patch({ width: Number(e.target.value) / 100 })}
-              />
-              <span>{Math.round(value.width * 100)}%</span>
-            </label>
-          )}
-          {!compact && (
-            <label className="cam-range" title="Positive values delay the camera">
-              <span>Sync</span>
-              <input
-                className="studio-range"
-                type="range"
-                min={-2000}
-                max={2000}
-                step={10}
-                aria-label="Facecam sync"
-                value={value.sync_ms}
-                onChange={(e) => patch({ sync_ms: Number(e.target.value) })}
-              />
-              <span>
-                {value.sync_ms > 0 ? '+' : ''}
-                {value.sync_ms} ms
-              </span>
-            </label>
-          )}
+          </details>{' '}
           {hdr && <div className="muted">Exports with facecam use SDR.</div>}
         </>
       )}

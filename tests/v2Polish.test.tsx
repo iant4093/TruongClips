@@ -1,0 +1,335 @@
+import { mockConvertFileSrc } from '@tauri-apps/api/mocks';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { EditorView } from '../src/components/EditorView';
+import { LiveBufferView } from '../src/components/LiveBufferView';
+import { SettingsView } from '../src/components/SettingsView';
+import { useStudioStore } from '../src/store/useStudioStore';
+import {
+  sourcePreview,
+  hasExcludedSpeech,
+  discordSize,
+  rememberDiscordSize,
+} from '../src/lib/shareOptions';
+import { defaultEdit } from '../src/lib/clipEdit';
+import type {
+  AppConfig,
+  ClipTrackMeta,
+  ClipRecord,
+  DaemonStatus,
+  WhisperModelSpec,
+} from '../src/types/ipc';
+import { mockCommands, resetTauriMock } from './tauriMock';
+
+const tracks = ['mix', 'game', 'mic', 'voice', 'system_other'].map((role, index) => ({
+  index,
+  role,
+  label: ['Mix', 'Game', 'Microphone', 'Voice chat', 'Other'][index],
+})) as ClipTrackMeta[];
+const config = {
+  audio: { voice_apps: ['Discord'] },
+  buffer: { duration_secs: 60, low_disk_threshold_gb: 5 },
+  daemon: {},
+  recording: { fps: 60, hdr_auto_tonemap: true, width: 2560, height: 1440, cqp: 16 },
+  ai: { whisper_model: 'small.en', wake_word_phrase: 'Clip that', wake_word_enabled: true },
+  hotkeys: {
+    save_replay: 'Alt+F10',
+    toggle_recording: 'Alt+F9',
+    drop_bookmark: 'Alt+F8',
+    toggle_privacy_mode: 'Alt+M',
+  },
+  facecam: { device: { id: 'usb', name: 'USB' }, recording: false, replay: false },
+  export: { discord_default_target_mb: 25 },
+} as AppConfig;
+const clip = {
+  id: 'one',
+  file_path: 'gameplay.mp4',
+  game_name: 'Game',
+  duration_ms: 12000,
+  width: 1920,
+  height: 1080,
+  file_size_bytes: 5000,
+  fps: 60,
+  codec: 'h264',
+  health_json: '{}',
+  tracks_json: JSON.stringify(tracks),
+} as ClipRecord;
+const status = {
+  state: 'recording_session',
+  replay_enabled: true,
+  capture_target: { kind: 'active_game_or_display' },
+  facecam: { state: 'live', replay: true, recording: true, input_fps: 30, spool_bytes: 4096 },
+  buffer: { buffered_secs: 35, target_secs: 60, disk_bytes: 200000 },
+  health: { avg_fps: 58.9, fps_measured: true, recording_fps: 59.7, active_encoder: 'nvenc' },
+  gpu: { adapter_name: 'GPU' },
+  shortcut_states: { 'Alt+F10': 'fallback', 'Alt+M': 'registered' },
+} as unknown as DaemonStatus;
+beforeEach(() => {
+  localStorage.clear();
+  mockConvertFileSrc('windows');
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  useStudioStore.setState({
+    daemonConnected: true,
+    config,
+    daemonStatus: status,
+    selectedClipId: 'one',
+    clips: [clip],
+    whisperModels: [
+      { id: 'small.en', label: 'Whisper', size_mb: 480, installed: true },
+      { id: 'parakeet-tdt-0.6b-v3', label: 'Parakeet', size_mb: 465, installed: true },
+    ] as WhisperModelSpec[],
+    refreshDaemon: vi.fn().mockResolvedValue(undefined),
+    pushToast: vi.fn(),
+  });
+});
+afterEach(async () => {
+  await resetTauriMock();
+  vi.restoreAllMocks();
+  useStudioStore.setState(useStudioStore.getInitialState(), true);
+});
+
+const button = (name: string | RegExp) => screen.getByRole('button', { name });
+const line = (text: string) => ({ id: 42, start_ms: 500, end_ms: 1500, text });
+function editor(generate: (payload: Record<string, unknown>) => unknown, read?: () => unknown) {
+  let saved = [line('Corrected')];
+  const calls = mockCommands({
+    get_clip_edit: () => null,
+    list_bookmarks: () => [],
+    list_custom_caption_fonts: () => [],
+    clip_thumbnail: () => null,
+    get_transcript: read ?? (() => ({ segments_json: JSON.stringify(saved) })),
+    generate_captions: generate,
+    save_transcript: ({ segments }) => {
+      saved = segments as typeof saved;
+      return null;
+    },
+    save_clip_edit: () => null,
+    set_caption_model: () => null,
+    cancel_captions: () => true,
+  });
+  const view = render(<EditorView />);
+  return { calls, view, transcript: () => saved };
+}
+
+it('keeps corrections on silence, failure and rejection, then saves an undo across reopening', async () => {
+  const generate = vi
+    .fn()
+    .mockResolvedValueOnce([])
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValue([line('Replacement')]);
+  const { calls, view, transcript } = editor(generate);
+  expect(await screen.findByDisplayValue('Corrected')).toBeEnabled();
+  fireEvent.click(screen.getByText('Style', { selector: 'summary' }));
+  fireEvent.click(screen.getByLabelText('Caption font'));
+  expect(screen.getByRole('option', { name: /Import font/i })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('option', { name: 'Bold Impact' }));
+  fireEvent.click(screen.getByText('Advanced', { selector: 'summary' }));
+  fireEvent.click(screen.getByLabelText('Caption model'));
+  fireEvent.click(screen.getByRole('option', { name: 'Parakeet · Most accurate' }));
+  await waitFor(() =>
+    expect(calls).toContainEqual(['set_caption_model', { modelId: 'parakeet-tdt-0.6b-v3' }]),
+  );
+  expect(calls.some(([n]) => n === 'update_config')).toBe(false);
+  fireEvent.click(screen.getByLabelText('Audio track for captions'));
+  fireEvent.click(screen.getByRole('option', { name: 'Voice chat' }));
+  fireEvent.click(button(/Regenerate/));
+  expect(await screen.findByText(/No speech found/)).toBeInTheDocument();
+  expect(generate.mock.calls[0][0]).toMatchObject({
+    trackIndex: 3,
+    modelId: 'parakeet-tdt-0.6b-v3',
+  });
+  fireEvent.click(button(/Regenerate/));
+  await waitFor(() =>
+    expect(useStudioStore.getState().pushToast).toHaveBeenCalledWith(
+      'error',
+      expect.stringContaining('offline'),
+    ),
+  );
+  expect(screen.getByDisplayValue('Corrected')).toBeEnabled();
+  fireEvent.click(button(/Regenerate/));
+  fireEvent.click(await screen.findByText('Keep current'));
+  expect(screen.getByDisplayValue('Corrected')).toBeEnabled();
+  expect(calls.some(([name]) => name === 'save_transcript')).toBe(false);
+  fireEvent.click(button(/Regenerate/));
+  fireEvent.click(await screen.findByText('Replace'));
+  await waitFor(() => expect(transcript()[0].text).toBe('Replacement'), { timeout: 4000 });
+  fireEvent.click(button('Undo replacement'));
+  await waitFor(() => expect(transcript()[0].text).toBe('Corrected'), { timeout: 4000 });
+  view.unmount();
+  render(<EditorView />);
+  expect(await screen.findByDisplayValue('Corrected')).toBeEnabled();
+  expect(screen.getByLabelText('Audio track for captions')).toHaveTextContent('Voice chat');
+}, 16000);
+
+it('cancels just this caption job and ignores a late recognition result', async () => {
+  let finish!: (v: unknown) => void;
+  const { calls } = editor(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  await screen.findByDisplayValue('Corrected');
+  fireEvent.click(button(/Regenerate/));
+  await waitFor(() => expect(calls.some(([n]) => n === 'generate_captions')).toBe(true));
+  const req = calls.find(([n]) => n === 'generate_captions')![1] as { requestId: string };
+  fireEvent.click(button('Cancel'));
+  await waitFor(() =>
+    expect(calls).toContainEqual(['cancel_captions', { requestId: req.requestId }]),
+  );
+  await act(async () => finish([line('Late')]));
+  expect(screen.getByDisplayValue('Corrected')).toBeEnabled();
+  expect(screen.queryByText('Replace')).toBeNull();
+  expect(calls.some(([n]) => n === 'save_transcript')).toBe(false);
+});
+
+it('avoids overwriting a transcript when the DB read fails', async () => {
+  const { calls, view } = editor(
+    () => [],
+    () => {
+      throw Error('DB busy');
+    },
+  );
+  expect(await screen.findByText(/load your saved captions/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /Generate captions/i })).toBeNull();
+  view.unmount();
+  expect(calls.some(([n]) => n === 'save_transcript')).toBe(false);
+});
+
+it('separates apply, retry and shortcut testing from draft changes', async () => {
+  const calls = mockCommands({ retry_camera: () => null, capture_control: () => null });
+  useStudioStore.setState({
+    daemonStatus: { ...status, facecam: { ...status.facecam!, state: 'unavailable' } },
+  });
+  render(<SettingsView />);
+  fireEvent.click(button('Audio & camera'));
+  const field = screen.getByLabelText('Voice chat apps (separate track)');
+  fireEvent.change(field, { target: { value: 'Discord, TeamSpeak' } });
+  fireEvent.click(button('Retry'));
+  await waitFor(() => expect(calls.some(([n]) => n === 'retry_camera')).toBe(true));
+  expect(screen.getByDisplayValue('Discord, TeamSpeak')).toBeInTheDocument();
+  fireEvent.click(button('Commands'));
+  expect(screen.getByText('Fallback only')).toBeInTheDocument();
+  fireEvent.click(button('Test shortcuts'));
+  await waitFor(() => expect(calls.some(([n]) => n === 'capture_control')).toBe(true));
+  act(() =>
+    useStudioStore.setState({ daemonStatus: { ...status, shortcut_test: [9000, 'Alt+F10'] } }),
+  );
+  expect(screen.getByText('Alt+F10 detected')).toBeInTheDocument();
+  fireEvent.click(button('End test'));
+  act(() => useStudioStore.setState({ daemonStatus: status }));
+  await waitFor(() => expect(button('Alt+F10')).toBeEnabled());
+  fireEvent.click(button('Alt+F10'));
+  fireEvent.keyDown(window, { key: 'F5', code: 'F5', altKey: true });
+  expect(button('Alt+F5')).toBeInTheDocument();
+  expect(button('Test shortcuts')).toBeDisabled();
+  expect(calls.some(([n]) => n === 'update_config')).toBe(false);
+  fireEvent.click(button('Revert'));
+  expect(button('Alt+F10')).toBeInTheDocument();
+  fireEvent.click(button('Audio & camera'));
+  expect(screen.getByDisplayValue('Discord')).toBeInTheDocument();
+});
+
+it('keeps Stop visible despite disabled preferences, a delayed stop and an unavailable service', async () => {
+  const calls = mockCommands({
+    stop_camera: () => {
+      throw new Error('Shutdown pending');
+    },
+    get_config: () => config,
+  });
+  render(<LiveBufferView />);
+  expect(screen.getByText('58.9 fps')).toBeInTheDocument();
+  expect(screen.getByText('59.7 fps')).toBeInTheDocument();
+  fireEvent.click(button('Retry camera stop'));
+  await waitFor(() => expect(calls.some(([n]) => n === 'stop_camera')).toBe(true));
+  await waitFor(() => expect(button('Retry camera stop')).toBeEnabled());
+  expect(calls.some(([n]) => n === 'update_config')).toBe(false);
+  act(() =>
+    useStudioStore.setState({
+      daemonStatus: { ...status, facecam: { ...status.facecam!, state: 'stopping' } },
+    }),
+  );
+  expect(screen.getByText('Stopping camera…')).toBeInTheDocument();
+  act(() =>
+    useStudioStore.setState({
+      daemonStatus: null,
+      daemonConnected: false,
+      cameraUnconfirmed: true,
+    }),
+  );
+  expect(screen.getByText('Camera status unknown')).toBeInTheDocument();
+  expect(button('Retry camera stop')).toBeEnabled();
+  act(() =>
+    useStudioStore.setState({
+      daemonStatus: {
+        ...status,
+        facecam: { ...status.facecam!, state: 'off', recording: false, replay: false },
+      },
+      cameraUnconfirmed: false,
+      daemonConnected: true,
+    }),
+  );
+  expect(screen.queryByRole('button', { name: /camera stop/i })).toBeNull();
+});
+
+it('plays unmodified sources, requires a render for cuts, HDR, custom mixes and subtitles', () => {
+  const plan = defaultEdit(10000, tracks);
+  expect(sourcePreview(plan, tracks, false)).toBe('audio');
+  expect(hasExcludedSpeech(plan, tracks)).toBe(false);
+  expect(sourcePreview(plan, tracks, true)).toBeNull();
+  expect(sourcePreview({ ...plan, burn_captions: true }, tracks, false)).toBeNull();
+  expect(
+    sourcePreview({ ...plan, middle_cuts: [{ start_ms: 2000, end_ms: 2500 }] }, tracks, false),
+  ).toBeNull();
+  plan.tracks[2].muted = true;
+  expect(hasExcludedSpeech(plan, tracks)).toBe(true);
+  expect(sourcePreview(plan, tracks, false)).toBeNull();
+  plan.tracks.forEach((t) => (t.muted = true));
+  expect(sourcePreview(plan, tracks, false)).toBe('silent');
+  expect(discordSize(25)).toBe(25);
+  rememberDiscordSize(50);
+  expect(discordSize(25)).toBe(50);
+});
+
+it('keeps a recent gameplay warning visible after switching back without changing quality', () => {
+  useStudioStore.setState({
+    daemonStatus: {
+      ...status,
+      game_in_foreground: false,
+      health: { ...status.health, recent_low_fps: 6 },
+    },
+  });
+  render(<LiveBufferView />);
+  expect(screen.getByText(/Capture dropped to 6 of 60 fps/)).toBeInTheDocument();
+  expect(useStudioStore.getState().config?.recording.cqp).toBe(16);
+  act(() => useStudioStore.setState({ daemonStatus: status }));
+  expect(screen.queryByText(/Capture dropped/)).toBeNull();
+});
+
+it('turns off caption export when sound is muted but keeps the editable text', async () => {
+  editor(() => []);
+  const toggle = await screen.findByLabelText('Include in export');
+  fireEvent.click(toggle);
+  expect(toggle).toBeChecked();
+  fireEvent.click(button(/Mute Microphone/i));
+  expect(toggle).not.toBeChecked();
+  expect(screen.getByDisplayValue('Corrected')).toBeInTheDocument();
+  fireEvent.click(toggle);
+  expect(screen.getByText(/Captions may show words/)).toBeInTheDocument();
+  fireEvent.click(screen.getAllByRole('button', { name: 'Mute 1.5s' })[0]);
+  expect(toggle).not.toBeChecked();
+});
+
+it('shows a closed recording track independently of a camera reconnected for replay', () => {
+  useStudioStore.setState({
+    config: { ...config, facecam: { ...config.facecam!, replay: true, recording: true } },
+    daemonStatus: {
+      ...status,
+      facecam: { ...status.facecam!, recording: false, recording_ended: true },
+    },
+  });
+  render(<LiveBufferView />);
+  expect(screen.getByText('Camera track ended')).toBeInTheDocument();
+  expect(screen.getByText('Camera on')).toBeInTheDocument();
+  expect(screen.queryByText('Camera enabled')).toBeNull();
+});

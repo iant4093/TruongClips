@@ -1392,9 +1392,51 @@ fn set_hkcu_run_value(name: &str, cmd: Option<&str>) -> Result<(), CaptureError>
     }
 }
 
+/// A shared replay writer is safe only if recording can't depend on a
+/// different disk or a network share. Resolve directory junctions and volume
+/// mount points, not just drive letters. Call off the capture lock.
+#[cfg(windows)]
+pub fn same_fixed_volume(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    };
+
+    fn volume(dir: &Path) -> Option<[u16; 128]> {
+        const DRIVE_FIXED: u32 = 3;
+        let dir = dir.canonicalize().ok()?;
+        let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut mount = vec![0; path.len().max(260) + 1];
+        let mut name = [0; 128];
+        // SAFETY: all inputs are NUL-terminated, and both output buffers
+        // remain owned for the duration of the calls.
+        unsafe {
+            GetVolumePathNameW(PCWSTR(path.as_ptr()), &mut mount).ok()?;
+            let root = PCWSTR(mount.as_ptr());
+            if GetDriveTypeW(root) != DRIVE_FIXED {
+                return None;
+            }
+            GetVolumeNameForVolumeMountPointW(root, &mut name).ok()?;
+        }
+        Some(name)
+    }
+
+    volume(a).is_some_and(|id| volume(b) == Some(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn fixed_volume_requires_two_resolvable_directories() {
+        let dir = std::env::temp_dir();
+        let child = dir.join(format!("missing-tc-dir-{}", std::process::id()));
+        assert!(!same_fixed_volume(&dir, &child));
+        assert!(same_fixed_volume(&dir, &dir));
+    }
 
     #[test]
     fn classifies_nvidia_amd_intel_and_encoderless_gpus() {

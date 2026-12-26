@@ -8,7 +8,7 @@ import {
   toggleRecording,
   triggerSaveReplay,
 } from '../lib/tauri';
-import { formatSeconds, formatClock } from '../lib/format';
+import { formatClock } from '../lib/format';
 import type { DaemonConnectionResult } from '../types/ipc';
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -153,7 +153,13 @@ export const TrayApp: React.FC = () => {
       }
     >
       <MiniRow label="Recorder">
-        {!status ? 'Not running' : permBlocked ? 'Needs permission' : stateText(status.state)}
+        {!status
+          ? 'Not running'
+          : permBlocked
+            ? 'Needs permission'
+            : status.state === 'buffering' && buffer && buffer.buffered_secs < buffer.target_secs
+              ? 'Filling'
+              : stateText(status.state)}
       </MiniRow>
       <MiniRow label="Replay buffer">
         {!status
@@ -161,7 +167,7 @@ export const TrayApp: React.FC = () => {
           : permBlocked
             ? 'Needs Screen Recording'
             : replayOn && buffer
-              ? `${formatSeconds(Math.floor(buffer.buffered_secs))} of ${formatSeconds(buffer.target_secs)}`
+              ? `${formatClock(1000 * Math.floor(buffer.buffered_secs))} of ${formatClock(1000 * buffer.target_secs)}`
               : 'Off'}
       </MiniRow>
       {status?.facecam && status.facecam.state !== 'off' && (
@@ -170,7 +176,9 @@ export const TrayApp: React.FC = () => {
             ? 'Camera on'
             : status.facecam.state === 'starting'
               ? 'Starting…'
-              : 'Unavailable'}
+              : status.facecam.state === 'stopping'
+                ? 'Stopping…'
+                : 'Unavailable'}
         </MiniRow>
       )}
       <MiniRow label="Game">{status?.active_game || 'None'}</MiniRow>

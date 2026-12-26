@@ -745,10 +745,9 @@ where
     emit("analyzing", 14, "Detecting speech…".into());
 
     // Analyze 16 kHz mono PCM samples to locate active speech clusters and build an RMS envelope.
-    let wav_bytes = fs::read(&wav_path)?;
-    let samples = read_pcm16_wav_samples(&wav_bytes);
-    let total_ms = ((samples.len() as i64) * 1_000) / 16_000;
-    let rms_frames = compute_frame_rms(&samples);
+    let mut audio = CaptionAudio::open(&wav_path)?;
+    let total_ms = (audio.bytes / 32) as i64;
+    let rms_frames = audio.envelope(cancel)?;
     let speech_analysis = detect_speech_clusters(&rms_frames, total_ms);
 
     if matches!(speech_analysis.clusters, SpeechClusters::Silent) {
@@ -766,14 +765,15 @@ where
             &runtime_bin,
             &model_path,
             &wav_path,
-            &samples,
+            &mut audio,
             total_ms,
+            &speech_analysis.clusters,
             &run_dir,
             &threads,
             cancel,
             &emit,
         )?;
-        emit("saving", 97, "Saving captions…".into());
+        emit("formatting", 97, "Preparing captions…".into());
         return Ok(segments);
     }
 
@@ -811,17 +811,12 @@ where
         {
             (wav_path.clone(), (total_ms.max(0) / 1_000) as u64)
         } else {
-            let s_idx = ((cluster_start_ms.max(0) as usize) * 16).min(samples.len());
-            let e_idx = ((cluster_end_ms.max(cluster_start_ms) as usize) * 16).min(samples.len());
-            if e_idx <= s_idx {
+            let sub_wav = run_dir.join(format!("speech_{cluster_idx}.wav"));
+            let count = audio.write_range(&sub_wav, cluster_start_ms, cluster_end_ms, cancel)?;
+            if count == 0 {
                 continue;
             }
-            let sub_wav = run_dir.join(format!("speech_{cluster_idx}.wav"));
-            fs::write(
-                &sub_wav,
-                pcm16_i16_wav_bytes(&samples[s_idx..e_idx], 16_000),
-            )?;
-            let secs = ((e_idx - s_idx) / 16_000) as u64;
+            let secs = count / 16_000;
             (sub_wav, secs)
         };
 
@@ -955,7 +950,7 @@ where
         seg.id = (idx + 1) as u32;
     }
 
-    emit("saving", 97, "Saving captions…".into());
+    emit("formatting", 97, "Preparing captions…".into());
     Ok(all_segments)
 }
 
@@ -973,42 +968,137 @@ struct SpeechAnalysis {
     low_thr: f32,
 }
 
-fn read_pcm16_wav_samples(wav_bytes: &[u8]) -> Vec<i16> {
-    if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
-        return Vec::new();
-    }
-    let mut offset = 12usize;
-    while offset + 8 <= wav_bytes.len() {
-        let chunk_id = &wav_bytes[offset..offset + 4];
-        let chunk_len = u32::from_le_bytes([
-            wav_bytes[offset + 4],
-            wav_bytes[offset + 5],
-            wav_bytes[offset + 6],
-            wav_bytes[offset + 7],
-        ]) as usize;
-        let data_start = offset + 8;
-        if chunk_id == b"data" {
-            let data_end = data_start.saturating_add(chunk_len).min(wav_bytes.len());
-            let data = &wav_bytes[data_start..data_end];
-            let mut samples = Vec::with_capacity(data.len() / 2);
-            for pair in data.chunks_exact(2) {
-                samples.push(i16::from_le_bytes([pair[0], pair[1]]));
-            }
-            return samples;
-        }
-        // RIFF chunks are word-aligned (padded to even byte boundary).
-        let advance = chunk_len.saturating_add(chunk_len & 1);
-        offset = match data_start.checked_add(advance) {
-            Some(next) if next > offset => next,
-            _ => break,
-        };
-    }
-    Vec::new()
+/// FFmpeg writes 16 kHz mono PCM. Keep only the speech envelope (20 floats
+/// per second). Loading both a WAV and an i16 copy cost ~220 MiB per hour.
+struct CaptionAudio {
+    file: fs::File,
+    data: u64,
+    bytes: u64,
 }
 
-fn pcm16_i16_wav_bytes(samples: &[i16], rate: u32) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+impl CaptionAudio {
+    fn open(path: &Path) -> Result<Self, AiError> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        let mut riff = [0; 12];
+        file.read_exact(&mut riff)?;
+        let invalid = || AiError::ExecutionFailed("Invalid extracted audio.".into());
+        if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" {
+            return Err(invalid());
+        }
+        let mut header = [0; 8];
+        loop {
+            file.read_exact(&mut header)?;
+            let len = u64::from(u32::from_le_bytes(header[4..].try_into().unwrap()));
+            let data = file.stream_position()?;
+            if len > size.saturating_sub(data) {
+                return Err(invalid());
+            }
+            if &header[..4] == b"data" {
+                return Ok(Self {
+                    file,
+                    data,
+                    bytes: len & !1,
+                });
+            }
+            file.seek(SeekFrom::Current((len + len % 2) as i64))?;
+        }
+    }
+
+    fn check(cancel: Option<&AtomicBool>) -> Result<(), AiError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(AiError::Media(truongclips_media::MediaError::Cancelled));
+        }
+        Ok(())
+    }
+
+    fn envelope(&mut self, cancel: Option<&AtomicBool>) -> Result<Vec<f32>, AiError> {
+        use std::io::{Seek, SeekFrom};
+        self.file.seek(SeekFrom::Start(self.data))?;
+        let stride = 2 * RMS_FRAME_SAMPLES;
+        let mut scratch = vec![0u8; stride * 64];
+        let count = self.bytes as usize / stride;
+        let mut frames = Vec::with_capacity(count);
+        while frames.len() < count {
+            Self::check(cancel)?;
+            let take = (count - frames.len()).min(64) * stride;
+            self.file.read_exact(&mut scratch[..take])?;
+            for frame in scratch[..take].chunks_exact(stride) {
+                let sum: f64 = frame
+                    .chunks_exact(2)
+                    .map(|b| {
+                        let f = f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0;
+                        f * f
+                    })
+                    .sum();
+                frames.push((sum / RMS_FRAME_SAMPLES as f64).sqrt() as f32);
+            }
+        }
+        Ok(frames)
+    }
+
+    fn write_range(
+        &mut self,
+        dest: &Path,
+        from: i64,
+        to: i64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<u64, AiError> {
+        use std::io::{Seek, SeekFrom, Write};
+        let offset = |ms: i64| (ms.max(0) as u64).saturating_mul(32).min(self.bytes);
+        let start = offset(from);
+        let mut remain = offset(to).saturating_sub(start);
+        let samples = remain / 2;
+        if remain == 0 {
+            return Ok(0);
+        }
+        Self::check(cancel)?;
+        self.file.seek(SeekFrom::Start(self.data + start))?;
+        let mut out = fs::File::create(dest)?;
+        out.write_all(&pcm_header(remain as u32, 16_000))?;
+        let mut buf = [0u8; 64 * 1024];
+        while remain > 0 {
+            Self::check(cancel)?;
+            let n = remain.min(buf.len() as u64) as usize;
+            self.file.read_exact(&mut buf[..n])?;
+            out.write_all(&buf[..n])?;
+            remain -= n as u64;
+        }
+        Ok(samples)
+    }
+}
+
+#[test]
+fn caption_streaming_preserves_rms_sample_ranges_and_cancellation() {
+    let path = std::env::temp_dir().join(format!(
+        "tc-{}-envelope-{}.wav",
+        std::process::id(),
+        WORK_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let output = path.with_extension("clip.wav");
+    let _guard = TempFileGuard::new(path.clone());
+    let _out_guard = TempFileGuard::new(output.clone());
+    let mut wave = pcm_header(320_006, 16_000);
+    wave.extend((0..160003).flat_map(|i| (if i < 800 { 0i16 } else { -16384i16 }).to_le_bytes()));
+    fs::write(&path, &wave).unwrap();
+    let mut pcm = CaptionAudio::open(&path).unwrap();
+    let env = pcm.envelope(None).unwrap();
+    assert_eq!(env.len(), 200);
+    assert_eq!(env[0], 0.0);
+    assert!(env[1..].iter().all(|v| *v == 0.5));
+    assert_eq!(pcm.write_range(&output, 27, 8150, None).unwrap(), 8123 * 16);
+    assert_eq!(
+        &fs::read(&output).unwrap()[44..],
+        &wave[44 + 27 * 32..44 + 8150 * 32]
+    );
+    let cancel = AtomicBool::new(true);
+    assert!(pcm.envelope(Some(&cancel)).is_err());
+    assert!(pcm.write_range(&output, 0, 100, Some(&cancel)).is_err());
+}
+
+fn pcm_header(data_len: u32, rate: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(44);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
@@ -1021,29 +1111,7 @@ fn pcm16_i16_wav_bytes(samples: &[i16], rate: u32) -> Vec<u8> {
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    for &s in samples {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
     out
-}
-
-fn compute_frame_rms(samples: &[i16]) -> Vec<f32> {
-    if samples.len() < RMS_FRAME_SAMPLES {
-        return Vec::new();
-    }
-    samples
-        .chunks_exact(RMS_FRAME_SAMPLES)
-        .map(|chunk| {
-            let sum_sq: f64 = chunk
-                .iter()
-                .map(|&s| {
-                    let f = f64::from(s) / 32768.0;
-                    f * f
-                })
-                .sum();
-            (sum_sq / RMS_FRAME_SAMPLES as f64).sqrt() as f32
-        })
-        .collect()
 }
 
 fn detect_speech_clusters(rms_frames: &[f32], total_ms: i64) -> SpeechAnalysis {
@@ -1053,19 +1121,17 @@ fn detect_speech_clusters(rms_frames: &[f32], total_ms: i64) -> SpeechAnalysis {
             low_thr: 0.0025,
         };
     }
+    // Select the same percentiles without sorting an hour of 50 ms windows.
     let mut sorted = rms_frames.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let p25 = sorted[sorted.len() / 4];
-    let p95 = sorted[((sorted.len() * 95) / 100).min(sorted.len() - 1)];
-
-    // Virtually silent track (e.g. muted mic or empty clip) — skip Whisper entirely to prevent hallucinations.
-    if p95 < 0.0018 {
-        return SpeechAnalysis {
-            clusters: SpeechClusters::Silent,
-            low_thr: 0.0018,
-        };
-    }
-
+    let len = sorted.len();
+    let p25 = *sorted.select_nth_unstable_by(len / 4, f32::total_cmp).1;
+    let p95 = *sorted
+        .select_nth_unstable_by(len * 95 / 100, f32::total_cmp)
+        .1;
+    // Voice chat is often silent for more than 95% of a long clip. In
+    // that case look for a sustained callout rather than treating the
+    // entire track as silence. Isolated clicks should still be ignored.
+    let sparse = p95 < 0.0018;
     let high_thr = (p25 * 4.5).max(p95 * 0.14).clamp(0.0038, 0.025);
     let low_thr = (high_thr * 0.55).max(0.0022);
 
@@ -1090,7 +1156,7 @@ fn detect_speech_clusters(rms_frames: &[f32], total_ms: i64) -> SpeechAnalysis {
             }
             let s_ms = ((i as i64) * RMS_FRAME_MS - 300).max(0);
             let e_ms = ((j as i64) * RMS_FRAME_MS + 350).min(total_ms);
-            if e_ms - s_ms >= 250 {
+            if e_ms - s_ms >= 250 && (!sparse || j - i >= 3) {
                 raw.push((s_ms, e_ms));
             }
             i = j;
@@ -1227,8 +1293,9 @@ fn transcribe_parakeet_chunks<E>(
     sherpa_bin: &Path,
     model_dir: &Path,
     full_wav_path: &Path,
-    samples: &[i16],
+    audio: &mut CaptionAudio,
     total_ms: i64,
+    speech: &SpeechClusters,
     run_dir: &Path,
     threads: &str,
     cancel: Option<&AtomicBool>,
@@ -1239,21 +1306,34 @@ where
 {
     const MAX_CHUNK_MS: i64 = 75_000;
     let mut chunk_specs: Vec<(PathBuf, i64, i64)> = Vec::new();
-    if total_ms <= MAX_CHUNK_MS || samples.is_empty() {
+    // Sparse chat can span many minutes. Keep the detector's padded
+    // intervals and original offsets. Send all windows to one model load.
+    let sparse = match speech {
+        SpeechClusters::Regions(r)
+            if total_ms > 20_000
+                && r.iter().map(|(a, b)| b - a).sum::<i64>() < total_ms / 4
+                && r.iter().all(|(a, b)| b - a <= MAX_CHUNK_MS) =>
+        {
+            Some(r)
+        }
+        _ => None,
+    };
+    if let Some(ranges) = sparse {
+        for (idx, &(start, end)) in ranges.iter().enumerate() {
+            let path = run_dir.join(format!("parakeet_chunk_{idx}.wav"));
+            if audio.write_range(&path, start, end, cancel)? > 0 {
+                chunk_specs.push((path, start, end));
+            }
+        }
+    } else if total_ms <= MAX_CHUNK_MS || audio.bytes == 0 {
         chunk_specs.push((full_wav_path.to_path_buf(), 0, total_ms.max(1)));
     } else {
         let mut offset_ms = 0i64;
         let mut idx = 0usize;
         while offset_ms < total_ms {
             let end_ms = (offset_ms + MAX_CHUNK_MS).min(total_ms);
-            let s_idx = ((offset_ms as usize) * 16).min(samples.len());
-            let e_idx = ((end_ms as usize) * 16).min(samples.len());
-            if e_idx > s_idx {
-                let chunk_wav = run_dir.join(format!("parakeet_chunk_{idx}.wav"));
-                fs::write(
-                    &chunk_wav,
-                    pcm16_i16_wav_bytes(&samples[s_idx..e_idx], 16_000),
-                )?;
+            let chunk_wav = run_dir.join(format!("parakeet_chunk_{idx}.wav"));
+            if audio.write_range(&chunk_wav, offset_ms, end_ms, cancel)? > 0 {
                 chunk_specs.push((chunk_wav, offset_ms, end_ms));
                 idx += 1;
             }
@@ -1346,6 +1426,13 @@ where
 
     let stdout_str = String::from_utf8_lossy(&stdout);
     let parsed_outputs = parse_parakeet_stdout_results(&stdout_str);
+    if parsed_outputs.len() != chunk_specs.len() {
+        // Without all results the remaining cues cannot be assigned to
+        // a safe source time. Never replace a transcript with shifted text.
+        return Err(AiError::ExecutionFailed(
+            "Incomplete caption results. Try again or choose another model.".into(),
+        ));
+    }
     let mut all_segments = Vec::new();
     for (idx, parsed) in parsed_outputs.into_iter().enumerate() {
         let (chunk_start_ms, chunk_end_ms) = chunk_specs
@@ -1485,6 +1572,7 @@ fn group_parakeet_tokens_to_captions(
 
     let n = result.tokens.len().min(result.timestamps.len());
     let mut words: Vec<WordSpan> = Vec::new();
+    let mut boundary = false;
 
     for i in 0..n {
         let raw_tok = result.tokens[i].replace('\u{2581}', " ");
@@ -1506,7 +1594,11 @@ fn group_parakeet_tokens_to_captions(
             .saturating_add(((start_s + dur_s) * 1_000.0).round() as i64)
             .max(tok_start + 40);
 
-        let starts_new_word = raw_tok.starts_with(char::is_whitespace) || words.is_empty();
+        // Parakeet emits a standalone space before some words (especially
+        // digits). Carry that boundary forward to the next timed token.
+        let starts_new_word =
+            boundary || raw_tok.starts_with(char::is_whitespace) || words.is_empty();
+        boundary = raw_tok.ends_with(char::is_whitespace);
         let piece = raw_tok.trim();
         if piece.is_empty() {
             continue;
@@ -2109,6 +2201,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sparse_voice_chat_keeps_short_callouts_and_ignores_isolated_clicks() {
+        let mut frames = vec![0.0001; 1700]; // 85 seconds
+        frames[10] = 0.7;
+        frames[1200..1202].fill(0.2);
+        assert!(matches!(
+            detect_speech_clusters(&frames, 85000).clusters,
+            SpeechClusters::Silent
+        ));
+        frames[30..54].fill(0.07);
+        frames[1600..1624].fill(0.08);
+        let SpeechClusters::Regions(regions) = detect_speech_clusters(&frames, 85000).clusters
+        else {
+            panic!("quiet track lost real callouts");
+        };
+        assert_eq!(regions, [(1200, 3050), (79700, 81550)]);
+    }
+
+    #[test]
     fn parses_srt_into_editable_caption_segments() {
         let srt = "\u{FEFF}1\r\n00:00:01,25 --> 00:00:03,800 X1:100 Y1:50\r\n<i>{\\an8}Nice clutch!</i>\r\n   \r\n2\n00:00:04.5 --> 00:00:06.100\n<b>  </b>\n\n3\n00:00:06.2 --> 00:00:08.000\nClip that!\n";
         let segs = parse_srt_segments(srt);
@@ -2255,6 +2365,16 @@ mod tests {
         assert_eq!(cues[1].text, "Clip that.");
         assert_eq!(cues[1].start_ms, 17_360);
         assert!(cues[1].end_ms >= 18_000);
+    }
+
+    #[test]
+    fn parakeet_preserves_spaces_between_token_groups_in_spoken_durations() {
+        let output = r#"{"text":"Clip 30 seconds ago.","timestamps":[0.00,0.16,0.32,0.48,0.56,0.72,0.80,0.96,1.12,1.28,1.44,2.08],"tokens":[" C","li","p"," ","3","0"," sec","ond","s"," a","go","."]}"#;
+        let rows = parse_parakeet_stdout_results(output);
+        let cues = group_parakeet_tokens_to_captions(&rows[0], 0, 2500);
+        assert_eq!(cues[0].text, "Clip 30 seconds ago.");
+        assert_eq!(cues[0].words.len(), 4);
+        assert_eq!(cues[0].words[1].start_ms, 560);
     }
 
     #[test]

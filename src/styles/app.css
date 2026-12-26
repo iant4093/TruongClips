@@ -301,7 +301,7 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
 .editor-header-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 6px;
   flex-wrap: nowrap;
   width: 100%;
@@ -309,7 +309,7 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   padding-right: 10px;
 }
 .editor-header-actions > .button {
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-width: 0;
   height: 31px;
   white-space: nowrap;
@@ -999,14 +999,38 @@ html:has(:fullscreen), body:has(:fullscreen) { background: #000; }
   left: auto;
   right: 5px;
 }
-.caption-model-detail {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(255, 255, 255, 0.025);
+.caption-panel,
+.caption-replacement {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.caption-switch {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+  cursor: pointer;
+}
+.caption-replacement {
+  overflow-wrap: anywhere;
+}
+.inspector-more {
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+.inspector-more summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  padding-top: 10px;
+}
+.inspector-more[open] > summary {
+  margin-bottom: 10px;
+}
+.inspector-more summary:hover {
+  color: inherit;
+}
+.caption-panel .editor-captions-list {
+  max-height: min(34vh, 300px);
 }
 .caption-progress-box {
   display: flex;

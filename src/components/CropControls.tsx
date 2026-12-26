@@ -288,12 +288,15 @@ export function CropControls({ crop, source, editing, ratio, setRatio, onEdit, o
               </button>
             ))}
           </div>
-          <div className="crop-numbers">
-            <PixelField name="Width" value={box.width} onChange={(v) => update('width', v)} />
-            <PixelField name="Height" value={box.height} onChange={(v) => update('height', v)} />
-            <PixelField name="Left" value={box.x} onChange={(v) => update('x', v)} />
-            <PixelField name="Top" value={box.y} onChange={(v) => update('y', v)} />
-          </div>
+          <details className="inspector-more">
+            <summary>Fine tune</summary>
+            <div className="crop-numbers">
+              <PixelField name="Width" value={box.width} onChange={(v) => update('width', v)} />
+              <PixelField name="Height" value={box.height} onChange={(v) => update('height', v)} />
+              <PixelField name="Left" value={box.x} onChange={(v) => update('x', v)} />
+              <PixelField name="Top" value={box.y} onChange={(v) => update('y', v)} />
+            </div>
+          </details>{' '}
           <div className="v2-wrap">
             <button className="button" type="button" onClick={() => onEdit(!editing)}>
               {editing ? <Check size={13} /> : <Crop size={13} />}
