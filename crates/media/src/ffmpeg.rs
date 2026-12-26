@@ -211,9 +211,28 @@ fn run_command_cancellable(
 /// sends video frames or audio buffers to the UI.
 pub type MediaProgress = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
 
+#[derive(Clone)]
 struct ProgressWatch {
-    stall_limit: Duration,
+    // Saving an existing buffer is allowed to wait for CPU and disk time.
+    // Only encodes have a separate no-progress deadline.
+    stall_limit: Option<Duration>,
     on_time: Option<MediaProgress>,
+}
+
+impl ProgressWatch {
+    fn replay(on_time: MediaProgress) -> Self {
+        Self {
+            stall_limit: None,
+            on_time: Some(on_time),
+        }
+    }
+
+    fn export(on_time: Option<MediaProgress>) -> Self {
+        Self {
+            stall_limit: Some(Duration::from_secs(90)),
+            on_time,
+        }
+    }
 }
 
 fn run_command_cancellable_with_stderr<F>(
@@ -228,10 +247,10 @@ fn run_command_cancellable_with_stderr<F>(
 where
     F: FnMut(&str) + Send + 'static,
 {
-    let stall_limit = watch.as_ref().map(|w| w.stall_limit);
+    let stall_limit = watch.as_ref().and_then(|w| w.stall_limit);
     let pipe_stderr = max_stderr > 0 || on_stderr_line.is_some();
     cmd.stdin(Stdio::null())
-        .stdout(if max_stdout > 0 || stall_limit.is_some() {
+        .stdout(if max_stdout > 0 || watch.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -243,13 +262,14 @@ where
         });
 
     let mut child = cmd.spawn()?;
-    let last_progress = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+    let last_progress =
+        stall_limit.map(|_| std::sync::Arc::new(std::sync::Mutex::new(Instant::now())));
     let tick = last_progress.clone();
     let stdout_handle = child.stdout.take().map(|s| {
         std::thread::spawn(move || {
-            if stall_limit.is_none() {
+            let Some(watch) = watch else {
                 return read_bounded(s, max_stdout);
-            }
+            };
             let mut last = 0i64;
             read_bounded_lines(s, 0, move |line| {
                 if let Some(t) = line
@@ -258,10 +278,10 @@ where
                     .filter(|t| *t > last)
                 {
                     last = t;
-                    if let Ok(mut at) = tick.lock() {
+                    if let Some(mut at) = tick.as_ref().and_then(|time| time.lock().ok()) {
                         *at = Instant::now();
                     }
-                    if let Some(progress) = watch.as_ref().and_then(|w| w.on_time.as_ref()) {
+                    if let Some(progress) = watch.on_time.as_ref() {
                         progress(t as u64 / 1000);
                     }
                 }
@@ -293,9 +313,9 @@ where
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                let stalled = stall_limit.is_some_and(|limit| {
-                    last_progress.lock().is_ok_and(|at| at.elapsed() >= limit)
-                });
+                let stalled = stall_limit
+                    .zip(last_progress.as_ref())
+                    .is_some_and(|(limit, time)| time.lock().is_ok_and(|at| at.elapsed() >= limit));
                 if stalled || start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -2580,6 +2600,26 @@ pub fn run_export_with_progress(
     cancel: Option<&AtomicBool>,
     on_time: Option<MediaProgress>,
 ) -> Result<(), MediaError> {
+    run_with_progress(args, timeout, cancel, ProgressWatch::export(on_time))
+}
+
+/// Stream copy uses the same overall deadline and cancellation as a save
+/// without progress, even if a foreground game starves the background process.
+pub fn run_replay_with_progress(
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    on_time: MediaProgress,
+) -> Result<(), MediaError> {
+    run_with_progress(args, timeout, cancel, ProgressWatch::replay(on_time))
+}
+
+fn run_with_progress(
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    watch: ProgressWatch,
+) -> Result<(), MediaError> {
     let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
     with_transfer_fallback(args, cancel, |args| {
         let mut os_args = vec![
@@ -2597,10 +2637,7 @@ pub fn run_export_with_progress(
             0,
             64 * 1024,
             None,
-            Some(ProgressWatch {
-                stall_limit: Duration::from_secs(90),
-                on_time: on_time.clone(),
-            }),
+            Some(watch.clone()),
         )?;
         if !status.success() {
             return Err(MediaError::CommandFailed {
@@ -3906,6 +3943,63 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use truongclips_core::TrackEditSettings;
+
+    #[test]
+    fn replay_progress_waits_for_cpu_while_stalled_exports_time_out() {
+        use std::sync::{atomic::AtomicU64, Arc};
+
+        // A child test process stands in for a background writer that
+        // receives no CPU time before its first timestamp.
+        const CHILD: &str = "TC_TEST_DELAYED_WRITER";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            std::thread::sleep(if mode == "stall" {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_millis(250)
+            });
+            println!("\nout_time_us=1234000\nout_time_us=990000");
+            return;
+        }
+        let run = |watch: ProgressWatch, cancel: Option<&AtomicBool>| {
+            let mut cmd = hidden_command(&std::env::current_exe().unwrap());
+            let mode = if watch.stall_limit.is_some() {
+                "stall"
+            } else {
+                "delay"
+            };
+            cmd.env(CHILD, mode).args([
+                "--exact",
+                "ffmpeg::tests::replay_progress_waits_for_cpu_while_stalled_exports_time_out",
+                "--nocapture",
+            ]);
+            run_command_cancellable_with_stderr::<fn(&str)>(
+                cmd,
+                Duration::from_secs(20),
+                cancel,
+                0,
+                0,
+                None,
+                Some(watch),
+            )
+        };
+        let ms = Arc::new(AtomicU64::new(0));
+        let writer = Arc::clone(&ms);
+        let replay = ProgressWatch::replay(Arc::new(move |t| writer.store(t, Ordering::Relaxed)));
+        assert!(replay.stall_limit.is_none());
+        assert!(run(replay, None).unwrap().0.success());
+        assert_eq!(ms.load(Ordering::Relaxed), 1234);
+        let mut export = ProgressWatch::export(None);
+        assert_eq!(export.stall_limit, Some(Duration::from_secs(90)));
+        export.stall_limit = Some(Duration::from_millis(50));
+        assert!(matches!(run(export, None), Err(MediaError::TimedOut(_))));
+        assert!(matches!(
+            run(
+                ProgressWatch::replay(Arc::new(|_| {})),
+                Some(&AtomicBool::new(true))
+            ),
+            Err(MediaError::Cancelled)
+        ));
+    }
 
     #[test]
     fn oversized_discord_retry_reduces_video_rates_but_keeps_audio() {

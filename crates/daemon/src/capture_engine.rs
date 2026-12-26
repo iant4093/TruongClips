@@ -1880,8 +1880,8 @@ fn remux_staged_segments_internal(
     args.push(tmp_mp4.to_string_lossy().into_owned());
 
     let timeout = Duration::from_secs(30 * 60);
-    // Keep short saves on the original stream-copy path. For longer saves
-    // reuse the export watchdog, publishing only a byte of measured progress.
+    // Short saves don't need a progress pipe. Longer saves publish only a
+    // byte of measured progress and keep the same overall timeout.
     if let Some(percent) = percent.filter(|_| length >= 120.0) {
         let progress = Arc::new(move |ms: u64| {
             percent.store(
@@ -1889,7 +1889,7 @@ fn remux_staged_segments_internal(
                 Ordering::Relaxed,
             );
         });
-        truongclips_media::ffmpeg::run_export_with_progress(&args, timeout, cancel, Some(progress))
+        truongclips_media::ffmpeg::run_replay_with_progress(&args, timeout, cancel, progress)
     } else {
         truongclips_media::ffmpeg::run_ffmpeg_background(&args, timeout, cancel)
     }
