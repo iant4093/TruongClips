@@ -356,7 +356,13 @@ fn run_whisper(
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                let matched = rules.matcher.recognize(&text);
+                // The default v1 path already tokenizes the utterance in
+                // WakeWordGuard. Only parse again for a test or custom rules.
+                let matched = if testing || !rules.matcher.empty() {
+                    rules.matcher.recognize(&text)
+                } else {
+                    None
+                };
                 if rules.test(from, at, &text, matched) {
                     continue;
                 }

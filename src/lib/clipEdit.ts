@@ -16,17 +16,30 @@ export function parseClipTracks(tracksJson: string | undefined): ClipTrackMeta[]
   if (!tracksJson) return [];
   try {
     const parsed = JSON.parse(tracksJson) as ClipTrackMeta[];
-    if (Array.isArray(parsed)) return parsed;
+    if (
+      Array.isArray(parsed) &&
+      parsed.every(
+        (t) =>
+          t &&
+          Number.isInteger(t.index) &&
+          t.index >= 0 &&
+          t.index < parsed.length &&
+          typeof t.role === 'string' &&
+          typeof t.label === 'string',
+      ) &&
+      new Set(parsed.map((t) => t.index)).size === parsed.length
+    )
+      return parsed;
   } catch {
-    // malformed metadata falls back to video-only so exports never reference missing audio streams
+    // Editor can open the video even when its track list is unavailable.
   }
   return [];
 }
 
 export function defaultEdit(durationMs: number, tracks: ClipTrackMeta[]): ClipEditPayload {
-  // New recordings put a game + mic mix first (what players play) and keep game and mic as
-  // separate tracks; exports mix the separate tracks, so the mix starts muted.
-  const hasMix = tracks.length > 1 && tracks[0]?.role === 'mix';
+  // Keep the composite muted when individual tracks are available, even
+  // for imported files that list their combined audio after the stems.
+  const hasMix = tracks.length > 1 && tracks.some((t) => t.role === 'mix');
   const micTrack =
     tracks.find((t) => t.role === 'mic') ??
     tracks.find((t) => t.role === 'voice') ??
@@ -68,6 +81,7 @@ export function restoreEdit(
   savedEdit: ClipEditRecord,
   parsedTracks: ClipTrackMeta[],
   base: ClipEditPayload,
+  strictAudio = false,
 ) {
   const rawTrackCfg: unknown = JSON.parse(savedEdit.track_settings_json);
   const parsedTrackCfg =
@@ -115,6 +129,17 @@ export function restoreEdit(
           )
         : [],
     }));
+
+  if (
+    strictAudio &&
+    ((parsedTrackCfg.tracks != null && !Array.isArray(parsedTrackCfg.tracks)) ||
+      sanitizedTracks.length !== rawTracks.length ||
+      new Set(sanitizedTracks.map((t) => t.track_index)).size !== sanitizedTracks.length)
+  ) {
+    throw new Error(
+      'Saved audio settings do not match this clip. Review the tracks in the editor.',
+    );
+  }
 
   const rawCuts: unknown = JSON.parse(savedEdit.middle_cuts_json);
   const safeCuts = Array.isArray(rawCuts)
@@ -193,6 +218,20 @@ export function restoreEdit(
       : base.caption_style,
   };
   return loadedEdit;
+}
+
+// Never replace an unreadable track list or a stale muted selection with
+// the exporter's default mix when sharing without opening the editor.
+export function shareEdit(
+  clip: { duration_ms: number; tracks_json: string },
+  tracks: ClipTrackMeta[],
+  saved: ClipEditRecord | null,
+) {
+  if (!tracks.length && !/^\s*\[\s*\]\s*$/.test(clip.tracks_json)) {
+    throw new Error('The audio tracks could not be verified. Check the file in the editor.');
+  }
+  const base = defaultEdit(clip.duration_ms, tracks);
+  return saved ? restoreEdit(saved, tracks, base, true) : base;
 }
 
 // Map a selection on the edited (post-cut) timeline to source time. Keep spot

@@ -3,9 +3,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Check, Copy, Film, Pencil, Scissors, Star, X } from 'lucide-react';
 import * as api from '../lib/tauri';
-import { copyPreparedFile, useClipExport } from '../lib/useClipExport';
+import {
+  copyPreparedFile,
+  preparedFileChanged,
+  type PreparedFile,
+  useClipExport,
+} from '../lib/useClipExport';
 import type { ClipRecord } from '../types/ipc';
-import { parseClipTracks, defaultEdit, restoreEdit } from '../lib/clipEdit';
+import { parseClipTracks, shareEdit } from '../lib/clipEdit';
 
 interface ToastPayload {
   clip: ClipRecord;
@@ -31,7 +36,7 @@ export const ClipToastApp: React.FC = () => {
   >('idle');
   const [progress, setProgress] = useState(100);
   const remainingRef = useRef(6000);
-  const retryFile = useRef<string | null>(null);
+  const retryFile = useRef<PreparedFile | null>(null);
   const payloadSeq = useRef(0);
 
   const loadPayload = (payload: ToastPayload) => {
@@ -154,9 +159,8 @@ export const ClipToastApp: React.FC = () => {
       if (!file) {
         revision = await api.clipboardRevision().catch(() => null);
         const tracks = parseClipTracks(clip.tracks_json);
-        const base = defaultEdit(clip.duration_ms, tracks);
         const saved = await api.getClipEdit(clip.id);
-        const edit = saved ? restoreEdit(saved, tracks, base) : base;
+        const edit = shareEdit(clip, tracks, saved);
         const out = await api.discordCopyPath(clip.game_name);
         if (seq !== payloadSeq.current) return;
         file = await clipExport.run(clip.id, 'discord10_mb', out, edit);
@@ -177,6 +181,7 @@ export const ClipToastApp: React.FC = () => {
     } catch (err) {
       if (seq !== payloadSeq.current) return;
       remainingRef.current = 10000;
+      if (preparedFileChanged(err)) retryFile.current = null;
       setDiscordState(String(err) === 'Canceled.' ? 'idle' : 'error');
     }
   };

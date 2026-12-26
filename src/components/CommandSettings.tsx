@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, Keyboard, Mic, Plus, Trash2, X } from 'lucide-react';
 import { useStudioStore } from '../store/useStudioStore';
 import { captureControl, previewCommand } from '../lib/tauri';
@@ -59,6 +59,8 @@ export function commandConflict(draft: AppConfig) {
     s
       .toLowerCase()
       .replace('{offset}', '{duration}')
+      .replace(/\b(\d+)\s*(?:seconds?|secs?|s)\b/g, '$1 seconds')
+      .replace(/\b(\d+)\s*(?:minutes?|mins?|m)\b/g, (_, n: string) => Number(n) * 60 + ' seconds')
       .match(/[\p{L}\p{N}]+/gu)
       ?.join(' ') ?? '';
   const seen = new Set([normalize(draft.ai.wake_word_phrase)]);
@@ -69,6 +71,12 @@ export function commandConflict(draft: AppConfig) {
       if (key && seen.has(key)) return 'Phrase already assigned · ' + p;
       seen.add(key);
     }
+  }
+  // The backend also checks spoken numbers and the full template grammar.
+  for (const phrase of seen) {
+    const variable = phrase.replace(/\b\d+ seconds\b/, 'duration');
+    if (variable !== phrase && seen.has(variable))
+      return 'Phrase also matches a time template · ' + phrase;
   }
   const keys = bindings(draft.hotkeys);
   return new Set(keys).size < keys.length ? 'That shortcut is already in use.' : '';
@@ -87,7 +95,10 @@ export function CommandSettings({
   unsaved: boolean;
   readKeys: (e: KeyboardEvent, mac: boolean) => { combo?: string; error?: string } | null;
 }) {
-  const { daemonStatus, collections, refreshDaemon, pushToast } = useStudioStore();
+  const daemonStatus = useStudioStore((s) => s.daemonStatus);
+  const collections = useStudioStore((s) => s.collections);
+  const refreshDaemon = useStudioStore((s) => s.refreshDaemon);
+  const pushToast = useStudioStore((s) => s.pushToast);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [armed, setArmed] = useState(false);
   const [test, setTest] = useState('');
@@ -106,7 +117,17 @@ export function CommandSettings({
   };
   const testStatus = daemonStatus?.voice_test;
   const testing = (testStatus?.[0] ?? 0) > 0;
-  const conflict = commandConflict(draft);
+  const conflict = useMemo(() => commandConflict(draft), [draft]);
+  const micUnavailable = !draft.ai.wake_word_enabled
+    ? 'Enable voice activation to test the microphone.'
+    : !daemonStatus
+      ? 'Start the capture service to test the microphone.'
+      : daemonStatus.privacy_mode_active
+        ? 'Unmute the microphone to test voice commands.'
+        : daemonStatus.state !== 'recording_session' &&
+            (!daemonStatus.replay_enabled || daemonStatus.replay_pause)
+          ? 'Start recording or resume Instant Replay to test the microphone.'
+          : '';
   const check = async () => {
     try {
       setResult(await previewCommand(draft, test));
@@ -342,6 +363,17 @@ export function CommandSettings({
                       save ends the undo window.
                     </div>
                   )}
+                  {c.action === 'start' && (
+                    <div className="muted">
+                      Voice requires an active, unmuted replay buffer. A keyboard shortcut can start
+                      a session with replay off.
+                    </div>
+                  )}
+                  {c.action === 'mute' && (
+                    <div className="muted">
+                      Use the app or mic shortcut to unmute. Voice commands pause while muted.
+                    </div>
+                  )}
                   {c.action === 'bookmark' && (
                     <div className="muted">Your command name becomes the bookmark label.</div>
                   )}
@@ -419,13 +451,7 @@ export function CommandSettings({
         <div className="v2-wrap">
           <button
             className="button"
-            disabled={
-              testing ||
-              unsaved ||
-              !draft.ai.wake_word_enabled ||
-              !daemonStatus ||
-              daemonStatus.privacy_mode_active
-            }
+            disabled={testing || unsaved || Boolean(micUnavailable)}
             onClick={() => void mic()}
           >
             <Mic size={14} /> Test microphone
@@ -435,7 +461,8 @@ export function CommandSettings({
               ? 'Test active · ' + Math.ceil((testStatus?.[0] ?? 0) / 1000) + 's left'
               : unsaved
                 ? 'Save changes before a mic test.'
-                : 'Pauses voice actions for 12 seconds. Wait for Test active before speaking.'}
+                : micUnavailable ||
+                  'Pauses voice actions for 12 seconds. Wait for Test active before speaking.'}
           </span>
         </div>
         {testStatus?.[1] && <div role="status">{testStatus[1]}</div>}

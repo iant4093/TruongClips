@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -1674,6 +1674,7 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         None,
         2.0,
         cancel,
+        None,
     )
 }
 
@@ -1690,6 +1691,7 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
     window_secs: Option<u32>,
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    percent: Option<Arc<AtomicU8>>,
 ) -> Result<usize, String> {
     remux_staged_segments_internal(
         stage_dir,
@@ -1701,6 +1703,7 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
         window_secs,
         fallback_segment_secs,
         cancel,
+        percent,
     )
 }
 
@@ -1723,6 +1726,7 @@ pub fn remux_preview_segments_to_mp4(
         None,
         2.0,
         cancel,
+        None,
     )
 }
 
@@ -1755,6 +1759,7 @@ fn remux_staged_segments_internal(
     window_secs: Option<u32>,
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    percent: Option<Arc<AtomicU8>>,
 ) -> Result<usize, String> {
     let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
     if segments.is_empty() {
@@ -1874,8 +1879,21 @@ fn remux_staged_segments_internal(
     }
     args.push(tmp_mp4.to_string_lossy().into_owned());
 
-    truongclips_media::ffmpeg::run_ffmpeg_background(&args, Duration::from_secs(30 * 60), cancel)
-        .map_err(|e| e.to_string())?;
+    let timeout = Duration::from_secs(30 * 60);
+    // Keep short saves on the original stream-copy path. For longer saves
+    // reuse the export watchdog, publishing only a byte of measured progress.
+    if let Some(percent) = percent.filter(|_| length >= 120.0) {
+        let progress = Arc::new(move |ms: u64| {
+            percent.store(
+                ((ms as f64 / (10.0 * length)) as u8).min(99),
+                Ordering::Relaxed,
+            );
+        });
+        truongclips_media::ffmpeg::run_export_with_progress(&args, timeout, cancel, Some(progress))
+    } else {
+        truongclips_media::ffmpeg::run_ffmpeg_background(&args, timeout, cancel)
+    }
+    .map_err(|e| e.to_string())?;
     commit_temp_mp4(&tmp_mp4, dest_mp4)?;
     tmp_guard.disarm();
     Ok(segments.len())
@@ -3539,6 +3557,7 @@ mod tests {
             None,
             2.0,
             None,
+            None,
         )
         .unwrap();
         let probe = Command::new(locate_binary("ffprobe").expect("ffprobe"))
@@ -3580,6 +3599,7 @@ mod tests {
             Some(0.65),
             Some(5),
             2.0,
+            None,
             None,
         )
         .unwrap();

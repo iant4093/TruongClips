@@ -58,11 +58,51 @@ pub enum Matched {
     Discard,
 }
 
+// Match the units Whisper may write as words, digits or compact forms.
+// Only normalize numbers next to a time unit. Names like "Ace one" are
+// ordinary phrases, and must not change meaning when a command is added.
 pub fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
+    let mut tokens = Vec::<String>::new();
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    {
+        let word = word.to_lowercase();
+        let digits = word.bytes().take_while(u8::is_ascii_digit).count();
+        let (prefix, suffix) = word.split_at(digits);
+        if !matches!(
+            suffix,
+            "second"
+                | "seconds"
+                | "sec"
+                | "secs"
+                | "s"
+                | "minute"
+                | "minutes"
+                | "min"
+                | "mins"
+                | "m"
+        ) {
+            tokens.push(word);
+            continue;
+        }
+        if !prefix.is_empty() {
+            tokens.push(prefix.into());
+        }
+        tokens.push(suffix.into());
+        let len = tokens.len();
+        for size in [3, 2] {
+            if len >= size {
+                if let Some(seconds) = duration(&tokens[len - size..]) {
+                    tokens.truncate(len - size);
+                    tokens.push(seconds.to_string());
+                    tokens.push("seconds".into());
+                    break;
+                }
+            }
+        }
+    }
+    tokens
 }
 
 impl Command {
@@ -143,7 +183,7 @@ fn duration(tokens: &[String]) -> Option<u32> {
     let (unit, num) = tokens.split_last()?;
     let multiplier = match unit.as_str() {
         "second" | "seconds" | "sec" | "secs" | "s" => 1,
-        "minute" | "minutes" | "min" | "mins" => 60,
+        "minute" | "minutes" | "min" | "mins" | "m" => 60,
         _ => return None,
     };
     let value = |s: &str| -> Option<u32> {
@@ -188,7 +228,7 @@ fn duration(tokens: &[String]) -> Option<u32> {
     };
     let n = match num {
         [n] => value(n)?,
-        [tens, ones] => {
+        [tens, ones] if !tens.starts_with(|c: char| c.is_ascii_digit()) => {
             let (t, o) = (value(tens)?, value(ones)?);
             if !(20..=90).contains(&t) || t % 10 != 0 || !(1..=9).contains(&o) {
                 return None;
@@ -240,6 +280,21 @@ impl Matcher {
         }
         m
     }
+    // A fixed trigger like "Clip last 15s" would also fire "Clip last
+    // {duration}". Reject this ambiguity when saving settings, regardless
+    // of row order, including conflicts with the user's v1 wake phrase.
+    pub(crate) fn template_collision(&self) -> bool {
+        self.rules
+            .iter()
+            .filter(|r| r.slot.is_some())
+            .any(|template| {
+                template.matches(&self.default).is_some()
+                    || self.rules.iter().any(|fixed| {
+                        fixed.slot.is_none() && template.matches(&fixed.tokens).is_some()
+                    })
+            })
+    }
+
     pub fn empty(&self) -> bool {
         self.rules.is_empty()
     }
@@ -339,6 +394,8 @@ mod tests {
             ("Clip last two minutes!", 120, false),
             ("Clip that for 45 seconds", 45, false),
             ("Clip thirty seconds ago", 30, true),
+            ("Clip 30s ago", 30, true),
+            ("Clip last 1min", 60, false),
             ("Clip last twenty-five seconds.", 25, false),
         ] {
             assert_eq!(
@@ -353,12 +410,33 @@ mod tests {
         for text in [
             "clip that for 0 seconds",
             "clip last 70 minutes",
+            "clip last 30.5 seconds",
             "clip that for 200 hours",
             "don't delete that",
         ] {
             assert_eq!(m.recognize(text), None);
         }
         assert_eq!(m.recognize("Clip that"), Some(Matched::DefaultReplay));
+    }
+    #[test]
+    fn equivalent_spoken_times_cannot_shadow_fixed_phrases() {
+        assert_eq!(words("Save thirty seconds"), words("Save 30s."));
+        assert_eq!(words("Get ninety seconds"), words("Get 90 seconds"));
+        assert_eq!(words("Save two minutes"), words("Save 120s"));
+        assert_ne!(words("Ace one"), words("Ace 1"));
+        let custom = Command {
+            phrases: vec!["Get {duration}".into(), "Get thirty seconds".into()],
+            ..Default::default()
+        };
+        let rules = Matcher::new("Clip that", std::slice::from_ref(&custom));
+        assert!(rules.template_collision());
+        assert_eq!(rules.recognize("Get 30s"), None);
+        let mut fixed = custom;
+        fixed.phrases.remove(0);
+        assert!(matches!(
+            Matcher::new("Clip that", &[fixed]).recognize("Get 30s"),
+            Some(Matched::Custom { index: 0, .. })
+        ));
     }
     #[test]
     fn corrections_do_not_hit_previous_save() {

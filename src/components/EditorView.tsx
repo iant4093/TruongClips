@@ -31,7 +31,12 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
-import { copyPreparedFile, useClipExport } from '../lib/useClipExport';
+import {
+  copyPreparedFile,
+  preparedFileChanged,
+  type PreparedFile,
+  useClipExport,
+} from '../lib/useClipExport';
 import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/thumbCache';
 import { useMultiTrackAudioPreview } from '../lib/audioPreview';
 import {
@@ -439,11 +444,16 @@ export const EditorView: React.FC = () => {
     });
   };
   const clipExport = useClipExport();
-  const [retryCopy, setRetryCopy] = useState<{ id: string; file: string } | null>(null);
-  const copyDiscordFile = async (id: string, file: string, revision?: number | null) => {
+  const [retryCopy, setRetryCopy] = useState<{
+    id: string;
+    file: PreparedFile;
+    edit: ClipEditPayload;
+    captions: CaptionSegment[];
+  } | null>(null);
+  const copyDiscordFile = async (id: string, file: PreparedFile, revision?: number | null) => {
     try {
       if (!(await copyPreparedFile(file, revision))) {
-        setRetryCopy({ id, file });
+        setRetryCopy({ id, file, edit, captions });
         pushToast(
           'info',
           'Clipboard changed while exporting. Click Retry clipboard copy to replace it.',
@@ -452,11 +462,19 @@ export const EditorView: React.FC = () => {
       }
       setRetryCopy(null);
       pushToast('success', 'Copied. Paste it into Discord.');
-    } catch {
-      setRetryCopy({ id, file });
+    } catch (error) {
+      if (preparedFileChanged(error)) {
+        setRetryCopy(null);
+        pushToast(
+          'error',
+          'The export has changed or is missing. Copy for Discord again to prepare a new file.',
+        );
+        return;
+      }
+      setRetryCopy({ id, file, edit, captions });
       pushToast(
         'info',
-        'Clipboard unavailable. Retry copying without exporting again. File saved to ' + file,
+        'Clipboard unavailable. Retry copying without exporting again. File saved to ' + file.path,
       );
     }
   };
@@ -907,7 +925,6 @@ export const EditorView: React.FC = () => {
       persistDirtyForClip(clipId, false);
     }, 600);
     return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clipId, hydratedClipId, edit, captions]);
 
   useEffect(() => {
@@ -920,7 +937,6 @@ export const EditorView: React.FC = () => {
       window.removeEventListener('beforeunload', onBeforeUnload);
       persistDirtyForClip(clipId, false);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clipId]);
 
   // Editor keyboard transport shortcuts (Space, J/K/L, I/O, Left/Right).
@@ -2807,22 +2823,24 @@ export const EditorView: React.FC = () => {
                   >
                     <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
                   </button>
-                  {retryCopy?.id === clip.id && (
-                    <button
-                      type="button"
-                      className="button"
-                      disabled={busyAction !== null}
-                      title={retryCopy.file}
-                      onClick={() => {
-                        setBusyAction('clipboard');
-                        void copyDiscordFile(clip.id, retryCopy.file).finally(() =>
-                          setBusyAction(null),
-                        );
-                      }}
-                    >
-                      <Copy size={14} /> Retry clipboard copy
-                    </button>
-                  )}
+                  {retryCopy?.id === clip.id &&
+                    retryCopy.edit === edit &&
+                    (!edit.burn_captions || retryCopy.captions === captions) && (
+                      <button
+                        type="button"
+                        className="button"
+                        disabled={busyAction !== null}
+                        title={retryCopy.file.path}
+                        onClick={() => {
+                          setBusyAction('clipboard');
+                          void copyDiscordFile(clip.id, retryCopy.file).finally(() =>
+                            setBusyAction(null),
+                          );
+                        }}
+                      >
+                        <Copy size={14} /> Retry clipboard copy
+                      </button>
+                    )}
                   {clipExport.running && (
                     <button
                       type="button"

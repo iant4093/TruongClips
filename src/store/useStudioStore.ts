@@ -378,6 +378,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         for (const job of daemon.status.saves) {
           if (!prevStatus.saves?.some((old) => old.id === job.id && old.phase === job.phase)) {
             if (job.phase === 'ready' && job.detail) get().pushToast('info', job.detail);
+            if (job.phase === 'failed' && job.detail) get().pushToast('error', job.detail);
             if (job.phase === 'canceled')
               get().pushToast(
                 'info',
@@ -390,7 +391,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const nextSaved = daemon.status?.clips_saved;
       const recovered = (daemon.status?.recovered_clips ?? 0) > (prevStatus?.recovered_clips ?? 0);
       const added = (nextSaved ?? 0) - (prevSaved ?? nextSaved ?? 0);
-      const changed = recovered || added > 0 || (prevStatus && newlyUndone?.length);
+      // Reconcile after a restart too, even when the new daemon's counter
+      // has already reset to zero or a status poll briefly disconnected.
+      const restarted = prevStatus && prevStatus.pid !== daemon.status?.pid;
+      const changed = restarted || recovered || added > 0 || (prevStatus && newlyUndone?.length);
       const competingRecorders = daemon.status?.competing_recorders ?? get().competingRecorders;
       set({
         daemonConnected: daemon.connected,
@@ -399,36 +403,37 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         competingRecorders,
       });
       // Treat one status update as one library change, even if several saves
-      // and an undo complete together. Manual actions refresh after their IPC.
-      if (changed && daemon.status?.game_in_foreground) deferredLibraryRefresh = true;
+      // and an undo complete together. Starting a save only needs a status refresh.
+      if (changed) deferredLibraryRefresh = true;
       if (
+        deferredLibraryRefresh &&
         daemon.status &&
         !daemon.status.game_in_foreground &&
-        (changed || deferredLibraryRefresh)
+        !get().recordingBusy &&
+        !document.hidden
       ) {
         deferredLibraryRefresh = false;
-        if (uiTriggerSavesInFlight === 0 && !get().recordingBusy) {
-          if (added > 0) {
-            const recording = daemon.status.saves?.some(
-              (j) =>
-                j.session &&
-                j.phase === 'ready' &&
-                !prevStatus?.saves?.some((prev) => prev.id === j.id && prev.phase === 'ready'),
-            );
-            get().pushToast(
-              'success',
-              added === 1
-                ? recording
-                  ? 'Recording saved!'
-                  : 'Replay saved!'
-                : added + ' clips saved!',
-            );
-          }
-          void get().refreshLibrary();
+        if (added > 0) {
+          const recording = daemon.status.saves?.some(
+            (j) =>
+              j.session &&
+              j.phase === 'ready' &&
+              !prevStatus?.saves?.some((prev) => prev.id === j.id && prev.phase === 'ready'),
+          );
+          get().pushToast(
+            'success',
+            added === 1
+              ? recording
+                ? 'Recording saved!'
+                : 'Replay saved!'
+              : added + ' clips saved!',
+          );
         }
+        void get().refreshLibrary();
       }
     } catch (err) {
       if (seq !== daemonReqSeq) return;
+      if (get().daemonStatus) deferredLibraryRefresh = true;
       set({
         daemonConnected: false,
         daemonStatus: null,
@@ -465,11 +470,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     uiTriggerSavesInFlight += 1;
     set({ pendingReplayRequests: uiTriggerSavesInFlight });
     try {
-      const msg = await api.triggerSaveReplay();
-      get().pushToast('success', msg);
+      await api.triggerSaveReplay();
       await get().refreshDaemon();
-      if (get().daemonStatus?.game_in_foreground || document.hidden) deferredLibraryRefresh = true;
-      else void get().refreshLibrary();
     } catch (err) {
       get().pushToast('error', String(err));
     } finally {
@@ -489,7 +491,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (stopping) {
         if (get().daemonStatus?.game_in_foreground || document.hidden)
           deferredLibraryRefresh = true;
-        else void get().refreshLibrary();
+        else {
+          deferredLibraryRefresh = false;
+          void get().refreshLibrary();
+        }
       }
     } catch (err) {
       get().pushToast('error', String(err));

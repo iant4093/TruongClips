@@ -797,6 +797,14 @@ impl AppConfig {
                 }
             }
         }
+        if !self.hotkeys.commands.is_empty()
+            && crate::commands::Matcher::new(&self.ai.wake_word_phrase, &self.hotkeys.commands)
+                .template_collision()
+        {
+            return Err(ConfigError::Validation(
+                "A fixed phrase also matches a time template. Choose a different phrase.".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1036,6 +1044,45 @@ mod tests {
         fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
         let loaded = AppConfig::load_or_default(&path).expect("load");
         assert!(loaded.recording.hdr_auto_tonemap);
+    }
+
+    #[test]
+    fn upgrade_from_v1_preserves_the_entire_profile_without_enabling_new_triggers() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.ai.wake_word_enabled = true;
+        cfg.ai.wake_word_phrase = "Save that play".into();
+        cfg.ai.wake_word_post_secs = 8;
+        cfg.hotkeys.save_replay = "Alt+F12".into();
+        cfg.recording.hdr_auto_tonemap = true;
+        cfg.recording.width = 2560;
+        cfg.recording.height = 1440;
+        cfg.recording.fps = 60;
+        cfg.recording.cqp = 17;
+        cfg.buffer.duration_secs = 90;
+        cfg.trash_retention_days = 14;
+        cfg.theme = Some("nord".into());
+        cfg.last_page = Some("library".into());
+        // v1.0.283 already used schema 5. Recreate its serialized shape.
+        let mut old = serde_json::to_value(&cfg).unwrap();
+        for field in ["separate_recordings", "recording_name"] {
+            old.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        for field in ["commands", "undo_seconds"] {
+            old["hotkeys"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+        }
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let upgraded = AppConfig::load_or_default(&path).unwrap();
+        assert_eq!(upgraded, cfg);
+        assert!(upgraded.hotkeys.commands.is_empty());
+        assert_eq!(upgraded.hotkeys.undo_seconds, 15);
+        upgraded.save_atomic(&path).unwrap();
+        assert_eq!(AppConfig::load_or_default(&path).unwrap(), cfg);
     }
 
     #[test]

@@ -559,3 +559,151 @@ fn four_k_sixty_discord_preview_matches_export_audio() {
     let upload = render(false);
     assert!(preview == upload, "Decoded preview and export differ");
 }
+
+#[test]
+fn discord_presets_keep_only_selected_tracks_after_cuts_and_report_progress() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+    if locate_binary("ffmpeg").is_none() || locate_binary("ffprobe").is_none() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI requires FFmpeg sidecars"
+        );
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("five-tracks.mkv");
+    // Use distinct tones for the mix, game, chat, system and mic so that
+    // relaying the combined track in addition to the stems is detectable.
+    let frequencies = [350, 650, 1100, 1750, 2400];
+    let mut args = ["-v","error","-f","lavfi","-i",
+        "testsrc2=s=320x180:r=30:d=3,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+    ].map(String::from).to_vec();
+    for hz in frequencies {
+        args.extend([
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("sine=f={hz}:r=48000:d=3"),
+        ]);
+    }
+    for i in 0..=5 {
+        args.extend(["-map".into(), i.to_string()]);
+    }
+    args.extend(
+        [
+            "-c:v",
+            "ffv1",
+            "-threads:v",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            source.to_str().unwrap(),
+        ]
+        .map(String::from),
+    );
+    run_ffmpeg(&args).unwrap();
+    let clip = probe_clip(&source).unwrap();
+    assert!(clip.is_hdr);
+    assert_eq!(clip.tracks.len(), 5);
+    let original = fs::read(&source).unwrap();
+    let mut edit = ClipEditPayload {
+        trim_start_ms: 250,
+        trim_end_ms: Some(2750),
+        middle_cuts: vec![TimeRangeMs {
+            start_ms: 1250,
+            end_ms: 1750,
+        }],
+        hdr_to_sdr: true,
+        tracks: (0..5)
+            .map(|track_index| TrackEditSettings {
+                track_index,
+                muted: !matches!(track_index, 1 | 3),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    // Silence system audio during the second part of the retained edit.
+    edit.tracks[3].spot_mutes.push(TimeRangeMs {
+        start_ms: 1750,
+        end_ms: 2750,
+    });
+    for preset in [
+        ExportPreset::Discord10Mb,
+        ExportPreset::Discord25Mb,
+        ExportPreset::Discord50Mb,
+    ] {
+        let out = dir.path().join(format!("{preset:?}.mp4"));
+        let mut plan = build_export_plan(
+            &source,
+            &out,
+            clip.duration_ms,
+            5,
+            &edit,
+            preset,
+            &[EncoderBackend::X264],
+            &[VideoCodec::H264],
+            true,
+            None,
+            false,
+        );
+        assert_eq!(plan.args.join(" ").matches("tonemap=tonemap=").count(), 1);
+        plan.args.splice(
+            plan.args.len() - 1..plan.args.len() - 1,
+            ["-threads:v".into(), "2".into()],
+        );
+        let last = Arc::new(AtomicU64::new(0));
+        let progress = last.clone();
+        truongclips_media::ffmpeg::run_export_with_progress(
+            &plan.args,
+            std::time::Duration::from_secs(60),
+            None,
+            Some(Arc::new(move |ms| {
+                progress.store(ms, Ordering::Release);
+            })),
+        )
+        .unwrap();
+        let output = probe_clip(&out).unwrap();
+        assert!(last.load(Ordering::Acquire) >= 1700);
+        assert_eq!(output.tracks.len(), 1);
+        assert!(!output.is_hdr);
+        assert!((output.duration_ms - 2000).abs() <= 80);
+        assert!(
+            (output.file_size_bytes as u64)
+                < u64::from(preset.discord_target_mb().unwrap()) * 1_000_000
+        );
+        let samples = std::process::Command::new(locate_binary("ffmpeg").unwrap())
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args(["-vn", "-f", "f32le", "-ar", "16000", "-ac", "1", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(samples.status.success());
+        let data = samples
+            .stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64)
+            .collect::<Vec<_>>();
+        for (start, system) in [(4000, true), (20000, false)] {
+            for (idx, hz) in frequencies.iter().enumerate() {
+                let step = std::f64::consts::TAU * f64::from(*hz) / 16000.0;
+                let (mut a, mut b) = (0., 0.);
+                for (n, sample) in data[start..start + 8000].iter().enumerate() {
+                    let (sin, cos) = (step * n as f64).sin_cos();
+                    a += sample * sin;
+                    b += sample * cos;
+                }
+                let level = a.hypot(b) / 4000.;
+                let audible = idx == 1 || (idx == 3 && system);
+                assert!(
+                    if audible { level > 0.01 } else { level < 0.001 },
+                    "{preset:?}: {hz}Hz at {start} = {level}"
+                );
+            }
+        }
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+}

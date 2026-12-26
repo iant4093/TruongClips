@@ -264,19 +264,22 @@ export const SettingsView: React.FC = () => {
   const draftRef = useRef<AppConfig | null>(draft);
   draftRef.current = draft;
 
-  const persistHotkeysImmediately = async (nextHotkeys: AppConfig['hotkeys']) => {
-    const vals = bindings(nextHotkeys);
-    if (new Set(vals).size !== vals.length) return;
-    const base = draftRef.current ?? config;
-    if (!base) return;
-    const nextCfg: AppConfig = { ...base, hotkeys: nextHotkeys };
-    setSaving(true);
-    try {
-      await saveConfig(nextCfg);
-    } finally {
-      setSaving(false);
-    }
-  };
+  const persistHotkeysImmediately = React.useCallback(
+    async (nextHotkeys: AppConfig['hotkeys']) => {
+      const vals = bindings(nextHotkeys);
+      if (new Set(vals).size !== vals.length) return;
+      const base = draftRef.current ?? config;
+      if (!base) return;
+      const nextCfg: AppConfig = { ...base, hotkeys: nextHotkeys };
+      setSaving(true);
+      try {
+        await saveConfig(nextCfg);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [config, saveConfig],
+  );
 
   // Capture a custom hotkey cleanly while a hotkey button is armed and persist it immediately
   // so hotkeys are never lost on navigation or app updates.
@@ -309,7 +312,7 @@ export const SettingsView: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recordingHotkey, isMac, config]);
+  }, [recordingHotkey, isMac, config, persistHotkeysImmediately]);
 
   const clampInt = (raw: string, min: number, max: number, fallback: number): number => {
     const trimmed = raw.trim();

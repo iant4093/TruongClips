@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { QuickShareHost } from '../src/components/QuickShare';
 import { SaveCards, SaveActivity } from '../src/components/SaveCards';
 import { CommandSettings, commandConflict } from '../src/components/CommandSettings';
-import { defaultEdit, shareTimeline } from '../src/lib/clipEdit';
+import { defaultEdit, shareTimeline, parseClipTracks, shareEdit } from '../src/lib/clipEdit';
 import { useStudioStore } from '../src/store/useStudioStore';
 import type { AppConfig, ClipRecord, ClipTrackMeta, DaemonStatus } from '../src/types/ipc';
 import { mockCommands, resetTauriMock } from './tauriMock';
@@ -78,6 +78,9 @@ it('builds an opt-in offset rule and detects conflicting aliases and shortcuts',
   expect(commandConflict(cfg)).toBe('');
   rule.phrases.push('Clip THAT!');
   expect(commandConflict(cfg)).toContain('Phrase');
+  rule.phrases.pop();
+  rule.phrases.push('Clip 30s ago');
+  expect(commandConflict(cfg)).toContain('time template');
   rule.phrases.pop();
   rule.shortcut = 'ALT+F10';
   expect(commandConflict(cfg)).toContain('shortcut');
@@ -319,4 +322,83 @@ it('uses the same status for the indicator and the recording card while finishin
   );
   expect(screen.getAllByText(/Finishing recording/)).toHaveLength(2);
   expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+});
+
+it('acknowledges a manual save immediately and refreshes once after a recording transition', async () => {
+  const status = {
+    clips_saved: 3,
+    game_in_foreground: false,
+    saves: [],
+  } as unknown as DaemonStatus;
+  const calls = mockCommands({
+    trigger_save_replay: () => 'Saving replay…',
+    get_daemon_status: () => ({ connected: true, status: { ...status } }),
+  });
+  const studio = useStudioStore.getState();
+  useStudioStore.setState({ daemonStatus: { ...status } });
+  const accepting = studio.triggerSaveReplay();
+  expect(useStudioStore.getState().pendingReplayRequests).toBe(1);
+  await accepting;
+  expect(calls.filter(([name]) => name === 'trigger_save_replay')).toHaveLength(1);
+  expect(useStudioStore.getState().pendingReplayRequests).toBe(0);
+  expect(studio.refreshLibrary).not.toHaveBeenCalled();
+  status.clips_saved = 4;
+  useStudioStore.setState({ recordingBusy: true });
+  await studio.refreshDaemon();
+  expect(studio.refreshLibrary).not.toHaveBeenCalled();
+  useStudioStore.setState({ recordingBusy: false });
+  status.game_in_foreground = true;
+  await studio.refreshDaemon();
+  expect(studio.refreshLibrary).not.toHaveBeenCalled();
+  status.game_in_foreground = false;
+  await studio.refreshDaemon();
+  await studio.refreshDaemon();
+  expect(studio.refreshLibrary).toHaveBeenCalledTimes(1);
+});
+
+it('refuses stale or malformed audio selections and mutes a composite listed after separate tracks', () => {
+  const stale = { ...clip, tracks_json: '[null]' };
+  expect(() => shareEdit(stale, parseClipTracks(stale.tracks_json), null)).toThrow(
+    /could not be verified/,
+  );
+  expect(shareEdit({ ...clip, tracks_json: '[]' }, [], null).tracks).toEqual([]);
+  const reordered = [...tracks.slice(1), tracks[0]];
+  const edit = shareEdit(clip, reordered, null);
+  expect(edit.tracks.find((t) => t.track_index === 0)?.muted).toBe(true);
+  const saved = {
+    clip_id: clip.id,
+    trim_start_ms: 0,
+    trim_end_ms: null,
+    middle_cuts_json: '[]',
+    track_settings_json: JSON.stringify({ tracks: [{ track_index: 99, muted: true }] }),
+    crop_json: '{}',
+    updated_at: 0,
+  };
+  expect(() => shareEdit(clip, tracks, saved)).toThrow(/do not match/);
+});
+
+it('discards an export that was moved or overwritten instead of retrying the stale file', async () => {
+  let jobs = 0;
+  const calls = mockCommands({
+    get_clip_edit: () => null,
+    clipboard_revision: () => 17,
+    discord_copy_path: () => '/exports/clutch.mp4',
+    enqueue_and_run_export: () => ({ status: 'completed', stamp: 'stamp-' + ++jobs }),
+    copy_file_to_clipboard: ({ stamp }) => {
+      if (stamp === 'stamp-1') throw 'prepared_file_changed';
+    },
+    list_export_jobs: () => [],
+  });
+  render(<QuickShareHost />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Copy for Discord' }));
+  expect(await screen.findByText(/changed or is missing/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Copy again' })).not.toBeInTheDocument();
+  expect(jobs).toBe(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
+  await screen.findByText(/Copied. Paste/);
+  expect(jobs).toBe(2);
+  expect(calls).toContainEqual([
+    'copy_file_to_clipboard',
+    { path: '/exports/clutch.mp4', expected: 17, stamp: 'stamp-2' },
+  ]);
 });

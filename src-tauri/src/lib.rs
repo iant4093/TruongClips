@@ -761,7 +761,9 @@ pub fn run() {
                         if let Some(main) = watcher_app.get_webview_window("main").filter(|w| {
                             w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
                         }) {
-                            let _ = main.emit("clips-updated", ());
+                            // The visible app also polls status. Include the counter
+                            // so the two observers do not reload the same library twice.
+                            let _ = main.emit("clips-updated", (status.pid, status.clips_saved));
                         }
                     }
                     if !notify {

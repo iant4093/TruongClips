@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -36,6 +36,9 @@ struct Entry {
     explicit_undo: bool,
     protected: bool,
     done: Option<Instant>,
+    indexing_since: Option<Instant>,
+    stop_waiting: Arc<tokio::sync::Notify>,
+    percent: Arc<AtomicU8>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -52,6 +55,8 @@ enum Request<'a> {
 pub struct Ticket {
     pub created_ms: i64,
     pub options: SaveOptions,
+    stop_waiting: Arc<tokio::sync::Notify>,
+    pub percent: Arc<AtomicU8>,
     pub cancel: Arc<AtomicBool>,
     saves: Saves,
 }
@@ -83,11 +88,11 @@ impl Saves {
 
     /// Voice and shortcuts have no request window to display an error in.
     /// Reuse a short-lived card so a missing moment isn't a silent failure.
-    pub fn rejected(&self, game: Option<&str>, message: &str) {
+    pub fn rejected(&self, game: Option<&str>, message: &str, trigger: Instant) {
         let now = Instant::now();
         let _ = self.insert(
             game.unwrap_or("Desktop").into(),
-            now,
+            trigger,
             now,
             Request::Rejected(message),
         );
@@ -171,6 +176,8 @@ impl Saves {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let cancel = Arc::new(AtomicBool::new(false));
+        let percent = Arc::new(AtomicU8::new(0));
+        let stop_waiting = Arc::new(tokio::sync::Notify::new());
         let created_ms = chrono::Local::now().timestamp_millis()
             - now.saturating_duration_since(trigger).as_millis() as i64;
         entries.push_front(Entry {
@@ -181,6 +188,9 @@ impl Saves {
             explicit_undo: false,
             protected: session,
             done: error.map(|_| now),
+            indexing_since: None,
+            stop_waiting: stop_waiting.clone(),
+            percent: percent.clone(),
             cancel: cancel.clone(),
             status: SaveStatus {
                 id: id.clone(),
@@ -188,6 +198,7 @@ impl Saves {
                 session,
                 requested_secs,
                 created_ms,
+                progress_pct: None,
                 remaining_ms: 0,
                 wait_ms: cutoff.saturating_duration_since(trigger).as_millis() as u64,
                 can_undo: false,
@@ -206,6 +217,8 @@ impl Saves {
             },
         });
         Ok(Ticket {
+            stop_waiting,
+            percent,
             created_ms,
             saves: self.clone(),
             cancel,
@@ -231,7 +244,9 @@ impl Saves {
             if e.status.phase == Phase::Indexing {
                 // A removed drive can be offline indefinitely. The on-disk
                 // recovery receipt owns retries independently of this card.
-                now.saturating_duration_since(e.cutoff) < Duration::from_secs(300)
+                e.indexing_since.is_none_or(|since| {
+                    now.saturating_duration_since(since) < Duration::from_secs(300)
+                })
             } else {
                 e.done
                     .is_none_or(|d| now.saturating_duration_since(d) < Duration::from_secs(60))
@@ -242,6 +257,9 @@ impl Saves {
             .map(|e| {
                 let mut status = e.status.clone();
                 status.remaining_ms = e.cutoff.saturating_duration_since(now).as_millis() as u64;
+                let percent = e.percent.load(Ordering::Relaxed);
+                status.progress_pct =
+                    (status.phase == Phase::Saving && percent > 0).then_some(percent);
                 status.can_undo = !e.protected
                     && !e.cancel.load(Ordering::Acquire)
                     && ((e.done.is_none() && status.phase != Phase::Indexing)
@@ -294,6 +312,7 @@ impl Saves {
                 && (all || matches!(e.status.phase, Phase::Collecting | Phase::Preparing))
             {
                 e.cancel.store(true, Ordering::Release);
+                e.stop_waiting.notify_one();
             }
         }
     }
@@ -323,6 +342,7 @@ impl Saves {
         if target.cancel.swap(true, Ordering::AcqRel) {
             return Err("Already canceling.".into());
         }
+        target.stop_waiting.notify_one();
         target.armed = false;
         target.explicit_undo = true;
         Ok(target
@@ -381,12 +401,19 @@ impl Ticket {
     pub fn pending(&self, path: String, detail: String) {
         self.saves.change(&self.options.job_id, |e| {
             if e.done.is_none() {
+                e.indexing_since.get_or_insert_with(Instant::now);
                 e.status.phase = Phase::Indexing;
                 e.status.file_path = Some(path);
                 e.status.detail = Some(detail);
             }
         })
     }
+    pub async fn wait_for_cancel(&self) {
+        if !self.canceled() {
+            self.stop_waiting.notified().await;
+        }
+    }
+
     pub fn canceled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }
@@ -427,7 +454,7 @@ mod tests {
         let tickets = (0..4).map(|_| replay().unwrap()).collect::<Vec<_>>();
         assert!(replay().is_err());
         for _ in 0..40 {
-            saves.rejected(None, "Queue full");
+            saves.rejected(None, "Queue full", now);
         }
         let snapshot = saves.snapshot();
         assert_eq!(snapshot.len(), 24);
@@ -442,6 +469,51 @@ mod tests {
         assert!(saves.undo(Some(&recording.options.job_id), now).is_err());
         drop(tickets);
         assert!(replay().is_ok());
+    }
+
+    #[test]
+    fn historical_receipts_expire_from_indexing_and_late_failures_preserve_newer_undo() {
+        let saves = Saves::default();
+        let now = Instant::now();
+        let past = now - Duration::from_secs(600);
+        let earlier = saves
+            .begin("Earlier".into(), 30, now, past, None, None)
+            .unwrap();
+        earlier.pending("earlier.mp4".into(), "Retrying".into());
+        assert_eq!(saves.snapshot()[0].phase, Phase::Indexing);
+        let newer = saves
+            .begin("Newer".into(), 30, now, now, Some(15), None)
+            .unwrap();
+        saves.rejected(None, "No history", past);
+        saves.undo(None, now).unwrap();
+        assert!(newer.canceled());
+        assert!(!earlier.canceled());
+        saves.change(&earlier.options.job_id, |e| e.indexing_since = Some(past));
+        assert!(!saves
+            .snapshot()
+            .iter()
+            .any(|s| s.id == earlier.options.job_id));
+    }
+
+    #[test]
+    fn editing_or_sharing_disarms_only_the_matching_receipt() {
+        let saves = Saves::default();
+        let now = Instant::now();
+        let job = saves
+            .begin("Game".into(), 30, now, now, Some(15), None)
+            .unwrap();
+        saves.change(&job.options.job_id, |e| {
+            e.done = Some(now);
+            e.status.phase = Phase::Ready;
+            e.status.clip_id = Some("exact".into());
+        });
+        saves.protect("other");
+        assert!(saves.snapshot()[0].can_undo);
+        saves.protect("exact");
+        assert!(!saves.snapshot()[0].can_undo);
+        assert!(saves.undo(None, now).is_err());
+        assert!(saves.undo(Some(&job.options.job_id), now).is_err());
+        assert!(!job.canceled());
     }
 
     #[test]

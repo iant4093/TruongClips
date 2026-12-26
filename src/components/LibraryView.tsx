@@ -47,7 +47,7 @@ function formatDuration(ms: number): string {
 // hundreds of clips doesn't keep hundreds of decoders and metadata loads alive.
 // Each card shows a small saved still. The video itself loads only while the pointer is on the
 // card, so a library of hundreds of clips never holds hundreds of video decoders.
-const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
+const ClipThumb: React.FC<{ clip: ClipRecord; paused: boolean }> = ({ clip, paused }) => {
   const boxRef = useRef<HTMLDivElement | null>(null);
   const lastSeekRef = useRef(0);
   const scrubRatioRef = useRef<number | null>(null);
@@ -84,7 +84,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
   }, [cacheKey]);
 
   useEffect(() => {
-    if (!nearViewport || thumbDone) return;
+    if (paused || !nearViewport || thumbDone) return;
     let cancelled = false;
     api
       .clipThumbnail(clip.id)
@@ -99,9 +99,9 @@ const ClipThumb: React.FC<{ clip: ClipRecord }> = ({ clip }) => {
     return () => {
       cancelled = true;
     };
-  }, [nearViewport, thumbDone, clip.id, cacheKey]);
+  }, [nearViewport, thumbDone, clip.id, cacheKey, paused]);
 
-  const showVideo = nearViewport && hovered && !videoFailed;
+  const showVideo = !paused && nearViewport && hovered && !videoFailed;
   const noPicture = thumbDone && !thumb && (videoFailed || !hovered);
   const totalMs =
     videoDurationSec !== null && Number.isFinite(videoDurationSec) && videoDurationSec > 0
@@ -367,8 +367,17 @@ export const LibraryView: React.FC = () => {
     })),
   );
 
+  const inGame = useStudioStore((s) => s.daemonStatus?.game_in_foreground === true);
   const hasPending = useStudioStore(
     (s) => s.pendingReplayRequests > 0 || s.daemonStatus?.saves?.some(pending) === true,
+  );
+  // Only one voice save may be armed. A single subscription keeps every
+  // other library card out of the status refresh loop.
+  const undoTarget = useStudioStore(
+    useShallow((s) => {
+      const job = s.daemonStatus?.saves?.find((j) => j.phase === 'ready' && j.can_undo);
+      return job?.clip_id ? { id: job.id, clipId: job.clip_id } : null;
+    }),
   );
   const share = (id: string) => {
     const studio = useStudioStore.getState();
@@ -1693,7 +1702,7 @@ export const LibraryView: React.FC = () => {
                           justifyContent: 'center',
                         }}
                       >
-                        {windowVisible && <ClipThumb clip={clip} />}
+                        {windowVisible && <ClipThumb clip={clip} paused={inGame} />}
                         {!inSelectMode && !isRenamingThis && (
                           <>
                             <button
@@ -1707,13 +1716,13 @@ export const LibraryView: React.FC = () => {
                             >
                               <Share2 size={13} /> Quick Share
                             </button>
-                            <UndoVoiceSave clipId={clip.id} />
+                            {undoTarget?.clipId === clip.id && <UndoVoiceSave id={undoTarget.id} />}
                           </>
                         )}
                         {unseenSet.has(clip.id) && (
                           <NewClipSeenSentinel
                             clipId={clip.id}
-                            enabled={windowVisible}
+                            enabled={windowVisible && !inGame}
                             onSeen={handleMarkClipSeen}
                           />
                         )}

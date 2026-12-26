@@ -354,6 +354,17 @@ impl DaemonState {
             self.voice_trigger_note = None;
             return;
         }
+        if self.sensitive_paused || self.privacy_mode {
+            // Dropping the tap also invalidates queued audio and cancels a
+            // running transcription. Never resume a half-heard command.
+            self.wake_listener = None;
+            self.voice_trigger_note = Some(if self.sensitive_paused {
+                "Voice paused for a private window.".into()
+            } else {
+                format!("Mic is muted — unmute to listen for \"{phrase}\".")
+            });
+            return;
+        }
         let Some(model) = truongclips_ai_local::wake_word_model(&self.data_dir.join("models"))
         else {
             self.wake_listener = None;
@@ -426,8 +437,9 @@ impl DaemonState {
                 self.voice_since = Instant::now();
                 self.replay_boundary = Some(self.voice_since);
                 self.saves.interrupt(false);
+                self.sensitive_paused = blacklisted;
+                self.apply_wake_word();
             }
-            self.sensitive_paused = blacklisted;
             if !blacklisted {
                 // TruongClips itself in full screen is not a game (it would hold exports back).
                 let own_app = {
@@ -1458,20 +1470,45 @@ fn save_error(message: impl Into<String>) -> (IpcResponse, bool) {
     )
 }
 
-async fn save_replay_inner(
+// Acknowledge the receipt immediately, regardless of the length of the
+// transfer. Keep all heavy IO off the IPC connection and the shortcut loop.
+async fn queue_replay(
     state: &Arc<RwLock<DaemonState>>,
     tag: Option<String>,
     intent: Option<ReplayIntent>,
 ) -> (IpcResponse, bool) {
+    let shortcut = intent.as_ref().map(|intent| intent.at);
     match accept_replay(state, tag, intent).await {
-        Ok(job) => finish_replay(state, job).await,
-        Err((code, message)) => (
-            IpcResponse::Error {
-                code: code.into(),
-                message,
-            },
-            false,
-        ),
+        Ok(job) => {
+            let state = Arc::clone(state);
+            tokio::spawn(async move {
+                let (response, _) = finish_replay(&state, job).await;
+                info!("SaveReplay handled -> {response:?}");
+            });
+            (
+                IpcResponse::Ack {
+                    message: "Saving replay…".into(),
+                },
+                false,
+            )
+        }
+        Err((code, message)) => {
+            if let Some(trigger) = shortcut {
+                let guard = state.read().await;
+                if !guard.shutting_down && !guard.sensitive_paused && !guard.privacy_mode {
+                    guard
+                        .saves
+                        .rejected(guard.active_game.as_deref(), &message, trigger);
+                }
+            }
+            (
+                IpcResponse::Error {
+                    code: code.into(),
+                    message,
+                },
+                false,
+            )
+        }
     }
 }
 
@@ -1660,6 +1697,26 @@ struct ReplayPlan {
     tag: Option<String>,
 }
 
+async fn discard_staged(path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path)).await;
+}
+
+async fn restore_bookmarks(
+    state: &Arc<RwLock<DaemonState>>,
+    bookmarks: Vec<PendingBookmark>,
+    warn: bool,
+) {
+    let mut guard = state.write().await;
+    for bm in bookmarks {
+        if guard.pending_bookmarks.len() < MAX_PENDING_BOOKMARKS {
+            guard.pending_bookmarks.push(bm);
+        }
+    }
+    if warn {
+        guard.play_chime(ChimeKind::Warning);
+    }
+}
+
 async fn write_replay(
     state: &Arc<RwLock<DaemonState>>,
     plan: ReplayPlan,
@@ -1673,16 +1730,14 @@ async fn write_replay(
         custom,
         tag,
     } = plan;
-    while Instant::now() < saved_at {
-        if ticket.canceled() || state.read().await.shutting_down {
-            return save_error("Replay canceled.");
+    if saved_at > Instant::now() {
+        // No periodic polling during post-roll. Privacy, cancellation and
+        // shutdown all signal this receipt and leave the other jobs alone.
+        tokio::select! {
+            biased;
+            _ = ticket.wait_for_cancel() => return save_error("Replay canceled."),
+            _ = tokio::time::sleep_until(saved_at.into()) => {}
         }
-        tokio::time::sleep(
-            saved_at
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(100)),
-        )
-        .await;
     }
     ticket.phase(SavePhase::Preparing);
     let (snap, cancel_remux) = {
@@ -1725,7 +1780,7 @@ async fn write_replay(
                 || (historical
                     && !matches!((target_media_end_secs,staged.last_segment_media_end_secs),(Some(t),Some(e)) if e>=t-0.25 && e-t<=fallback_seg_secs*2.5 && staged.segments.len() as f64*fallback_seg_secs>e-t+center_from_end))
             {
-                let _ = std::fs::remove_dir_all(&staged.stage_dir);
+                discard_staged(staged.stage_dir).await;
                 return save_error("That moment is no longer available.");
             }
             (staged.stage_dir, staged.segments, trim_tail)
@@ -1756,7 +1811,7 @@ async fn write_replay(
         let mut guard = state.write().await;
         if guard.shutting_down || ticket.canceled() {
             drop(guard);
-            let _ = std::fs::remove_dir_all(&stage_dir);
+            discard_staged(stage_dir).await;
             return (
                 IpcResponse::Error {
                     code: "shutting_down".into(),
@@ -1799,7 +1854,15 @@ async fn write_replay(
     // saves must not multiply the disk bandwidth or move a queued replay's cutoff.
     static REPLAY_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     ticket.phase(SavePhase::Queued);
-    let _writer = REPLAY_WRITER.lock().await;
+    let _writer = tokio::select! {
+        biased;
+        _ = ticket.wait_for_cancel() => {
+            discard_staged(stage_dir).await;
+            restore_bookmarks(state, bookmarks_backup, false).await;
+            return save_error("Replay canceled.");
+        }
+        lock = REPLAY_WRITER.lock() => lock,
+    };
     ticket.phase(SavePhase::Saving);
     let writer = Arc::clone(ticket);
     let res = tokio::task::spawn_blocking(move || {
@@ -1814,6 +1877,7 @@ async fn write_replay(
             Some(limit),
             fallback_seg_secs,
             Some(&writer.cancel),
+            Some(Arc::clone(&writer.percent)),
         )?;
         writer.phase(SavePhase::Finishing);
         let indexed = index_saved_clip_detached(
@@ -1862,15 +1926,7 @@ async fn write_replay(
         }
         Ok(Err(err)) => {
             // Restore drained bookmarks if remux failed so user doesn't lose them.
-            {
-                let mut guard = state.write().await;
-                for bm in bookmarks_backup {
-                    if guard.pending_bookmarks.len() < MAX_PENDING_BOOKMARKS {
-                        guard.pending_bookmarks.push(bm);
-                    }
-                }
-                guard.play_chime(ChimeKind::Warning);
-            }
+            restore_bookmarks(state, bookmarks_backup, !ticket.canceled()).await;
             (
                 IpcResponse::Error {
                     code: "save_replay_failed".into(),
@@ -1880,15 +1936,7 @@ async fn write_replay(
             )
         }
         Err(err) => {
-            {
-                let mut guard = state.write().await;
-                for bm in bookmarks_backup {
-                    if guard.pending_bookmarks.len() < MAX_PENDING_BOOKMARKS {
-                        guard.pending_bookmarks.push(bm);
-                    }
-                }
-                guard.play_chime(ChimeKind::Warning);
-            }
+            restore_bookmarks(state, bookmarks_backup, !ticket.canceled()).await;
             (
                 IpcResponse::Error {
                     code: "save_replay_failed".into(),
@@ -2355,6 +2403,7 @@ async fn dispatch_request(
                 guard.privacy_mode = enabled;
                 guard.config.audio.privacy_mode_active = enabled;
                 crate::audio_feed::set_mic_muted(enabled);
+                guard.apply_wake_word();
                 guard.play_chime(if enabled {
                     ChimeKind::MicMuted
                 } else {
@@ -2482,7 +2531,7 @@ async fn dispatch_request(
             )
         }
         IpcRequest::TestVoice => {
-            let guard = state.read().await;
+            let mut guard = state.write().await;
             if let Some(listener) = guard.wake_listener.as_ref().filter(|_| {
                 !guard.privacy_mode
                     && !guard.sensitive_paused
@@ -2491,6 +2540,7 @@ async fn dispatch_request(
                         || guard.recorder_state == RecorderState::RecordingSession)
             }) {
                 listener.test_mic();
+                guard.voice_since = Instant::now();
                 (
                     IpcResponse::Ack {
                         message: "Test mode for 12 seconds. No voice actions will run.".into(),
@@ -2511,7 +2561,7 @@ async fn dispatch_request(
                 false,
             )
         }
-        IpcRequest::TriggerSaveReplay { tag } => save_replay_inner(state, tag, None).await,
+        IpcRequest::TriggerSaveReplay { tag } => queue_replay(state, tag, None).await,
         IpcRequest::CreateLiveSnapshot => {
             let (snap_dir, snap, stats, _job, cancel_snapshots) = {
                 let guard = state.read().await;
@@ -3066,6 +3116,7 @@ async fn dispatch_request(
                 guard.shutting_down = true;
                 guard.pause_recovery.store(true, Ordering::Release);
                 guard.wake_listener = None;
+                guard.saves.interrupt(false);
                 guard.cancel_snapshots.store(true, Ordering::Release);
                 guard.recorder_state = RecorderState::Idle;
                 let rc = guard.capture.set_paused(true);
@@ -3356,22 +3407,7 @@ async fn handle_hotkey(
                 }
                 Action::Replay => {
                     let intent = ReplayIntent { at, voice, custom };
-                    match accept_replay(state, None, Some(intent)).await {
-                        Ok(accepted) => {
-                            let state = Arc::clone(state);
-                            tokio::spawn(async move {
-                                let (resp, _) = finish_replay(&state, accepted).await;
-                                info!("SaveReplay handled -> {resp:?}");
-                            });
-                        }
-                        Err((code, message)) => {
-                            let guard = state.read().await;
-                            if !guard.shutting_down && !guard.sensitive_paused {
-                                guard.saves.rejected(guard.active_game.as_deref(), &message);
-                            }
-                            warn!("Replay unavailable ({code}): {message}");
-                        }
-                    }
+                    queue_replay(state, None, Some(intent)).await;
                     return;
                 }
             }
@@ -3552,6 +3588,7 @@ async fn finalize_daemon_shutdown(
         guard.shutting_down = true;
         guard.pause_recovery.store(true, Ordering::Release);
         guard.wake_listener = None;
+        guard.saves.interrupt(false);
         guard.cancel_snapshots.store(true, Ordering::Release);
         guard.recorder_state = RecorderState::Idle;
         let rc = guard.capture.set_paused(true);
@@ -4128,6 +4165,67 @@ mod tests {
     use truongclips_core::{read_frame, write_frame};
 
     #[tokio::test]
+    async fn stale_commands_cannot_cross_settings_privacy_or_session_boundaries() {
+        let root = std::env::temp_dir().join(format!("tc-controls-{}", uuid::Uuid::new_v4()));
+        let config_path = root.join("settings.json");
+        let mut cfg = AppConfig::default();
+        cfg.buffer.cache_dir = Some(root.join("ring"));
+        let rule = Command {
+            name: "Ace".into(),
+            phrases: vec!["Mark the ace".into()],
+            shortcut: "Alt+F6".into(),
+            action: Action::Bookmark,
+            ..Default::default()
+        };
+        cfg.hotkeys.commands.push(rule.clone());
+        cfg.save_atomic(&config_path).unwrap();
+        let mut st = DaemonState::new(config_path);
+        st.recorder_state = RecorderState::RecordingSession;
+        st.session_started = Some(Instant::now());
+        let at = Instant::now();
+        let now = HotkeyAction::Command {
+            index: 0,
+            binding_id: rule.binding_id(),
+            pressed_at: Some(at),
+            seconds: None,
+            offset: false,
+            voice_at: None,
+        };
+        let spoken = HotkeyAction::Command {
+            index: 0,
+            binding_id: rule.binding_id(),
+            pressed_at: None,
+            seconds: None,
+            offset: false,
+            voice_at: Some(at),
+        };
+        let state = Arc::new(RwLock::new(st));
+        let slot = Arc::new(Semaphore::new(1));
+        handle_hotkey(&state, now, &slot).await;
+        {
+            let mut st = state.write().await;
+            assert_eq!(st.session_bookmarks.len(), 1);
+            assert_eq!(st.session_bookmarks[0].dropped_at, at);
+            assert_eq!(st.session_bookmarks[0].note, "Ace");
+            assert_eq!(
+                st.pending_bookmarks.len(),
+                usize::from(!st.should_pause_ring())
+            );
+            st.pending_bookmarks.clear();
+            st.voice_since = at + Duration::from_millis(10);
+        }
+        // Speech heard before mute/unmute must never become a live command.
+        handle_hotkey(&state, spoken, &slot).await;
+        // A queued OS event belongs to its original binding, not the new row 0.
+        state.write().await.config.hotkeys.commands[0].name = "New binding".into();
+        handle_hotkey(&state, now, &slot).await;
+        assert_eq!(state.read().await.session_bookmarks.len(), 1);
+        assert!(state.read().await.pending_bookmarks.is_empty());
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires ffmpeg and ffprobe"]
     async fn historical_save_indexes_the_requested_moment_then_undo_moves_only_that_file() {
         let root = std::env::temp_dir().join(format!("tc-history-{}", uuid::Uuid::new_v4()));
@@ -4212,7 +4310,17 @@ mod tests {
             voice: true,
             custom: Some(command.clone()),
         };
-        let (reply, _) = save_replay_inner(&state, None, Some(replay(now))).await;
+        let (reply, _) = queue_replay(&state, None, Some(replay(now))).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !matches!(
+                saves.snapshot()[0].phase,
+                SavePhase::Ready | SavePhase::Failed
+            ) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(matches!(reply, IpcResponse::Ack { .. }), "{reply:?}");
         let receipts = saves.snapshot();
         let receipt = &receipts[0];
@@ -4265,10 +4373,44 @@ mod tests {
         assert!(db.list_clips(false).unwrap().is_empty());
         assert_eq!(db.list_clips(true).unwrap().len(), 1);
         assert!(std::path::Path::new(&clip.file_path).is_file());
+        // An acknowledged post-roll can be undone immediately. Waiting
+        // for all 30 seconds or for the writer here would stall every input.
+        let collecting = ReplayIntent {
+            at: Instant::now(),
+            voice: true,
+            custom: Some(Command {
+                name: "Reaction".into(),
+                before_secs: 5,
+                after_secs: 30,
+                ..Default::default()
+            }),
+        };
+        let (reply, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            queue_replay(&state, None, Some(collecting)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply, IpcResponse::Ack { .. }));
+        assert_eq!(saves.snapshot()[0].phase, SavePhase::Collecting);
+        assert!(matches!(
+            undo_replay(&state, None, Instant::now()).await.0,
+            IpcResponse::Ack { .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while saves.snapshot()[0].phase != SavePhase::Canceled {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.read().await.pending_bookmarks.len(), 1);
+        assert_eq!(db.list_clips(true).unwrap().len(), 1);
+
         // A later privacy boundary invalidates that historical moment.
         state.write().await.replay_boundary = Some(ago(5));
         assert!(matches!(
-            save_replay_inner(&state, None, Some(replay(now))).await.0,
+            queue_replay(&state, None, Some(replay(now))).await.0,
             IpcResponse::Error { .. }
         ));
         assert_eq!(db.list_clips(true).unwrap().len(), 1);
@@ -4309,6 +4451,7 @@ mod tests {
         config.daemon.sensitive_window_blacklist = vec!["mockvault".into()];
         config.save_atomic(&config_path).unwrap();
         let mut state = DaemonState::new(config_path);
+        state.config.ai.wake_word_enabled = true;
         for enabled in [true, false] {
             state.replay_enabled = enabled;
             state.recorder_state = RecorderState::RecordingSession;
@@ -4328,6 +4471,12 @@ mod tests {
             let _ = state.apply_watcher_probe(probe);
             assert!(state.should_pause_ring());
             assert_eq!(state.recorder_state, RecorderState::PausedSensitiveWindow);
+            assert!(state.wake_listener.is_none());
+            assert!(state
+                .snapshot()
+                .voice_trigger
+                .unwrap()
+                .contains("private window"));
             let _ = state.apply_watcher_probe(WatcherProbeResult {
                 fg: None,
                 volume: None,
@@ -4440,15 +4589,14 @@ mod tests {
             tracks_json: "[]".into(),
             health_json: "{}".into(),
         };
-        for _ in 0..2 {
-            persist_pending(
-                &dir,
-                &clip,
-                &vec![(300, "action".into(), "voice".into(), 1)],
-                &SaveOptions::default(),
-            )
-            .unwrap();
-        }
+        let rows: BookmarkRows = vec![(300, "action".into(), "voice".into(), 1)];
+        persist_pending(&dir, &clip, &rows, &SaveOptions::default()).unwrap();
+        // v1 left a two-element tuple after a failed database write.
+        std::fs::write(
+            dir.join("legacy.json"),
+            serde_json::to_vec(&(&clip, &rows)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             retry_pending(&dir, &db_path, &mut Default::default(), &Saves::default()),
             0
@@ -4462,6 +4610,7 @@ mod tests {
             retry_pending(&dir, &db_path, &mut Default::default(), &Saves::default()),
             0
         );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let db = Database::open(&db_path).unwrap();
         let id = db.find_clip_id_by_path(&clip.file_path).unwrap().unwrap();
         assert_eq!(db.list_bookmarks(&id).unwrap().len(), 1);

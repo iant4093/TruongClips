@@ -16,14 +16,7 @@ async function undo(id: string) {
   }
 }
 
-export const UndoVoiceSave = ({ clipId }: { clipId: string }) => {
-  const id = useStudioStore(
-    (s) =>
-      s.daemonStatus?.saves?.find(
-        (job) => job.phase === 'ready' && job.can_undo && job.clip_id === clipId,
-      )?.id,
-  );
-  if (!id) return null;
+export const UndoVoiceSave = ({ id }: { id: string }) => {
   return (
     <button
       className="thumb-action undo-voice"
@@ -54,6 +47,8 @@ function stageLabel(job: SaveStatus) {
   if (job.phase === 'finishing' && job.session) return 'Finishing recording';
   if (job.phase === 'collecting')
     return stages.collecting + ' · ' + Math.ceil(job.remaining_ms / 1000) + 's';
+  if (job.phase === 'saving' && job.progress_pct)
+    return stages.saving + ' · ' + job.progress_pct + '%';
   return stages[job.phase];
 }
 
@@ -106,8 +101,12 @@ export function SaveCards() {
                 {!failed && !index && (
                   <progress
                     aria-label={stages[job.phase]}
-                    max={job.wait_ms || 1}
-                    value={job.phase === 'collecting' ? job.wait_ms - job.remaining_ms : undefined}
+                    max={job.phase === 'collecting' ? job.wait_ms || 1 : 100}
+                    value={
+                      job.phase === 'collecting'
+                        ? job.wait_ms - job.remaining_ms
+                        : (job.progress_pct ?? undefined)
+                    }
                   />
                 )}
                 {job.detail && <span className="muted selectable">{job.detail}</span>}

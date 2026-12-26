@@ -207,6 +207,15 @@ fn run_command_cancellable(
     )
 }
 
+/// Receives the actual encoded output timestamp in milliseconds. This never
+/// sends video frames or audio buffers to the UI.
+pub type MediaProgress = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
+struct ProgressWatch {
+    stall_limit: Duration,
+    on_time: Option<MediaProgress>,
+}
+
 fn run_command_cancellable_with_stderr<F>(
     mut cmd: Command,
     timeout: Duration,
@@ -214,11 +223,12 @@ fn run_command_cancellable_with_stderr<F>(
     max_stdout: usize,
     max_stderr: usize,
     on_stderr_line: Option<F>,
-    stall_limit: Option<Duration>,
+    watch: Option<ProgressWatch>,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), MediaError>
 where
     F: FnMut(&str) + Send + 'static,
 {
+    let stall_limit = watch.as_ref().map(|w| w.stall_limit);
     let pipe_stderr = max_stderr > 0 || on_stderr_line.is_some();
     cmd.stdin(Stdio::null())
         .stdout(if max_stdout > 0 || stall_limit.is_some() {
@@ -250,6 +260,9 @@ where
                     last = t;
                     if let Ok(mut at) = tick.lock() {
                         *at = Instant::now();
+                    }
+                    if let Some(progress) = watch.as_ref().and_then(|w| w.on_time.as_ref()) {
+                        progress(t as u64 / 1000);
                     }
                 }
             })
@@ -2556,6 +2569,17 @@ pub fn run_export_background(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), MediaError> {
+    run_export_with_progress(args, timeout, cancel, None)
+}
+
+/// Reuse the export watchdog's existing output stream. Timings are scoped
+/// to one invocation and never cause a database write or a second probe.
+pub fn run_export_with_progress(
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    on_time: Option<MediaProgress>,
+) -> Result<(), MediaError> {
     let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
     with_transfer_fallback(args, cancel, |args| {
         let mut os_args = vec![
@@ -2573,7 +2597,10 @@ pub fn run_export_background(
             0,
             64 * 1024,
             None,
-            Some(Duration::from_secs(90)),
+            Some(ProgressWatch {
+                stall_limit: Duration::from_secs(90),
+                on_time: on_time.clone(),
+            }),
         )?;
         if !status.success() {
             return Err(MediaError::CommandFailed {

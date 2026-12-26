@@ -2826,11 +2826,13 @@ fn run_export_plan_with_x264_fallback(
     tmp_output: &Path,
     timeout: std::time::Duration,
     cancel_flag: &std::sync::atomic::AtomicBool,
+    progress: Option<truongclips_media::ffmpeg::MediaProgress>,
 ) -> Result<(), truongclips_media::MediaError> {
-    match truongclips_media::ffmpeg::run_export_background(
+    match truongclips_media::ffmpeg::run_export_with_progress(
         &primary_plan.args,
         timeout,
         Some(cancel_flag),
+        progress.clone(),
     ) {
         Ok(()) => Ok(()),
         Err(truongclips_media::MediaError::CommandFailed { .. })
@@ -2839,10 +2841,11 @@ fn run_export_plan_with_x264_fallback(
         {
             let _ = fs::remove_file(tmp_output);
             let fallback_plan = build_fallback();
-            truongclips_media::ffmpeg::run_export_background(
+            truongclips_media::ffmpeg::run_export_with_progress(
                 &fallback_plan.args,
                 timeout,
                 Some(cancel_flag),
+                progress,
             )
         }
         Err(err) => Err(err),
@@ -3123,6 +3126,7 @@ pub async fn replace_original_lossless_trim(
             &tmp_for_swap,
             truongclips_media::encode_timeout_for(clip_dur_for_fallback),
             &cancel_flag,
+            None,
         ) {
             let _ = fs::remove_file(&tmp_for_swap);
             return Err(err);
@@ -3353,20 +3357,56 @@ fn check_export_size(preset: ExportPreset, bytes: u64) -> Result<(), String> {
     Ok(())
 }
 
+// A clipboard retry can happen minutes after export. Keep enough information
+// to distinguish the prepared MP4 from a deleted, truncated or replaced file
+// without reading the entire video a second time.
+fn discord_file_stamp(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    if &header[4..8] != b"ftyp" {
+        return Err("The Discord export does not have a readable MP4 header.".into());
+    }
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Ok(format!("{}-{modified}", metadata.len()))
+}
+
+#[derive(serde::Serialize)]
+pub struct FinishedExport {
+    #[serde(flatten)]
+    job: ExportJobRecord,
+    stamp: Option<String>,
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn enqueue_and_run_export(
     app: AppHandle,
+    webview: tauri::Webview,
+    on_progress: Option<tauri::ipc::JavaScriptChannelId>,
     state: State<'_, AppState>,
     request_id: String,
     clip_id: String,
     preset: ExportPreset,
     output_path: String,
     edit: ClipEditPayload,
-) -> Result<ExportJobRecord, String> {
+) -> Result<FinishedExport, String> {
     if state.is_quiescing_or_shutting_down() {
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let request = state.exports.register(request_id)?;
+    let progress: Option<truongclips_media::ffmpeg::MediaProgress> = on_progress.map(|id| {
+        let channel = id.channel_on::<_, u64>(webview);
+        std::sync::Arc::new(move |ms| {
+            let _ = channel.send(ms);
+        }) as truongclips_media::ffmpeg::MediaProgress
+    });
     let cancel_flag = request.flag.clone();
     let config_app = app.clone();
     let cfg = tokio::task::spawn_blocking(move || {
@@ -3379,6 +3419,20 @@ pub async fn enqueue_and_run_export(
     })
     .await
     .map_err(|e| e.to_string())??;
+
+    // The corner popup can start a share without opening the main window.
+    // Disarm voice undo for that exact file before waiting or encoding.
+    // Offline library exports must still work without a running recorder.
+    if cfg.ai.wake_word_enabled {
+        let _ = ipc_client::send_request_with_timeout(
+            state.ipc_endpoint(),
+            &IpcRequest::ProtectSave {
+                clip_id: clip_id.clone(),
+            },
+            std::time::Duration::from_millis(250),
+        )
+        .await;
+    }
 
     // Discord is an explicit share action, including from the corner popup.
     // For other exports allow the recorder one foreground poll to catch up
@@ -3694,7 +3748,7 @@ pub async fn enqueue_and_run_export(
             );
         }
 
-        let exec_res = (|| -> Result<(), String> {
+        let exec_res = (|| -> Result<Option<String>, String> {
             let canceled = || cancel_flag.load(std::sync::atomic::Ordering::Acquire);
             if canceled() {
                 return Err("Canceled.".into());
@@ -3722,6 +3776,7 @@ pub async fn enqueue_and_run_export(
                 &tmp_out_path,
                 timeout,
                 &cancel_flag,
+                progress.clone(),
             )
             .map_err(|e| e.to_string())?;
             let size = || {
@@ -3737,10 +3792,11 @@ pub async fn enqueue_and_run_export(
                     // Retry once with the original edits and a smaller rate budget.
                     let mut retry = fallback();
                     retry.reduce_discord_bitrate(limit, bytes);
-                    truongclips_media::ffmpeg::run_export_background(
+                    truongclips_media::ffmpeg::run_export_with_progress(
                         &retry.args,
                         timeout,
                         Some(&cancel_flag),
+                        progress.clone(),
                     )
                     .map_err(|e| e.to_string())?;
                 }
@@ -3749,14 +3805,21 @@ pub async fn enqueue_and_run_export(
                 return Err("Canceled.".into());
             }
             check_export_size(preset, size()?)?;
+            let stamp = preset
+                .discord_target_mb()
+                .map(|_| discord_file_stamp(&tmp_out_path))
+                .transpose()?;
+            if canceled() {
+                return Err("Canceled.".into());
+            }
             fs::rename(&tmp_out_path, &final_for_commit).map_err(|e| e.to_string())?;
             out_tmp_guard.0 = None;
-            Ok(())
+            Ok(stamp)
         })();
 
         let updated_at = Utc::now().timestamp();
         match exec_res {
-            Ok(()) => {
+            Ok(stamp) => {
                 if let Ok(db) = st.db().lock() {
                     let _ = db.update_export_job_status(
                         &run_job_id,
@@ -3766,7 +3829,7 @@ pub async fn enqueue_and_run_export(
                         updated_at,
                     );
                 }
-                Ok(updated_at)
+                Ok((updated_at, stamp))
             }
             Err(msg) => {
                 if let Ok(db) = st.db().lock() {
@@ -3794,14 +3857,17 @@ pub async fn enqueue_and_run_export(
     };
 
     match res {
-        Ok(updated_at) => {
+        Ok((updated_at, stamp)) => {
             // The app copies Discord exports to the clipboard itself (`copy_file_to_clipboard`),
             // so it can say whether the copy worked.
-            Ok(ExportJobRecord {
-                status: "completed".into(),
-                progress_pct: 100.0,
-                updated_at,
-                ..job
+            Ok(FinishedExport {
+                stamp,
+                job: ExportJobRecord {
+                    status: "completed".into(),
+                    progress_pct: 100.0,
+                    updated_at,
+                    ..job
+                },
             })
         }
         Err(msg) => Err(msg),
@@ -3901,6 +3967,7 @@ pub async fn preview_export_sample(
             &tmp_for_task,
             std::time::Duration::from_secs(120),
             &cancel_flag,
+            None,
         );
         if let Err(err) = res {
             let _ = fs::remove_file(&tmp_for_task);
@@ -4413,13 +4480,20 @@ pub async fn copy_file_to_clipboard(
     window: tauri::WebviewWindow,
     path: String,
     expected: Option<i64>,
+    stamp: Option<String>,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let owner = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
     #[cfg(not(target_os = "windows"))]
     let _ = window;
     tokio::task::spawn_blocking(move || {
-        let file = validate_media_input_path(&path)?;
+        let file = validate_media_input_path(&path).map_err(|e| {
+            if stamp.is_some() {
+                "prepared_file_changed".to_string()
+            } else {
+                e
+            }
+        })?;
         let ext_ok = file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
@@ -4443,6 +4517,11 @@ pub async fn copy_file_to_clipboard(
         if !is_allowed_user_artifact_path(&st, &file)? {
             return Err("Only library clips and exports can be copied to the clipboard.".into());
         }
+        if let Some(original) = stamp {
+            if discord_file_stamp(&file).as_ref() != Ok(&original) {
+                return Err("prepared_file_changed".into());
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             truongclips_platform_win::clipboard::copy_file(&file, owner, expected)
@@ -4465,6 +4544,24 @@ pub async fn copy_file_to_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_retry_rechecks_the_finished_file_without_decoding_it() {
+        let path = std::env::temp_dir().join(format!(
+            "tc-copy-{}-{}.mp4",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        ));
+        fs::write(&path, b"\0\0\0\x20ftypisomdata").unwrap();
+        let stamp = discord_file_stamp(&path).unwrap();
+        assert_eq!(stamp, discord_file_stamp(&path).unwrap());
+        fs::write(&path, b"\0\0\0\x20ftypisomdifferent").unwrap();
+        assert_ne!(stamp, discord_file_stamp(&path).unwrap());
+        fs::write(&path, b"truncated").unwrap();
+        assert!(discord_file_stamp(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(discord_file_stamp(&path).is_err());
+    }
 
     #[test]
     fn discord_never_waits_for_a_game_and_checks_the_final_file() {

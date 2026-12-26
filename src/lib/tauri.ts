@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke, Channel } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import type {
   AppConfig,
@@ -265,14 +265,18 @@ export const enqueueAndRunExport = (
   preset: ExportPreset,
   outputPath: string,
   edit: ClipEditPayload,
-) =>
-  invoke<ExportJobRecord>('enqueue_and_run_export', {
+  report?: (elapsedMs: number) => void,
+) => {
+  const onProgress = report ? new Channel<number>(report) : null;
+  return invoke<ExportJobRecord & { stamp?: string | null }>('enqueue_and_run_export', {
     requestId,
     clipId,
     preset,
     outputPath,
     edit,
+    onProgress,
   });
+};
 export const previewExportSample = (clipId: string, preset: ExportPreset, edit: ClipEditPayload) =>
   invoke<string>('preview_export_sample', { clipId, preset, edit });
 
@@ -314,5 +318,9 @@ export const deleteCustomCaptionFont = (fontId: string) =>
 export const clipboardRevision = () => invoke<number | null>('clipboard_revision');
 export const discordCopyPath = (gameName: string) =>
   invoke<string>('discord_copy_path', { gameName });
-export const copyFileToClipboard = (path: string, expected?: number) =>
-  invoke<void>('copy_file_to_clipboard', { path, expected: expected ?? null });
+export const copyFileToClipboard = (path: string, expected?: number, stamp?: string) =>
+  invoke<void>('copy_file_to_clipboard', {
+    path,
+    expected: expected ?? null,
+    ...(stamp ? { stamp } : {}),
+  });

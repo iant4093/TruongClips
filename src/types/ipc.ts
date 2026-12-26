@@ -120,6 +120,7 @@ export interface SaveStatus {
     | 'canceled';
   requested_secs: number;
   wait_ms: number;
+  progress_pct?: number | null;
   remaining_ms: number;
   can_undo: boolean;
   clip_id: string | null;

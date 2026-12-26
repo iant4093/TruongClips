@@ -123,6 +123,8 @@ pub struct SaveStatus {
     pub phase: SavePhase,
     pub requested_secs: u32,
     pub wait_ms: u64,
+    #[serde(default)]
+    pub progress_pct: Option<u8>,
     pub remaining_ms: u64,
     pub can_undo: bool,
     pub clip_id: Option<String>,

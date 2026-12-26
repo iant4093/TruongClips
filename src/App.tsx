@@ -261,8 +261,18 @@ export const App: React.FC = () => {
       if (!active) fn();
       else unlisteners.push(fn);
     });
-    void listen('clips-updated', () => {
-      if (active) void refreshLibrary();
+    void listen<[number, number] | null>('clips-updated', ({ payload }) => {
+      if (!active || document.hidden) return;
+      const status = useStudioStore.getState().daemonStatus;
+      if (!payload || !status) {
+        // Edits from other windows carry no save counter.
+        void refreshLibrary();
+        return;
+      }
+      const [pid, saved] = payload;
+      if (status.pid !== pid || saved > (status.clips_saved ?? 0) || status.game_in_foreground) {
+        void refreshDaemon();
+      }
     }).then((fn) => {
       if (!active) fn();
       else unlisteners.push(fn);
@@ -271,7 +281,7 @@ export const App: React.FC = () => {
       active = false;
       unlisteners.forEach((u) => u());
     };
-  }, [refreshLibrary, openClipInEditor]);
+  }, [refreshLibrary, refreshDaemon, openClipInEditor]);
 
   // Escape dismisses macOS TCC modal
   useEffect(() => {

@@ -1,9 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Clipboard, Download, Film, FolderOpen, Minus, Play, X } from 'lucide-react';
 import { useStudioStore } from '../store/useStudioStore';
-import { defaultEdit, parseClipTracks, restoreEdit, shareTimeline } from '../lib/clipEdit';
+import { parseClipTracks, shareEdit, shareTimeline } from '../lib/clipEdit';
 import * as api from '../lib/tauri';
-import { copyPreparedFile, useClipExport } from '../lib/useClipExport';
+import {
+  copyPreparedFile,
+  preparedFileChanged,
+  type PreparedFile,
+  useClipExport,
+} from '../lib/useClipExport';
 import { formatClock, formatDuration } from '../lib/format';
 import { pushEscapeLayer, popEscapeLayer } from '../lib/escapeStack';
 import type { ClipEditPayload, ClipRecord, ExportPreset } from '../types/ipc';
@@ -52,7 +57,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
-  const [prepared, setPrepared] = useState<{ path: string; key: string } | null>(null);
+  const [prepared, setPrepared] = useState<(PreparedFile & { key: string }) | null>(null);
   const [playing, setPlaying] = useState(false);
   const inFlight = useRef(false);
   const tracks = useMemo(() => parseClipTracks(clip.tracks_json), [clip.tracks_json]);
@@ -62,6 +67,10 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   );
   const length = timeline?.length ?? 0;
   const exporter = useClipExport();
+  const percent =
+    exporter.elapsedMs === null
+      ? undefined
+      : Math.min(99, Math.floor((exporter.elapsedMs * 100) / Math.max(1, to - from)));
   const preset: ExportPreset =
     size === 50 ? 'discord50_mb' : size === 25 ? 'discord25_mb' : 'discord10_mb';
   const key = JSON.stringify([clip.id, clip.file_size_bytes, preset, edit, from, to]);
@@ -88,8 +97,11 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     const load = async () => {
       const saved = await api.getClipEdit(clip.id);
       if (stopped) return;
-      const base = defaultEdit(clip.duration_ms, tracks);
-      const current = saved ? restoreEdit(saved, tracks, base) : base;
+      const current = shareEdit(
+        { duration_ms: clip.duration_ms, tracks_json: clip.tracks_json },
+        tracks,
+        saved,
+      );
       const span = shareTimeline(current, clip.duration_ms);
       if (span.length < 200)
         throw new Error('This edit is too short. Check the trim in the editor.');
@@ -102,7 +114,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     return () => {
       stopped = true;
     };
-  }, [clip.id, clip.duration_ms, tracks]);
+  }, [clip.id, clip.duration_ms, clip.tracks_json, tracks]);
 
   const sourceTime = timeline ? timeline.sourceAt(atEnd ? Math.max(from, to - 1) : from) / 1000 : 0;
   useEffect(() => {
@@ -135,12 +147,20 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
       }),
     });
   };
-  const copy = async (path: string, revision?: number | null) => {
+  const copy = async (ready: PreparedFile, revision?: number | null) => {
     setBusy('Copying to clipboard');
     try {
-      if (await copyPreparedFile(path, revision)) setNote('Copied. Paste into Discord.');
+      if (await copyPreparedFile(ready, revision)) setNote('Copied. Paste into Discord.');
       else setNote('Export ready. Click Copy again to replace the current clipboard.');
-    } catch {
+    } catch (err) {
+      if (preparedFileChanged(err)) {
+        setPrepared(null);
+        setPlaying(false);
+        setError(
+          'The exported file changed or is missing. Click Copy for Discord to prepare a new copy.',
+        );
+        return;
+      }
       setError('Clipboard unavailable. Your export is ready. Try Copy again.');
     }
   };
@@ -154,8 +174,8 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     let exported = false;
     try {
       const selection = timeline.range(from, to);
-      if (file && mode !== 'save') {
-        if (mode === 'copy') await copy(file);
+      if (file && prepared && mode !== 'save') {
+        if (mode === 'copy') await copy(prepared);
         else setPlaying(true);
         return;
       }
@@ -169,14 +189,14 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
       if (!output) return;
       setBusy('Exporting ' + formatDuration(to - from) + ' for Discord');
       exported = true;
-      const path = await exporter.run(clip.id, preset, output, selection);
-      setPrepared({ path, key });
+      const ready = await exporter.run(clip.id, preset, output, selection, true);
+      setPrepared({ ...ready, key });
       if (mode === 'preview') {
         setPlaying(true);
         setNote('Preview ready. Copy uses this exact file.');
       }
       if (mode === 'save') setNote('Copy saved.');
-      if (mode === 'copy') await copy(path, revision);
+      if (mode === 'copy') await copy(ready, revision);
     } catch (e) {
       setError(String(e) === 'Canceled.' ? 'Export canceled.' : String(e));
     } finally {
@@ -401,7 +421,11 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
         {busy ? (
           <>
             <div className="row-between">
-              <span role="status">{exporter.stopping ? 'Canceling…' : busy}</span>
+              <span role="status">
+                {exporter.stopping
+                  ? 'Canceling…'
+                  : busy + (percent === undefined ? '' : ' · ' + percent + '%')}
+              </span>
               {exporter.running && (
                 <button
                   className="button"
@@ -412,7 +436,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                 </button>
               )}
             </div>
-            <progress aria-label="Preparing export" />
+            <progress aria-label="Preparing export" max={100} value={percent} />
           </>
         ) : (
           <div className="share-choices">

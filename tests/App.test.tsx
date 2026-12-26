@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The shared update card listens for download progress; there is no app backend in these tests.
@@ -96,6 +96,29 @@ describe('TruongClips Studio Shell', () => {
     fireEvent.click(screen.getByRole('combobox', { name: 'Caption engine' }));
     fireEvent.click(screen.getByRole('option', { name: 'NVIDIA Parakeet' }));
     expect(screen.getByText('NVIDIA Parakeet · Balanced')).toBeInTheDocument();
+  });
+
+  it('holds new thumbnail work while a game is in front and resumes on return', async () => {
+    const inGame = { game_in_foreground: true, pid: 42, clips_saved: 1 } as NonNullable<
+      ReturnType<typeof useStudioStore.getState>['daemonStatus']
+    >;
+    useStudioStore.setState({
+      clips: [{ ...sampleClip, id: 'in-game-thumbnail' }],
+      daemonStatus: inGame,
+    });
+    const thumbnail = vi.spyOn(api, 'clipThumbnail').mockResolvedValue('in-game.jpg');
+    const view = render(<App />);
+    try {
+      await waitFor(() => expect(screen.getByText('Quick Share')).toBeInTheDocument());
+      expect(thumbnail).not.toHaveBeenCalled();
+      act(() =>
+        useStudioStore.setState({ daemonStatus: { ...inGame, game_in_foreground: false } }),
+      );
+      await waitFor(() => expect(thumbnail).toHaveBeenCalledOnce());
+    } finally {
+      thumbnail.mockRestore();
+      view.unmount();
+    }
   });
 
   it('drops library previews while hidden and restores cached thumbnails on return', async () => {
