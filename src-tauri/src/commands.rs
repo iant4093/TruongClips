@@ -1338,6 +1338,20 @@ pub async fn stop_camera(app: AppHandle, state: State<'_, AppState>) -> Result<A
 }
 
 #[tauri::command]
+pub async fn retry_microphone(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
+    match ipc_client::send_request(
+        state.ipc_endpoint(),
+        &IpcRequest::RetryMicrophone { device_id },
+    )
+    .await?
+    {
+        IpcResponse::Ack { .. } => Ok(()),
+        IpcResponse::Error { message, .. } => Err(message),
+        _ => Err("The recorder did not confirm the microphone retry.".into()),
+    }
+}
+
+#[tauri::command]
 pub async fn retry_camera(state: State<'_, AppState>) -> Result<(), String> {
     match ipc_client::send_request(state.ipc_endpoint(), &IpcRequest::RetryCamera).await? {
         IpcResponse::Ack { .. } => Ok(()),

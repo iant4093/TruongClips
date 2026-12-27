@@ -20,7 +20,7 @@ import { formatDuration, formatClock, displayHotkey, formatBytes } from '../lib/
 import * as api from '../lib/tauri';
 import { useStudioStore } from '../store/useStudioStore';
 import type { CaptureTarget } from '../types/ipc';
-import { Dropdown } from './Dropdown';
+import { MicrophonePicker } from './MicrophonePicker';
 import { VideoPlayer } from './VideoPlayer';
 
 let nextSnapshotNonce = 0;
@@ -56,20 +56,10 @@ export const LiveBufferView: React.FC = () => {
 
   const micDevices = audioDevices.filter((d) => d.is_input);
   const outputDevices = audioDevices.filter((d) => !d.is_input);
-  const activeMic = daemonStatus?.health?.active_mic_id;
-  const automaticMic = activeMic
-    ? micDevices.find((d) => d.id === activeMic)
-    : micDevices.find((d) => d.is_default);
   const defaultOutput = outputDevices.find((d) => d.is_default) ?? outputDevices[0];
-  const selectedMicId = config?.audio.mic_device_id ?? '__default__';
-  const effectiveMicValue =
-    selectedMicId !== '__default__' && micDevices.some((d) => d.id === selectedMicId)
-      ? selectedMicId
-      : '__default__';
 
-  const handleSelectMic = async (nextVal: string) => {
+  const handleSelectMic = async (nextId: string | null) => {
     if (!config) return;
-    const nextId = nextVal === '__default__' ? null : nextVal;
     const chosenName =
       nextId === null
         ? 'Automatic'
@@ -639,30 +629,10 @@ export const LiveBufferView: React.FC = () => {
               </button>
             </div>
             <div className="settings-field" style={{ marginBottom: 0 }}>
-              <Dropdown
-                label="Microphone"
-                disabled={!config}
-                value={effectiveMicValue}
-                options={[
-                  [
-                    '__default__',
-                    automaticMic ? `Automatic · ${automaticMic.name}` : 'Automatic',
-                  ] as const,
-                  ...micDevices.map(
-                    (d) =>
-                      [
-                        d.id,
-                        d.is_bluetooth_hfp ? `${d.name} (Bluetooth call mode)` : d.name,
-                      ] as const,
-                  ),
-                ]}
-                onChange={(val) => void handleSelectMic(val)}
+              <MicrophonePicker
+                selection={config?.audio.mic_device_id}
+                onChange={(id) => void handleSelectMic(id)}
               />
-              {activeMic && selectedMicId !== '__default__' && activeMic !== selectedMicId && (
-                <span className="muted">
-                  Using {automaticMic?.name ?? 'a replacement mic'} after a disconnect.
-                </span>
-              )}
             </div>
             <div className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
               <Volume2 size={14} style={{ marginTop: 2, flexShrink: 0 }} className="muted" />

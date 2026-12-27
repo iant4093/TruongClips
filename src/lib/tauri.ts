@@ -156,6 +156,7 @@ export const setLastPage = (page: string | null) =>
   isTauriRuntime() ? invoke<void>('set_last_page', { page }) : Promise.resolve();
 export const setCaptionModel = (modelId: string) => invoke<void>('set_caption_model', { modelId });
 export const retryCamera = () => invoke<void>('retry_camera');
+export const retryMicrophone = (deviceId: string) => invoke<void>('retry_microphone', { deviceId });
 export const stopCamera = () => invoke<AppConfig>('stop_camera');
 export const updateConfig = (config: AppConfig, preserveFacecam = false) =>
   invoke<AppConfig>('update_config', { config, preserveFacecam });

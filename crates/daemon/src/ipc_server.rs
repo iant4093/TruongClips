@@ -2435,6 +2435,20 @@ async fn dispatch_request(
                 false,
             )
         }
+        IpcRequest::RetryMicrophone { device_id } => {
+            let mut guard = state.write().await;
+            if !guard.shutting_down && guard.config.audio.mic_device_id.as_ref() == Some(&device_id)
+            {
+                guard.voice_since = Instant::now();
+                crate::audio_feed::retry_mic(&device_id);
+            }
+            (
+                IpcResponse::Ack {
+                    message: "Microphone checked.".into(),
+                },
+                false,
+            )
+        }
         IpcRequest::RetryCamera => {
             let mut guard = state.write().await;
             if !guard.shutting_down && guard.facecam.failed() {

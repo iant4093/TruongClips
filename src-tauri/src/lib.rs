@@ -773,6 +773,7 @@ pub fn run() {
             commands::set_last_page,
             commands::set_caption_model,
             commands::retry_camera,
+            commands::retry_microphone,
             commands::stop_camera,
             commands::update_config,
             commands::export_portable_config,

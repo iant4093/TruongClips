@@ -56,6 +56,18 @@ impl Route {
         true
     }
 
+    fn retry(&mut self, preference: &str) -> bool {
+        // Only an explicit request for the saved input can move us off a
+        // working fallback. Ignore stale clicks and unrelated settings.
+        if self.preference.as_deref() != Some(preference)
+            || self.current.as_ref().is_none_or(|(_, id)| id == preference)
+        {
+            return false;
+        }
+        self.current = None;
+        true
+    }
+
     fn persist(&self) -> std::io::Result<()> {
         use std::io::Write;
         if let (Some(parent), Some(current)) = (self.file.parent(), &self.current) {
@@ -80,6 +92,13 @@ pub fn init_mic(dir: &Path, preference: Option<String>) {
 pub fn set_mic_device_id(preference: Option<String>) {
     let mut route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
     if route.select(preference) {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub fn retry_mic(preference: &str) {
+    let mut route = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+    if route.retry(preference) {
         GENERATION.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -158,7 +177,15 @@ fn keep_input_across_default_changes_reopens_and_restarts() {
     assert_eq!(route.target(), Some("Headset"));
     assert!(!route.bind(Some("uid-2"), &webcam));
     assert!(route.bind(Some("Headset"), &headset));
+    assert!(!route.retry("Headset"));
+    assert!(route.bind(Some("uid-1"), &webcam));
     route.persist().unwrap();
+    let mut reloaded = Route::load(dir.path(), Some("Headset".into()));
+    assert_eq!(reloaded.target(), Some("uid-2"));
+    assert!(!reloaded.retry("Other"));
+    assert!(!reloaded.select(Some("Headset".into())));
+    assert!(reloaded.retry("Headset"));
+    assert_eq!(reloaded.target(), Some("Headset"));
     assert_eq!(Route::load(dir.path(), None).target(), None);
     assert_eq!(
         Route::load(dir.path(), Some("Webcam".into())).target(),

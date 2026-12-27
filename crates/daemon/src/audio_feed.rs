@@ -47,7 +47,7 @@ pub fn set_mic_muted(muted: bool) {
 }
 
 mod microphone;
-pub use microphone::{active_mic_id, init_mic, set_mic_device_id};
+pub use microphone::{active_mic_id, init_mic, retry_mic, set_mic_device_id};
 
 /// Active fullscreen game PID reported by the daemon watcher (`0` = no fullscreen game active).
 static ACTIVE_GAME_PID: AtomicU32 = AtomicU32::new(0);
@@ -507,12 +507,17 @@ impl Source {
 
 /// Shared origin of media PTS zero, published just once per capture worker.
 #[derive(Clone, Default)]
-pub struct MediaClock(Arc<OnceLock<Instant>>);
+pub struct MediaClock(Arc<OnceLock<Instant>>, #[cfg(test)] Arc<AtomicBool>);
 
 impl MediaClock {
     #[cfg(test)]
     pub(crate) fn with_origin(origin: Instant) -> Self {
-        Self(Arc::new(OnceLock::from(origin)))
+        Self(Arc::new(OnceLock::from(origin)), Default::default())
+    }
+
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(crate) fn enable_sync_fixture(&self) {
+        self.1.store(true, Ordering::Release);
     }
 
     pub fn origin(&self) -> Option<Instant> {
@@ -790,6 +795,18 @@ fn run_feed(
             empty_ticks = 0;
         }
         pace_frames(&mut stereo, &mut produced, expected, &mut empty_ticks);
+        #[cfg(test)]
+        if shared_clock.1.load(Ordering::Acquire) {
+            // Test-only click at 0.5s, 1.5s, etc. Include the probe
+            // silence in the position, just like a real capture.
+            let first = produced.saturating_sub((stereo.len() / 2) as u64);
+            for (i, frame) in stereo.chunks_exact_mut(2).enumerate() {
+                let offset = (first + i as u64) % u64::from(RATE);
+                if (24_000..24_480).contains(&offset) {
+                    frame.fill(if offset % 48 < 24 { 0.16 } else { -0.16 });
+                }
+            }
+        }
         append_f32_le_bytes(&mut pending, &stereo);
 
         // Send what FFmpeg will take without blocking for long.

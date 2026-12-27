@@ -253,6 +253,7 @@ pub enum IpcRequest {
     WaitForSave { pid: u32, revision: u64 },
     ReloadConfig,
     RetryCamera,
+    RetryMicrophone { device_id: String },
     StopCamera,
     RefreshVoiceModel,
     TriggerSaveReplay { tag: Option<String> },

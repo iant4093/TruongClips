@@ -1,4 +1,5 @@
 import { CameraSettings } from './CameraSettings';
+import { MicrophonePicker } from './MicrophonePicker';
 import { CommandSettings, bindings, commandConflict } from './CommandSettings';
 import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
@@ -747,46 +748,13 @@ export const SettingsView: React.FC = () => {
               {' '}
               <div className="settings-field" style={{ marginBottom: 0 }}>
                 <span>Microphone</span>
-                {(() => {
-                  const mics = audioDevices.filter((d) => d.is_input);
-                  const active = daemonStatus?.health?.active_mic_id;
-                  const defMic =
-                    active && !config?.audio.mic_device_id
-                      ? mics.find((d) => d.id === active)
-                      : mics.find((d) => d.is_default);
-                  const curId = draft?.audio.mic_device_id ?? '__default__';
-                  const val =
-                    curId !== '__default__' && mics.some((m) => m.id === curId)
-                      ? curId
-                      : '__default__';
-                  return (
-                    <Dropdown
-                      label="Microphone"
-                      disabled={!draft}
-                      value={val}
-                      options={[
-                        [
-                          '__default__',
-                          defMic ? `Automatic · ${defMic.name}` : 'Automatic',
-                        ] as const,
-                        ...mics.map((m) => [m.id, m.name] as const),
-                      ]}
-                      onChange={(next) =>
-                        draft &&
-                        setDraft({
-                          ...draft,
-                          audio: {
-                            ...draft.audio,
-                            mic_device_id: next === '__default__' ? null : next,
-                          },
-                        })
-                      }
-                    />
-                  );
-                })()}
-                <span className="muted">
-                  Keeps the same mic until you change it or disconnect it.
-                </span>
+                <MicrophonePicker
+                  selection={draft?.audio.mic_device_id}
+                  hint
+                  onChange={(mic_device_id) =>
+                    draft && setDraft({ ...draft, audio: { ...draft.audio, mic_device_id } })
+                  }
+                />
               </div>
               <label className="toggle-row" style={{ marginBottom: 0 }}>
                 <div>

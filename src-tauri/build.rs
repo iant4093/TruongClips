@@ -102,6 +102,7 @@ const APP_COMMANDS: &[&str] = &[
     "has_captions",
     "cancel_captions",
     "retry_camera",
+    "retry_microphone",
     "stop_camera",
     "discord_copy_path",
     "copy_file_to_clipboard",

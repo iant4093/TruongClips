@@ -110,6 +110,7 @@
     "allow-has-captions",
     "allow-cancel-captions",
     "allow-retry-camera",
+    "allow-retry-microphone",
     "allow-stop-camera",
     "allow-discord-copy-path",
     "allow-copy-file-to-clipboard",
