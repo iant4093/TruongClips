@@ -95,9 +95,7 @@ fn prioritize_capture() {
     use windows::Wdk::Graphics::Direct3D::{
         D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
     };
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
 
     // SAFETY: the pseudo-handle belongs to the current isolated process.
     // The class expires with that process and requires no handle cleanup.
@@ -110,10 +108,42 @@ fn prioritize_capture() {
     if status.is_err() {
         eprintln!("GPU scheduling request unavailable ({status:?}), keeping default");
     }
-    // Only the frame-paced submission thread, never the process, audio
-    // workers or FFmpeg. It sleeps between ticks and never busy-waits.
-    // SAFETY: the pseudo-handle is valid for this thread's lifetime.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+}
+
+/// CPU-bound games can delay a normal thread for several frame intervals.
+/// Register only the frame-paced capture loop with Windows' multimedia
+/// scheduler. The pipe writer, encoder helpers and game keep their priorities.
+struct CaptureTask(windows::Win32::Foundation::HANDLE);
+
+impl CaptureTask {
+    fn enter() -> Option<Self> {
+        use windows::Win32::System::Threading::{
+            AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
+            THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let mut index = 0;
+        // SAFETY: index is a live out-parameter initialized for a new task.
+        // Both scheduling calls apply only to the current worker thread.
+        unsafe {
+            match AvSetMmThreadCharacteristicsW(windows::core::w!("Capture"), &mut index) {
+                Ok(handle) => Some(Self(handle)),
+                Err(err) => {
+                    eprintln!("Multimedia scheduling unavailable ({err})");
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    None
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CaptureTask {
+    fn drop(&mut self) {
+        // SAFETY: this guard lives on the thread that registered the task.
+        unsafe {
+            let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0);
+        }
+    }
 }
 
 /// DXGI invalidates duplication when switching desktops or fullscreen modes.
@@ -230,6 +260,7 @@ pub(super) fn capture(source: &Source, stop: &AtomicBool, writer: impl Write + S
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    let _task = CaptureTask::enter();
     encode(&gpu, &pool, encoder, stop, writer, start, acquire)
 }
 
