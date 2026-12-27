@@ -1,7 +1,7 @@
 use crate::capture_engine::CaptureChild;
 use crate::capture_engine::{
-    finalize_session_recording, probe_capture_devices, remux_preview_segments_to_mp4,
-    remux_staged_segments_to_mp4_with_tail_trim, salvage_session_mkv,
+    finalize_session_recording, probe_capture_devices, recover_interrupted_session,
+    remux_preview_segments_to_mp4, remux_staged_segments_to_mp4_with_tail_trim,
     spawn_session_recording_off_lock, stage_remux_segments_off_lock_limited,
     stage_remux_segments_with_timing, stop_child_blocking, Delivery, DetachedRingChild,
     LiveCaptureSupervisor, PreprobedCaptureDevices,
@@ -1581,27 +1581,36 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
                 if let Some(child) = fatal_child {
                     stop_child_blocking(child);
                 }
-                match salvage_session_mkv(temp_mkv, dest_mp4, game, Some(&cancel_flag)) {
-                    Ok(Some((dest, g))) => {
-                        let _ = index_saved_clip_detached(
-                        &dest,
-                        &g,
-                        w,
-                        h,
-                        fps,
-                        delivery,
-                        bms,
-                        saved_at,
-                        Some(&cancel_flag),
-                        Some(&ticket),
-                        _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
+                if std::fs::metadata(&temp_mkv).is_ok_and(|f| f.len() <= 1024) {
+                    ticket.fail("Recording stopped before any video was saved.");
+                    return;
+                }
+                // A stopped writer can leave a readable header but a truncated
+                // tail. Verify duration, audio tracks and color before retiring
+                // the live temporary file. Leave it intact on any failure.
+                if let Err(e) = recover_interrupted_session(&temp_mkv, &dest_mp4, &cancel_flag) {
+                    warn!("Could not finish the interrupted recording: {e}");
+                    ticket.fail(
+                        "Recording interrupted. Check the recording folder for the original video.",
                     );
-                    }
-                    Ok(None) => ticket.fail("Recording stopped before any video was saved."),
-                    Err(e) => {
-                        warn!("Could not finish the interrupted recording: {e}");
-                        ticket.fail("Recording interrupted. Check the recording folder for the original video.");
-                    }
+                    return;
+                }
+                if index_saved_clip_detached(
+                    &dest_mp4,
+                    &game,
+                    w,
+                    h,
+                    fps,
+                    delivery,
+                    bms,
+                    saved_at,
+                    Some(&cancel_flag),
+                    Some(&ticket),
+                    _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
+                )
+                .is_ok()
+                {
+                    let _ = std::fs::remove_file(temp_mkv);
                 }
             })
             .await;

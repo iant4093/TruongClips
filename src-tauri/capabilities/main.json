@@ -93,7 +93,6 @@
     "allow-list-bookmarks",
     "allow-add-bookmark",
     "allow-delete-bookmark",
-    "allow-extract-waveform",
     "allow-grab-frame",
     "allow-prepare-audio-preview-tracks",
     "allow-replace-original-lossless-trim",

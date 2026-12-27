@@ -31,6 +31,7 @@ struct Counters {
 }
 
 impl Counters {
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     fn from_worker(fields: &str) -> Option<Self> {
         // The first three fields are cumulative encoded, acquired and late
         // counters. A reset counter and four total/worst timing pairs
@@ -44,6 +45,7 @@ impl Counters {
         ))
     }
 
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     fn native(frames: u64, fresh: u64, late: u64, recovering: bool) -> Self {
         Self {
             frames,

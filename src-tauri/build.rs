@@ -85,7 +85,6 @@ const APP_COMMANDS: &[&str] = &[
     "list_bookmarks",
     "add_bookmark",
     "delete_bookmark",
-    "extract_waveform",
     "grab_frame",
     "prepare_audio_preview_tracks",
     "replace_original_lossless_trim",

@@ -90,7 +90,7 @@ pub(super) fn wait_ms(fps: u32, behind: Duration) -> u32 {
 
 /// Foreground 3D work can defer a background GPU submission for hundreds of
 /// milliseconds. Request GPU scheduling only for this short, frame-paced
-/// worker. The recorder, game, muxer and CPU scheduling remain unchanged.
+/// worker. The game, parent recorder and muxer keep their normal priorities.
 fn prioritize_capture() {
     use windows::Wdk::Graphics::Direct3D::{
         D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,

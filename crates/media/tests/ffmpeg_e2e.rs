@@ -16,6 +16,76 @@ use truongclips_media::{
 };
 
 #[test]
+#[ignore = "local editor latency check with packaged FFmpeg"]
+fn waveform_first_paint_and_reopen() {
+    use std::time::Instant;
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("minute.mp4");
+    let args = [
+        "-v",
+        "error",
+        "-filter_threads",
+        "1",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=2560x1440:r=1:d=60",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=400:sample_rate=48000:duration=60",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "1:a",
+        "-map",
+        "1:a",
+        "-map",
+        "1:a",
+        "-map",
+        "1:a",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-threads",
+        "1",
+        "-c:a",
+        "aac",
+        src.to_str().unwrap(),
+    ];
+    run_ffmpeg(&args.map(str::to_owned)).unwrap();
+    let info = probe_clip(&src).unwrap();
+    assert_eq!(info.tracks.len(), 5);
+    let begin = Instant::now();
+    let expected = extract_waveform_peaks(&src, 0, 480).unwrap();
+    eprintln!("Full waveform without mixer {:?}", begin.elapsed());
+    for warm in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        let stems = truongclips_media::prepare_editor_audio(
+            &src,
+            &info.tracks[1..],
+            &dir.path().join("stems"),
+            info.duration_ms,
+            None,
+            move |bars| tx.send((start.elapsed(), bars)).unwrap(),
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        let chunks: Vec<_> = rx.into_iter().collect();
+        assert_eq!(stems.len(), 4);
+        assert_eq!(chunks.last().unwrap().1, expected);
+        assert_eq!(chunks.len() == 1, warm);
+        let (first, bars) = &chunks[0];
+        assert!(bars.iter().any(|v| *v > 0.0));
+        eprintln!("Cached {warm}, first bars {first:?}, all bars and mixer {elapsed:?}");
+    }
+}
+
+#[test]
 fn real_ffmpeg_end_to_end_pipeline() {
     if locate_binary("ffmpeg").is_none() || locate_binary("ffprobe").is_none() {
         if std::env::var_os("CI").is_some() {
