@@ -3023,6 +3023,13 @@ fn waveform_pass(
     // One audio-only demux for the timeline and mixer, even on the first
     // open. Avoid creating a thread pool for each FFmpeg filter output.
     cmd.args(["-nostdin", "-filter_threads", "1", "-threads", "1"]);
+    // Our MP4s describe the audio streams in their headers. Skip decoding
+    // large video keyframes just to rediscover that information. Keep a
+    // normal probe available for files with incomplete headers.
+    let retry = progress.as_ref().filter(|p| p.use_mp4_header).cloned();
+    if retry.is_some() {
+        cmd.arg("-nofind_stream_info");
+    }
     if stem_args.is_empty() {
         cmd.args(["-v", "error", "-nostats", "-i"]).arg(input_path);
     } else {
@@ -3184,6 +3191,17 @@ fn waveform_pass(
     }
     if timed_out {
         return Err(MediaError::TimedOut(timeout.as_secs()));
+    }
+    if let Some(mut probe) = retry.filter(|_| cells.is_empty()) {
+        probe.use_mp4_header = false;
+        return waveform_pass(
+            input_path,
+            track_index,
+            buckets,
+            cancel,
+            stem_args,
+            Some(probe),
+        );
     }
     if hit_cap && !stem_args.is_empty() {
         // Never publish partial stem files if the waveform safety cap fired.

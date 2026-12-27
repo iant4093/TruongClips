@@ -6,10 +6,12 @@ use std::sync::Arc;
 const BARS: usize = 480;
 type Sink = Arc<dyn Fn(Vec<f32>) + Send + Sync>;
 
+#[derive(Clone)]
 pub(super) struct Progress {
     samples: usize,
     last: Option<Instant>,
     report: Sink,
+    pub(super) use_mp4_header: bool,
 }
 
 impl Progress {
@@ -68,6 +70,9 @@ impl Preview {
             samples: self.samples,
             last: None,
             report: self.report.clone(),
+            use_mp4_header: input
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
         };
         let peaks = waveform_pass(input, 0, BARS, cancel, stems, Some(progress))?;
         let bytes: Vec<_> = peaks.iter().flat_map(|v| v.to_le_bytes()).collect();
