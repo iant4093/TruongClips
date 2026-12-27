@@ -36,6 +36,9 @@ fn outcome(phase: SavePhase) -> Popup {
 
 fn message(notice: &SaveNotice) -> &'static str {
     match (outcome(notice.phase), notice.session) {
+        (Popup::Saving, true) if notice.interrupted => "Recording ended early",
+        (Popup::Saved, true) if notice.interrupted => "Partial recording saved",
+        (Popup::Failed, true) if notice.interrupted => "Recovery failed",
         (Popup::Saving, false) => "Saving clip…",
         (Popup::Saving, true) => "Saving recording…",
         (Popup::Saved, false) => "Clip saved",
@@ -141,7 +144,7 @@ async fn show(app: &AppHandle, notice: &SaveNotice, status: &SaveUpdate) {
             {
                 #[cfg(windows)]
                 let _ = app.run_on_main_thread(truongclips_platform_win::game_toast::dismiss);
-                clip_toast::show_clip_toast(app, clip, seconds, status.discord_mb);
+                clip_toast::show_clip_toast(app, clip, message(notice), seconds, status.discord_mb);
                 return;
             }
         }
@@ -176,6 +179,7 @@ mod tests {
                 id: "a".into(),
                 phase,
                 session: false,
+                interrupted: false,
                 clip_id: None,
             }],
         }
@@ -202,6 +206,25 @@ mod tests {
         let mut old = update(1, SavePhase::Ready);
         old.pid += 1;
         assert_eq!(watcher.update(&mut old), (None, false));
+    }
+
+    #[test]
+    fn partial_recordings_never_announce_a_full_save() {
+        let mut watcher = Watcher::default();
+        let mut started = update(1, SavePhase::Finishing);
+        started.notices[0].session = true;
+        started.notices[0].interrupted = true;
+        let (notice, _) = watcher.update(&mut started.clone());
+        assert_eq!(message(&notice.unwrap()), "Recording ended early");
+        started.revision += 1;
+        started.notices[0].phase = SavePhase::Ready;
+        let (notice, _) = watcher.update(&mut started.clone());
+        assert_eq!(message(&notice.unwrap()), "Partial recording saved");
+        started.notices[0].phase = SavePhase::Failed;
+        assert_eq!(message(&started.notices[0]), "Recovery failed");
+        started.notices[0].interrupted = false;
+        started.notices[0].phase = SavePhase::Ready;
+        assert_eq!(message(&started.notices[0]), "Recording saved");
     }
 
     #[test]

@@ -161,6 +161,8 @@ pub struct SaveStatus {
 pub struct SaveNotice {
     pub id: String,
     pub session: bool,
+    #[serde(default)]
+    pub interrupted: bool,
     pub phase: SavePhase,
     pub clip_id: Option<String>,
 }

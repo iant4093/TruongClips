@@ -312,12 +312,18 @@ fn spawn_auto_hide_watchdog(app: AppHandle, shown_gen: u64, duration_secs: u32) 
     });
 }
 
-pub fn show_clip_toast(app: &AppHandle, clip: ClipRecord, duration_secs: u32, discord_mb: u32) {
+pub fn show_clip_toast(
+    app: &AppHandle,
+    clip: ClipRecord,
+    message: &str,
+    duration_secs: u32,
+    discord_mb: u32,
+) {
     show(
         app,
         ToastPayload {
             clip: Some(clip),
-            notice: None,
+            notice: Some(message.to_owned()),
             duration_secs: duration_secs.clamp(2, 30),
             discord_mb,
         },

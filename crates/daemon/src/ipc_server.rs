@@ -1512,6 +1512,12 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
     if watcher_job.is_none() {
         return;
     }
+    // Issue the interruption notice before any potentially slow child
+    // shutdown. The same receipt follows this recording through recovery.
+    let recovery = effects.crashed_session_to_salvage.take().map(|session| {
+        let ticket = saves.recording(session.3.clone(), effects.saved_at, true);
+        (session, ticket)
+    });
     // Keep listening for privacy events while old workers flush or large sessions
     // remux. Job guards still keep shutdown and macOS capture restart serialized.
     tokio::spawn(async move {
@@ -1543,7 +1549,7 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
         let mut session_res_opt = effects.session_dest_reservation;
         let saved_at = effects.saved_at;
         if let Some(session_handle) = effects.session_to_finalize {
-            let ticket = saves.recording(session_handle.3.clone(), saved_at);
+            let ticket = saves.recording(session_handle.3.clone(), saved_at, false);
             let (w, h, fps, delivery) = effects.meta;
             let bms = bookmarks_opt.take().unwrap_or_default();
             let res_guard = session_res_opt.take();
@@ -1570,8 +1576,7 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
             })
             .await;
         }
-        if let Some((fatal_child, temp_mkv, dest_mp4, game)) = effects.crashed_session_to_salvage {
-            let ticket = saves.recording(game.clone(), saved_at);
+        if let Some(((fatal_child, temp_mkv, dest_mp4, game), ticket)) = recovery {
             let (w, h, fps, delivery) = effects.meta;
             let bms = bookmarks_opt.take().unwrap_or_default();
             let res_guard = session_res_opt.take();
@@ -3346,11 +3351,12 @@ async fn dispatch_request(
                 } => {
                     let saved_at = Instant::now();
                     let resp = if let Some(handle) = handle {
-                        let ticket = state
-                            .read()
-                            .await
-                            .saves
-                            .recording(handle.3.clone(), saved_at);
+                        let ticket =
+                            state
+                                .read()
+                                .await
+                                .saves
+                                .recording(handle.3.clone(), saved_at, false);
                         let ticket = Arc::new(ticket);
                         let worker_ticket = ticket.clone();
                         let res = tokio::task::spawn_blocking(move || {

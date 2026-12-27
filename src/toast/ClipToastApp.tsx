@@ -131,6 +131,7 @@ export const ClipToastApp: React.FC = () => {
     if (!clip) return;
     const id = clip.id;
     setClip(null);
+    setNotice(null);
     void invoke('open_clip_from_toast', { clipId: id }).catch(() => {});
   };
 
@@ -235,7 +236,7 @@ export const ClipToastApp: React.FC = () => {
           <span className="clip-toast-dur tabular">{formatDuration(clip.duration_ms)}</span>
         </div>
         <div className="clip-toast-meta">
-          <div className="clip-toast-eyebrow">Clip Saved</div>
+          <div className="clip-toast-eyebrow">{notice ?? 'Clip saved'}</div>
           {renaming ? (
             <form
               onSubmit={(e) => {
