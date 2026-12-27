@@ -749,7 +749,7 @@ export const SettingsView: React.FC = () => {
                 <span>Microphone</span>
                 {(() => {
                   const mics = audioDevices.filter((d) => d.is_input);
-                  const active = daemonStatus?.health.active_mic_id;
+                  const active = daemonStatus?.health?.active_mic_id;
                   const defMic =
                     active && !config?.audio.mic_device_id
                       ? mics.find((d) => d.id === active)

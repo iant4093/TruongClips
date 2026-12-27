@@ -7,6 +7,33 @@ afterEach(async () => {
   await resetTauriMock();
 });
 
+it('reports an interrupted recording once and keeps the library deferred in a game', async () => {
+  let interrupted = false;
+  mockCommands({
+    get_daemon_status: () => ({
+      connected: true,
+      status: {
+        clips_saved: interrupted ? 1 : 0,
+        game_in_foreground: true,
+        health: { recording_interrupted: interrupted },
+      },
+    }),
+  });
+  const refreshLibrary = vi.fn().mockResolvedValue(undefined);
+  const pushToast = vi.fn();
+  useStudioStore.setState({ refreshLibrary, pushToast });
+  const { refreshDaemon } = useStudioStore.getState();
+  await refreshDaemon();
+  interrupted = true;
+  await refreshDaemon();
+  await refreshDaemon();
+  expect(pushToast).toHaveBeenCalledExactlyOnceWith(
+    'error',
+    expect.stringContaining('stopped early'),
+  );
+  expect(refreshLibrary).not.toHaveBeenCalled();
+});
+
 it('keeps polling status without loading the library during a fullscreen save', async () => {
   let saved = 0;
   let playing = true;

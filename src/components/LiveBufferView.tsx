@@ -56,7 +56,7 @@ export const LiveBufferView: React.FC = () => {
 
   const micDevices = audioDevices.filter((d) => d.is_input);
   const outputDevices = audioDevices.filter((d) => !d.is_input);
-  const activeMic = daemonStatus?.health.active_mic_id;
+  const activeMic = daemonStatus?.health?.active_mic_id;
   const automaticMic = activeMic
     ? micDevices.find((d) => d.id === activeMic)
     : micDevices.find((d) => d.is_default);
@@ -316,7 +316,7 @@ export const LiveBufferView: React.FC = () => {
         </div>
       )}
 
-      {daemonStatus?.health.recording_interrupted && !recording && (
+      {daemonStatus?.health?.recording_interrupted && !recording && (
         <div className="warn-banner" role="alert" style={{ marginBottom: 16 }}>
           Recording stopped early. Check the library for recovered footage, then start a new
           recording.
@@ -333,7 +333,7 @@ export const LiveBufferView: React.FC = () => {
       {!blocked &&
         !pause &&
         (recording || replayEnabled) &&
-        daemonStatus?.health.recent_low_fps != null && (
+        daemonStatus?.health?.recent_low_fps != null && (
           <div className="warn-banner" style={{ marginBottom: 16 }}>
             Capture dropped to {daemonStatus.health.recent_low_fps} of {config?.recording.fps ?? 60}{' '}
             fps during gameplay. The clip may look choppy.
@@ -432,7 +432,7 @@ export const LiveBufferView: React.FC = () => {
                 : 'Replay pauses during recording'
               : daemonStatus?.privacy_mode_active
                 ? 'Microphone muted'
-                : daemonStatus?.health.silent_mic_warning
+                : daemonStatus?.health?.silent_mic_warning
                   ? 'No microphone input'
                   : 'Microphone on'}
           </div>
@@ -463,9 +463,9 @@ export const LiveBufferView: React.FC = () => {
       <div className="capture-strip">
         <span>
           {daemonStatus?.gpu.adapter_name ?? 'No active encoder'} ·{' '}
-          {daemonStatus?.health.active_encoder?.toUpperCase() ?? 'Idle'}
-          {daemonStatus?.health.native_capture === true && ' · D3D11'}
-          {daemonStatus?.health.native_capture === false && (
+          {daemonStatus?.health?.active_encoder?.toUpperCase() ?? 'Idle'}
+          {daemonStatus?.health?.native_capture === true && ' · D3D11'}
+          {daemonStatus?.health?.native_capture === false && (
             <span title="The native capture worker was unavailable. The recorder is using the backup capture method.">
               {' · Compatibility mode'}
             </span>
