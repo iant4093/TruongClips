@@ -1,3 +1,4 @@
+use crate::capture_engine::CaptureChild;
 use crate::capture_engine::{
     finalize_session_recording, probe_capture_devices, remux_preview_segments_to_mp4,
     remux_staged_segments_to_mp4_with_tail_trim, salvage_session_mkv,
@@ -11,7 +12,6 @@ use crate::power::{is_on_battery, SleepGuard};
 use crate::save_jobs::{Saves, Ticket};
 use chrono::Local;
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -113,8 +113,8 @@ struct WatcherSideEffects {
     ring_children_to_stop: Vec<DetachedRingChild>,
     orphaned_ring_child: Option<DetachedRingChild>,
     sleep_guard_to_drop: Option<SleepGuard>,
-    session_to_finalize: Option<(Child, PathBuf, PathBuf, String)>,
-    crashed_session_to_salvage: Option<(Option<Child>, PathBuf, PathBuf, String)>,
+    session_to_finalize: Option<crate::capture_engine::SessionProcess>,
+    crashed_session_to_salvage: Option<(Option<CaptureChild>, PathBuf, PathBuf, String)>,
     session_dest_reservation: Option<DestReservation>,
     bookmarks: Vec<PendingBookmark>,
     saved_at: Instant,
@@ -1489,10 +1489,7 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
         let _guards = (watcher_job, watcher_fin);
         // Signal the session before waiting for the replay process to drain.
         if let Some((child, _, _, _)) = effects.session_to_finalize.as_mut() {
-            if let Some(mut input) = child.stdin.take() {
-                use std::io::Write;
-                let _ = input.write_all(b"q\n");
-            }
+            child.request_stop();
         }
         // Stop detached FFmpeg children, drop SleepGuard, or finalize/salvage recordings off-lock.
         if !effects.ring_children_to_stop.is_empty()
@@ -2905,7 +2902,7 @@ async fn dispatch_request(
                 Stop {
                     _job: JobGuard,
                     _fin_guard: AtomicFlagGuard,
-                    handle: Option<(Child, PathBuf, PathBuf, String)>,
+                    handle: Option<crate::capture_engine::SessionProcess>,
                     dest_res: Option<DestReservation>,
                     sleep_guard: Option<SleepGuard>,
                     w: u32,

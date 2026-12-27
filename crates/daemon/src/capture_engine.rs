@@ -7,6 +7,12 @@ mod metrics;
 #[cfg(windows)]
 mod ring_cache;
 mod shared_capture;
+mod worker;
+pub use worker::CaptureChild;
+#[cfg(all(windows, target_arch = "x86_64"))]
+type NativeInput = crate::native_hdr::Source;
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+type NativeInput = ();
 pub use metrics::Delivery;
 use std::collections::HashMap;
 use std::fs;
@@ -82,7 +88,7 @@ impl PreprobedCaptureDevices {
     }
 }
 
-pub(crate) type SessionProcess = (Child, PathBuf, PathBuf, String);
+pub(crate) type SessionProcess = (CaptureChild, PathBuf, PathBuf, String);
 
 pub(crate) struct SessionSource {
     pub profile: Option<CaptureProfile>,
@@ -124,54 +130,82 @@ pub(crate) fn spawn_session_recording_off_lock(
     }
 
     let temp_mkv = dest_mp4.with_extension("session.mkv");
-    // A stalled recording volume must never hold up replay on a faster disk.
-    let can_share = config.buffer.enabled
-        && profile.anchor == AudioAnchor::FfmpegStart
-        && is_hardware_encoder_backend(profile.backend)
-        && shared_capture::compatible_storage(source.replay_dir.as_deref(), &dest_mp4);
-    let feeds = AudioFeeds::start(profile.anchor)
-        .map_err(|e| format!("Couldn't start recording sound: {e}"))?;
-    let mut args = vec!["-y".to_string()];
-    args.extend(assemble_capture_args(
-        &profile,
-        feeds.input_args(),
-        config.audio.bitrate_kbps,
-    ));
-    // Only the Windows hardware path can share a live recording. Independent
-    // recording and macOS continue to use the original Matroska output.
-    let shared = can_share && shared_capture::add_output(&mut args, &temp_mkv, config);
-    if !shared {
-        args.push(temp_mkv.to_string_lossy().into_owned());
-    }
-
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(&args)
-        .stdin(Stdio::piped())
-        .stdout(if profile.anchor == AudioAnchor::FfmpegStart {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(capture_creation_flags(&profile));
-    #[cfg(target_os = "macos")]
-    apply_low_cpu_priority(&mut cmd);
-
-    let mut child = cmd.spawn().map_err(|e| {
-        feeds.stop();
-        format!("Couldn't start recording: {e}")
-    })?;
-    if !shared {
-        if let Some(pipe) = child.stdout.take() {
-            feeds.watch_video_start(pipe);
+    let start = |profile: &CaptureProfile| -> Result<_, String> {
+        // A stalled recording volume must never hold up replay on a faster disk.
+        let can_share = config.buffer.enabled
+            && profile.anchor == AudioAnchor::FfmpegStart
+            && is_hardware_encoder_backend(profile.backend)
+            && shared_capture::compatible_storage(source.replay_dir.as_deref(), &dest_mp4);
+        let feeds = AudioFeeds::start(profile.anchor)
+            .map_err(|e| format!("Couldn't start recording sound: {e}"))?;
+        let mut args = vec!["-y".to_string()];
+        args.extend(assemble_capture_args(
+            profile,
+            feeds.input_args(),
+            config.audio.bitrate_kbps,
+        ));
+        // Only the Windows hardware path can share a live recording. Independent
+        // recording and macOS continue to use the original Matroska output.
+        let shared = can_share && shared_capture::add_output(&mut args, &temp_mkv, config);
+        if !shared {
+            args.push(temp_mkv.to_string_lossy().into_owned());
         }
-    }
-    Ok((
-        (child, temp_mkv, dest_mp4, game_name),
-        feeds.media_clock(),
-        shared.then(|| profile.signature(config.audio.bitrate_kbps)),
-    ))
+
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(
+                if profile.anchor == AudioAnchor::FfmpegStart
+                    && (shared || profile.native.is_none())
+                {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                },
+            )
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(capture_creation_flags(profile));
+        #[cfg(target_os = "macos")]
+        apply_low_cpu_priority(&mut cmd);
+
+        let mut child = CaptureChild::spawn(&mut cmd, profile, &feeds).map_err(|e| {
+            feeds.stop();
+            format!("Couldn't start recording: {e}")
+        })?;
+        if !child.wait_for_video() {
+            feeds.stop();
+            return Err("Couldn’t start hardware HDR capture.".to_owned());
+        }
+        if !shared && profile.native.is_none() {
+            if let Some(pipe) = child.mux.stdout.take() {
+                feeds.watch_video_start(pipe);
+            }
+        }
+        Ok((
+            child,
+            feeds.media_clock(),
+            shared.then(|| profile.signature(config.audio.bitrate_kbps)),
+        ))
+    };
+    // Replay has a supervisor to advance profiles, an independent recording
+    // does not. Confirm an encoded packet before declaring it live. If the
+    // driver rejected the new path, retry the same hardware, codec and HDR
+    // conversion once while the session is still being opened off-lock.
+    let (child, clock, shared) = match start(&profile) {
+        Err(e) if profile.native.is_some() => {
+            let Some(fallback) = build_capture_profiles(config, gpu, monitors, preprobed)
+                .into_iter()
+                .find(|p| profile.can_retry_with(p))
+            else {
+                return Err(e);
+            };
+            warn!("{e} Trying {}", fallback.label);
+            start(&fallback)?
+        }
+        result => result?,
+    };
+    Ok(((child, temp_mkv, dest_mp4, game_name), clock, shared))
 }
 
 /// Probes platform capture device indices (AVFoundation on macOS; no-op elsewhere).
@@ -196,6 +230,7 @@ pub fn probe_capture_devices(
 /// output are added per run (see `assemble_capture_args`).
 #[derive(Debug, Clone)]
 pub struct CaptureProfile {
+    pub(crate) native: Option<NativeInput>,
     pub label: String,
     /// Global options and video input(s), plus `-filter_complex` for filter-source capture.
     pub input_args: Vec<String>,
@@ -213,7 +248,22 @@ impl CaptureProfile {
     // A lavfi demuxer owns its own D3D device, independent of the Vulkan
     // filter device. Open audio first so it is primed before DXGI starts.
     fn separate_d3d_input(&self) -> bool {
-        self.video_inputs == 1 && self.anchor == AudioAnchor::FfmpegStart
+        self.native.is_none() && self.video_inputs == 1 && self.anchor == AudioAnchor::FfmpegStart
+    }
+
+    fn can_retry_with(&self, candidate: &Self) -> bool {
+        self.native.is_some()
+            && candidate.native.is_none()
+            && self.backend == candidate.backend
+            && self.codec == candidate.codec
+            && candidate
+                .input_args
+                .iter()
+                .any(|s| s.contains("tonemapping=bt.2390"))
+    }
+
+    fn is_dxgi(&self) -> bool {
+        self.native.is_some() || self.uses_source("ddagrab=")
     }
 
     fn uses_source(&self, filter: &str) -> bool {
@@ -228,7 +278,11 @@ impl CaptureProfile {
             self.label,
             self.input_args.join(" "),
             self.video_args.join(" ")
-        )
+        ) + &self
+            .native
+            .as_ref()
+            .map(|s| format!("|{s:?}"))
+            .unwrap_or_default()
     }
 }
 
@@ -245,7 +299,7 @@ pub struct RingStats {
 /// stopped and reaped, ensuring concurrent `remux_snapshot()` calls continue excluding the
 /// still-flushing newest `.mkv` segment.
 pub struct DetachedRingChild {
-    child: Option<Child>,
+    child: Option<CaptureChild>,
     feed_stop: Option<Arc<AtomicBool>>,
     stopping_counter: Arc<AtomicUsize>,
 }
@@ -321,7 +375,7 @@ pub struct LiveCaptureSupervisor {
     /// (pause/resume, watchdog, settings save) keeps the replay buffer instead of emptying it.
     kept_gens: Vec<u64>,
     last_spawn_sig: Option<String>,
-    child: Option<Child>,
+    child: Option<CaptureChild>,
     feed_stop: Option<Arc<AtomicBool>>,
     media_clock: Option<MediaClock>,
     stopping_ring_children: Arc<AtomicUsize>,
@@ -344,7 +398,7 @@ pub struct LiveCaptureSupervisor {
     sharing: bool,
     ring_meter: metrics::Meter,
     session_meter: metrics::Meter,
-    session_child: Option<(Child, PathBuf, PathBuf, String)>,
+    session_child: Option<(CaptureChild, PathBuf, PathBuf, String)>,
 }
 
 impl LiveCaptureSupervisor {
@@ -427,9 +481,7 @@ impl LiveCaptureSupervisor {
         self.child
             .as_mut()
             .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
-            && self
-                .active_profile()
-                .is_some_and(|p| p.uses_source("ddagrab="))
+            && self.active_profile().is_some_and(CaptureProfile::is_dxgi)
     }
 
     /// Detaches the active ring-capture child so callers can stop it off-lock in `spawn_blocking`.
@@ -462,7 +514,9 @@ impl LiveCaptureSupervisor {
     /// Checks whether an active full-session `ffmpeg` process exited unexpectedly on its own.
     /// If `try_wait()` fails fatally, returns `Some(child)` so the caller kills/reaps it off-lock
     /// before salvaging `temp_mkv`.
-    pub fn poll_session_exited(&mut self) -> Option<(Option<Child>, PathBuf, PathBuf, String)> {
+    pub fn poll_session_exited(
+        &mut self,
+    ) -> Option<(Option<CaptureChild>, PathBuf, PathBuf, String)> {
         enum PollState {
             Running,
             ExitedCleanly,
@@ -601,15 +655,13 @@ impl LiveCaptureSupervisor {
     }
 
     fn handle_capture_exit(&mut self, code: Option<i32>, ran_for: Duration, produced: bool) {
-        let dxgi = self
-            .active_profile()
-            .is_some_and(|p| p.uses_source("ddagrab="));
+        let dxgi = self.active_profile().is_some_and(CaptureProfile::is_dxgi);
         // An unsupported Vulkan/CUDA import can fail with the same error as an
         // Alt+Tab. Before the first successful segment, use regular DXGI immediately.
         let new_bridge = !produced
             && self
                 .active_profile()
-                .is_some_and(CaptureProfile::separate_d3d_input);
+                .is_some_and(|p| p.native.is_some() || p.separate_d3d_input());
         if !new_bridge && self.dxgi_recovery.retry(dxgi, code, produced) {
             // Keep the same stream signature and replay history. The next
             // worker recreates duplication against the new desktop.
@@ -746,10 +798,10 @@ impl LiveCaptureSupervisor {
                     let normal_dxgi = self
                         .profiles
                         .first()
-                        .is_some_and(CaptureProfile::separate_d3d_input)
+                        .is_some_and(|p| p.native.is_some() || p.separate_d3d_input())
                         && self
                             .active_profile()
-                            .is_some_and(|p| !p.separate_d3d_input() && p.uses_source("ddagrab="));
+                            .is_some_and(|p| p.native.is_none() && p.is_dxgi());
                     if !self.sharing
                         && self.active_profile_idx > 0
                         && !game_in_foreground
@@ -815,10 +867,7 @@ impl LiveCaptureSupervisor {
             && self
                 .last_segment_progress_at
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
-            && self
-                .profiles
-                .first()
-                .is_some_and(|p| p.uses_source("ddagrab="))
+            && self.profiles.first().is_some_and(CaptureProfile::is_dxgi)
             && self
                 .active_profile()
                 .is_some_and(|p| p.uses_source("gfxcapture="));
@@ -903,21 +952,25 @@ impl LiveCaptureSupervisor {
         cmd.current_dir(&self.ring_dir)
             .args(&args)
             .stdin(Stdio::piped())
-            .stdout(if profile.anchor == AudioAnchor::FfmpegStart {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdout(
+                if profile.native.is_none() && profile.anchor == AudioAnchor::FfmpegStart {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                },
+            )
             .stderr(Stdio::piped());
         #[cfg(target_os = "windows")]
         cmd.creation_flags(capture_creation_flags(profile));
         #[cfg(target_os = "macos")]
         apply_low_cpu_priority(&mut cmd);
 
-        match cmd.spawn() {
+        match CaptureChild::spawn(&mut cmd, profile, &feeds) {
             Ok(mut child) => {
-                if let Some(pipe) = child.stdout.take() {
-                    feeds.watch_video_start(pipe);
+                if profile.native.is_none() {
+                    if let Some(pipe) = child.mux.stdout.take() {
+                        feeds.watch_video_start(pipe);
+                    }
                 }
                 // Keep earlier segments only if this run produces the exact same stream layout, so
                 // a saved clip can join them with stream copy; commit only after spawn succeeds.
@@ -933,7 +986,7 @@ impl LiveCaptureSupervisor {
 
                 info!(
                     "Started live ring-buffer capture (PID {}, gen {}) using '{}'",
-                    child.id(),
+                    child.mux.id(),
                     self.generation,
                     profile.label
                 );
@@ -952,6 +1005,10 @@ impl LiveCaptureSupervisor {
             Err(err) => {
                 feeds.stop();
                 warn!("Failed to spawn capture worker '{}': {err}", profile.label);
+                if profile.native.is_some() {
+                    self.record_profile_failure("native worker unavailable");
+                    return;
+                }
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 let backoff_secs = (2u64 << self.consecutive_failures.min(4)).min(30);
                 self.next_retry_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
@@ -1202,6 +1259,7 @@ impl LiveCaptureSupervisor {
                 .start_with_clock(&mut handle.0, Some((clock.clone(), handle.1.clone())));
             handle
                 .0
+                .mux
                 .stdout
                 .take()
                 .and_then(|pipe| self.share_recording(pipe, clock, sig))
@@ -1213,7 +1271,7 @@ impl LiveCaptureSupervisor {
         Ok(old)
     }
 
-    pub fn take_session_recording(&mut self) -> Option<(Child, PathBuf, PathBuf, String)> {
+    pub fn take_session_recording(&mut self) -> Option<(CaptureChild, PathBuf, PathBuf, String)> {
         self.session_child.take()
     }
 
@@ -1283,7 +1341,8 @@ fn read_segment_csv_durations(
         let Ok(raw) = fs::read_to_string(&csv_path) else {
             continue;
         };
-        for line in raw.lines() {
+        let mut rows = raw.lines().peekable();
+        while let Some(line) = rows.next() {
             let mut cols = line.split(',');
             let Some(name) = cols.next().map(str::trim) else {
                 continue;
@@ -1294,7 +1353,17 @@ fn read_segment_csv_durations(
             let Some(end) = cols.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
                 continue;
             };
-            let dur = end - start;
+            // Matroska can truncate the final frame's duration to whole
+            // milliseconds (0.999 s at 60 fps). Prefer the next keyframe's
+            // timestamp within one tick so this error cannot accumulate over
+            // a long replay. Never bridge a real gap or another generation.
+            let boundary = rows
+                .peek()
+                .and_then(|row| row.split(',').nth(1))
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .filter(|next| (next - end).abs() <= 0.001_001)
+                .unwrap_or(end);
+            let dur = boundary - start;
             if dur.is_finite() && (0.2..=60.0).contains(&dur) {
                 map.insert(name.to_string(), dur);
             }
@@ -1702,7 +1771,7 @@ fn sweep_ring_dir(ring_dir: &Path) {
     }
 }
 
-pub fn stop_child_blocking(mut child: Child) {
+pub fn stop_child_blocking(mut child: CaptureChild) {
     graceful_stop_ffmpeg(&mut child);
 }
 
@@ -2094,14 +2163,18 @@ pub fn salvage_session_mkv(
 }
 
 pub fn finalize_session_recording(
-    (mut child, temp_mkv, dest_mp4, game_name): (Child, PathBuf, PathBuf, String),
+    (mut child, temp_mkv, dest_mp4, game_name): (CaptureChild, PathBuf, PathBuf, String),
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<(PathBuf, String)>, String> {
     graceful_stop_ffmpeg(&mut child);
     salvage_session_mkv(temp_mkv, dest_mp4, game_name, cancel)
 }
 
-fn graceful_stop_ffmpeg(child: &mut Child) {
+fn graceful_stop_ffmpeg(worker: &mut CaptureChild) {
+    if worker.stop_native() {
+        return;
+    }
+    let child = &mut worker.mux;
     if child.stdin.is_none() {
         // A relay takes media on stdin, not commands. A deliberate replay
         // pause must disconnect it immediately, even during a long recording.
@@ -2279,6 +2352,61 @@ fn base_args() -> Vec<String> {
     vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()]
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn native_profile(input: NativeInput) -> Option<CaptureProfile> {
+    input.check().ok()?;
+    let s = input.settings;
+    let fps = s.fps;
+    let mut args = base_args();
+    args.extend(
+        [
+            "-nostdin",
+            "-probesize",
+            "32768",
+            "-analyzeduration",
+            "1",
+            "-framerate",
+            &fps.to_string(),
+            // Annex B has no packet PTS. Prime FFmpeg's input scheduler so
+            // -shortest can interleave audio while recording is in progress.
+            // setts below replaces pipe arrival times with exact CFR ticks.
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+        ]
+        .map(str::to_owned),
+    );
+    Some(CaptureProfile {
+        label: format!(
+            "Windows DXGI HDR->SDR D3D11 (monitor {}) + h264_nvenc",
+            s.output
+        ),
+        input_args: args,
+        video_inputs: 1,
+        video_map: "4:v:0".into(),
+        // The worker supplies exactly one packet per tick, without B-frames.
+        // Express ticks in the demuxer's time base before segment splitting.
+        video_args: vec![
+            "-c:v".into(),
+            "copy".into(),
+            "-bsf:v".into(),
+            format!("setts=ts=N/({fps}*TB):duration=1/({fps}*TB)"),
+            "-shortest".into(),
+            // Preserve negative AAC priming timestamps. Shifting them to zero
+            // also adds the codec delay to the first segment's CSV duration.
+            "-avoid_negative_ts".into(),
+            "disabled".into(),
+        ],
+        native: Some(input),
+        anchor: AudioAnchor::FfmpegStart,
+        backend: EncoderBackend::Nvenc,
+        codec: VideoCodec::H264,
+    })
+}
+
 /// Frame pacing, the encoder and its quality options, and a 1-second GOP (which divides every
 /// segment length so segments split on schedule).
 fn video_encode_args(
@@ -2362,7 +2490,7 @@ fn assemble_capture_args(
         "-progress".into(),
         "pipe:2".into(),
     ]);
-    if profile.anchor == AudioAnchor::FfmpegStart {
+    if profile.native.is_none() && profile.anchor == AudioAnchor::FfmpegStart {
         // Signal PTS zero immediately after the D3D source, before HDR conversion
         // and encoder queues. Only the first frame emits a record. This does not
         // read back any pixels or change the capture profile signature.
@@ -2383,9 +2511,17 @@ fn assemble_capture_args(
             }
         }
     }
-    let game = if profile.separate_d3d_input() {
-        // Keep global options first. The independent lavfi source is stream 4.
-        let index = args.iter().position(|a| a == "-f").expect("lavfi input");
+    let game = if profile.separate_d3d_input() || profile.native.is_some() {
+        // Open audio first. The independent video source is stream 4.
+        let video_start = if profile.native.is_some() {
+            "-probesize"
+        } else {
+            "-f"
+        };
+        let index = args
+            .iter()
+            .position(|a| a == video_start)
+            .expect("video input");
         args.splice(index..index, audio_inputs);
         0
     } else {
@@ -2655,6 +2791,7 @@ fn build_capture_profiles(
                     enc,
                     encoder_quality_args(backend, codec, cqp, true),
                 ),
+                native: None,
                 anchor: AudioAnchor::InputOpen,
                 backend,
                 codec,
@@ -2676,6 +2813,7 @@ fn build_capture_profiles(
                     cqp.to_string(),
                 ],
             ),
+            native: None,
             anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
@@ -2801,6 +2939,7 @@ fn build_capture_profiles(
                             video_inputs: 0,
                             video_map: "[v]".into(),
                             video_args,
+                            native: None,
                             anchor: AudioAnchor::FfmpegStart,
                             backend,
                             codec,
@@ -2867,6 +3006,7 @@ fn build_capture_profiles(
                                 video_inputs: 0,
                                 video_map: "[v]".into(),
                                 video_args,
+                                native: None,
                                 anchor: AudioAnchor::FfmpegStart,
                                 backend,
                                 codec: hdr_codec,
@@ -2876,6 +3016,31 @@ fn build_capture_profiles(
 
                     if config.recording.hdr_auto_tonemap || config.recording.hdr_enabled {
                         let sdr_scale = (80.0 / hdr_info.sdr_white_nits).clamp(0.10, 1.0);
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        if backend == EncoderBackend::Nvenc
+                            && codec == VideoCodec::H264
+                            && adapter_idx == 0
+                            && unrotate_vf.is_none()
+                            && hdr_scaled_dims.is_none()
+                            && !config.recording.hdr_enabled
+                            && std::env::var("TRUONGCLIPS_NATIVE_HDR").as_deref() != Ok("0")
+                        {
+                            if let Some((_, monitor)) = selected_mon {
+                                let settings = crate::native_hdr::Settings {
+                                    adapter: adapter_idx,
+                                    output: output_idx,
+                                    width: monitor.width,
+                                    height: monitor.height,
+                                    white_scale: (sdr_scale * 10_000.).round() / 10_000.,
+                                    fps,
+                                    quality: cqp,
+                                };
+                                profiles.extend(native_profile(NativeInput {
+                                    settings,
+                                    monitor: monitor.id.clone(),
+                                }));
+                            }
+                        }
                         for (kind, grab_src) in &sources {
                             let filter = format!(
                                 "{grab_src},libplacebo={placebo_size}format={hw_pix_fmt}:colorspace=bt709:\
@@ -2912,6 +3077,7 @@ fn build_capture_profiles(
                                         video_inputs: 1,
                                         video_map: "[v]".into(),
                                         video_args: video_args.clone(),
+                                        native: None,
                                         anchor: AudioAnchor::FfmpegStart,
                                         backend,
                                         codec,
@@ -2927,6 +3093,7 @@ fn build_capture_profiles(
                                 video_inputs: 0,
                                 video_map: "[v]".into(),
                                 video_args,
+                                native: None,
                                 anchor: AudioAnchor::FfmpegStart,
                                 backend,
                                 codec,
@@ -2973,6 +3140,7 @@ fn build_capture_profiles(
                         video_inputs: 0,
                         video_map: "[v]".into(),
                         video_args: wgc_gpu_video,
+                        native: None,
                         anchor: AudioAnchor::FfmpegStart,
                         backend,
                         codec,
@@ -2995,6 +3163,7 @@ fn build_capture_profiles(
                             enc,
                             encoder_quality_args(backend, codec, cqp, true),
                         ),
+                        native: None,
                         anchor: AudioAnchor::FfmpegStart,
                         backend,
                         codec,
@@ -3019,6 +3188,7 @@ fn build_capture_profiles(
                             enc,
                             encoder_quality_args(backend, codec, cqp, true),
                         ),
+                        native: None,
                         anchor: AudioAnchor::FfmpegStart,
                         backend,
                         codec,
@@ -3056,6 +3226,7 @@ fn build_capture_profiles(
                                 enc,
                                 encoder_quality_args(backend, codec, cqp, true),
                             ),
+                            native: None,
                             anchor: AudioAnchor::FfmpegStart,
                             backend,
                             codec,
@@ -3079,6 +3250,7 @@ fn build_capture_profiles(
                             enc,
                             encoder_quality_args(backend, codec, cqp, true),
                         ),
+                        native: None,
                         anchor: AudioAnchor::FfmpegStart,
                         backend,
                         codec,
@@ -3097,6 +3269,7 @@ fn build_capture_profiles(
                     enc,
                     encoder_quality_args(backend, codec, cqp, true),
                 ),
+                native: None,
                 anchor: AudioAnchor::InputOpen,
                 backend,
                 codec,
@@ -3109,6 +3282,7 @@ fn build_capture_profiles(
             video_inputs: 1,
             video_map: "0:v".into(),
             video_args: video_encode_args(Some(x264_scale_vf), fps, "libx264", x264_quality(cqp)),
+            native: None,
             anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
@@ -3186,6 +3360,7 @@ fn build_capture_profiles(
             video_inputs: 1,
             video_map: "0:v".into(),
             video_args: vt_video_args,
+            native: None,
             anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::VideoToolbox,
             codec: vt_codec,
@@ -3205,6 +3380,7 @@ fn build_capture_profiles(
                 video_inputs: 1,
                 video_map: "0:v".into(),
                 video_args: h264_vt_args,
+                native: None,
                 anchor: AudioAnchor::InputOpen,
                 backend: EncoderBackend::VideoToolbox,
                 codec: VideoCodec::H264,
@@ -3219,6 +3395,7 @@ fn build_capture_profiles(
             video_inputs: 1,
             video_map: "0:v".into(),
             video_args: x264_args,
+            native: None,
             anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
@@ -3254,6 +3431,7 @@ mod tests {
                 video_inputs: 0,
                 video_map: "[v]".into(),
                 video_args: vec![],
+                native: None,
                 anchor: AudioAnchor::FfmpegStart,
                 backend: EncoderBackend::Nvenc,
                 codec: VideoCodec::H264,
@@ -3360,6 +3538,7 @@ mod tests {
             video_inputs: 1,
             video_map: "[v]".into(),
             video_args: video_encode_args(None, 60, "h264_nvenc", vec![]),
+            native: None,
             anchor: AudioAnchor::FfmpegStart,
             backend: EncoderBackend::Nvenc,
             codec: VideoCodec::H264,
@@ -3524,6 +3703,7 @@ mod tests {
                 "libx264",
                 vec!["-preset".into(), "ultrafast".into()],
             ),
+            native: None,
             anchor: AudioAnchor::FfmpegStart,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
@@ -3572,6 +3752,7 @@ mod tests {
                 "libx264",
                 vec!["-preset".into(), "ultrafast".into()],
             ),
+            native: None,
             anchor: AudioAnchor::InputOpen,
             backend: EncoderBackend::X264,
             codec: VideoCodec::H264,
@@ -3835,6 +4016,30 @@ mod tests {
         assert!((bounded - 39.5).abs() < 1e-6);
         let short_clip = compute_tail_trimmed_duration(3.5, Some(5.0), 6.5).unwrap();
         assert!((short_clip - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn segment_csv_uses_adjacent_starts_for_rounded_frame_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        // A one-hour 60 fps replay. The last row is a partial segment.
+        let mut csv = String::new();
+        for i in 0..3600 {
+            csv.push_str(&format!("seg{i}.mkv,{i}.000000,{i}.999000\n"));
+        }
+        csv.push_str("tail.mkv,3600.000000,3600.249000\n");
+        fs::write(dir.path().join("segments_g000001.csv"), csv).unwrap();
+        fs::write(
+            dir.path().join("segments_g000002.csv"),
+            "first.mkv,0,0.998\nafter-gap.mkv,1,2.001\nlast.mkv,2,3\n",
+        )
+        .unwrap();
+        let durations = read_segment_csv_durations(dir.path(), &[1, 2]);
+        let total: f64 = (0..3600).map(|i| durations[&format!("seg{i}.mkv")]).sum();
+        assert_eq!(total, 3600.);
+        assert!((durations["tail.mkv"] - 0.249).abs() < 1e-9);
+        assert_eq!(durations["first.mkv"], 0.998);
+        assert_eq!(durations["after-gap.mkv"], 1.);
+        assert_eq!(durations["last.mkv"], 1.);
     }
 
     #[test]

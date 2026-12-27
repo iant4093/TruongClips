@@ -1,0 +1,254 @@
+//! Capture process ownership. A native video producer writes compressed packets
+//! over an anonymous pipe to the same five-track muxer used by other profiles.
+use super::*;
+use std::process::ExitStatus;
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+pub struct CaptureChild {
+    pub(super) mux: Child,
+    source: Option<Child>,
+    pub(super) native_meter: Option<metrics::Meter>,
+}
+
+impl CaptureChild {
+    pub(super) fn plain(mux: Child) -> Self {
+        Self {
+            mux,
+            source: None,
+            native_meter: None,
+        }
+    }
+
+    pub(super) fn spawn(
+        cmd: &mut Command,
+        _profile: &CaptureProfile,
+        _feeds: &AudioFeeds,
+    ) -> std::io::Result<Self> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(options) = &_profile.native {
+            #[cfg(not(test))]
+            let worker = std::env::current_exe()?;
+            #[cfg(test)]
+            let worker = std::env::var_os("TC_TEST_HELPER")
+                .ok_or_else(|| std::io::Error::other("no test worker"))?;
+            let mut source = Command::new(worker)
+                .args(["--capture-d3d11", &serde_json::to_string(options)?])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(capture_creation_flags(_profile))
+                .spawn()?;
+            let meter = metrics::Meter::default();
+            let result = (|| {
+                let feedback = source
+                    .stderr
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("missing timing channel"))?;
+                meter.watch_native(feedback, _feeds.media_clock())?;
+                let stream = source
+                    .stdout
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("missing video channel"))?;
+                cmd.stdin(Stdio::from(stream)).spawn()
+            })();
+            return match result {
+                Ok(mux) => Ok(Self {
+                    mux,
+                    source: Some(source),
+                    native_meter: Some(meter),
+                }),
+                Err(e) => {
+                    let _ = source.kill();
+                    let _ = source.wait();
+                    Err(e)
+                }
+            };
+        }
+        cmd.spawn().map(Self::plain)
+    }
+
+    /// Session creation runs off the state lock. Do not report success for
+    /// a worker that could not create duplication or initialize the encoder.
+    pub(super) fn wait_for_video(&mut self) -> bool {
+        let (Some(source), Some(meter)) = (&mut self.source, &self.native_meter) else {
+            return true;
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(4500) {
+            if !matches!(source.try_wait(), Ok(None)) || !matches!(self.mux.try_wait(), Ok(None)) {
+                return false;
+            }
+            if meter.has_encoded() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    pub(super) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let status = self.mux.try_wait()?;
+        // A failed device open can leave the muxer probing the primed audio
+        // inputs. Surface the failure immediately so the replay supervisor
+        // can try the next profile. After the first packet always let the mux
+        // finish the trailer, including when the source exits unexpectedly.
+        if status.is_none() && self.native_meter.as_ref().is_some_and(|m| !m.has_encoded()) {
+            if let Some(source) = self.source.as_mut() {
+                return source.try_wait();
+            }
+        }
+        Ok(status)
+    }
+
+    pub(crate) fn request_stop(&mut self) {
+        if let Some(source) = &mut self.source {
+            drop(source.stdin.take());
+        } else if let Some(input) = &mut self.mux.stdin {
+            let _ = input.write_all(b"q\n");
+        }
+    }
+
+    pub(super) fn stop_native(&mut self) -> bool {
+        let Some(mut source) = self.source.take() else {
+            return false;
+        };
+        // Closing the command pipe requests a flush. EOF on the encoded
+        // stream then tells -shortest to finish the audio tracks and trailer.
+        drop(source.stdin.take());
+        let start = Instant::now();
+        for (proc, limit) in [(&mut source, 1500), (&mut self.mux, 3000)] {
+            while !matches!(proc.try_wait(), Ok(Some(_))) {
+                if start.elapsed() >= Duration::from_millis(limit) {
+                    let _ = proc.kill();
+                    let _ = proc.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        true
+    }
+}
+
+impl Drop for CaptureChild {
+    fn drop(&mut self) {
+        // A crashed mux must not leave the desktop open until another frame.
+        if let Some(mut source) = self.source.take() {
+            if !matches!(source.try_wait(), Ok(Some(_))) {
+                let _ = source.kill();
+            }
+            if !matches!(self.mux.try_wait(), Ok(Some(_))) {
+                let _ = self.mux.kill();
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use truongclips_capture_traits::AppDetector;
+
+    fn profiles(cfg: &AppConfig) -> Vec<CaptureProfile> {
+        let monitors = truongclips_platform_win::WinAppDetector
+            .list_monitors()
+            .unwrap();
+        let gpu = GpuCapabilities {
+            adapter_name: "fixture".into(),
+            available_backends: vec![EncoderBackend::Nvenc],
+            supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+            software_fallback_only: false,
+        };
+        build_capture_profiles(cfg, &gpu, &monitors, &PreprobedCaptureDevices::default())
+    }
+
+    #[test]
+    #[ignore = "requires a compatible primary HDR monitor on an NVIDIA GPU"]
+    fn native_profile_preserves_requested_capture_modes() {
+        let mut cfg = AppConfig::default();
+        cfg.recording.codec_preference = vec![VideoCodec::H264];
+        cfg.recording.hdr_auto_tonemap = true;
+        cfg.recording.gpu_downscale = false;
+        let enabled = profiles(&cfg);
+        let native = &enabled[0];
+        assert!(
+            native.native.is_some(),
+            "native not selected: {}",
+            native.label
+        );
+        assert!(native.can_retry_with(&enabled[1]));
+        assert!(!native.can_retry_with(enabled.last().unwrap()));
+        assert!(native.is_dxgi());
+        cfg.recording.codec_preference = vec![VideoCodec::Hevc];
+        assert!(profiles(&cfg).iter().all(|p| p.native.is_none()));
+        cfg.recording.codec_preference = vec![VideoCodec::H264];
+        cfg.recording.hdr_enabled = true;
+        assert!(profiles(&cfg).iter().all(|p| p.native.is_none()));
+        cfg.recording.hdr_enabled = false;
+        cfg.recording.hdr_auto_tonemap = false;
+        assert!(profiles(&cfg).iter().all(|p| p.native.is_none()));
+        cfg.recording.hdr_auto_tonemap = true;
+        cfg.recording.gpu_downscale = true;
+        cfg.recording.width = 640;
+        cfg.recording.height = 360;
+        assert!(profiles(&cfg).iter().all(|p| p.native.is_none()));
+    }
+
+    #[test]
+    #[ignore = "requires TC_TEST_HELPER and explicit TC_TEST_DISPLAY=1. Reads the primary display into a null sink, no output files"]
+    fn native_worker_boot_and_stop() {
+        assert_eq!(std::env::var("TC_TEST_DISPLAY").as_deref(), Ok("1"));
+        let mut cfg = AppConfig::default();
+        cfg.recording.hdr_auto_tonemap = true;
+        cfg.recording.gpu_downscale = false;
+        cfg.recording.fps = 60;
+        cfg.recording.cqp = 16;
+        cfg.recording.codec_preference = vec![VideoCodec::H264];
+        let profile = profiles(&cfg).remove(0);
+        assert!(profile.native.is_some());
+        for invalid in [true, false, false] {
+            let mut profile = profile.clone();
+            let source = profile.native.as_mut().unwrap();
+            if invalid {
+                source.monitor = "nonexistent".into();
+            }
+            let feeds = AudioFeeds::start(profile.anchor).unwrap();
+            let mut cmd = Command::new(locate_binary("ffmpeg").unwrap());
+            cmd.args(assemble_capture_args(&profile, feeds.input_args(), 128))
+                .args(["-f", "null", "-"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .creation_flags(capture_creation_flags(&profile));
+            let start = Instant::now();
+            let mut child = CaptureChild::spawn(&mut cmd, &profile, &feeds).unwrap();
+            let mut meter = metrics::Meter::default();
+            meter.start(&mut child);
+            let ready = child.wait_for_video();
+            let elapsed = start.elapsed();
+            assert_eq!(ready, !invalid);
+            if invalid {
+                assert!(feeds.media_clock().origin().is_none());
+                assert!(child.try_wait().unwrap().is_some());
+                feeds.stop();
+                graceful_stop_ffmpeg(&mut child);
+                eprintln!("Rejected mismatching output in {elapsed:?}");
+                continue;
+            }
+            let clock = feeds.media_clock().origin().expect("media clock");
+            assert!(clock.duration_since(start) < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(2300));
+            let health = meter.read(None);
+            let end = Instant::now();
+            graceful_stop_ffmpeg(&mut child);
+            feeds.stop();
+            let result = child.try_wait().unwrap().unwrap();
+            eprintln!(
+                "Native capture ready={elapsed:?}, drain={:?}, health={health:?}, status={result}",
+                end.elapsed()
+            );
+            assert!(result.success() && end.elapsed() < Duration::from_secs(1));
+            assert!(health.fps.is_some_and(|fps| fps > 58.0));
+        }
+    }
+}

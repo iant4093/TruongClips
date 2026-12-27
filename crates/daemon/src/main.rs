@@ -227,8 +227,20 @@ mod win_session_shutdown {
     }
 }
 
+fn main() -> anyhow::Result<()> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--capture-d3d11")
+    {
+        enable_per_monitor_dpi_awareness();
+        return truongclips_daemon::native_hdr::run();
+    }
+    recorder_main()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn recorder_main() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     enable_per_monitor_dpi_awareness();
 

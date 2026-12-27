@@ -37,5 +37,19 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+rusty_nvenc = "=0.8.0"
+serde.workspace = true
+windows = { version = "0.62", features = [
+    "Wdk_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
+
 [lints]
 workspace = true

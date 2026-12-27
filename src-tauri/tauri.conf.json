@@ -35,7 +35,8 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "resources/bin/*"
+      "resources/bin/*",
+      "resources/rusty_nvenc-NOTICE.txt"
     ],
     "createUpdaterArtifacts": false,
     "macOS": {

@@ -53,6 +53,8 @@ Click the **Quick Share** icon beside the pencil under a clip. Choose the full c
 - Clip search, collections, tags, drive matching and Recently Deleted.
 - Trim, middle cuts, crop presets and custom framing, lossless Smart Cut, offline captions and montage stitching.
 
+On Windows x64, **Convert HDR to SDR** can run directly on an NVIDIA GPU for unscaled H.264 monitor capture up to 2560×1440 and 120 FPS. TruongClips checks the display and color conversion at startup. It uses the existing FFmpeg path if the new capture method is unavailable. This leaves your game’s FPS limit and recording settings alone.
+
 ## Install
 
 - **macOS** (Apple Silicon, macOS 14.2+): open the `.dmg` and drag TruongClips to Applications. The first time, open it from **System Settings › Privacy & Security › Open Anyway**, then allow Screen Recording, System Audio, Microphone and Input Monitoring when asked.
@@ -79,6 +81,8 @@ npm run app:dev                  # app with hot reload, in another
 npm test                         # Vitest
 cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
+
+On a Windows NVIDIA system, run `cargo test -p truongclips-daemon --lib native_hdr::tests -- --ignored --test-threads=1` with the bundled FFmpeg to compare generated HDR patterns with the original converter. These tests use synthetic images. To troubleshoot a driver issue, launch the recorder with `TRUONGCLIPS_NATIVE_HDR=0` to use the previous capture path.
 
 CI checks code changes on `main` and pull requests and builds both installers. Run **CI** on `main` with **publish** enabled to release the tested build to installed apps.
 

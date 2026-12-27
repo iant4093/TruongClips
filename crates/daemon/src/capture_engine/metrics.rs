@@ -1,8 +1,8 @@
 //! Encoder progress only. No frame readback. For the tee muxer, which
 //! omits total_size, sample file length off the progress reader.
+use super::CaptureChild;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,14 +15,15 @@ pub struct Delivery {
     pub stalled: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct Counters {
     frames: u64,
     dropped: u64,
     duplicated: u64,
 }
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct History {
+    encoded: bool,
     samples: VecDeque<(Instant, Counters)>,
     last_advance: Option<Instant>,
     bytes: u64,
@@ -121,22 +122,76 @@ impl History {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub(super) struct Meter(Arc<Mutex<History>>);
 impl Meter {
-    pub(super) fn start(&mut self, child: &mut Child) {
+    pub(super) fn has_encoded(&self) -> bool {
+        self.0.lock().is_ok_and(|h| h.encoded)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(super) fn watch_native(
+        &self,
+        feedback: std::process::ChildStderr,
+        clock: super::MediaClock,
+    ) -> std::io::Result<()> {
+        let history = Arc::clone(&self.0);
+        std::thread::Builder::new()
+            .name("capture-timing".into())
+            .spawn(move || {
+                for line in BufReader::new(feedback).lines().map_while(Result::ok) {
+                    if line.starts_with("tc.start=") {
+                        clock.start();
+                        if let Ok(mut h) = history.lock() {
+                            h.push(Instant::now(), Counters::default());
+                        }
+                        tracing::debug!("{line}");
+                    } else if line.starts_with("tc.direct=") {
+                        tracing::debug!("{line}");
+                    } else if line == "tc.packet" {
+                        if let Ok(mut h) = history.lock() {
+                            h.encoded = true;
+                        }
+                    } else if let Some(fields) = line.strip_prefix("tc.frames=") {
+                        let mut numbers = fields.split_whitespace().map(str::parse::<u64>);
+                        // A static desktop legitimately produces no new pixels.
+                        // Keep fresh-image telemetry separate from real pacing misses.
+                        if let (Some(Ok(frames)), Some(Ok(fresh)), Some(Ok(late))) =
+                            (numbers.next(), numbers.next(), numbers.next())
+                        {
+                            if let Ok(mut h) = history.lock() {
+                                h.push(
+                                    Instant::now(),
+                                    Counters {
+                                        frames,
+                                        duplicated: late.min(frames.saturating_sub(fresh)),
+                                        dropped: 0,
+                                    },
+                                );
+                            }
+                            tracing::debug!("{line}");
+                        }
+                    } else if !line.is_empty() {
+                        tracing::warn!("Native video: {line}");
+                    }
+                }
+            })?;
+        Ok(())
+    }
+    pub(super) fn start(&mut self, child: &mut CaptureChild) {
         self.start_with_clock(child, None);
     }
 
     pub(super) fn start_with_clock(
         &mut self,
-        child: &mut Child,
+        child: &mut CaptureChild,
         shared: Option<(super::MediaClock, std::path::PathBuf)>,
     ) {
-        let Some(pipe) = child.stderr.take() else {
+        let Some(pipe) = child.mux.stderr.take() else {
             return;
         };
-        *self = Self::default();
+        let native = child.native_meter.is_some();
+        *self = child.native_meter.clone().unwrap_or_default();
         let history = Arc::clone(&self.0);
         if let Ok(mut h) = history.lock() {
             h.last_advance = Some(Instant::now());
@@ -194,7 +249,9 @@ impl Meter {
                             if size_updates.is_none() {
                                 h.bytes = bytes;
                             }
-                            h.push(Instant::now(), c);
+                            if !native {
+                                h.push(Instant::now(), c);
+                            }
                         }
                     } else if let Ok(n) = value.trim().parse::<u64>() {
                         match key {

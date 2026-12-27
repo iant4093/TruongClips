@@ -3207,6 +3207,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rusty_nvenc"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776997ac394bf23ef746257258804db0d6b3c1e816303bc1a87c06c0bc169ea6"
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4590,6 +4596,8 @@ version = "2.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "rusty_nvenc",
+ "serde",
  "serde_json",
  "socket2",
  "tempfile",

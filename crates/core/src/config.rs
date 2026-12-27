@@ -42,8 +42,9 @@ pub struct RecordingConfig {
     pub cqp: u8,
     pub codec_preference: Vec<VideoCodec>,
     pub hdr_enabled: bool,
-    /// When recording an HDR display, convert it to normal color (BT.709). Off by default: it
-    /// copies every full-size frame through system memory, which is heavy at 1440p and 4K.
+    /// Convert an HDR display to BT.709 SDR. Off by default. Compatible
+    /// Direct3D 11 capture stays on the GPU. Other converters can require
+    /// full-size CPU readbacks, which are expensive at 1440p and 4K.
     pub hdr_auto_tonemap: bool,
     pub gpu_downscale: bool,
     pub capture_target: CaptureTarget,

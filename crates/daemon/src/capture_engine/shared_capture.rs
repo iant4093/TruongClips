@@ -43,6 +43,11 @@ pub(super) fn add_output(args: &mut Vec<String>, path: &Path, config: &AppConfig
     };
     // Stdout becomes the anonymous media pipe. Progress and the first-frame
     // clock signal are both line-oriented and share stderr.
+    if args.windows(3).any(|w| w == ["h264", "-i", "pipe:0"]) {
+        // First-frame timing is carried on the independent video worker pipe.
+        append_tee(args, path, config);
+        return true;
+    }
     let Some(graph) = args
         .iter_mut()
         .find(|a| a.contains(r"key=tc:file='pipe\:1'"))
@@ -75,36 +80,39 @@ fn copy_command(
     generation: u64,
     secs: u32,
     size: u32,
+    native: bool,
 ) -> Command {
     let mut cmd = Command::new(ffmpeg);
-    cmd.current_dir(dir)
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "matroska",
-            "-probesize",
-            "32k",
-            "-analyzeduration",
-            "100000",
-            "-i",
-            "pipe:0",
-            "-map",
-            "0",
-            "-c",
-            "copy",
-        ])
-        .args(segment_output_args(
-            secs,
-            &format!("segments_g{generation:06}.csv"),
-            size,
-        ))
-        .arg(format!("seg_g{generation:06}_%06d.mkv"))
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.current_dir(dir).args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "matroska",
+        "-probesize",
+        "32k",
+        "-analyzeduration",
+        "100000",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0",
+        "-c",
+        "copy",
+    ]);
+    if native {
+        cmd.args(["-avoid_negative_ts", "disabled"]);
+    }
+    cmd.args(segment_output_args(
+        secs,
+        &format!("segments_g{generation:06}.csv"),
+        size,
+    ))
+    .arg(format!("seg_g{generation:06}_%06d.mkv"))
+    .stdin(Stdio::from(input))
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     cmd
@@ -144,6 +152,7 @@ impl LiveCaptureSupervisor {
             generation,
             self.segment_secs,
             size,
+            self.active_profile()?.native.is_some(),
         )
         .spawn()
         {
@@ -156,7 +165,7 @@ impl LiveCaptureSupervisor {
         let old = self.take_ring_child();
         self.kept_gens.push(self.generation);
         self.generation = generation;
-        self.child = Some(child);
+        self.child = Some(CaptureChild::plain(child));
         self.sharing = true;
         self.media_clock = Some(clock);
         self.ring_meter = self.session_meter.clone();
@@ -284,6 +293,7 @@ mod tests {
                 .map(String::from)
                 .to_vec(),
             ),
+            native: None,
             anchor: AudioAnchor::FfmpegStart,
             backend: EncoderBackend::Nvenc,
             codec: VideoCodec::H264,
@@ -445,7 +455,9 @@ mod tests {
             if close {
                 drop(input);
             } else {
-                let mut sink = copy_command(&ff, input, &stage, 1, 2, 64).spawn().unwrap();
+                let mut sink = copy_command(&ff, input, &stage, 1, 2, 64, false)
+                    .spawn()
+                    .unwrap();
                 assert!(sink.wait().unwrap().success());
             }
             assert!(source.wait().unwrap().success());
@@ -491,6 +503,180 @@ mod tests {
                 let b = hashes(&["-i", "replay.mp4"]);
                 assert_eq!(String::from_utf8(a).unwrap(), String::from_utf8(b).unwrap());
             }
+        }
+    }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod native_tests {
+    use super::*;
+    fn profile(fps: u32) -> CaptureProfile {
+        let settings = crate::native_hdr::Settings {
+            adapter: 0,
+            output: 0,
+            width: 640,
+            height: 360,
+            fps,
+            quality: 16,
+            white_scale: 0.2,
+        };
+        native_profile(NativeInput {
+            settings,
+            monitor: "fixture".into(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn packet_input_opens_after_pcm_without_video_filters() {
+        let input = profile(60);
+        let args = assemble_capture_args(&input, vec!["pcm-inputs".into()], 192);
+        let args = args.join(" ");
+        assert!(args.contains(
+            "pcm-inputs -probesize 32768 -analyzeduration 1 -framerate 60 -use_wallclock_as_timestamps 1 -f h264 -i pipe:0"
+        ));
+        assert!(args.contains("-map 4:v:0 -map [mixa] -map 0:a -map 1:a -map 2:a -map 3:a"));
+        assert!(args.contains("-c:v copy"));
+        for filter in ["hwdownload", "libplacebo", "metadata=mode", "h264_nvenc"] {
+            assert!(!args.contains(filter));
+        }
+        let mut changed = input.clone();
+        changed.native.as_mut().unwrap().settings.quality += 1;
+        assert_ne!(input.signature(192), changed.signature(192));
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg. Simulated H.264 frames with the real four PCM inputs, five AAC tracks and replay tee"]
+    fn native_packet_pipe() {
+        let ff = locate_binary("ffmpeg").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        // No attached desktop or physical devices. The test-mode audio feeds
+        // use the production pacing, priming and clock, with silent samples.
+        let input = profile(60);
+        let feeds = AudioFeeds::start(input.anchor).unwrap();
+        let path = dir.join("session.mkv");
+        let mut args = assemble_capture_args(&input, feeds.input_args(), 128);
+        assert!(add_output(&mut args, &path, &AppConfig::default()));
+        let mut mux = Command::new(&ff)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut relay = copy_command(&ff, mux.stdout.take().unwrap(), dir, 1, 1, 32, true)
+            .spawn()
+            .unwrap();
+        let mut source = Command::new(&ff)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:r=60:d=3.25,realtime",
+                "-threads:v",
+                "1",
+                "-c:v",
+                "libx264",
+                "-tune",
+                "zerolatency",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "60",
+                "-bf",
+                "0",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = feeds.media_clock().start();
+        let live;
+        {
+            let mut pipe = mux.stdin.take().unwrap();
+            std::io::copy(&mut source.stdout.take().unwrap(), &mut pipe).unwrap();
+            // The video pipe is still OPEN. Raw H.264 without input timestamps
+            // can otherwise leave every packet buffered until EOF.
+            live = dir.join("seg_g000001_000001.mkv").is_file();
+        }
+        assert!(source.wait().unwrap().success());
+        let end = Instant::now();
+        while mux.try_wait().unwrap().is_none() && end.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        feeds.stop();
+        let result = mux.wait_with_output().unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        eprintln!(
+            "Mux time {:?}, drain {:?}, {log}",
+            start.elapsed(),
+            end.elapsed()
+        );
+        assert!(result.status.success() && end.elapsed() < Duration::from_secs(1));
+        assert!(relay.wait().unwrap().success());
+        assert!(
+            live,
+            "no completed replay segment before the recording ended"
+        );
+        assert!(dir.join("seg_g000001_000002.mkv").exists());
+        let list = std::fs::read_to_string(dir.join("segments_g000001.csv")).unwrap();
+        // The Matroska relay in FFmpeg 8.1 reports the last packet's
+        // duration in whole milliseconds. Check every keyframe boundary,
+        // allowing one tick for rounding on the end of each segment.
+        let rows: Vec<_> = list.lines().collect();
+        assert_eq!(rows.len(), 4);
+        for (index, row) in rows.iter().enumerate() {
+            let fields: Vec<_> = row.split(',').collect();
+            let start = fields[1].parse::<f64>().unwrap();
+            let end = fields[2].parse::<f64>().unwrap();
+            assert_eq!(start, index as f64, "{row}");
+            assert!((end - (start + 1.).min(3.25)).abs() <= 0.001_001, "{row}");
+        }
+        let durations = read_segment_csv_durations(dir, &[1]);
+        for i in 0..3 {
+            assert_eq!(durations[&format!("seg_g000001_{i:06}.mkv")], 1.);
+        }
+        let out = Command::new(locate_binary("ffprobe").unwrap())
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "packet=stream_index,pts_time,flags",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let values: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut tracks = vec![Vec::new(); 6];
+        let mut keys = vec![];
+        for packet in values["packets"].as_array().unwrap() {
+            let i = packet["stream_index"].as_u64().unwrap() as usize;
+            if i == 0 && packet["flags"].as_str().unwrap().starts_with('K') {
+                keys.push(tracks[i].len());
+            }
+            tracks[i].push(packet["pts_time"].as_str().unwrap().parse::<f64>().unwrap());
+        }
+        for t in &tracks {
+            eprintln!("{} packets, pts {:?}..{:?}", t.len(), t.first(), t.last());
+            assert!(t.windows(2).all(|w| w[1] > w[0]));
+        }
+        assert_eq!(keys, [0, 60, 120, 180]);
+        assert_eq!(tracks[0].len(), 195);
+        assert!(tracks[0]
+            .windows(2)
+            .all(|w| (w[1] - w[0] - 1. / 60.).abs() < 0.001));
+        for t in &tracks[1..] {
+            assert!((t[0] - tracks[0][0]).abs() < 0.03);
+            assert!((t.last().unwrap() - tracks[0].last().unwrap()).abs() < 0.05);
         }
     }
 }
