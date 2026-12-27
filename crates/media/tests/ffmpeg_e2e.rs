@@ -181,6 +181,47 @@ fn real_ffmpeg_end_to_end_pipeline() {
     assert!(peaks0.iter().any(|&v| v > 0.05));
     assert!(peaks1.iter().any(|&v| v > 0.05));
 
+    // The mixer and the timeline must use the same file and waveform
+    // alignment on a first open and a cache hit.
+    let expected = extract_waveform_peaks(&src_clip, 0, 480).unwrap();
+    let preview_dir = dir.path().join("editor");
+    for warm in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stems = truongclips_media::prepare_editor_audio(
+            &src_clip,
+            &info.tracks,
+            &preview_dir,
+            info.duration_ms,
+            None,
+            move |bars| tx.send(bars).unwrap(),
+        )
+        .expect("editor preview");
+        assert_eq!(stems.len(), 2);
+        for stem in stems {
+            assert!(fs::metadata(stem.file_path).unwrap().len() > 1024);
+        }
+        let chunks: Vec<_> = rx.into_iter().collect();
+        assert_eq!(chunks.last().unwrap(), &expected);
+        if warm {
+            assert_eq!(chunks.len(), 1);
+        } else {
+            assert!(chunks.iter().any(|p| p.contains(&-1.)));
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stems = truongclips_media::prepare_editor_audio(
+        &src_clip,
+        &[],
+        &dir.path().join("single"),
+        info.duration_ms,
+        None,
+        move |bars| tx.send(bars).unwrap(),
+    )
+    .unwrap();
+    assert!(stems.is_empty());
+    assert_eq!(rx.into_iter().last().unwrap(), expected);
+
     // 7. Hover-to-Scrub 5x4 Sprite Sheet & Lossless Frame Grab
     let sprite = dir.path().join("sprite.jpg");
     generate_hover_sprite_sheet(&src_clip, &sprite, info.duration_ms).expect("sprite sheet");

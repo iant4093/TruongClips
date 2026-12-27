@@ -931,7 +931,6 @@ pub fn run() {
             commands::list_bookmarks,
             commands::add_bookmark,
             commands::delete_bookmark,
-            commands::extract_waveform,
             commands::grab_frame,
             commands::prepare_audio_preview_tracks,
             commands::replace_original_lossless_trim,

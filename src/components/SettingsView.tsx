@@ -749,7 +749,11 @@ export const SettingsView: React.FC = () => {
                 <span>Microphone</span>
                 {(() => {
                   const mics = audioDevices.filter((d) => d.is_input);
-                  const defMic = mics.find((d) => d.is_default);
+                  const active = daemonStatus?.health.active_mic_id;
+                  const defMic =
+                    active && !config?.audio.mic_device_id
+                      ? mics.find((d) => d.id === active)
+                      : mics.find((d) => d.is_default);
                   const curId = draft?.audio.mic_device_id ?? '__default__';
                   const val =
                     curId !== '__default__' && mics.some((m) => m.id === curId)
@@ -763,7 +767,7 @@ export const SettingsView: React.FC = () => {
                       options={[
                         [
                           '__default__',
-                          defMic ? `System Default (${defMic.name})` : 'System Default',
+                          defMic ? `Automatic · ${defMic.name}` : 'Automatic',
                         ] as const,
                         ...mics.map((m) => [m.id, m.name] as const),
                       ]}
@@ -780,6 +784,9 @@ export const SettingsView: React.FC = () => {
                     />
                   );
                 })()}
+                <span className="muted">
+                  Keeps the same mic until you change it or disconnect it.
+                </span>
               </div>
               <label className="toggle-row" style={{ marginBottom: 0 }}>
                 <div>

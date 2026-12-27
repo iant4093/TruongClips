@@ -1,4 +1,4 @@
-//! Encoder progress only. No frame readback. For the tee muxer, which
+//! Acquisition and encoder counters only. No frame readback. For the tee muxer, which
 //! omits total_size, sample file length off the progress reader.
 use super::CaptureChild;
 use std::collections::VecDeque;
@@ -8,7 +8,13 @@ use std::time::{Duration, Instant};
 
 #[derive(Default, Copy, Clone, Debug)]
 pub struct Delivery {
+    /// Fresh desktop frames for native capture, delivered frames otherwise.
     pub fps: Option<f32>,
+    pub encoded_fps: Option<f32>,
+    /// Includes intentional holds when the desktop hasn't changed.
+    pub source_repeats: Option<u64>,
+    pub recovering: bool,
+    pub interrupted: bool,
     pub bytes: u64,
     pub dropped: u64,
     pub duplicated: u64,
@@ -20,15 +26,70 @@ struct Counters {
     frames: u64,
     dropped: u64,
     duplicated: u64,
+    fresh: Option<u64>,
+    recovering: bool,
+}
+
+impl Counters {
+    fn from_worker(fields: &str) -> Option<Self> {
+        // The first three fields are cumulative encoded, acquired and late
+        // counters. A reset counter and four total/worst timing pairs
+        // precede the optional display-recovery flag.
+        let mut words = fields.split_whitespace();
+        Some(Self::native(
+            words.next()?.parse().ok()?,
+            words.next()?.parse().ok()?,
+            words.next()?.parse().ok()?,
+            words.nth(9) == Some("1"),
+        ))
+    }
+
+    fn native(frames: u64, fresh: u64, late: u64, recovering: bool) -> Self {
+        Self {
+            frames,
+            fresh: Some(fresh.min(frames)),
+            duplicated: late.min(frames.saturating_sub(fresh)),
+            recovering,
+            ..Self::default()
+        }
+    }
+
+    fn since(self, base: Self, elapsed: Duration) -> Delivery {
+        let frames = self.frames.saturating_sub(base.frames);
+        let duplicated = self.duplicated.saturating_sub(base.duplicated);
+        let fresh = self
+            .fresh
+            .zip(base.fresh)
+            .map(|(b, a)| b.saturating_sub(a).min(frames));
+        let secs = elapsed.as_secs_f32();
+        let rate = |n| (secs >= 0.5).then(|| n as f32 / secs);
+        Delivery {
+            fps: rate(fresh.unwrap_or_else(|| frames.saturating_sub(duplicated))),
+            encoded_fps: fresh.and_then(|_| rate(frames)),
+            source_repeats: fresh.map(|updates| frames - updates),
+            recovering: self.recovering,
+            dropped: self.dropped.saturating_sub(base.dropped),
+            duplicated,
+            ..Delivery::default()
+        }
+    }
 }
 #[derive(Default, Debug)]
 struct History {
     encoded: bool,
     samples: VecDeque<(Instant, Counters)>,
     last_advance: Option<Instant>,
+    last_write: Option<Instant>,
     bytes: u64,
 }
 impl History {
+    fn size(&mut self, bytes: u64, now: Instant) {
+        if bytes > self.bytes {
+            self.last_write = Some(now);
+            self.bytes = bytes;
+        }
+    }
+
     fn push(&mut self, now: Instant, c: Counters) {
         if self
             .samples
@@ -53,9 +114,6 @@ impl History {
         }
         let (t0, a) = self.samples[first];
         let (t1, b) = self.samples[last - 1];
-        let dup = b.duplicated.saturating_sub(a.duplicated);
-        let frames = b.frames.saturating_sub(a.frames).saturating_sub(dup);
-        let secs = t1.duration_since(t0).as_secs_f32();
         let mut advanced = t0;
         let mut count = a.frames;
         let stalled = self.samples.range(first + 1..last).any(|&(t, c)| {
@@ -64,14 +122,11 @@ impl History {
                 count = c.frames;
                 advanced = t;
             }
-            gap
+            gap || c.recovering
         });
         Delivery {
-            fps: (secs >= 0.5).then(|| frames as f32 / secs),
-            dropped: b.dropped.saturating_sub(a.dropped),
-            duplicated: dup,
             stalled,
-            bytes: 0,
+            ..b.since(a, t1.duration_since(t0))
         }
     }
 
@@ -88,9 +143,13 @@ impl History {
         }
         let middle = end - Duration::from_secs(4);
         for part in [self.between(start, middle), self.between(middle, end)] {
-            if part.fps? >= target as f32 / 2.
-                || part.duplicated.saturating_add(part.dropped) < u64::from(target)
-            {
+            let fps = part.fps?;
+            let minimum = u64::from(target);
+            let missed = part.duplicated.saturating_add(part.dropped) >= minimum;
+            // Static desktops, paused menus and the odd cursor update
+            // don't constitute evidence of a starved game.
+            let starved = fps >= 2. && part.source_repeats.is_some_and(|n| n >= minimum);
+            if part.stalled || fps >= target as f32 / 2. || !(missed || starved) {
                 return None;
             }
         }
@@ -107,17 +166,12 @@ impl History {
                 .saturating_sub(1)
         });
         let (start, base) = self.samples[idx];
-        let secs = end.duration_since(start).as_secs_f32();
-        let dup = c.duplicated.saturating_sub(base.duplicated);
-        let delivered = c.frames.saturating_sub(base.frames).saturating_sub(dup);
         Delivery {
             bytes: self.bytes,
-            fps: (secs >= 0.5).then(|| delivered as f32 / secs),
-            dropped: c.dropped.saturating_sub(base.dropped),
-            duplicated: dup,
             stalled: self
                 .last_advance
                 .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_secs(4)),
+            ..c.since(base, end.duration_since(start))
         }
     }
 }
@@ -143,7 +197,7 @@ impl Meter {
                     if line.starts_with("tc.start=") {
                         clock.start();
                         if let Ok(mut h) = history.lock() {
-                            h.push(Instant::now(), Counters::default());
+                            h.push(Instant::now(), Counters::native(0, 0, 0, false));
                         }
                         tracing::debug!("{line}");
                     } else if line.starts_with("tc.direct=") {
@@ -153,21 +207,9 @@ impl Meter {
                             h.encoded = true;
                         }
                     } else if let Some(fields) = line.strip_prefix("tc.frames=") {
-                        let mut numbers = fields.split_whitespace().map(str::parse::<u64>);
-                        // A static desktop legitimately produces no new pixels.
-                        // Keep fresh-image telemetry separate from real pacing misses.
-                        if let (Some(Ok(frames)), Some(Ok(fresh)), Some(Ok(late))) =
-                            (numbers.next(), numbers.next(), numbers.next())
-                        {
+                        if let Some(sample) = Counters::from_worker(fields) {
                             if let Ok(mut h) = history.lock() {
-                                h.push(
-                                    Instant::now(),
-                                    Counters {
-                                        frames,
-                                        duplicated: late.min(frames.saturating_sub(fresh)),
-                                        dropped: 0,
-                                    },
-                                );
+                                h.push(Instant::now(), sample);
                             }
                             tracing::debug!("{line}");
                         }
@@ -211,7 +253,7 @@ impl Meter {
                         };
                         if let Ok(meta) = std::fs::metadata(&path) {
                             if let Ok(mut h) = target.lock() {
-                                h.bytes = meta.len();
+                                h.size(meta.len(), Instant::now());
                             }
                         }
                     }
@@ -247,7 +289,7 @@ impl Meter {
                         }
                         if let Ok(mut h) = history.lock() {
                             if size_updates.is_none() {
-                                h.bytes = bytes;
+                                h.size(bytes, Instant::now());
                             }
                             if !native {
                                 h.push(Instant::now(), c);
@@ -285,6 +327,66 @@ impl Meter {
             .map(|h| h.measure(Instant::now(), secs.map(|s| Duration::from_secs(s.into()))))
             .unwrap_or_default()
     }
+
+    /// Check the muxed file too. A working encoder can feed a blocked
+    /// output queue for several seconds. Only act on observed progress,
+    /// never on the absence of optional FFmpeg size telemetry.
+    pub(super) fn recording_stalled_for(&self, limit: Duration) -> bool {
+        let Ok(h) = self.0.lock() else { return false };
+        h.last_write.is_some_and(|t| t.elapsed() >= limit)
+            || (h.encoded && h.last_advance.is_some_and(|t| t.elapsed() >= limit))
+    }
+}
+
+#[test]
+fn native_delivery_counts_updates_and_distinguishes_still_desktops() {
+    let start = Instant::now();
+    let end = start + Duration::from_secs(12);
+    for (updates, warning) in [(0, None), (1, None), (3, Some(3.)), (59, None)] {
+        let mut h = History::default();
+        for i in 0..=12 {
+            h.push(
+                start + Duration::from_secs(i),
+                Counters::native(i * 60, i * updates, 0, false),
+            );
+        }
+        assert_eq!(h.slow_delivery(end, 60), warning);
+        for m in [h.between(start, end), h.measure(end, None)] {
+            assert_eq!(m.fps, Some(updates as f32));
+            assert_eq!(m.encoded_fps, Some(60.));
+            assert_eq!(m.source_repeats, Some(12 * (60 - updates)));
+            assert_eq!(m.duplicated, 0);
+            assert!(!m.stalled);
+        }
+    }
+}
+
+#[test]
+fn display_recovery_and_repeats_are_counted_once() {
+    let msg = Counters::from_worker("120 75 20 1 2 3 4 5 6 7 8 9 1").unwrap();
+    let m = msg.since(Counters::native(0, 0, 0, false), Duration::from_secs(1));
+    assert!(m.recovering);
+    assert_eq!(m.fps, Some(75.));
+    assert_eq!(m.duplicated, 20);
+    assert_eq!(m.source_repeats, Some(45));
+    assert!(!Counters::from_worker("120 75 20").unwrap().recovering);
+    assert!(Counters::from_worker("120 bad").is_none());
+}
+
+#[test]
+fn writer_stall_is_independent_of_encoder_and_resets_on_growth() {
+    let meter = Meter::default();
+    let limit = Duration::from_secs(30);
+    assert!(!meter.recording_stalled_for(limit));
+    {
+        let mut h = meter.0.lock().unwrap();
+        h.size(16, Instant::now() - Duration::from_secs(31));
+        h.push(Instant::now(), Counters::native(6000, 6000, 0, false));
+        h.size(16, Instant::now());
+    }
+    assert!(meter.recording_stalled_for(limit));
+    meter.0.lock().unwrap().size(32, Instant::now());
+    assert!(!meter.recording_stalled_for(limit));
 }
 
 #[test]
@@ -299,6 +401,7 @@ fn excludes_duplicates_tracks_drops_and_flags_a_stopped_encoder() {
             frames: 60,
             dropped: 3,
             duplicated: 57,
+            ..Counters::default()
         },
     );
     let m = h.measure(t + Duration::from_secs(1), None);
@@ -319,6 +422,7 @@ fn historical_health_excludes_both_earlier_and_later_problems() {
                 frames: i * 60,
                 dropped: failures * 3,
                 duplicated: failures * 19,
+                ..Counters::default()
             },
         );
     }
@@ -342,6 +446,7 @@ fn low_delivery_requires_two_bad_intervals_and_recent_progress() {
                 frames: i * 60,
                 duplicated: i.saturating_sub(8) * 54,
                 dropped: 0,
+                ..Counters::default()
             },
         );
         if i <= 13 {

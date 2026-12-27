@@ -10,10 +10,10 @@
 //! - **Voice Chat**: talking apps matching `config.audio.voice_apps` (`INCLUDE_TARGET_PROCESS_TREE`)
 //! - **System Audio**: everything else (`EXCLUDE_TARGET_PROCESS_TREE` when one tree is active, or
 //!   active non-game/non-voice render audio sessions when both Game and Voice Chat run simultaneously)
-//! - **Microphone**: default capture endpoint (also tapped for the wake-word listener)
+//! - **Microphone**: remembered capture endpoint, shared with the wake-word listener
 //!
-//! Each feed keeps its stream paced to the wall clock (silence fills gaps), follows default-device
-//! changes, and exits cleanly once FFmpeg disconnects or `stop()` is called.
+//! Each feed keeps its stream paced to the wall clock (silence fills gaps)
+//! and exits cleanly once FFmpeg disconnects or `stop()` is called.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
@@ -46,34 +46,8 @@ pub fn set_mic_muted(muted: bool) {
     MIC_MUTED.store(muted, Ordering::Relaxed);
 }
 
-/// Optional user-selected microphone device ID (`None` = follow OS default microphone).
-static MIC_DEVICE_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static MIC_DEVICE_GEN: AtomicU64 = AtomicU64::new(0);
-
-fn mic_device_slot() -> &'static Mutex<Option<String>> {
-    MIC_DEVICE_ID.get_or_init(|| Mutex::new(None))
-}
-
-pub fn set_mic_device_id(id: Option<String>) {
-    let cleaned = id.and_then(|s| {
-        let t = s.trim().to_string();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t)
-        }
-    });
-    if let Ok(mut slot) = mic_device_slot().lock() {
-        if *slot != cleaned {
-            *slot = cleaned;
-            MIC_DEVICE_GEN.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-}
-
-fn current_mic_device_id() -> Option<String> {
-    mic_device_slot().lock().ok().and_then(|g| g.clone())
-}
+mod microphone;
+pub use microphone::{active_mic_id, init_mic, set_mic_device_id};
 
 /// Active fullscreen game PID reported by the daemon watcher (`0` = no fullscreen game active).
 static ACTIVE_GAME_PID: AtomicU32 = AtomicU32::new(0);
@@ -1014,13 +988,13 @@ fn run_mic_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
     let mut next_open = Instant::now();
     let mut next_default_check = next_open + DEFAULT_CHECK_EVERY;
     let mut open_failed_logged = false;
-    let mut seen_gen = MIC_DEVICE_GEN.load(Ordering::Acquire);
+    let mut seen_gen = microphone::generation();
     let mut converter = Converter::new(RATE, 2);
     let mut raw: Vec<f32> = Vec::new();
     let mut stereo: Vec<f32> = Vec::new();
     while !done.load(Ordering::Relaxed) {
         let now = Instant::now();
-        let cur_gen = MIC_DEVICE_GEN.load(Ordering::Acquire);
+        let cur_gen = microphone::generation();
         if cur_gen != seen_gen {
             seen_gen = cur_gen;
             if capture.is_some() {
@@ -1033,12 +1007,14 @@ fn run_mic_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
         if MIC_MUTED.load(Ordering::Relaxed) {
             capture = None;
         } else if capture.is_none() && now >= next_open {
-            let selected_id = current_mic_device_id();
+            let selected_id = microphone::target();
             match PcmCapture::open_mic(selected_id.as_deref()) {
                 Ok(c) => {
+                    if !microphone::accept(seen_gen, selected_id.as_deref(), c.mic_identity()) {
+                        continue;
+                    }
                     info!(
-                        "Recording microphone ({}) at {} Hz, {} ch",
-                        selected_id.as_deref().unwrap_or("system default"),
+                        "Recording microphone at {} Hz, {} ch",
                         c.sample_rate(),
                         c.channels()
                     );
@@ -1061,10 +1037,10 @@ fn run_mic_capture(out: &Mutex<Vec<f32>>, done: &AtomicBool) {
             let mut lost = c.read_into(&mut raw).is_err();
             if !lost && now >= next_default_check {
                 next_default_check = now + DEFAULT_CHECK_EVERY;
-                lost = c.default_changed();
+                lost = c.mic_unavailable();
             }
             if lost {
-                info!("Switching microphone to the current default device");
+                info!("Reopening microphone after input loss");
                 capture = None;
                 next_open = now;
             } else {

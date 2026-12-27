@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_ACCESS_LOST;
 
 pub(super) const SLOTS: usize = 5;
+// Display mode changes can briefly remove the entire desktop. Keep a
+// bounded window for reconnecting in-place without splitting a recording.
+const RECONNECT_LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
 struct Stage {
@@ -35,6 +38,7 @@ struct Timings {
     fresh: u64,
     late: u64,
     resets: u64,
+    recovering: bool,
 }
 
 impl Timings {
@@ -42,7 +46,7 @@ impl Timings {
         // Elapsed CPU time spent *in* each stage, including waits. Neither
         // timestamps nor counters require copies of any desktop pixels.
         eprintln!(
-            "tc.frames={} {} {} {} {} {} {} {} {} {} {} {}",
+            "tc.frames={} {} {} {} {} {} {} {} {} {} {} {} {}",
             self.frames,
             self.fresh,
             self.late,
@@ -54,7 +58,8 @@ impl Timings {
             self.submit.total,
             self.submit.worst,
             self.output.total,
-            self.output.worst
+            self.output.worst,
+            u8::from(self.recovering)
         );
     }
 }
@@ -68,9 +73,17 @@ pub(super) fn tick(index: u64, fps: u32) -> Duration {
 /// update every other tick. Wait for the compositor, leaving room to submit
 /// this frame and shortening the wait if the timer was already late.
 pub(super) fn wait_ms(fps: u32, behind: Duration) -> u32 {
-    tick(1, fps)
+    let period = tick(1, fps);
+    // At high rates the compositor may return near the end of the
+    // interval. Budget time for conversion and driver submission too.
+    let reserve = if fps > 60 {
+        period / 2
+    } else {
+        Duration::from_millis(1)
+    };
+    period
         .saturating_sub(behind)
-        .saturating_sub(Duration::from_millis(1))
+        .saturating_sub(reserve)
         .as_millis()
         .min(25) as u32
 }
@@ -82,7 +95,9 @@ fn prioritize_capture() {
     use windows::Wdk::Graphics::Direct3D::{
         D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
     };
-    use windows::Win32::System::Threading::GetCurrentProcess;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
 
     // SAFETY: the pseudo-handle belongs to the current isolated process.
     // The class expires with that process and requires no handle cleanup.
@@ -95,6 +110,10 @@ fn prioritize_capture() {
     if status.is_err() {
         eprintln!("GPU scheduling request unavailable ({status:?}), keeping default");
     }
+    // Only the frame-paced submission thread, never the process, audio
+    // workers or FFmpeg. It sleeps between ticks and never busy-waits.
+    // SAFETY: the pseudo-handle is valid for this thread's lifetime.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 }
 
 /// DXGI invalidates duplication when switching desktops or fullscreen modes.
@@ -124,7 +143,7 @@ impl<T> Display<T> {
     ) -> Result<bool> {
         if let Some(lost) = self.lost_at {
             ensure!(
-                now.duration_since(lost) < Duration::from_secs(2),
+                now.duration_since(lost) < RECONNECT_LIMIT,
                 "HDR desktop did not return after a display switch"
             );
         }
@@ -138,7 +157,17 @@ impl<T> Display<T> {
                     self.retry_at = None;
                 }
                 Err(_) => {
-                    self.retry_at = Some(now + Duration::from_millis(40));
+                    // Most switches resolve in a few ticks. Back off for
+                    // longer switches so we don't keep opening the driver.
+                    let interval = if self
+                        .lost_at
+                        .is_some_and(|lost| now.duration_since(lost) >= Duration::from_secs(1))
+                    {
+                        200
+                    } else {
+                        40
+                    };
+                    self.retry_at = Some(now + Duration::from_millis(interval));
                     return Ok(false);
                 }
             }
@@ -239,6 +268,7 @@ pub(super) fn encode(
         // wall-clock audio sync by reusing the previous converted surface for
         // missed deadlines; never tone-map a duplicate or speed up the clip.
         let overdue = n != 0 && behind >= tick(1, fps);
+        let resets = stats.resets;
         let fresh = if n == 0 {
             true
         } else if overdue {
@@ -247,6 +277,7 @@ pub(super) fn encode(
         } else {
             acquire(&mut stats.resets, wait_ms(fps, behind))?
         };
+        stats.recovering = !fresh && (stats.recovering || resets != stats.resets);
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -275,9 +306,23 @@ pub(super) fn encode(
         stats.submit.record(before);
         stats.frames += 1;
         let before = Instant::now();
-        // A short output delay pipelines capture and the independent video
-        // engine. Release input textures only in packet order (no B frames).
-        if let Some(packet) = encoder.receive_packet()? {
+        // At 120 Hz a fixed two-frame delay can block the next grab on
+        // a single slow GPU completion. Drain ready output in order, only
+        // waiting if the next tick would reuse a still-owned texture.
+        // Never spin or allocate additional surfaces to absorb a burst.
+        while delivered < stats.frames {
+            let pending = stats.frames - delivered;
+            let packet = if fps <= 60 {
+                encoder.receive_packet()?
+            } else if pending == SLOTS as u64 {
+                encoder.receive_packet_within(Duration::from_secs(2))?
+            } else {
+                encoder.receive_packet_within(Duration::ZERO)?
+            };
+            let Some(packet) = packet else {
+                ensure!(pending < SLOTS as u64, "encoder stopped advancing");
+                break;
+            };
             ensure!(packet.pts == delivered, "unexpected NVENC reordering");
             writer.write_all(&packet.data)?;
             writer.flush()?;
@@ -286,6 +331,9 @@ pub(super) fn encode(
             }
             delivered += 1;
             encoder.recycle_packet(packet);
+            if fps <= 60 {
+                break;
+            }
         }
         stats.output.record(before);
         if last_report.elapsed() >= Duration::from_secs(1) {
@@ -341,7 +389,12 @@ mod tests {
             .unwrap());
         assert_eq!(resets, 2);
         assert!(d
-            .next(after(2000), &mut resets, || Ok(()), |_| Ok(true))
+            .next(
+                first + RECONNECT_LIMIT,
+                &mut resets,
+                || Ok(()),
+                |_| Ok(true)
+            )
             .is_err());
     }
 
@@ -360,7 +413,7 @@ mod tests {
             .unwrap());
         assert!(d
             .next(
-                start + Duration::from_millis(16),
+                start + Duration::from_secs(7),
                 &mut resets,
                 || Ok(2),
                 |active| Ok(*active == 2)

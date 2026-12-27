@@ -48,6 +48,22 @@ pub struct BufferStatus {
 pub struct HealthSnapshot {
     pub dropped_frames: u64,
     pub avg_fps: f32,
+    /// Frame cadence including held images. avg_fps counts source updates.
+    #[serde(default)]
+    pub encoded_fps: Option<f32>,
+    #[serde(default)]
+    pub recording_encoded_fps: Option<f32>,
+    #[serde(default)]
+    pub reconnecting: bool,
+    #[serde(default)]
+    pub recording_reconnecting: bool,
+    #[serde(default)]
+    pub recording_interrupted: bool,
+    /// None when the native Windows capture path is not applicable.
+    #[serde(default)]
+    pub native_capture: Option<bool>,
+    #[serde(default)]
+    pub active_mic_id: Option<String>,
     #[serde(default)]
     pub fps_measured: bool,
     #[serde(default)]

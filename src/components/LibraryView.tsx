@@ -245,9 +245,11 @@ function captureWarning(healthJson: string): string | null {
       stalled?: boolean;
       facecam_missing?: boolean;
       facecam_partial?: boolean;
+      recording_interrupted?: boolean;
     };
     const drops = parsed.dropped_frames ?? 0;
     const repeats = parsed.duplicated_frames ?? 0;
+    if (parsed.recording_interrupted) return 'Recording ended early';
     if (parsed.facecam_missing) return 'Camera track unavailable';
     if (parsed.facecam_partial) return 'Facecam covers part of this clip';
     if (parsed.stalled) return 'Capture stalled';

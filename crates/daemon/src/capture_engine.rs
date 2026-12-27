@@ -330,6 +330,32 @@ impl Drop for DetachedRingChild {
 /// How long a capture method that failed on startup is skipped before it is tried again.
 const FAILED_PROFILE_RETRY: Duration = Duration::from_secs(10 * 60);
 
+/// One automatic retry per outage. Trying an unsupported driver forever
+/// would keep flushing the replay buffer. Wait out a full replay window
+/// after a game, and never switch profiles mid-save or mid-recording.
+#[derive(Default)]
+struct NativeRetry {
+    idle_since: Option<Instant>,
+    attempted: bool,
+}
+
+impl NativeRetry {
+    fn ready(&mut self, now: Instant, idle: bool, window: u32) -> bool {
+        if !idle {
+            self.idle_since = None;
+            return false;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        if self.attempted
+            || now.duration_since(since) < Duration::from_secs(u64::from(window.max(60)))
+        {
+            return false;
+        }
+        self.attempted = true;
+        true
+    }
+}
+
 // FFmpeg's AVERROR_EXTERNAL, returned by ddagrab when AcquireNextFrame fails
 // during a fullscreen mode change. It can also mean a genuine device failure.
 const AVERROR_EXTERNAL: i32 = -i32::from_le_bytes(*b"EXT ");
@@ -389,6 +415,7 @@ pub struct LiveCaptureSupervisor {
     profiles: Vec<CaptureProfile>,
     active_profile_idx: usize,
     failed_profiles: HashMap<String, Instant>,
+    native_retry: NativeRetry,
     dxgi_recovery: DxgiRecovery,
     consecutive_failures: u32,
     next_retry_at: Option<Instant>,
@@ -443,6 +470,7 @@ impl LiveCaptureSupervisor {
             profiles,
             active_profile_idx: 0,
             failed_profiles: HashMap::new(),
+            native_retry: NativeRetry::default(),
             dxgi_recovery: DxgiRecovery::default(),
             consecutive_failures: 0,
             next_retry_at: None,
@@ -471,6 +499,19 @@ impl LiveCaptureSupervisor {
 
     pub fn active_profile(&self) -> Option<&CaptureProfile> {
         self.profiles.get(self.active_profile_idx)
+    }
+
+    pub fn native_capture_active(&self) -> Option<bool> {
+        self.profiles.first()?.native.as_ref()?;
+        if self.sharing || self.child.is_none() {
+            self.session_child
+                .as_ref()
+                .map(|(child, ..)| child.native_meter.is_some())
+        } else {
+            self.child
+                .as_ref()
+                .map(|child| child.native_meter.is_some())
+        }
     }
 
     /// Only poll the process handle between watcher cycles. Once a worker exits,
@@ -523,6 +564,14 @@ impl LiveCaptureSupervisor {
             FatalError,
         }
         let state = match self.session_child.as_mut() {
+            Some(_)
+                if self
+                    .session_meter
+                    .recording_stalled_for(Duration::from_secs(30)) =>
+            {
+                warn!("Recording output stopped advancing; salvaging the partial file");
+                PollState::FatalError
+            }
             Some((child, _, _, _)) => match child.try_wait() {
                 Ok(Some(_)) => PollState::ExitedCleanly,
                 Ok(None) => PollState::Running,
@@ -588,6 +637,7 @@ impl LiveCaptureSupervisor {
         self.segment_secs = segment_secs;
         self.audio_kbps = audio_kbps;
         self.profiles = profiles;
+        self.native_retry = NativeRetry::default();
         self.dxgi_recovery = DxgiRecovery::default();
         self.active_profile_idx = 0;
         self.failed_profiles.clear();
@@ -609,6 +659,7 @@ impl LiveCaptureSupervisor {
             return None;
         }
         self.paused = paused;
+        self.native_retry = NativeRetry::default();
         self.dxgi_recovery = DxgiRecovery::default();
         if paused {
             // A deliberate pause is a hard boundary. Never bring back pre-pause
@@ -675,7 +726,7 @@ impl LiveCaptureSupervisor {
         }
     }
 
-    pub fn tick(&mut self, game_in_foreground: bool) -> Option<DetachedRingChild> {
+    pub fn tick(&mut self, game_in_foreground: bool, busy: bool) -> Option<DetachedRingChild> {
         let current_gen_segs = self.prune_and_scan_segments();
 
         if self.paused || capture_disabled_by_env() {
@@ -802,22 +853,31 @@ impl LiveCaptureSupervisor {
                         && self
                             .active_profile()
                             .is_some_and(|p| p.native.is_none() && p.is_dxgi());
-                    if !self.sharing
-                        && self.active_profile_idx > 0
+                    let idle = !self.sharing
                         && !game_in_foreground
-                        && !normal_dxgi
-                    {
+                        && !busy
+                        && self.session_child.is_none()
+                        && self.active_profile_idx > 0;
+                    let compatible = self.profiles.first().is_some_and(|p| p.native.is_some());
+                    let retry = self.native_retry.ready(
+                        Instant::now(),
+                        idle && compatible && normal_dxgi && self.produced_finalized_segment,
+                        self.max_duration_secs,
+                    );
+                    if idle && (!normal_dxgi || retry) {
                         self.failed_profiles
                             .retain(|_, at| at.elapsed() < FAILED_PROFILE_RETRY);
                         let preferred_ready = self
                             .profiles
                             .first()
                             .is_some_and(|p| !self.failed_profiles.contains_key(&p.label));
-                        if preferred_ready
-                            && self
-                                .started_at
-                                .is_some_and(|t| t.elapsed() >= FAILED_PROFILE_RETRY)
+                        if retry
+                            || (preferred_ready
+                                && self
+                                    .started_at
+                                    .is_some_and(|t| t.elapsed() >= FAILED_PROFILE_RETRY))
                         {
+                            self.failed_profiles.remove(&self.profiles[0].label);
                             info!(
                                 "Promoting capture back to preferred profile '{}' after fallback cooldown",
                                 self.profiles[0].label
@@ -837,6 +897,9 @@ impl LiveCaptureSupervisor {
                             .is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
                     {
                         self.consecutive_failures = 0;
+                        if compatible && self.active_profile_idx == 0 && !self.sharing {
+                            self.native_retry = NativeRetry::default();
+                        }
                     }
                     return None;
                 }
@@ -1218,7 +1281,11 @@ impl LiveCaptureSupervisor {
 
     pub(crate) fn live_session_health(&self) -> Delivery {
         if self.session_child.is_some() {
-            self.session_meter.read(Some(5))
+            let mut delivery = self.session_meter.read(Some(5));
+            delivery.stalled |= self
+                .session_meter
+                .recording_stalled_for(Duration::from_secs(8));
+            delivery
         } else {
             Delivery::default()
         }
@@ -3413,6 +3480,23 @@ fn build_capture_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_retry_waits_out_gameplay_and_does_not_cycle_on_unsupported_hardware() {
+        let now = Instant::now();
+        let at = |secs| now + Duration::from_secs(secs);
+        let mut retry = NativeRetry::default();
+        assert!(!retry.ready(now, true, 90));
+        assert!(!retry.ready(at(70), true, 90));
+        assert!(!retry.ready(at(71), false, 90));
+        assert!(!retry.ready(at(200), true, 90));
+        assert!(!retry.ready(at(289), true, 90));
+        assert!(retry.ready(at(290), true, 90));
+        assert!(!retry.ready(at(900), true, 90));
+        assert!(!retry.ready(at(901), false, 90));
+        assert!(!retry.ready(at(1000), true, 90));
+        assert!(!retry.ready(at(2000), true, 90));
+    }
 
     #[test]
     fn alt_tab_reopens_dxgi_and_bounds_retries_when_the_display_stays_unavailable() {

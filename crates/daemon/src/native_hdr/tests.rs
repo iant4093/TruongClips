@@ -222,9 +222,17 @@ fn dxgi_wait_is_bounded_by_the_next_tick() {
     for fps in 15..=120 {
         let period = stream::tick(1, fps);
         let budget = stream::wait_ms(fps, Duration::ZERO);
-        assert!((7..=25).contains(&budget));
+        if fps <= 60 {
+            assert!((15..=25).contains(&budget));
+        } else {
+            // Reserve half a high-refresh interval for HDR + NVENC.
+            assert_eq!(budget, (period / 2).as_millis() as u32);
+            assert_eq!(stream::wait_ms(fps, period / 2), 0);
+        }
         assert!(Duration::from_millis(u64::from(budget)) < period);
         assert_eq!(stream::wait_ms(fps, period), 0);
     }
     assert_eq!(stream::wait_ms(60, Duration::from_millis(8)), 7);
+    assert_eq!(stream::wait_ms(120, Duration::ZERO), 4);
+    assert_eq!(stream::wait_ms(120, Duration::from_millis(3)), 1);
 }

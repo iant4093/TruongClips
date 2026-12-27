@@ -107,7 +107,7 @@ impl SilentMicDetector {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChimeKind {
-    ReplaySaved,
+    ReplayAccepted,
     RecordingStarted,
     RecordingStopped,
     BookmarkDropped,
@@ -128,7 +128,7 @@ pub fn synthesize_chime_wav(kind: ChimeKind) -> Vec<u8> {
     // Peak output is kept around -21 dBFS (~0.09) so chimes stay subtle and friendly.
     let notes: &[(f32, f32, f32, f32, f32, f32)] = match kind {
         // Warm, pleasant ascending fifth glassy bell (C5 -> G5)
-        ChimeKind::ReplaySaved => &[
+        ChimeKind::ReplayAccepted => &[
             (0.00, 523.25, 0.22, 11.0, 0.14, 0.080),
             (0.075, 783.99, 0.30, 8.5, 0.12, 0.090),
         ],
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn chime_wav_has_valid_riff_header() {
         let all = [
-            ChimeKind::ReplaySaved,
+            ChimeKind::ReplayAccepted,
             ChimeKind::RecordingStarted,
             ChimeKind::RecordingStopped,
             ChimeKind::BookmarkDropped,

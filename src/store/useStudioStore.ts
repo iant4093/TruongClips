@@ -426,6 +426,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       // and an undo complete together. Starting a save only needs a status refresh.
       if (changed) deferredLibraryRefresh = true;
       if (
+        daemon.status?.health.recording_interrupted &&
+        !prevStatus?.health.recording_interrupted
+      ) {
+        get().pushToast(
+          'error',
+          'Recording stopped early. Check the library for recovered footage.',
+        );
+      }
+      if (
         deferredLibraryRefresh &&
         daemon.status &&
         !daemon.status.game_in_foreground &&
@@ -444,7 +453,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             'success',
             added === 1
               ? recording
-                ? 'Recording saved!'
+                ? daemon.status.health.recording_interrupted
+                  ? 'Partial recording recovered.'
+                  : 'Recording saved!'
                 : 'Replay saved!'
               : added + ' clips saved!',
           );

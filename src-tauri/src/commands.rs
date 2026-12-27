@@ -3116,33 +3116,6 @@ fn ensure_known_media_path(state: &AppState, canonical: &Path) -> Result<(), Str
 }
 
 #[tauri::command]
-pub async fn extract_waveform(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    file_path: String,
-    track_index: u32,
-    buckets: Option<usize>,
-) -> Result<Vec<f32>, String> {
-    let _bg_guard = state.try_lock_bg_op()?;
-    let count = buckets.unwrap_or(160);
-    let cancel_flag = state.cancel_flag();
-    tokio::task::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        let p = validate_media_input_path(&file_path)?;
-        ensure_known_media_path(&st, &p)?;
-        truongclips_media::extract_waveform_peaks_cancellable(
-            &p,
-            track_index,
-            count,
-            Some(&cancel_flag),
-        )
-        .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
 pub async fn grab_frame(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3267,10 +3240,9 @@ pub async fn prepare_audio_preview_tracks(
     app: AppHandle,
     state: State<'_, AppState>,
     clip_id: String,
+    waveform: tauri::ipc::Channel<Vec<f32>>,
 ) -> Result<Vec<truongclips_media::AudioPreviewStem>, String> {
-    if state.is_quiescing_or_shutting_down() {
-        return Ok(Vec::new());
-    }
+    let _bg_guard = state.try_lock_bg_op()?;
     let cancel_flag = state.cancel_flag();
     let prep_app = app.clone();
     let prep_id = clip_id.clone();
@@ -3292,13 +3264,15 @@ pub async fn prepare_audio_preview_tracks(
     .map_err(|e| e.to_string())??;
 
     let all_tracks = resolve_clip_audio_tracks_meta(&clip, &orig, cancel_flag.clone()).await?;
-    if all_tracks.len() <= 1 {
+    if all_tracks.is_empty() {
         return Ok(Vec::new());
     }
     let has_separate = all_tracks
         .iter()
         .any(|t| t.role != truongclips_core::AudioTrackRole::Mix);
-    let target_tracks: Vec<truongclips_core::ClipTrackMeta> = if has_separate {
+    let target_tracks: Vec<truongclips_core::ClipTrackMeta> = if all_tracks.len() == 1 {
+        Vec::new()
+    } else if has_separate {
         all_tracks
             .into_iter()
             .filter(|t| t.role != truongclips_core::AudioTrackRole::Mix)
@@ -3306,10 +3280,6 @@ pub async fn prepare_audio_preview_tracks(
     } else {
         all_tracks
     };
-    if target_tracks.is_empty() {
-        return Ok(Vec::new());
-    }
-    let cache_prefix = format!("s{}_{}", clip.file_size_bytes, clip.duration_ms);
     let stems_root = canonical_cache_dir(&state)
         .join("previews")
         .join("audio_stems");
@@ -3319,12 +3289,15 @@ pub async fn prepare_audio_preview_tracks(
         .await
         .map_err(|_| "Audio preview worker shut down.".to_string())?;
     tokio::task::spawn_blocking(move || {
-        let result = truongclips_media::extract_audio_preview_stems_cancellable(
+        let result = truongclips_media::prepare_editor_audio(
             &orig,
             &target_tracks,
             &stems_dir,
-            &cache_prefix,
+            clip.duration_ms,
             Some(&cancel_flag),
+            move |peaks| {
+                let _ = waveform.send(peaks);
+            },
         )
         .map_err(|e| e.to_string());
         if result.is_ok() {

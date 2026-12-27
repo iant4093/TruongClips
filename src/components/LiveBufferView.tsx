@@ -56,7 +56,10 @@ export const LiveBufferView: React.FC = () => {
 
   const micDevices = audioDevices.filter((d) => d.is_input);
   const outputDevices = audioDevices.filter((d) => !d.is_input);
-  const defaultMic = micDevices.find((d) => d.is_default);
+  const activeMic = daemonStatus?.health.active_mic_id;
+  const automaticMic = activeMic
+    ? micDevices.find((d) => d.id === activeMic)
+    : micDevices.find((d) => d.is_default);
   const defaultOutput = outputDevices.find((d) => d.is_default) ?? outputDevices[0];
   const selectedMicId = config?.audio.mic_device_id ?? '__default__';
   const effectiveMicValue =
@@ -69,7 +72,7 @@ export const LiveBufferView: React.FC = () => {
     const nextId = nextVal === '__default__' ? null : nextVal;
     const chosenName =
       nextId === null
-        ? 'System Default'
+        ? 'Automatic'
         : (micDevices.find((d) => d.id === nextId)?.name ?? 'Selected microphone');
     const ok = await saveConfig(
       { ...config, audio: { ...config.audio, mic_device_id: nextId } },
@@ -193,15 +196,29 @@ export const LiveBufferView: React.FC = () => {
     const fps =
       mode === 'replay' ? (health?.fps_measured ? health.avg_fps : null) : health?.recording_fps;
     const stalled = mode === 'replay' ? health?.capture_stalled : health?.recording_stalled;
+    const reconnecting = mode === 'replay' ? health?.reconnecting : health?.recording_reconnecting;
+    const encoded = mode === 'replay' ? health?.encoded_fps : health?.recording_encoded_fps;
     const ended = mode === 'recording' && recording && cam?.recording_ended;
     const on = !ended && cam?.[mode] && cam.state === 'live';
     return (
       <div className="mode-status tabular">
         {active &&
-          (stalled ? (
+          (reconnecting ? (
+            <span className="camera-unavailable">Reconnecting display…</span>
+          ) : stalled ? (
             <span className="camera-unavailable">Capture stalled</span>
           ) : (
-            fps != null && <span>{fps.toFixed(1)} fps</span>
+            fps != null && (
+              <span
+                title={
+                  encoded == null
+                    ? undefined
+                    : `New screen frames per second. Video output: ${encoded.toFixed(1)} fps including repeats.`
+                }
+              >
+                {encoded != null && fps === 0 ? 'Still image' : `${fps.toFixed(1)} fps`}
+              </span>
+            )
           ))}
         {!stopping &&
           cam?.state !== 'stopping' &&
@@ -299,13 +316,27 @@ export const LiveBufferView: React.FC = () => {
         </div>
       )}
 
+      {daemonStatus?.health.recording_interrupted && !recording && (
+        <div className="warn-banner" role="alert" style={{ marginBottom: 16 }}>
+          Recording stopped early. Check the library for recovered footage, then start a new
+          recording.
+          <button
+            type="button"
+            className="button button-quiet"
+            onClick={() => setActiveView('library')}
+          >
+            Open library
+          </button>
+        </div>
+      )}
+
       {!blocked &&
         !pause &&
         (recording || replayEnabled) &&
         daemonStatus?.health.recent_low_fps != null && (
           <div className="warn-banner" style={{ marginBottom: 16 }}>
             Capture dropped to {daemonStatus.health.recent_low_fps} of {config?.recording.fps ?? 60}{' '}
-            fps during gameplay. If GPU usage is high, try setting a frame rate limit in the game.
+            fps during gameplay. The clip may look choppy.
           </div>
         )}
 
@@ -433,6 +464,12 @@ export const LiveBufferView: React.FC = () => {
         <span>
           {daemonStatus?.gpu.adapter_name ?? 'No active encoder'} ·{' '}
           {daemonStatus?.health.active_encoder?.toUpperCase() ?? 'Idle'}
+          {daemonStatus?.health.native_capture === true && ' · D3D11'}
+          {daemonStatus?.health.native_capture === false && (
+            <span title="The native capture worker was unavailable. The recorder is using the backup capture method.">
+              {' · Compatibility mode'}
+            </span>
+          )}
           {!showDisplays &&
             monitors.length === 1 &&
             ' · ' + monitors[0].width + '×' + monitors[0].height}
@@ -609,7 +646,7 @@ export const LiveBufferView: React.FC = () => {
                 options={[
                   [
                     '__default__',
-                    defaultMic ? `System Default (${defaultMic.name})` : 'System Default',
+                    automaticMic ? `Automatic · ${automaticMic.name}` : 'Automatic',
                   ] as const,
                   ...micDevices.map(
                     (d) =>
@@ -621,6 +658,11 @@ export const LiveBufferView: React.FC = () => {
                 ]}
                 onChange={(val) => void handleSelectMic(val)}
               />
+              {activeMic && selectedMicId !== '__default__' && activeMic !== selectedMicId && (
+                <span className="muted">
+                  Using {automaticMic?.name ?? 'a replacement mic'} after a disconnect.
+                </span>
+              )}
             </div>
             <div className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
               <Volume2 size={14} style={{ marginTop: 2, flexShrink: 0 }} className="muted" />

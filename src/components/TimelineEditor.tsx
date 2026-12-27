@@ -244,9 +244,10 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const normalizedPeaks = useMemo(() => {
     if (waveform.length === 0) return [];
     const peak = waveform.reduce((m, v) => (v > m ? v : m), 0);
-    if (peak <= 0.005) return waveform.map(() => 0.06);
+    if (peak <= 0.005) return waveform.map((v) => (v < 0 ? 0 : 0.06));
     const inv = 1 / peak;
     return waveform.map((v) => {
+      if (v < 0) return 0;
       const linear = Math.min(1, Math.max(0, v * inv));
       return Math.max(0.05, Math.pow(linear, 0.78));
     });
@@ -349,6 +350,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
         if (normalizedPeaks[k] > amp) amp = normalizedPeaks[k];
       }
 
+      if (!amp) continue;
       const halfH = Math.max(1.5, amp * maxHalfH);
       const x = i * pitch + 0.5;
       ctx.fillRect(x, midY - halfH, barW, halfH * 2);

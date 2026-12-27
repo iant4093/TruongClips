@@ -11,11 +11,13 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+mod waveform;
 use truongclips_core::{
     AudioCodec, AudioTrackRole, CaptionSegment, CaptionStyle, CaptionWord, ClipEditPayload,
     ClipTrackMeta, CropPreset, EncoderBackend, ExportPreset, TimeRangeMs, VideoCodec,
     MIX_TRACK_NAME,
 };
+pub use waveform::prepare_editor_audio;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -2149,6 +2151,17 @@ pub fn extract_audio_preview_stems_cancellable(
     cache_prefix: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<AudioPreviewStem>, MediaError> {
+    prepare_stems(input_path, tracks, out_dir, cache_prefix, cancel, None)
+}
+
+fn prepare_stems(
+    input_path: &Path,
+    tracks: &[ClipTrackMeta],
+    out_dir: &Path,
+    cache_prefix: &str,
+    cancel: Option<&AtomicBool>,
+    waveform: Option<&mut waveform::Preview>,
+) -> Result<Vec<AudioPreviewStem>, MediaError> {
     if tracks.is_empty() {
         return Ok(Vec::new());
     }
@@ -2219,7 +2232,11 @@ pub fn extract_audio_preview_stems_cancellable(
             ]);
         }
 
-        let res = run_ffmpeg_cancellable(&args, Duration::from_secs(60), cancel);
+        let res = if let Some(wave) = waveform.filter(|w| !w.ready) {
+            wave.extract(input_path, &args, cancel)
+        } else {
+            run_ffmpeg_cancellable(&args, Duration::from_secs(60), cancel)
+        };
         if let Err(err) = res {
             for (_, tmp_path, _) in &missing {
                 let _ = fs::remove_file(tmp_path);
@@ -2982,6 +2999,17 @@ pub fn extract_waveform_peaks_cancellable(
     bucket_count: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<f32>, MediaError> {
+    waveform_pass(input_path, track_index, bucket_count, cancel, &[], None)
+}
+
+fn waveform_pass(
+    input_path: &Path,
+    track_index: u32,
+    bucket_count: usize,
+    cancel: Option<&AtomicBool>,
+    stem_args: &[String],
+    mut progress: Option<waveform::Progress>,
+) -> Result<Vec<f32>, MediaError> {
     if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(MediaError::CommandFailed {
             status: -1,
@@ -2992,12 +3020,15 @@ pub fn extract_waveform_peaks_cancellable(
     let buckets = bucket_count.clamp(16, 1024);
 
     let mut cmd = hidden_command(&ffmpeg);
+    // One audio-only demux for the timeline and mixer, even on the first
+    // open. Avoid creating a thread pool for each FFmpeg filter output.
+    cmd.args(["-nostdin", "-filter_threads", "1", "-threads", "1"]);
+    if stem_args.is_empty() {
+        cmd.args(["-v", "error", "-nostats", "-i"]).arg(input_path);
+    } else {
+        cmd.args(stem_args);
+    }
     cmd.args([
-        "-v",
-        "error",
-        "-nostats",
-        "-i",
-        &input_path.to_string_lossy(),
         "-map",
         &format!("0:a:{track_index}"),
         "-ac",
@@ -3085,6 +3116,9 @@ pub fn extract_waveform_peaks_cancellable(
                     if i < n {
                         leftover_byte = Some(buf[i]);
                     }
+                    if let Some(progress) = &mut progress {
+                        progress.update(&cells, stride);
+                    }
                     if total_bytes >= MAX_PCM_BYTES {
                         cap_for_reader.store(true, Ordering::Release);
                         break;
@@ -3151,6 +3185,13 @@ pub fn extract_waveform_peaks_cancellable(
     if timed_out {
         return Err(MediaError::TimedOut(timeout.as_secs()));
     }
+    if hit_cap && !stem_args.is_empty() {
+        // Never publish partial stem files if the waveform safety cap fired.
+        return Err(MediaError::CommandFailed {
+            status: -1,
+            stderr: "Audio too long for a combined preview".into(),
+        });
+    }
     if !hit_cap && !status.success() {
         return Err(MediaError::CommandFailed {
             status: status.code().unwrap_or(-1),
@@ -3158,17 +3199,24 @@ pub fn extract_waveform_peaks_cancellable(
         });
     }
 
-    if cells.is_empty() {
-        return Ok(vec![0.0; buckets]);
-    }
+    Ok(waveform_buckets(&cells, cells.len(), buckets))
+}
 
-    let cell_count = cells.len();
+fn waveform_buckets(cells: &[f32], cell_count: usize, buckets: usize) -> Vec<f32> {
+    if cell_count == 0 {
+        return vec![0.0; buckets];
+    }
     let mut peaks = Vec::with_capacity(buckets);
     for b in 0..buckets {
         let s = (b * cell_count) / buckets;
         let e = (((b + 1) * cell_count) / buckets)
             .max(s + 1)
             .min(cell_count);
+        if e > cells.len() {
+            // Leave unread time blank. Zero would mean known silence.
+            peaks.resize(buckets, -1.);
+            break;
+        }
         let mut max_amp = 0.0f32;
         for &val in &cells[s..e] {
             if val > max_amp {
@@ -3177,7 +3225,7 @@ pub fn extract_waveform_peaks_cancellable(
         }
         peaks.push(max_amp.clamp(0.0, 1.0));
     }
-    Ok(peaks)
+    peaks
 }
 
 /// Generates a 5x4 hover-to-scrub sprite sheet JPEG for instant gallery previewing.

@@ -124,6 +124,24 @@ impl PcmCapture {
         }
     }
 
+    pub fn mic_identity(&self) -> Option<(String, String)> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.mic_identity()
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    pub fn mic_unavailable(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.mic_unavailable()
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     /// True when macOS now uses a different default device than the one this capture follows,
     /// so the caller can reopen and follow the switch (headphones connected, and so on).
     pub fn default_changed(&self) -> bool {
@@ -285,6 +303,7 @@ mod imp {
     const kAudioProcessPropertyBundleID: u32 = fourcc(b"pbid");
     const kAudioProcessPropertyIsRunningOutput: u32 = fourcc(b"piro");
     const kAudioDevicePropertyDeviceUID: u32 = fourcc(b"uid ");
+    const kAudioDevicePropertyDeviceIsAlive: u32 = fourcc(b"livn");
     const kAudioDevicePropertyStreamFormat: u32 = fourcc(b"sfmt");
     const kAudioTapPropertyFormat: u32 = fourcc(b"tfmt");
     const kAudioObjectPropertyScopeGlobal: u32 = fourcc(b"glob");
@@ -1436,6 +1455,25 @@ mod imp {
                 sample_rate,
                 channels: channels as u16,
             })
+        }
+
+        pub fn mic_identity(&self) -> Option<(String, String)> {
+            let uid = get_cfstring_property(self.device, kAudioDevicePropertyDeviceUID)?;
+            let name = get_cfstring_property(self.device, kAudioObjectPropertyName)
+                .unwrap_or_else(|| uid.clone());
+            Some((uid, name))
+        }
+
+        pub fn mic_unavailable(&self) -> bool {
+            // Input callbacks can simply stop on removal. Follow the device
+            // object, not the independently changing system default.
+            (!self.mic_was_authorized && crate::microphone_authorization_status() == 3)
+                || get_property::<u32>(
+                    self.device,
+                    kAudioDevicePropertyDeviceIsAlive,
+                    kAudioObjectPropertyScopeGlobal,
+                )
+                .is_none_or(|alive| alive == 0)
         }
 
         pub fn default_changed(&self) -> bool {

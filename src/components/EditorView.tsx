@@ -268,7 +268,6 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     [clips, selectedClipId],
   );
   const clipId = clip?.id ?? null;
-  const clipFilePath = clip?.file_path ?? null;
   const clipDurationMs = clip?.duration_ms ?? 0;
   const clipTracksJson = clip?.tracks_json;
   const clipCoverMs = clip?.cover_frame_ms ?? 0;
@@ -678,22 +677,26 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     };
   }, [clipId, thumbKey]);
 
-  // Prepare lightweight per-track audio stems for multi-track clips so the preview plays the live mix.
+  // Use one pass through the file for waveform bars and all audio stems.
   useEffect(() => {
-    if (!clipId || tracks.length <= 1 || !api.isTauriRuntime()) {
-      setAudioStems([]);
-      return;
-    }
     let cancelled = false;
     setAudioStems([]);
-    void api
-      .prepareAudioPreviewTracks(clipId)
-      .then((stems) => {
-        if (!cancelled) setAudioStems(stems);
-      })
-      .catch(() => {
-        if (!cancelled) setAudioStems([]);
-      });
+    setWaveform([]);
+    if (!clipId || !tracks.length || !api.isTauriRuntime()) return;
+    // Skip a superseded render (including StrictMode's first mount).
+    queueMicrotask(() => {
+      if (cancelled) return;
+      void api
+        .prepareAudioPreviewTracks(clipId, (peaks) => {
+          if (!cancelled) setWaveform(peaks);
+        })
+        .then((stems) => {
+          if (!cancelled) setAudioStems(stems);
+        })
+        .catch(() => {
+          if (!cancelled) setAudioStems([]);
+        });
+    });
     return () => {
       cancelled = true;
     };
@@ -842,30 +845,6 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     // never discards unsaved editor edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clipId, mediaVersion]);
-
-  // Decoupled slow FFmpeg waveform extraction with cancellation guard
-  useEffect(() => {
-    if (!clipId || !clipFilePath || tracks.length === 0) {
-      setWaveform([]);
-      return;
-    }
-    let cancelled = false;
-    setWaveform([]);
-    if (!api.isTauriRuntime()) return;
-
-    void api
-      .extractWaveform(clipFilePath, 0, 480)
-      .then((peaks) => {
-        if (!cancelled) setWaveform(peaks);
-      })
-      .catch(() => {
-        if (!cancelled) setWaveform([]);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [clipId, clipFilePath, mediaVersion, tracks.length]);
 
   // If user switches to a video-only clip while an audio-only preset is selected, reset preset safely
   useEffect(() => {
