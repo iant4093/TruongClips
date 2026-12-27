@@ -2241,6 +2241,33 @@ async fn dispatch_request(
             let guard = state.read().await;
             (IpcResponse::Status(Box::new(guard.snapshot())), false)
         }
+        IpcRequest::WaitForSave { pid, revision } => {
+            // One short, interruptible wait in place of the tray's status
+            // poll. Never hold the recorder lock while the tray is idle.
+            let mut changes = state.read().await.saves.subscribe();
+            let current_pid = std::process::id();
+            if pid == current_pid && *changes.borrow_and_update() == revision {
+                let _ = tokio::time::timeout(Duration::from_millis(1500), changes.changed()).await;
+            }
+            let guard = state.read().await;
+            let latest = *changes.borrow();
+            let changed = pid != current_pid || revision != latest;
+            let update = truongclips_core::ipc::SaveUpdate {
+                pid: current_pid,
+                revision: latest,
+                clips_saved: CLIPS_SAVED.load(Ordering::Relaxed),
+                in_game: guard.game_in_foreground,
+                enabled: guard.config.daemon.borderless_toast_enabled,
+                seconds: guard.config.daemon.borderless_toast_secs,
+                discord_mb: guard.config.export.discord_default_target_mb,
+                notices: if changed {
+                    guard.saves.notices()
+                } else {
+                    Vec::new()
+                },
+            };
+            (IpcResponse::SaveUpdate(Box::new(update)), false)
+        }
         IpcRequest::ListAudioDevices => {
             let items = tokio::task::spawn_blocking(platform_audio_devices)
                 .await
@@ -4488,7 +4515,7 @@ mod tests {
     use truongclips_core::{read_frame, write_frame};
 
     #[tokio::test]
-    async fn replay_chime_is_gated_by_acceptance_for_voice_and_keybind() {
+    async fn replay_chime_and_tray_wake_at_acceptance_for_voice_and_keybind() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut cfg = AppConfig {
@@ -4523,7 +4550,36 @@ mod tests {
                 voice,
                 custom: None,
             };
-            let job = accept_replay(&state, None, Some(intent)).await.unwrap();
+            let revision = *state.read().await.saves.subscribe().borrow();
+            let wait = dispatch_request(
+                &state,
+                IpcRequest::WaitForSave {
+                    pid: std::process::id(),
+                    revision,
+                },
+            );
+            // No main-window status polling. Wait just as the hidden tray
+            // does, with no save worker allowed to finish the file.
+            let receive_and_accept = async {
+                tokio::join!(biased; wait, async {
+                    tokio::task::yield_now().await;
+                    accept_replay(&state, None, Some(intent)).await.unwrap()
+                })
+            };
+            let ((response, _), job) =
+                tokio::time::timeout(Duration::from_millis(800), receive_and_accept)
+                    .await
+                    .expect("tray should wake without waiting for polling or post-roll");
+            let IpcResponse::SaveUpdate(update) = response else {
+                panic!("expected tray update")
+            };
+            assert!(update.enabled);
+            assert_ne!(revision, update.revision);
+            assert_eq!(update.notices[0].id, job.ticket.options.job_id);
+            assert!(matches!(
+                update.notices[0].phase,
+                SavePhase::Preparing | SavePhase::Collecting
+            ));
             if voice {
                 assert!(job.plan.saved_at > Instant::now());
             }

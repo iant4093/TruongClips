@@ -6,6 +6,7 @@ mod command_check;
 mod commands;
 mod ipc_client;
 mod post_update;
+mod save_notifications;
 mod state;
 mod theme;
 mod tray_popover;
@@ -14,7 +15,7 @@ mod updater;
 use state::AppState;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use truongclips_core::AppConfig;
 use updater::UpdaterAppState;
 
@@ -60,23 +61,6 @@ fn show_main_window(app: &tauri::AppHandle) {
 
 /// Guard so `Cmd+Q` / `ExitRequested` triggers `quit_app` once and lets `ah.exit(0)` finish.
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Notify on each new save. Refreshing the library can wait until gameplay ends.
-#[derive(Default)]
-struct SaveNotifications {
-    last: Option<u64>,
-    pending_refresh: bool,
-}
-
-impl SaveNotifications {
-    /// Returns (show notification, refresh library).
-    fn poll(&mut self, current: u64, in_game: bool) -> (bool, bool) {
-        let saved = self.last.replace(current).is_some_and(|old| current > old);
-        self.pending_refresh |= saved;
-        let refresh = !in_game && std::mem::take(&mut self.pending_refresh);
-        (saved, refresh)
-    }
-}
 
 /// True when the computer is signing out, restarting or shutting down: quit without asking.
 fn system_is_ending() -> bool {
@@ -728,107 +712,7 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
-            // A game confirmation needs only the daemon counter. Avoid loading the
-            // clip library, decoding thumbnails or starting a WebView during play.
-            let watcher_app = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let mut notifications = SaveNotifications::default();
-                let mut last_toasted_clip_id: Option<String> = None;
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    let Some(st) = watcher_app.try_state::<AppState>() else {
-                        break;
-                    };
-                    if st.is_shutting_down() {
-                        break;
-                    }
-                    if st.is_quiescing_or_shutting_down() {
-                        continue;
-                    }
-                    let Ok(truongclips_core::IpcResponse::Status(status)) =
-                        ipc_client::send_request_with_timeout(
-                            st.ipc_endpoint(),
-                            &truongclips_core::IpcRequest::GetStatus,
-                            std::time::Duration::from_millis(900),
-                        )
-                        .await
-                    else {
-                        continue;
-                    };
-                    let (notify, refresh) =
-                        notifications.poll(status.clips_saved, status.game_in_foreground);
-                    if refresh {
-                        if let Some(main) = watcher_app.get_webview_window("main").filter(|w| {
-                            w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
-                        }) {
-                            // The visible app also polls status. Include the counter
-                            // so the two observers do not reload the same library twice.
-                            let _ = main.emit("clips-updated", (status.pid, status.clips_saved));
-                        }
-                    }
-                    if !notify {
-                        continue;
-                    }
-                    let indexed = status.last_indexed_id;
-                    if indexed.is_some()
-                        && status.saves.iter().any(|s| {
-                            s.clip_id == indexed
-                                && s.phase == truongclips_core::ipc::SavePhase::Canceled
-                        })
-                    {
-                        continue;
-                    }
-                    let (toast_enabled, toast_secs, discord_mb) =
-                        match AppConfig::load_or_default(st.config_path()) {
-                            Ok(c) => (
-                                c.daemon.borderless_toast_enabled,
-                                c.daemon.borderless_toast_secs,
-                                c.export.discord_default_target_mb,
-                            ),
-                            Err(_) => (false, 6, 10),
-                        };
-                    if !toast_enabled {
-                        continue;
-                    }
-                    #[cfg(target_os = "windows")]
-                    if status.game_in_foreground {
-                        let _ = watcher_app.run_on_main_thread(move || {
-                            if let Err(err) = truongclips_platform_win::game_toast::show(toast_secs)
-                            {
-                                tracing::warn!("Game clip popup unavailable: {err}");
-                            }
-                        });
-                        continue;
-                    }
-                    let fetch_app = watcher_app.clone();
-                    let newest_opt = tokio::task::spawn_blocking(move || {
-                        let st = fetch_app.try_state::<AppState>()?;
-                        let db = st.db().lock().ok()?;
-                        if let Some(id) = indexed {
-                            db.get_clip(&id)
-                                .ok()
-                                .flatten()
-                                .filter(|c| c.deleted_at.is_none())
-                        } else {
-                            db.newest_active_clip().ok().flatten()
-                        }
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Some(newest) = newest_opt {
-                        if last_toasted_clip_id.as_deref() != Some(newest.id.as_str()) {
-                            last_toasted_clip_id = Some(newest.id.clone());
-                            clip_toast::show_clip_toast(
-                                &watcher_app,
-                                newest,
-                                toast_secs,
-                                discord_mb,
-                            );
-                        }
-                    }
-                }
-            });
+            save_notifications::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1011,19 +895,6 @@ async fn clips_busy_reason(app: tauri::AppHandle) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn game_saves_notify_now_and_only_refresh_once_after_switching_away() {
-        let mut watcher = super::SaveNotifications::default();
-        assert_eq!(watcher.poll(3, false), (false, false));
-        assert_eq!(watcher.poll(4, true), (true, false));
-        assert_eq!(watcher.poll(4, true), (false, false));
-        assert_eq!(watcher.poll(5, true), (true, false));
-        assert_eq!(watcher.poll(5, false), (false, true));
-        assert_eq!(watcher.poll(5, false), (false, false));
-        assert_eq!(watcher.poll(0, true), (false, false));
-        assert_eq!(watcher.poll(1, false), (true, true));
-    }
-
     #[test]
     fn every_command_is_registered_listed_and_allowed() {
         crate::command_check::check(

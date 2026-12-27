@@ -156,6 +156,27 @@ pub struct SaveStatus {
     pub detail: Option<String>,
 }
 
+/// A tray notification never needs the clip path, game title or library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveNotice {
+    pub id: String,
+    pub session: bool,
+    pub phase: SavePhase,
+    pub clip_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveUpdate {
+    pub pid: u32,
+    pub revision: u64,
+    pub clips_saved: u64,
+    pub in_game: bool,
+    pub enabled: bool,
+    pub seconds: u32,
+    pub discord_mb: u32,
+    pub notices: Vec<SaveNotice>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub protocol_version: u32,
@@ -229,6 +250,7 @@ pub struct LiveBufferInfo {
 pub enum IpcRequest {
     Ping { client_version: String },
     GetStatus,
+    WaitForSave { pid: u32, revision: u64 },
     ReloadConfig,
     RetryCamera,
     StopCamera,
@@ -264,6 +286,7 @@ pub enum IpcResponse {
         pid: u32,
     },
     Status(Box<DaemonStatus>),
+    SaveUpdate(Box<SaveUpdate>),
     Ack {
         message: String,
     },

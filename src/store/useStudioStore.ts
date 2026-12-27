@@ -442,7 +442,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         !document.hidden
       ) {
         deferredLibraryRefresh = false;
-        if (added > 0) {
+        // The tray already acknowledged the save, even if this window
+        // was minimized. Don't replay the success toast when it wakes.
+        if (added > 0 && !get().config?.daemon?.borderless_toast_enabled) {
           const recording = daemon.status.saves?.some(
             (j) =>
               j.session &&

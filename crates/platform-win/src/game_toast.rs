@@ -1,9 +1,9 @@
-//! Tiny save confirmation on the foreground monitor. Runs on the app's UI
+//! Tiny save status on the foreground monitor. Runs on the app's UI
 //! thread so the existing message loop handles painting and dismissal.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use windows::core::{w, Result};
+use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -15,7 +15,7 @@ thread_local! {
 }
 
 /// Call from the main thread. A second save renews the timer on the same window.
-pub fn show(seconds: u32) -> Result<()> {
+pub fn show(message: &str, seconds: u32) -> Result<()> {
     // SAFETY: Only query the foreground window for monitor placement and DPI.
     unsafe {
         let game = GetForegroundWindow();
@@ -30,11 +30,20 @@ pub fn show(seconds: u32) -> Result<()> {
         let (width, height, margin) = (px(208), px(48), px(24));
         let x = info.rcMonitor.right - width - margin;
         let y = info.rcMonitor.bottom - height - margin;
-        show_at(seconds, x, y, width, height)
+        show_at(message, seconds, x, y, width, height)
     }
 }
 
-fn show_at(seconds: u32, x: i32, y: i32, width: i32, height: i32) -> Result<()> {
+pub fn dismiss() {
+    if let Some(hwnd) = POPUP.get() {
+        // SAFETY: The popup and this thread share a message loop.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn show_at(message: &str, seconds: u32, x: i32, y: i32, width: i32, height: i32) -> Result<()> {
     static CLASS: OnceLock<u16> = OnceLock::new();
     // SAFETY: We create and manage only our own window on its message thread.
     unsafe {
@@ -52,8 +61,12 @@ fn show_at(seconds: u32, x: i32, y: i32, width: i32, height: i32) -> Result<()> 
             }
             let _ = CLASS.set(atom);
         }
+        let title = HSTRING::from(message);
         let hwnd = match POPUP.get() {
-            Some(hwnd) => hwnd,
+            Some(hwnd) => {
+                SetWindowTextW(hwnd, &title)?;
+                hwnd
+            }
             None => {
                 let hwnd = CreateWindowExW(
                     WS_EX_NOACTIVATE
@@ -62,7 +75,7 @@ fn show_at(seconds: u32, x: i32, y: i32, width: i32, height: i32) -> Result<()> 
                         | WS_EX_LAYERED
                         | WS_EX_TRANSPARENT,
                     name,
-                    w!("Clip saved"),
+                    &title,
                     WS_POPUP,
                     x,
                     y,
@@ -73,6 +86,9 @@ fn show_at(seconds: u32, x: i32, y: i32, width: i32, height: i32) -> Result<()> 
                     Some(instance),
                     None,
                 )?;
+                // Keep the live confirmation out of the post-roll when
+                // supported by the Windows compositor.
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
                 POPUP.set(Some(hwnd));
                 hwnd
             }
@@ -90,6 +106,8 @@ fn show_at(seconds: u32, x: i32, y: i32, width: i32, height: i32) -> Result<()> 
                 )
             })
             .and_then(|()| {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = UpdateWindow(hwnd);
                 if SetTimer(Some(hwnd), 1, seconds.clamp(2, 30) * 1000, None) == 0 {
                     Err(windows::core::Error::from_thread())
                 } else {
@@ -144,10 +162,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let previous = SelectObject(dc, font.into());
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, COLORREF(0xffffff));
-                let mut text: Vec<_> = "Clip saved".encode_utf16().collect();
+                let mut text = [0u16; 64];
+                let len = GetWindowTextW(hwnd, &mut text).max(0) as usize;
                 DrawTextW(
                     dc,
-                    &mut text,
+                    &mut text[..len],
                     &mut area,
                     DT_SINGLELINE | DT_CENTER | DT_VCENTER,
                 );
@@ -173,12 +192,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 #[ignore = "requires a Windows desktop"]
 fn game_popup_is_nonactivating_click_through_and_dismisses() {
     // Exercise the real window and timer offscreen to avoid a spurious notification.
-    show_at(2, -30_000, -30_000, 208, 48).unwrap();
+    show_at("Saving clip…", 2, -30_000, -30_000, 208, 48).unwrap();
     let hwnd = POPUP.get().unwrap();
-    show_at(2, -30_000, -30_000, 208, 48).unwrap();
-    assert_eq!(POPUP.get(), Some(hwnd));
     // SAFETY: All messages belong to this test thread's temporary window.
     unsafe {
+        let mut text = [0; 64];
+        let len = GetWindowTextW(hwnd, &mut text) as usize;
+        assert_eq!(String::from_utf16_lossy(&text[..len]), "Saving clip…");
+        show_at("Clip saved", 2, -30_000, -30_000, 208, 48).unwrap();
+        assert_eq!(POPUP.get(), Some(hwnd));
+        let len = GetWindowTextW(hwnd, &mut text) as usize;
+        assert_eq!(String::from_utf16_lossy(&text[..len]), "Clip saved");
         assert!(IsWindowVisible(hwnd).as_bool());
         assert_ne!(GetForegroundWindow(), hwnd);
         let style = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);

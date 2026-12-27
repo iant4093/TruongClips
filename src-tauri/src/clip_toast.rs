@@ -28,7 +28,8 @@ const TOAST_IDLE_CLOSE: std::time::Duration = std::time::Duration::from_secs(60)
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToastPayload {
-    pub clip: ClipRecord,
+    pub clip: Option<ClipRecord>,
+    pub notice: Option<String>,
     pub duration_secs: u32,
     pub discord_mb: u32,
 }
@@ -312,12 +313,32 @@ fn spawn_auto_hide_watchdog(app: AppHandle, shown_gen: u64, duration_secs: u32) 
 }
 
 pub fn show_clip_toast(app: &AppHandle, clip: ClipRecord, duration_secs: u32, discord_mb: u32) {
-    let secs = duration_secs.clamp(2, 30);
-    let payload = ToastPayload {
-        clip,
-        duration_secs: secs,
-        discord_mb,
-    };
+    show(
+        app,
+        ToastPayload {
+            clip: Some(clip),
+            notice: None,
+            duration_secs: duration_secs.clamp(2, 30),
+            discord_mb,
+        },
+    );
+}
+
+#[cfg(not(windows))]
+pub fn show_notice(app: &AppHandle, text: &str, duration_secs: u32) {
+    show(
+        app,
+        ToastPayload {
+            clip: None,
+            notice: Some(text.to_owned()),
+            duration_secs: duration_secs.clamp(2, 30),
+            discord_mb: 0,
+        },
+    );
+}
+
+fn show(app: &AppHandle, payload: ToastPayload) {
+    let secs = payload.duration_secs;
     *LATEST_TOAST_PAYLOAD.lock() = Some(payload.clone());
     let Some(toast) = toast_window(app) else {
         return;
@@ -332,9 +353,14 @@ pub fn show_clip_toast(app: &AppHandle, clip: ClipRecord, duration_secs: u32, di
         .as_ref()
         .map(|m| m.scale_factor())
         .unwrap_or_else(|| toast.scale_factor().unwrap_or(1.0));
+    let (width, height) = if payload.clip.is_some() {
+        (TOAST_WIDTH, TOAST_HEIGHT)
+    } else {
+        (220.0, 52.0)
+    };
     let size = PhysicalSize::new(
-        (TOAST_WIDTH * scale).round() as u32,
-        (TOAST_HEIGHT * scale).round() as u32,
+        (width * scale).round() as u32,
+        (height * scale).round() as u32,
     );
     let margin = (TOAST_MARGIN * scale).round() as i32;
     if let Some(m) = monitor {

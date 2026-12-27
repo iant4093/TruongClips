@@ -12,7 +12,7 @@ use std::{
 use truongclips_core::{
     commands::Command,
     db::SaveOptions,
-    ipc::{SavePhase as Phase, SaveStatus},
+    ipc::{SaveNotice, SavePhase as Phase, SaveStatus},
     ClipRecord,
 };
 
@@ -20,6 +20,7 @@ use truongclips_core::{
 pub struct Saves {
     entries: Arc<Mutex<VecDeque<Entry>>>,
     db_path: Arc<PathBuf>,
+    revision: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for Saves {
@@ -66,7 +67,32 @@ impl Saves {
         Self {
             entries: Default::default(),
             db_path: Arc::new(db_path),
+            revision: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    pub fn notices(&self) -> Vec<SaveNotice> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| SaveNotice {
+                id: e.status.id.clone(),
+                session: e.status.session,
+                phase: e.status.phase,
+                clip_id: e.status.clip_id.clone(),
+            })
+            .collect()
+    }
+
+    fn notify(&self) {
+        // Remember changes even while the tray is reconnecting. Never wait
+        // for it to paint before starting the save.
+        self.revision.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     pub fn db_path(&self) -> &Path {
@@ -216,6 +242,8 @@ impl Saves {
                 },
             },
         });
+        drop(entries);
+        self.notify();
         Ok(Ticket {
             stop_waiting,
             percent,
@@ -233,7 +261,18 @@ impl Saves {
     fn change(&self, id: &str, f: impl FnOnce(&mut Entry)) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = entries.iter_mut().find(|e| e.status.id == id) {
-            f(e)
+            let before = e.status.phase;
+            f(e);
+            // Do not announce a replay on its way to Recently Deleted.
+            if before != e.status.phase
+                && matches!(
+                    e.status.phase,
+                    Phase::Ready | Phase::Failed | Phase::Canceled | Phase::Indexing
+                )
+            {
+                drop(entries);
+                self.notify();
+            }
         }
     }
 
@@ -379,6 +418,9 @@ impl Saves {
             // Shutdown can also stop an encoder. A completed file should only
             // enter Recently Deleted on explicit user intent.
             trash = e.explicit_undo;
+            if trash {
+                e.status.phase = Phase::Finishing;
+            }
         });
         trash
     }
