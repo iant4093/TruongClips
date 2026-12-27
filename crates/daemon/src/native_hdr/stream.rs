@@ -3,7 +3,7 @@ use super::{
     phase, Source,
 };
 use anyhow::{ensure, Context, Result};
-use rusty_nvenc::TextureFrame;
+use rusty_nvenc::{Encoder, Packet, TextureFrame};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -190,7 +190,7 @@ impl<T> Display<T> {
     }
 }
 
-pub(super) fn capture(source: &Source, stop: &AtomicBool, writer: impl Write) -> Result<()> {
+pub(super) fn capture(source: &Source, stop: &AtomicBool, writer: impl Write + Send) -> Result<()> {
     let settings = source.settings;
     let start = Instant::now();
     let phase = phase::mask(settings.width).context("uncalibrated desktop width")?;
@@ -233,16 +233,63 @@ pub(super) fn capture(source: &Source, stop: &AtomicBool, writer: impl Write) ->
     encode(&gpu, &pool, encoder, stop, writer, start, acquire)
 }
 
-/// One acquisition per scheduled frame. A false result reuses the previous
-/// image without dispatching the HDR shader a second time.
+/// The muxer can take several frame intervals to read a single keyframe
+/// when all CPU cores are busy. Move owned, compressed packets to a bounded
+/// FIFO. The GPU surfaces never leave the capture thread.
 pub(super) fn encode(
     gpu: &Gpu,
     pool: &[Surface],
-    mut encoder: rusty_nvenc::Encoder,
+    encoder: Encoder,
     stop: &AtomicBool,
-    mut writer: impl Write,
+    mut writer: impl Write + Send,
+    start: Instant,
+    acquire: impl FnMut(&mut u64, u32) -> Result<bool>,
+) -> Result<()> {
+    use std::sync::mpsc::sync_channel;
+    std::thread::scope(|scope| {
+        let (tx, packets) = sync_channel::<Packet>(SLOTS);
+        let (recycle, returned) = sync_channel(SLOTS);
+        let output = std::thread::Builder::new()
+            .name("capture-output".into())
+            .spawn_scoped(scope, move || -> std::io::Result<()> {
+                for packet in packets {
+                    writer.write_all(&packet.data)?;
+                    writer.flush()?;
+                    if packet.pts == 0 {
+                        eprintln!("tc.packet");
+                    }
+                    // Reusing the allocation is optional. Never wait for
+                    // the encoder while it is waiting for pipe space.
+                    let _ = recycle.try_send(packet);
+                }
+                Ok(())
+            })?;
+        let result = encode_frames(gpu, pool, encoder, stop, start, acquire, |packet, enc| {
+            tx.send(packet)
+                .map_err(|_| anyhow::anyhow!("capture pipe closed"))?;
+            for spare in returned.try_iter() {
+                enc.recycle_packet(spare);
+            }
+            Ok(())
+        });
+        drop(tx);
+        output
+            .join()
+            .map_err(|_| anyhow::anyhow!("capture output stopped"))??;
+        result
+    })
+}
+
+/// One acquisition per scheduled frame. A false result reuses the previous
+/// image without dispatching the HDR shader a second time.
+fn encode_frames(
+    gpu: &Gpu,
+    pool: &[Surface],
+    mut encoder: Encoder,
+    stop: &AtomicBool,
     start: Instant,
     mut acquire: impl FnMut(&mut u64, u32) -> Result<bool>,
+    mut output: impl FnMut(Packet, &mut Encoder) -> Result<()>,
 ) -> Result<()> {
     let fps = gpu.settings.fps;
     ensure!(pool.len() == SLOTS, "incomplete capture pool");
@@ -306,15 +353,13 @@ pub(super) fn encode(
         stats.submit.record(before);
         stats.frames += 1;
         let before = Instant::now();
-        // At 120 Hz a fixed two-frame delay can block the next grab on
+        // A fixed two-frame delay can block the next grab on
         // a single slow GPU completion. Drain ready output in order, only
         // waiting if the next tick would reuse a still-owned texture.
         // Never spin or allocate additional surfaces to absorb a burst.
         while delivered < stats.frames {
             let pending = stats.frames - delivered;
-            let packet = if fps <= 60 {
-                encoder.receive_packet()?
-            } else if pending == SLOTS as u64 {
+            let packet = if pending == SLOTS as u64 {
                 encoder.receive_packet_within(Duration::from_secs(2))?
             } else {
                 encoder.receive_packet_within(Duration::ZERO)?
@@ -324,16 +369,8 @@ pub(super) fn encode(
                 break;
             };
             ensure!(packet.pts == delivered, "unexpected NVENC reordering");
-            writer.write_all(&packet.data)?;
-            writer.flush()?;
-            if delivered == 0 {
-                eprintln!("tc.packet");
-            }
+            output(packet, &mut encoder)?;
             delivered += 1;
-            encoder.recycle_packet(packet);
-            if fps <= 60 {
-                break;
-            }
         }
         stats.output.record(before);
         if last_report.elapsed() >= Duration::from_secs(1) {
@@ -343,10 +380,10 @@ pub(super) fn encode(
     }
     encoder.finish()?;
     while let Some(packet) = encoder.receive_packet()? {
-        writer.write_all(&packet.data)?;
+        ensure!(packet.pts == delivered, "unexpected final NVENC reordering");
+        output(packet, &mut encoder)?;
         delivered += 1;
     }
-    writer.flush()?;
     stats.report();
     ensure!(delivered == stats.frames, "incomplete NVENC drain");
     Ok(())

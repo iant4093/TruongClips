@@ -76,7 +76,7 @@ pub fn run() -> Result<()> {
             let _ = std::io::stdin().read_exact(&mut [0]);
             input.store(true, Ordering::Release);
         })?;
-    stream::capture(&source, &stop, std::io::stdout().lock())
+    stream::capture(&source, &stop, std::io::stdout())
 }
 
 #[cfg(test)]

@@ -51,6 +51,8 @@ fn apply_low_cpu_priority(cmd: &mut Command) {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(target_os = "windows")]
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+#[cfg(target_os = "windows")]
+pub(crate) const LIVE_CAPTURE_FLAGS: u32 = CREATE_NO_WINDOW | 0x20; // NORMAL_PRIORITY_CLASS
 
 #[cfg(target_os = "windows")]
 fn capture_creation_flags(profile: &CaptureProfile) -> u32 {
@@ -58,8 +60,7 @@ fn capture_creation_flags(profile: &CaptureProfile) -> u32 {
     // submission thread leaves CFR filling the timeline with duplicates. Keep CPU-heavy
     // GDI and software capture below normal, and never elevate a worker above the game.
     if profile.anchor == AudioAnchor::FfmpegStart && is_hardware_encoder_backend(profile.backend) {
-        const NORMAL_PRIORITY_CLASS: u32 = 0x20;
-        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS
+        LIVE_CAPTURE_FLAGS
     } else {
         CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
     }

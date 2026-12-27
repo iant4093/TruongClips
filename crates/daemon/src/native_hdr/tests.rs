@@ -137,6 +137,87 @@ fn frame_clock_has_no_accumulated_roundoff() {
     }
 }
 
+#[test]
+#[ignore = "requires NVIDIA DX11 and NVENC. Uses generated input only"]
+fn slow_muxer_does_not_freeze_capture_and_broken_pipes_are_reported() -> Result<()> {
+    use std::io::{self, Write};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::{Duration, Instant};
+
+    struct Mux {
+        blocked: Sender<()>,
+        resumed: Receiver<()>,
+        packets: usize,
+        fail: bool,
+    }
+    impl Write for Mux {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.packets == 0 {
+                self.blocked.send(()).unwrap();
+                // The capture loop must still take the next frame even
+                // though the muxer has not consumed this packet yet.
+                self.resumed.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            if self.fail && self.packets == 2 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.packets += 1;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let s = settings(640, 360, 0.2);
+    let gpu = gpu::Gpu::new(s, &phase::mask(s.width).unwrap())?;
+    let input = gpu.input()?;
+    gpu.upload(&input, &pattern(s.width, s.height), s.height);
+    let pool = (0..stream::SLOTS)
+        .map(|_| gpu.output())
+        .collect::<Result<Vec<_>>>()?;
+    for fail in [false, true] {
+        let (blocked, incoming) = channel();
+        let (reply, resumed) = channel();
+        let mut mux = Mux {
+            blocked,
+            resumed,
+            packets: 0,
+            fail,
+        };
+        let stop = AtomicBool::default();
+        let mut frames = 1;
+        gpu.bind(&input);
+        let result = stream::encode(
+            &gpu,
+            &pool,
+            gpu.encoder()?,
+            &stop,
+            &mut mux,
+            Instant::now(),
+            |_, _| {
+                if incoming.try_recv().is_ok() {
+                    reply.send(()).unwrap();
+                }
+                if frames == 30 {
+                    stop.store(true, Ordering::Release);
+                    return Ok(false);
+                }
+                frames += 1;
+                gpu.bind(&input);
+                Ok(true)
+            },
+        );
+        if fail {
+            let error = result.unwrap_err().downcast::<io::Error>()?;
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        } else {
+            result?;
+            assert!(mux.packets >= frames);
+        }
+    }
+    Ok(())
+}
+
 // Exercise a continuously changing image even on a locked or idle desktop.
 // No duplication, screen data, microphone or facecam. Copy a panning 16-bit
 // texture on the GPU and exercise the production clock, shader and encoder.
