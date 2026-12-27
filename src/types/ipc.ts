@@ -47,6 +47,13 @@ export interface BufferStatus {
 export interface HealthSnapshot {
   dropped_frames: number;
   avg_fps: number;
+  encoded_fps?: number | null;
+  recording_encoded_fps?: number | null;
+  reconnecting?: boolean;
+  recording_reconnecting?: boolean;
+  recording_interrupted?: boolean;
+  native_capture?: boolean | null;
+  active_mic_id?: string | null;
   fps_measured?: boolean;
   recording_fps?: number | null;
   recording_stalled?: boolean;

@@ -550,12 +550,15 @@ mod native_tests {
     fn native_packet_pipe() {
         let ff = locate_binary("ffmpeg").unwrap();
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
+        let stage = root.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let dir = stage.as_path();
         // No attached desktop or physical devices. The test-mode audio feeds
-        // use the production pacing, priming and clock, with silent samples.
+        // use production pacing, priming and clock with generated clicks.
         let input = profile(60);
         let feeds = AudioFeeds::start(input.anchor).unwrap();
-        let path = dir.join("session.mkv");
+        feeds.media_clock().enable_sync_fixture();
+        let path = root.path().join("session.mkv");
         let mut args = assemble_capture_args(&input, feeds.input_args(), 128);
         assert!(add_output(&mut args, &path, &AppConfig::default()));
         let mut mux = Command::new(&ff)
@@ -576,7 +579,7 @@ mod native_tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=s=640x360:r=60:d=3.25,realtime",
+                "testsrc2=s=640x360:r=60:d=3.25,drawbox=w=32:h=32:c=black:t=fill,drawbox=w=32:h=32:c=white:t=fill:enable='between(mod(n,60),30,32)',realtime",
                 "-threads:v",
                 "1",
                 "-c:v",
@@ -677,6 +680,128 @@ mod native_tests {
         for t in &tracks[1..] {
             assert!((t[0] - tracks[0][0]).abs() < 0.03);
             assert!((t.last().unwrap() - tracks[0].last().unwrap()).abs() < 0.05);
+        }
+        // Decode the content too. Monotonic timestamps alone cannot catch
+        // audio shifted within packets or a primer counted twice.
+        let published = root.path().join("recording.mp4");
+        remux_session(&path, &published, None).unwrap();
+        let replay = root.path().join("replay.mp4");
+        let timing: String = durations
+            .iter()
+            .map(|(name, duration)| format!("{name},{duration}\n"))
+            .collect();
+        fs::write(dir.join("segment_durations.csv"), timing).unwrap();
+        let segments: Vec<_> = (0..rows.len())
+            .map(|n| dir.join(format!("seg_g000001_{n:06}.mkv")))
+            .collect();
+        remux_staged_segments_to_mp4(dir, &segments, &replay, None).unwrap();
+        for video in [&path, &published, &replay] {
+            verify_clicks(video);
+        }
+    }
+
+    fn verify_clicks(path: &Path) {
+        // AAC packets include encoder delay. Compare decoded samples at
+        // their presentation times, not the timestamps of skipped packets.
+        let out = Command::new(locate_binary("ffprobe").unwrap())
+            .args([
+                "-v",
+                "error",
+                "-threads",
+                "1",
+                "-show_entries",
+                "frame=stream_index,pts_time,nb_samples",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let frames: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut tracks = vec![Vec::new(); 6];
+        for frame in frames["frames"].as_array().unwrap() {
+            let i = frame["stream_index"].as_u64().unwrap() as usize;
+            let pts = frame["pts_time"].as_str().unwrap().parse::<f64>().unwrap();
+            tracks[i].push((pts, frame["nb_samples"].as_u64().unwrap_or(0) as usize));
+        }
+        let ff = locate_binary("ffmpeg").unwrap();
+        let decode = |args: &[&str]| {
+            let result = Command::new(&ff)
+                .args(["-v", "error", "-threads", "1", "-copyts", "-i"])
+                .arg(path)
+                .args(args)
+                .arg("pipe:1")
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            result.stdout
+        };
+        let picture = decode(&[
+            "-map",
+            "0:v",
+            "-vf",
+            "crop=16:16:0:0,extractplanes=y",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+        ]);
+        let flashes: Vec<_> = picture
+            .chunks_exact(256)
+            .enumerate()
+            .filter(|(_, frame)| frame[0] > 180)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(flashes, [30, 31, 32, 90, 91, 92, 150, 151, 152]);
+        for (i, track) in tracks.iter().enumerate().skip(1) {
+            let audio = decode(&[
+                "-map",
+                &format!("0:{i}"),
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-f",
+                "f32le",
+            ]);
+            let offsets: Vec<_> = flashes
+                .iter()
+                .step_by(3)
+                .enumerate()
+                .map(|(sec, &frame)| {
+                    let mut sample = audio
+                        .chunks_exact(4)
+                        .enumerate()
+                        .skip(sec * 48_000)
+                        .find(|(_, bytes)| {
+                            f32::from_le_bytes((*bytes).try_into().unwrap()).abs() > 0.08
+                        })
+                        .unwrap()
+                        .0;
+                    let at = track
+                        .iter()
+                        .find_map(|(at, count)| {
+                            if sample < *count {
+                                Some(at + sample as f64 / 48_000.)
+                            } else {
+                                sample -= *count;
+                                None
+                            }
+                        })
+                        .unwrap();
+                    (at - tracks[0][frame].0) * 1000.
+                })
+                .collect();
+            eprintln!(
+                "{:?}, track {i} click minus flash in ms {offsets:?}",
+                path.file_name().unwrap()
+            );
+            assert!(offsets.iter().all(|ms| ms.abs() <= 1000. / 60.));
         }
     }
 }

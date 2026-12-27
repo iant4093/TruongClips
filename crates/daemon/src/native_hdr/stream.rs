@@ -3,13 +3,16 @@ use super::{
     phase, Source,
 };
 use anyhow::{ensure, Context, Result};
-use rusty_nvenc::TextureFrame;
+use rusty_nvenc::{Encoder, Packet, TextureFrame};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_ACCESS_LOST;
 
 pub(super) const SLOTS: usize = 5;
+// Display mode changes can briefly remove the entire desktop. Keep a
+// bounded window for reconnecting in-place without splitting a recording.
+const RECONNECT_LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
 struct Stage {
@@ -35,6 +38,7 @@ struct Timings {
     fresh: u64,
     late: u64,
     resets: u64,
+    recovering: bool,
 }
 
 impl Timings {
@@ -42,7 +46,7 @@ impl Timings {
         // Elapsed CPU time spent *in* each stage, including waits. Neither
         // timestamps nor counters require copies of any desktop pixels.
         eprintln!(
-            "tc.frames={} {} {} {} {} {} {} {} {} {} {} {}",
+            "tc.frames={} {} {} {} {} {} {} {} {} {} {} {} {}",
             self.frames,
             self.fresh,
             self.late,
@@ -54,7 +58,8 @@ impl Timings {
             self.submit.total,
             self.submit.worst,
             self.output.total,
-            self.output.worst
+            self.output.worst,
+            u8::from(self.recovering)
         );
     }
 }
@@ -68,16 +73,24 @@ pub(super) fn tick(index: u64, fps: u32) -> Duration {
 /// update every other tick. Wait for the compositor, leaving room to submit
 /// this frame and shortening the wait if the timer was already late.
 pub(super) fn wait_ms(fps: u32, behind: Duration) -> u32 {
-    tick(1, fps)
+    let period = tick(1, fps);
+    // At high rates the compositor may return near the end of the
+    // interval. Budget time for conversion and driver submission too.
+    let reserve = if fps > 60 {
+        period / 2
+    } else {
+        Duration::from_millis(1)
+    };
+    period
         .saturating_sub(behind)
-        .saturating_sub(Duration::from_millis(1))
+        .saturating_sub(reserve)
         .as_millis()
         .min(25) as u32
 }
 
 /// Foreground 3D work can defer a background GPU submission for hundreds of
 /// milliseconds. Request GPU scheduling only for this short, frame-paced
-/// worker. The recorder, game, muxer and CPU scheduling remain unchanged.
+/// worker. The game, parent recorder and muxer keep their normal priorities.
 fn prioritize_capture() {
     use windows::Wdk::Graphics::Direct3D::{
         D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
@@ -94,6 +107,42 @@ fn prioritize_capture() {
     };
     if status.is_err() {
         eprintln!("GPU scheduling request unavailable ({status:?}), keeping default");
+    }
+}
+
+/// CPU-bound games can delay a normal thread for several frame intervals.
+/// Register only the frame-paced capture loop with Windows' multimedia
+/// scheduler. The pipe writer, encoder helpers and game keep their priorities.
+struct CaptureTask(windows::Win32::Foundation::HANDLE);
+
+impl CaptureTask {
+    fn enter() -> Option<Self> {
+        use windows::Win32::System::Threading::{
+            AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
+            THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let mut index = 0;
+        // SAFETY: index is a live out-parameter initialized for a new task.
+        // Both scheduling calls apply only to the current worker thread.
+        unsafe {
+            match AvSetMmThreadCharacteristicsW(windows::core::w!("Capture"), &mut index) {
+                Ok(handle) => Some(Self(handle)),
+                Err(err) => {
+                    eprintln!("Multimedia scheduling unavailable ({err})");
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    None
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CaptureTask {
+    fn drop(&mut self) {
+        // SAFETY: this guard lives on the thread that registered the task.
+        unsafe {
+            let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0);
+        }
     }
 }
 
@@ -124,7 +173,7 @@ impl<T> Display<T> {
     ) -> Result<bool> {
         if let Some(lost) = self.lost_at {
             ensure!(
-                now.duration_since(lost) < Duration::from_secs(2),
+                now.duration_since(lost) < RECONNECT_LIMIT,
                 "HDR desktop did not return after a display switch"
             );
         }
@@ -138,7 +187,17 @@ impl<T> Display<T> {
                     self.retry_at = None;
                 }
                 Err(_) => {
-                    self.retry_at = Some(now + Duration::from_millis(40));
+                    // Most switches resolve in a few ticks. Back off for
+                    // longer switches so we don't keep opening the driver.
+                    let interval = if self
+                        .lost_at
+                        .is_some_and(|lost| now.duration_since(lost) >= Duration::from_secs(1))
+                    {
+                        200
+                    } else {
+                        40
+                    };
+                    self.retry_at = Some(now + Duration::from_millis(interval));
                     return Ok(false);
                 }
             }
@@ -161,7 +220,7 @@ impl<T> Display<T> {
     }
 }
 
-pub(super) fn capture(source: &Source, stop: &AtomicBool, writer: impl Write) -> Result<()> {
+pub(super) fn capture(source: &Source, stop: &AtomicBool, writer: impl Write + Send) -> Result<()> {
     let settings = source.settings;
     let start = Instant::now();
     let phase = phase::mask(settings.width).context("uncalibrated desktop width")?;
@@ -201,19 +260,67 @@ pub(super) fn capture(source: &Source, stop: &AtomicBool, writer: impl Write) ->
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    let _task = CaptureTask::enter();
     encode(&gpu, &pool, encoder, stop, writer, start, acquire)
+}
+
+/// The muxer can take several frame intervals to read a single keyframe
+/// when all CPU cores are busy. Move owned, compressed packets to a bounded
+/// FIFO. The GPU surfaces never leave the capture thread.
+pub(super) fn encode(
+    gpu: &Gpu,
+    pool: &[Surface],
+    encoder: Encoder,
+    stop: &AtomicBool,
+    mut writer: impl Write + Send,
+    start: Instant,
+    acquire: impl FnMut(&mut u64, u32) -> Result<bool>,
+) -> Result<()> {
+    use std::sync::mpsc::sync_channel;
+    std::thread::scope(|scope| {
+        let (tx, packets) = sync_channel::<Packet>(SLOTS);
+        let (recycle, returned) = sync_channel(SLOTS);
+        let output = std::thread::Builder::new()
+            .name("capture-output".into())
+            .spawn_scoped(scope, move || -> std::io::Result<()> {
+                for packet in packets {
+                    writer.write_all(&packet.data)?;
+                    writer.flush()?;
+                    if packet.pts == 0 {
+                        eprintln!("tc.packet");
+                    }
+                    // Reusing the allocation is optional. Never wait for
+                    // the encoder while it is waiting for pipe space.
+                    let _ = recycle.try_send(packet);
+                }
+                Ok(())
+            })?;
+        let result = encode_frames(gpu, pool, encoder, stop, start, acquire, |packet, enc| {
+            tx.send(packet)
+                .map_err(|_| anyhow::anyhow!("capture pipe closed"))?;
+            for spare in returned.try_iter() {
+                enc.recycle_packet(spare);
+            }
+            Ok(())
+        });
+        drop(tx);
+        output
+            .join()
+            .map_err(|_| anyhow::anyhow!("capture output stopped"))??;
+        result
+    })
 }
 
 /// One acquisition per scheduled frame. A false result reuses the previous
 /// image without dispatching the HDR shader a second time.
-pub(super) fn encode(
+fn encode_frames(
     gpu: &Gpu,
     pool: &[Surface],
-    mut encoder: rusty_nvenc::Encoder,
+    mut encoder: Encoder,
     stop: &AtomicBool,
-    mut writer: impl Write,
     start: Instant,
     mut acquire: impl FnMut(&mut u64, u32) -> Result<bool>,
+    mut output: impl FnMut(Packet, &mut Encoder) -> Result<()>,
 ) -> Result<()> {
     let fps = gpu.settings.fps;
     ensure!(pool.len() == SLOTS, "incomplete capture pool");
@@ -239,6 +346,7 @@ pub(super) fn encode(
         // wall-clock audio sync by reusing the previous converted surface for
         // missed deadlines; never tone-map a duplicate or speed up the clip.
         let overdue = n != 0 && behind >= tick(1, fps);
+        let resets = stats.resets;
         let fresh = if n == 0 {
             true
         } else if overdue {
@@ -247,6 +355,7 @@ pub(super) fn encode(
         } else {
             acquire(&mut stats.resets, wait_ms(fps, behind))?
         };
+        stats.recovering = !fresh && (stats.recovering || resets != stats.resets);
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -275,17 +384,24 @@ pub(super) fn encode(
         stats.submit.record(before);
         stats.frames += 1;
         let before = Instant::now();
-        // A short output delay pipelines capture and the independent video
-        // engine. Release input textures only in packet order (no B frames).
-        if let Some(packet) = encoder.receive_packet()? {
+        // A fixed two-frame delay can block the next grab on
+        // a single slow GPU completion. Drain ready output in order, only
+        // waiting if the next tick would reuse a still-owned texture.
+        // Never spin or allocate additional surfaces to absorb a burst.
+        while delivered < stats.frames {
+            let pending = stats.frames - delivered;
+            let packet = if pending == SLOTS as u64 {
+                encoder.receive_packet_within(Duration::from_secs(2))?
+            } else {
+                encoder.receive_packet_within(Duration::ZERO)?
+            };
+            let Some(packet) = packet else {
+                ensure!(pending < SLOTS as u64, "encoder stopped advancing");
+                break;
+            };
             ensure!(packet.pts == delivered, "unexpected NVENC reordering");
-            writer.write_all(&packet.data)?;
-            writer.flush()?;
-            if delivered == 0 {
-                eprintln!("tc.packet");
-            }
+            output(packet, &mut encoder)?;
             delivered += 1;
-            encoder.recycle_packet(packet);
         }
         stats.output.record(before);
         if last_report.elapsed() >= Duration::from_secs(1) {
@@ -295,10 +411,10 @@ pub(super) fn encode(
     }
     encoder.finish()?;
     while let Some(packet) = encoder.receive_packet()? {
-        writer.write_all(&packet.data)?;
+        ensure!(packet.pts == delivered, "unexpected final NVENC reordering");
+        output(packet, &mut encoder)?;
         delivered += 1;
     }
-    writer.flush()?;
     stats.report();
     ensure!(delivered == stats.frames, "incomplete NVENC drain");
     Ok(())
@@ -341,7 +457,12 @@ mod tests {
             .unwrap());
         assert_eq!(resets, 2);
         assert!(d
-            .next(after(2000), &mut resets, || Ok(()), |_| Ok(true))
+            .next(
+                first + RECONNECT_LIMIT,
+                &mut resets,
+                || Ok(()),
+                |_| Ok(true)
+            )
             .is_err());
     }
 
@@ -360,7 +481,7 @@ mod tests {
             .unwrap());
         assert!(d
             .next(
-                start + Duration::from_millis(16),
+                start + Duration::from_secs(7),
                 &mut resets,
                 || Ok(2),
                 |active| Ok(*active == 2)

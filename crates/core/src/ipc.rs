@@ -48,6 +48,22 @@ pub struct BufferStatus {
 pub struct HealthSnapshot {
     pub dropped_frames: u64,
     pub avg_fps: f32,
+    /// Frame cadence including held images. avg_fps counts source updates.
+    #[serde(default)]
+    pub encoded_fps: Option<f32>,
+    #[serde(default)]
+    pub recording_encoded_fps: Option<f32>,
+    #[serde(default)]
+    pub reconnecting: bool,
+    #[serde(default)]
+    pub recording_reconnecting: bool,
+    #[serde(default)]
+    pub recording_interrupted: bool,
+    /// None when the native Windows capture path is not applicable.
+    #[serde(default)]
+    pub native_capture: Option<bool>,
+    #[serde(default)]
+    pub active_mic_id: Option<String>,
     #[serde(default)]
     pub fps_measured: bool,
     #[serde(default)]
@@ -140,6 +156,29 @@ pub struct SaveStatus {
     pub detail: Option<String>,
 }
 
+/// A tray notification never needs the clip path, game title or library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveNotice {
+    pub id: String,
+    pub session: bool,
+    #[serde(default)]
+    pub interrupted: bool,
+    pub phase: SavePhase,
+    pub clip_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveUpdate {
+    pub pid: u32,
+    pub revision: u64,
+    pub clips_saved: u64,
+    pub in_game: bool,
+    pub enabled: bool,
+    pub seconds: u32,
+    pub discord_mb: u32,
+    pub notices: Vec<SaveNotice>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub protocol_version: u32,
@@ -213,8 +252,10 @@ pub struct LiveBufferInfo {
 pub enum IpcRequest {
     Ping { client_version: String },
     GetStatus,
+    WaitForSave { pid: u32, revision: u64 },
     ReloadConfig,
     RetryCamera,
+    RetryMicrophone { device_id: String },
     StopCamera,
     RefreshVoiceModel,
     TriggerSaveReplay { tag: Option<String> },
@@ -248,6 +289,7 @@ pub enum IpcResponse {
         pid: u32,
     },
     Status(Box<DaemonStatus>),
+    SaveUpdate(Box<SaveUpdate>),
     Ack {
         message: String,
     },

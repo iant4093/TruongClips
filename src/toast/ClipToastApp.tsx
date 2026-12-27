@@ -15,7 +15,8 @@ import { discordPreset, discordSize, hasExcludedSpeech } from '../lib/shareOptio
 import { parseClipTracks, shareEdit } from '../lib/clipEdit';
 
 interface ToastPayload {
-  clip: ClipRecord;
+  clip: ClipRecord | null;
+  notice?: string | null;
   duration_secs: number;
   discord_mb?: number;
 }
@@ -29,6 +30,7 @@ function formatDuration(ms: number): string {
 export const ClipToastApp: React.FC = () => {
   const [limit, setLimit] = useState(10);
   const [clip, setClip] = useState<ClipRecord | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [durationMs, setDurationMs] = useState(6000);
   const [thumb, setThumb] = useState<string | null>(null);
   const [hovered, setHovered] = useState(false);
@@ -50,14 +52,16 @@ export const ClipToastApp: React.FC = () => {
     const next = payload.clip;
     const ms = Math.max(2000, Math.min(30000, (payload.duration_secs || 6) * 1000));
     setClip(next);
+    setNotice(payload.notice ?? null);
     setDurationMs(ms);
     setThumb(null);
     setHovered(false);
     setRenaming(false);
-    setRenameDraft(next.title?.trim() || next.game_name);
+    setRenameDraft(next?.title?.trim() || next?.game_name || '');
     setDiscordState('idle');
     remainingRef.current = ms;
     setProgress(100);
+    if (!next) return;
     void api
       .clipThumbnail(next.id)
       .then((path) => {
@@ -68,17 +72,22 @@ export const ClipToastApp: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    void invoke<ToastPayload | null>('get_latest_toast_clip')
-      .then((initial) => {
-        if (active && initial?.clip) loadPayload(initial);
-      })
-      .catch(() => {});
     let unlisten: (() => void) | undefined;
+    // Subscribe first so a fast completion cannot get lost while this
+    // window starts up or be replaced by an earlier "Saving" response.
+    const initialSeq = payloadSeq.current;
     void listen<ToastPayload>('clip-toast-payload', (ev) => {
-      if (active && ev.payload?.clip) loadPayload(ev.payload);
+      if (active && ev.payload) loadPayload(ev.payload);
     }).then((fn) => {
       if (!active) fn();
-      else unlisten = fn;
+      else {
+        unlisten = fn;
+        void invoke<ToastPayload | null>('get_latest_toast_clip')
+          .then((initial) => {
+            if (active && initial && payloadSeq.current === initialSeq) loadPayload(initial);
+          })
+          .catch(() => {});
+      }
     });
     return () => {
       active = false;
@@ -88,6 +97,7 @@ export const ClipToastApp: React.FC = () => {
 
   const dismiss = () => {
     setClip(null);
+    setNotice(null);
     setHovered(false);
     setRenaming(false);
     void invoke('dismiss_clip_toast').catch(() => {});
@@ -121,6 +131,7 @@ export const ClipToastApp: React.FC = () => {
     if (!clip) return;
     const id = clip.id;
     setClip(null);
+    setNotice(null);
     void invoke('open_clip_from_toast', { clipId: id }).catch(() => {});
   };
 
@@ -196,7 +207,15 @@ export const ClipToastApp: React.FC = () => {
   };
 
   if (!clip) {
-    return null;
+    return notice ? (
+      <div
+        className="clip-toast-shell"
+        style={{ alignItems: 'center', justifyContent: 'center' }}
+        role="status"
+      >
+        {notice}
+      </div>
+    ) : null;
   }
 
   const displayTitle = clip.title?.trim() || clip.game_name;
@@ -217,7 +236,7 @@ export const ClipToastApp: React.FC = () => {
           <span className="clip-toast-dur tabular">{formatDuration(clip.duration_ms)}</span>
         </div>
         <div className="clip-toast-meta">
-          <div className="clip-toast-eyebrow">Clip Saved</div>
+          <div className="clip-toast-eyebrow">{notice ?? 'Clip saved'}</div>
           {renaming ? (
             <form
               onSubmit={(e) => {

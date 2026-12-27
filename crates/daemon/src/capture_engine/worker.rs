@@ -248,7 +248,11 @@ mod tests {
                 end.elapsed()
             );
             assert!(result.success() && end.elapsed() < Duration::from_secs(1));
-            assert!(health.fps.is_some_and(|fps| fps > 58.0));
+            // The real display can legitimately be completely still.
+            let encoded = health.encoded_fps.expect("native encoder rate");
+            assert!(encoded > 58.0);
+            assert!(health.fps.is_some_and(|fps| (0.0..=encoded).contains(&fps)));
+            assert!(!health.recovering);
         }
     }
 }

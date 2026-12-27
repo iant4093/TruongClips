@@ -12,7 +12,7 @@ use std::{
 use truongclips_core::{
     commands::Command,
     db::SaveOptions,
-    ipc::{SavePhase as Phase, SaveStatus},
+    ipc::{SaveNotice, SavePhase as Phase, SaveStatus},
     ClipRecord,
 };
 
@@ -20,6 +20,7 @@ use truongclips_core::{
 pub struct Saves {
     entries: Arc<Mutex<VecDeque<Entry>>>,
     db_path: Arc<PathBuf>,
+    revision: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for Saves {
@@ -29,6 +30,7 @@ impl Default for Saves {
 }
 struct Entry {
     status: SaveStatus,
+    interrupted: bool,
     trigger: Instant,
     cutoff: Instant,
     undo_until: Instant,
@@ -48,7 +50,9 @@ enum Request<'a> {
         voice_undo: Option<u32>,
         command: Option<&'a Command>,
     },
-    Recording,
+    Recording {
+        interrupted: bool,
+    },
     Rejected(&'a str),
 }
 
@@ -66,7 +70,33 @@ impl Saves {
         Self {
             entries: Default::default(),
             db_path: Arc::new(db_path),
+            revision: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    pub fn notices(&self) -> Vec<SaveNotice> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| SaveNotice {
+                id: e.status.id.clone(),
+                session: e.status.session,
+                interrupted: e.interrupted,
+                phase: e.status.phase,
+                clip_id: e.status.clip_id.clone(),
+            })
+            .collect()
+    }
+
+    fn notify(&self) {
+        // Remember changes even while the tray is reconnecting. Never wait
+        // for it to paint before starting the save.
+        self.revision.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     pub fn db_path(&self) -> &Path {
@@ -98,10 +128,15 @@ impl Saves {
         );
     }
 
-    pub fn recording(&self, game: String, stopped_at: Instant) -> Ticket {
+    pub fn recording(&self, game: String, stopped_at: Instant, interrupted: bool) -> Ticket {
         // Only new replay requests are subject to the queue limit.
-        self.insert(game, stopped_at, stopped_at, Request::Recording)
-            .expect("a recording always has a receipt")
+        self.insert(
+            game,
+            stopped_at,
+            stopped_at,
+            Request::Recording { interrupted },
+        )
+        .expect("a recording always has a receipt")
     }
 
     pub fn begin(
@@ -132,9 +167,10 @@ impl Saves {
         cutoff: Instant,
         request: Request<'_>,
     ) -> Result<Ticket, String> {
-        let session = matches!(request, Request::Recording);
+        let session = matches!(request, Request::Recording { .. });
+        let interrupted = matches!(request, Request::Recording { interrupted: true });
         let (requested_secs, voice_undo, command, error) = match request {
-            Request::Recording => (0, None, None, None),
+            Request::Recording { .. } => (0, None, None, None),
             Request::Rejected(reason) => (0, None, None, Some(reason)),
             Request::Replay {
                 seconds,
@@ -181,6 +217,7 @@ impl Saves {
         let created_ms = chrono::Local::now().timestamp_millis()
             - now.saturating_duration_since(trigger).as_millis() as i64;
         entries.push_front(Entry {
+            interrupted,
             trigger,
             cutoff,
             undo_until: now + Duration::from_secs(voice_undo.unwrap_or(0).into()),
@@ -216,6 +253,8 @@ impl Saves {
                 },
             },
         });
+        drop(entries);
+        self.notify();
         Ok(Ticket {
             stop_waiting,
             percent,
@@ -233,7 +272,18 @@ impl Saves {
     fn change(&self, id: &str, f: impl FnOnce(&mut Entry)) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = entries.iter_mut().find(|e| e.status.id == id) {
-            f(e)
+            let before = e.status.phase;
+            f(e);
+            // Do not announce a replay on its way to Recently Deleted.
+            if before != e.status.phase
+                && matches!(
+                    e.status.phase,
+                    Phase::Ready | Phase::Failed | Phase::Canceled | Phase::Indexing
+                )
+            {
+                drop(entries);
+                self.notify();
+            }
         }
     }
 
@@ -379,6 +429,9 @@ impl Saves {
             // Shutdown can also stop an encoder. A completed file should only
             // enter Recently Deleted on explicit user intent.
             trash = e.explicit_undo;
+            if trash {
+                e.status.phase = Phase::Finishing;
+            }
         });
         trash
     }
@@ -450,6 +503,24 @@ impl Drop for Ticket {
 mod tests {
     use super::*;
     #[test]
+    fn recovery_notice_stays_with_the_interrupted_file() {
+        let saves = Saves::default();
+        let now = Instant::now();
+        let interrupted = saves.recording("First".into(), now, true);
+        let normal = saves.recording("Second".into(), now, false);
+        let notices = saves.notices();
+        assert_eq!(notices[0].id, normal.options.job_id);
+        assert!(!notices[0].interrupted);
+        assert_eq!(notices[1].id, interrupted.options.job_id);
+        assert!(notices[1].interrupted);
+        interrupted.fail("Unreadable video");
+        let notices = saves.notices();
+        assert_eq!(notices[1].phase, Phase::Failed);
+        assert!(notices[1].interrupted);
+        assert!(!notices[0].interrupted);
+    }
+
+    #[test]
     fn queue_limit_and_rejected_receipts_cannot_displace_active_jobs() {
         let saves = Saves::default();
         let now = Instant::now();
@@ -468,7 +539,7 @@ mod tests {
                 .any(|s| s.id == ticket.options.job_id && s.can_undo));
         }
         assert!(saves.undo(None, now).is_err());
-        let recording = saves.recording("Session".into(), now);
+        let recording = saves.recording("Session".into(), now, false);
         assert!(saves.undo(Some(&recording.options.job_id), now).is_err());
         drop(tickets);
         assert!(replay().is_ok());
@@ -551,7 +622,7 @@ mod tests {
         s.undo(None, now).unwrap();
         assert!(c.canceled() && !b.canceled());
         assert!(s.undo(None, now).is_err());
-        let recording = s.recording("D".into(), now);
+        let recording = s.recording("D".into(), now, false);
         assert!(s.undo(Some(&recording.options.job_id), now).is_err());
     }
 }

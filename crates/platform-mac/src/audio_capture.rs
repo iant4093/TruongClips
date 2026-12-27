@@ -124,6 +124,24 @@ impl PcmCapture {
         }
     }
 
+    pub fn mic_identity(&self) -> Option<(String, String)> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.mic_identity()
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    pub fn mic_unavailable(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.mic_unavailable()
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     /// True when macOS now uses a different default device than the one this capture follows,
     /// so the caller can reopen and follow the switch (headphones connected, and so on).
     pub fn default_changed(&self) -> bool {
@@ -285,6 +303,7 @@ mod imp {
     const kAudioProcessPropertyBundleID: u32 = fourcc(b"pbid");
     const kAudioProcessPropertyIsRunningOutput: u32 = fourcc(b"piro");
     const kAudioDevicePropertyDeviceUID: u32 = fourcc(b"uid ");
+    const kAudioDevicePropertyDeviceIsAlive: u32 = fourcc(b"livn");
     const kAudioDevicePropertyStreamFormat: u32 = fourcc(b"sfmt");
     const kAudioTapPropertyFormat: u32 = fourcc(b"tfmt");
     const kAudioObjectPropertyScopeGlobal: u32 = fourcc(b"glob");
@@ -1032,7 +1051,7 @@ mod imp {
         /// Default-device property this stream follows, and the device it was opened on.
         followed: (u32, AudioObjectID),
         /// For input microphones, whether TCC Microphone access was already granted when opened.
-        /// If access is granted later while the stream is open, `default_changed()` triggers a
+        /// If access is granted later while the stream is open, `mic_unavailable()` triggers a
         /// clean reopen so Core Audio exits its muted-zeros state immediately.
         mic_was_authorized: bool,
         pub sample_rate: u32,
@@ -1040,10 +1059,10 @@ mod imp {
     }
 
     impl CoreAudioStream {
-        fn find_input_device(target: &str) -> Option<AudioObjectID> {
+        fn find_input_device(target: &str) -> Result<Option<AudioObjectID>, String> {
             let needle = target.trim();
             if needle.is_empty() {
-                return None;
+                return Ok(None);
             }
             let addr = AudioObjectPropertyAddress {
                 mSelector: kAudioHardwarePropertyDevices,
@@ -1060,8 +1079,10 @@ mod imp {
                     &mut size,
                 )
             };
+            // Connecting another device can invalidate the size between
+            // these calls. A failed enumeration is not evidence of removal.
             if status != 0 || size == 0 {
-                return None;
+                return Err("Could not read the microphone list".into());
             }
             let count = (size as usize) / std::mem::size_of::<AudioObjectID>();
             let mut ids = vec![0u32; count];
@@ -1076,7 +1097,7 @@ mod imp {
                 )
             };
             if status != 0 {
-                return None;
+                return Err("The microphone list changed. Retrying.".into());
             }
             for dev in ids {
                 if dev == 0 {
@@ -1095,18 +1116,25 @@ mod imp {
                     .is_some_and(|u| u == needle);
                 let name_match = get_cfstring_property(dev, kAudioObjectPropertyName)
                     .is_some_and(|n| n.eq_ignore_ascii_case(needle));
-                if uid_match || name_match {
-                    return Some(dev);
+                // A disconnected device may still be enumerated briefly.
+                if (uid_match || name_match)
+                    && get_property::<u32>(
+                        dev,
+                        kAudioDevicePropertyDeviceIsAlive,
+                        kAudioObjectPropertyScopeGlobal,
+                    ) != Some(0)
+                {
+                    return Ok(Some(dev));
                 }
             }
-            None
+            Ok(None)
         }
 
         pub fn open_input(target_id: Option<&str>) -> Result<Self, String> {
             let mut pinned = false;
             let device: AudioObjectID =
                 if let Some(req) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some(found) = Self::find_input_device(req) {
+                    if let Some(found) = Self::find_input_device(req)? {
                         pinned = true;
                         found
                     } else {
@@ -1436,6 +1464,28 @@ mod imp {
                 sample_rate,
                 channels: channels as u16,
             })
+        }
+
+        pub fn mic_identity(&self) -> Option<(String, String)> {
+            let uid = get_cfstring_property(self.device, kAudioDevicePropertyDeviceUID)?;
+            let name = get_cfstring_property(self.device, kAudioObjectPropertyName)
+                .unwrap_or_else(|| uid.clone());
+            Some((uid, name))
+        }
+
+        pub fn mic_unavailable(&self) -> bool {
+            // Input callbacks can simply stop on removal. Follow the device
+            // object, not the independently changing system default.
+            (!self.mic_was_authorized && crate::microphone_authorization_status() == 3)
+                || get_property::<u32>(
+                    self.device,
+                    kAudioDevicePropertyDeviceIsAlive,
+                    kAudioObjectPropertyScopeGlobal,
+                )
+                .map_or_else(
+                    || get_cfstring_property(self.device, kAudioDevicePropertyDeviceUID).is_none(),
+                    |alive| alive == 0,
+                )
         }
 
         pub fn default_changed(&self) -> bool {

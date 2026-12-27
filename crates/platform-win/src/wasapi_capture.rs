@@ -70,6 +70,24 @@ impl PcmCapture {
         }
     }
 
+    /// Stable endpoint ID and its identifier in the microphone picker.
+    pub fn mic_identity(&self) -> Option<(String, String)> {
+        #[cfg(windows)]
+        if let Some(id) = self.inner.mic_id() {
+            return Some((id.to_owned(), id.to_owned()));
+        }
+        None
+    }
+
+    pub fn mic_unavailable(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.mic_unavailable()
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
     pub fn sample_rate(&self) -> u32 {
         #[cfg(target_os = "windows")]
         {
@@ -211,7 +229,8 @@ mod imp {
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
         AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, DEVICE_STATE_ACTIVE,
+        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
         PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
         WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
@@ -247,6 +266,7 @@ mod imp {
         // Field order matters: COM objects must be released before `CoUninitialize`.
         client: IAudioClient,
         capture: IAudioCaptureClient,
+        mic: Option<IMMDevice>,
         enumerator: Option<IMMDeviceEnumerator>,
         flow: EDataFlow,
         device_id: String,
@@ -338,16 +358,20 @@ mod imp {
                     .map_err(|e| e.to_string())?;
             let flow = if loopback { eRender } else { eCapture };
             let requested = target_id.map(str::trim).filter(|s| !s.is_empty());
-            let mut pinned = false;
             let device = if !loopback {
                 if let Some(req_id) = requested {
                     let wide: Vec<u16> = req_id.encode_utf16().chain(std::iter::once(0)).collect();
                     match unsafe { enumerator.GetDevice(windows::core::PCWSTR(wide.as_ptr())) } {
-                        Ok(dev) => {
-                            pinned = true;
+                        // Unplugged devices often retain a valid endpoint
+                        // object. Never change mics on a transient COM error.
+                        Ok(dev)
+                            if unsafe { dev.GetState() }.map_err(|e| e.to_string())?
+                                == DEVICE_STATE_ACTIVE =>
+                        {
                             dev
                         }
-                        Err(_) => unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+                        Err(e) if e.code().0 as u32 != 0x80070490 => return Err(e.to_string()),
+                        _ => unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
                             .map_err(|e| e.to_string())?,
                     }
                 } else {
@@ -390,7 +414,8 @@ mod imp {
             Ok(Self {
                 client,
                 capture,
-                enumerator: if pinned { None } else { Some(enumerator) },
+                mic: (!loopback).then_some(device),
+                enumerator: loopback.then_some(enumerator),
                 flow,
                 device_id,
                 sample_rate,
@@ -555,6 +580,7 @@ mod imp {
             Ok(Self {
                 client,
                 capture,
+                mic: None,
                 enumerator: None,
                 flow: eRender,
                 device_id: String::new(),
@@ -563,6 +589,17 @@ mod imp {
                 kind,
                 block_align,
                 _com: com,
+            })
+        }
+
+        pub fn mic_id(&self) -> Option<&str> {
+            (self.mic.is_some() && !self.device_id.is_empty()).then_some(self.device_id.as_str())
+        }
+
+        pub fn mic_unavailable(&self) -> bool {
+            self.mic.as_ref().is_some_and(|device| {
+                // SAFETY: the endpoint is owned by this COM capture thread.
+                unsafe { device.GetState() }.is_ok_and(|state| state != DEVICE_STATE_ACTIVE)
             })
         }
 

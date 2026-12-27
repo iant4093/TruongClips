@@ -601,7 +601,7 @@ fn capture_camera(
     let filter = format!(
         r"metadata=mode=add:key=tc:value=start:enable='not(mod(n,30))',metadata=mode=print:key=tc:file='pipe\:2':direct=1:enable='not(mod(n,30))',setpts=PTS-STARTPTS,fps=30,{CAMERA_FILTER}"
     );
-    // A single low-priority x264 thread at 360p avoids competing for a
+    // A single x264 thread at 360p avoids competing for a
     // hardware encoding session. Closed, half-second GOPs can be copied.
     args.extend(
         [
@@ -638,6 +638,14 @@ fn capture_camera(
         .map(String::from),
     );
     let mut cmd = background_ffmpeg(&args)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Below normal can starve live input for several seconds on a
+        // busy CPU, leaving a replay without its camera track. Give only
+        // capture normal priority. Remux and exports stay in the background.
+        cmd.creation_flags(crate::capture_engine::LIVE_CAPTURE_FLAGS);
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

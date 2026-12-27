@@ -2058,8 +2058,12 @@ pub fn transcribe_wake_snippet(
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.contains(".en."));
     let lang = if is_en_only { "en" } else { "auto" };
-    // Limit transient CPU spikes without reducing the model's acoustic context,
-    // changing phrase bias or competing with the recording on the GPU.
+    // A BELOW_NORMAL process can get no time slice for the whole 15 s
+    // deadline in a CPU-bound game. On Windows give only short, VAD-gated
+    // commands one normal-priority thread. Captions stay in the background.
+    #[cfg(windows)]
+    let threads = String::from("1");
+    #[cfg(not(windows))]
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().min(2))
         .unwrap_or(2)
@@ -2087,7 +2091,11 @@ pub fn transcribe_wake_snippet(
         args.push("--prompt".into());
         args.push(format!("{phrase}.").into());
     }
-    let (status, stdout, stderr) = run_binary_cancellable_background(
+    #[cfg(windows)]
+    let run_check = truongclips_media::run_binary_cancellable;
+    #[cfg(not(windows))]
+    let run_check = run_binary_cancellable_background;
+    let (status, stdout, stderr) = run_check(
         &whisper_bin,
         &args,
         Duration::from_secs(15),

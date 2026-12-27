@@ -4,6 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { EditorView } from '../src/components/EditorView';
 import { LiveBufferView } from '../src/components/LiveBufferView';
 import { SettingsView } from '../src/components/SettingsView';
+import * as timeline from '../src/components/TimelineEditor';
+import * as api from '../src/lib/tauri';
 import { useStudioStore } from '../src/store/useStudioStore';
 import {
   sourcePreview,
@@ -110,6 +112,40 @@ function editor(generate: (payload: Record<string, unknown>) => unknown, read?: 
   const view = render(<EditorView />);
   return { calls, view, transcript: () => saved };
 }
+
+it('shows the first bars before the mixer finishes and ignores a previous clip arriving late', async () => {
+  const paint = vi
+    .spyOn(timeline, 'TimelineEditor')
+    .mockImplementation(({ waveform }) => <output data-testid="bars">{waveform.join(',')}</output>);
+  const streams = new Map<string, (peaks: number[]) => void>();
+  const pending: Array<() => void> = [];
+  const prepare = vi.spyOn(api, 'prepareAudioPreviewTracks').mockImplementation(
+    (id, publish) =>
+      new Promise((resolve) => {
+        streams.set(id, publish);
+        pending.push(() => resolve([]));
+      }),
+  );
+  editor(() => []);
+  await waitFor(() => expect(streams.has('one')).toBe(true));
+  act(() => streams.get('one')!([0.5, -1]));
+  expect(await screen.findByTestId('bars')).toHaveTextContent('0.5,-1');
+  act(() =>
+    useStudioStore.setState({
+      selectedClipId: 'two',
+      clips: [clip, { ...clip, id: 'two', file_path: 'second.mp4' }],
+    }),
+  );
+  await waitFor(() => expect(streams.has('two')).toBe(true));
+  await act(async () => {
+    streams.get('two')!([0.25, 1]);
+    streams.get('one')!([0, 0]);
+    pending.reverse().forEach((finish) => finish());
+  });
+  expect(screen.getByTestId('bars')).toHaveTextContent('0.25,1');
+  expect(prepare).toHaveBeenCalledTimes(2);
+  paint.mockRestore();
+});
 
 it('keeps corrections on silence, failure and rejection, then saves an undo across reopening', async () => {
   const generate = vi

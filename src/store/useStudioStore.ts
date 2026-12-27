@@ -426,6 +426,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       // and an undo complete together. Starting a save only needs a status refresh.
       if (changed) deferredLibraryRefresh = true;
       if (
+        daemon.status?.health?.recording_interrupted &&
+        !prevStatus?.health?.recording_interrupted
+      ) {
+        get().pushToast(
+          'error',
+          'Recording stopped early. Check the library for recovered footage.',
+        );
+      }
+      if (
         deferredLibraryRefresh &&
         daemon.status &&
         !daemon.status.game_in_foreground &&
@@ -433,7 +442,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         !document.hidden
       ) {
         deferredLibraryRefresh = false;
-        if (added > 0) {
+        // The tray already acknowledged the save, even if this window
+        // was minimized. Don't replay the success toast when it wakes.
+        if (added > 0 && !get().config?.daemon?.borderless_toast_enabled) {
           const recording = daemon.status.saves?.some(
             (j) =>
               j.session &&
@@ -444,7 +455,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             'success',
             added === 1
               ? recording
-                ? 'Recording saved!'
+                ? daemon.status.health?.recording_interrupted
+                  ? 'Partial recording recovered.'
+                  : 'Recording saved!'
                 : 'Replay saved!'
               : added + ' clips saved!',
           );

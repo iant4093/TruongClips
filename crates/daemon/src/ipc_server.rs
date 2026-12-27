@@ -1,7 +1,7 @@
 use crate::capture_engine::CaptureChild;
 use crate::capture_engine::{
-    finalize_session_recording, probe_capture_devices, remux_preview_segments_to_mp4,
-    remux_staged_segments_to_mp4_with_tail_trim, salvage_session_mkv,
+    finalize_session_recording, probe_capture_devices, recover_interrupted_session,
+    remux_preview_segments_to_mp4, remux_staged_segments_to_mp4_with_tail_trim,
     spawn_session_recording_off_lock, stage_remux_segments_off_lock_limited,
     stage_remux_segments_with_timing, stop_child_blocking, Delivery, DetachedRingChild,
     LiveCaptureSupervisor, PreprobedCaptureDevices,
@@ -122,8 +122,11 @@ struct WatcherSideEffects {
 }
 
 pub struct DaemonState {
+    #[cfg(test)]
+    chimes: std::sync::Mutex<Vec<ChimeKind>>,
     started_at: Instant,
     session_started: Option<Instant>,
+    recording_interrupted: bool,
     voice_since: Instant,
     replay_boundary: Option<Instant>,
     saves: Saves,
@@ -283,7 +286,7 @@ impl DaemonState {
         let privacy_mode = config.audio.privacy_mode_active;
         let replay_enabled = config.buffer.enabled;
         crate::audio_feed::set_mic_muted(privacy_mode);
-        crate::audio_feed::set_mic_device_id(config.audio.mic_device_id.clone());
+        crate::audio_feed::init_mic(&data_dir, config.audio.mic_device_id.clone());
         crate::audio_feed::set_voice_apps(config.audio.voice_apps.clone());
         let capture_target = config.recording.capture_target.clone();
         let ring_dir = effective_ring_dir(&cache_dir, &config);
@@ -293,8 +296,11 @@ impl DaemonState {
         }
 
         Self {
+            #[cfg(test)]
+            chimes: std::sync::Mutex::default(),
             started_at: Instant::now(),
             session_started: None,
+            recording_interrupted: false,
             voice_since: Instant::now(),
             replay_boundary: None,
             saves: Saves::new(db_path),
@@ -548,6 +554,8 @@ impl DaemonState {
         if self.recorder_state == RecorderState::RecordingSession {
             if let Some(salvage) = self.capture.poll_session_exited() {
                 warn!("Full-session recording worker exited unexpectedly; recovering state.");
+                self.recording_interrupted = true;
+                effects.meta.3.interrupted = true;
                 self.recorder_state = if self.replay_enabled {
                     RecorderState::Buffering
                 } else {
@@ -618,7 +626,9 @@ impl DaemonState {
     }
 
     fn tick_capture(&mut self) -> Option<DetachedRingChild> {
-        let previous = self.capture.tick(self.game_in_foreground);
+        let busy = SAVING_IN_FLIGHT.load(Ordering::Acquire) != 0
+            || self.session_finalizing.load(Ordering::Acquire) != 0;
+        let previous = self.capture.tick(self.game_in_foreground, busy);
         if self.game_in_foreground && !self.sensitive_paused {
             let target = self.config.recording.fps.clamp(15, 240);
             if let Some(actual) = self.capture.slow_delivery(target) {
@@ -681,7 +691,12 @@ impl DaemonState {
     }
 
     fn play_chime(&self, kind: ChimeKind) {
-        if !self.config.daemon.audio_chimes_enabled || cfg!(test) {
+        if !self.config.daemon.audio_chimes_enabled {
+            return;
+        }
+        #[cfg(test)]
+        self.chimes.lock().unwrap().push(kind);
+        if cfg!(test) {
             return;
         }
         let wav = synthesize_chime_wav(kind);
@@ -735,7 +750,14 @@ impl DaemonState {
             },
             health: HealthSnapshot {
                 dropped_frames: delivery.dropped,
-                duplicated_frames: delivery.duplicated,
+                duplicated_frames: delivery.source_repeats.unwrap_or(delivery.duplicated),
+                encoded_fps: delivery.encoded_fps,
+                recording_encoded_fps: recording.encoded_fps,
+                reconnecting: delivery.recovering,
+                recording_reconnecting: recording.recovering,
+                recording_interrupted: self.recording_interrupted,
+                native_capture: self.capture.native_capture_active(),
+                active_mic_id: crate::audio_feed::active_mic_id(),
                 capture_stalled: delivery.stalled,
                 fps_measured: delivery.fps.is_some(),
                 recording_fps: recording.fps,
@@ -1051,6 +1073,9 @@ fn index_saved_clip_detached(
     let mut health = serde_json::json!({
         "dropped_frames": delivery.dropped,
         "duplicated_frames": delivery.duplicated,
+        "source_repeats": delivery.source_repeats,
+        "encoded_fps": delivery.encoded_fps,
+        "recording_interrupted": delivery.interrupted,
         "avg_fps": delivery.fps,
         "stalled": delivery.stalled,
     });
@@ -1355,7 +1380,11 @@ impl RecoveryScan {
                 is_hdr: p.is_hdr,
                 file_size_bytes: p.file_size_bytes,
                 tracks_json: serde_json::to_string(&p.tracks).unwrap_or_default(),
-                health_json: "{}".into(),
+                health_json: if path != source {
+                    r#"{"recording_interrupted":true}"#.into()
+                } else {
+                    "{}".into()
+                },
             };
 
             match db.insert_clip_ignore_duplicate(&clip) {
@@ -1483,6 +1512,12 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
     if watcher_job.is_none() {
         return;
     }
+    // Issue the interruption notice before any potentially slow child
+    // shutdown. The same receipt follows this recording through recovery.
+    let recovery = effects.crashed_session_to_salvage.take().map(|session| {
+        let ticket = saves.recording(session.3.clone(), effects.saved_at, true);
+        (session, ticket)
+    });
     // Keep listening for privacy events while old workers flush or large sessions
     // remux. Job guards still keep shutdown and macOS capture restart serialized.
     tokio::spawn(async move {
@@ -1514,7 +1549,7 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
         let mut session_res_opt = effects.session_dest_reservation;
         let saved_at = effects.saved_at;
         if let Some(session_handle) = effects.session_to_finalize {
-            let ticket = saves.recording(session_handle.3.clone(), saved_at);
+            let ticket = saves.recording(session_handle.3.clone(), saved_at, false);
             let (w, h, fps, delivery) = effects.meta;
             let bms = bookmarks_opt.take().unwrap_or_default();
             let res_guard = session_res_opt.take();
@@ -1541,8 +1576,7 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
             })
             .await;
         }
-        if let Some((fatal_child, temp_mkv, dest_mp4, game)) = effects.crashed_session_to_salvage {
-            let ticket = saves.recording(game.clone(), saved_at);
+        if let Some(((fatal_child, temp_mkv, dest_mp4, game), ticket)) = recovery {
             let (w, h, fps, delivery) = effects.meta;
             let bms = bookmarks_opt.take().unwrap_or_default();
             let res_guard = session_res_opt.take();
@@ -1552,22 +1586,36 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
                 if let Some(child) = fatal_child {
                     stop_child_blocking(child);
                 }
-                if let Ok(Some((dest, g))) =
-                    salvage_session_mkv(temp_mkv, dest_mp4, game, Some(&cancel_flag))
-                {
-                    let _ = index_saved_clip_detached(
-                        &dest,
-                        &g,
-                        w,
-                        h,
-                        fps,
-                        delivery,
-                        bms,
-                        saved_at,
-                        Some(&cancel_flag),
-                        Some(&ticket),
-                        _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
+                if std::fs::metadata(&temp_mkv).is_ok_and(|f| f.len() <= 1024) {
+                    ticket.fail("Recording stopped before any video was saved.");
+                    return;
+                }
+                // A stopped writer can leave a readable header but a truncated
+                // tail. Verify duration, audio tracks and color before retiring
+                // the live temporary file. Leave it intact on any failure.
+                if let Err(e) = recover_interrupted_session(&temp_mkv, &dest_mp4, &cancel_flag) {
+                    warn!("Could not finish the interrupted recording: {e}");
+                    ticket.fail(
+                        "Recording interrupted. Check the recording folder for the original video.",
                     );
+                    return;
+                }
+                if index_saved_clip_detached(
+                    &dest_mp4,
+                    &game,
+                    w,
+                    h,
+                    fps,
+                    delivery,
+                    bms,
+                    saved_at,
+                    Some(&cancel_flag),
+                    Some(&ticket),
+                    _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
+                )
+                .is_ok()
+                {
+                    let _ = std::fs::remove_file(temp_mkv);
                 }
             })
             .await;
@@ -1764,6 +1812,9 @@ async fn accept_replay(
             return Err(("save_replay_failed", e));
         }
     };
+    // Acknowledge only a successfully reserved job, before any post-roll,
+    // staging or disk work. The save receipt reports the final outcome.
+    guard.play_chime(ChimeKind::ReplayAccepted);
     if intent.custom.is_some() && cutoff > Instant::now() {
         guard.capture.retain_reactions(cutoff);
     }
@@ -2058,23 +2109,18 @@ async fn write_replay(
                 false,
             )
         }
-        Ok(Ok((dest, _, Ok(())))) => {
-            if !ticket.canceled() {
-                state.read().await.play_chime(ChimeKind::ReplaySaved);
-            }
-            (
-                IpcResponse::Ack {
-                    message: format!(
-                        "Replay saved: {}",
-                        dest.file_name().map_or_else(
-                            || dest.display().to_string(),
-                            |n| n.to_string_lossy().into_owned()
-                        )
-                    ),
-                },
-                false,
-            )
-        }
+        Ok(Ok((dest, _, Ok(())))) => (
+            IpcResponse::Ack {
+                message: format!(
+                    "Replay saved: {}",
+                    dest.file_name().map_or_else(
+                        || dest.display().to_string(),
+                        |n| n.to_string_lossy().into_owned()
+                    )
+                ),
+            },
+            false,
+        ),
         Ok(Err(err)) => {
             // Restore drained bookmarks if remux failed so user doesn't lose them.
             restore_bookmarks(state, bookmarks_backup, !ticket.canceled()).await;
@@ -2199,6 +2245,33 @@ async fn dispatch_request(
         IpcRequest::GetStatus => {
             let guard = state.read().await;
             (IpcResponse::Status(Box::new(guard.snapshot())), false)
+        }
+        IpcRequest::WaitForSave { pid, revision } => {
+            // One short, interruptible wait in place of the tray's status
+            // poll. Never hold the recorder lock while the tray is idle.
+            let mut changes = state.read().await.saves.subscribe();
+            let current_pid = std::process::id();
+            if pid == current_pid && *changes.borrow_and_update() == revision {
+                let _ = tokio::time::timeout(Duration::from_millis(1500), changes.changed()).await;
+            }
+            let guard = state.read().await;
+            let latest = *changes.borrow();
+            let changed = pid != current_pid || revision != latest;
+            let update = truongclips_core::ipc::SaveUpdate {
+                pid: current_pid,
+                revision: latest,
+                clips_saved: CLIPS_SAVED.load(Ordering::Relaxed),
+                in_game: guard.game_in_foreground,
+                enabled: guard.config.daemon.borderless_toast_enabled,
+                seconds: guard.config.daemon.borderless_toast_secs,
+                discord_mb: guard.config.export.discord_default_target_mb,
+                notices: if changed {
+                    guard.saves.notices()
+                } else {
+                    Vec::new()
+                },
+            };
+            (IpcResponse::SaveUpdate(Box::new(update)), false)
         }
         IpcRequest::ListAudioDevices => {
             let items = tokio::task::spawn_blocking(platform_audio_devices)
@@ -2363,6 +2436,20 @@ async fn dispatch_request(
             (
                 IpcResponse::Ack {
                     message: "Camera stop requested.".into(),
+                },
+                false,
+            )
+        }
+        IpcRequest::RetryMicrophone { device_id } => {
+            let mut guard = state.write().await;
+            if !guard.shutting_down && guard.config.audio.mic_device_id.as_ref() == Some(&device_id)
+            {
+                guard.voice_since = Instant::now();
+                crate::audio_feed::retry_mic(&device_id);
+            }
+            (
+                IpcResponse::Ack {
+                    message: "Microphone checked.".into(),
                 },
                 false,
             )
@@ -3192,6 +3279,7 @@ async fn dispatch_request(
                                         });
                                     }
                                     guard.session_started = Some(Instant::now());
+                                    guard.recording_interrupted = false;
                                     guard.saves.disarm();
                                     guard.recorder_state = RecorderState::RecordingSession;
                                     guard.session_dest_reservation = Some(dest_res);
@@ -3204,6 +3292,7 @@ async fn dispatch_request(
                             }
                         } else {
                             guard.session_started = Some(Instant::now());
+                            guard.recording_interrupted = false;
                             guard.saves.disarm();
                             guard.recorder_state = RecorderState::RecordingSession;
                             guard.session_dest_reservation = Some(dest_res);
@@ -3262,11 +3351,12 @@ async fn dispatch_request(
                 } => {
                     let saved_at = Instant::now();
                     let resp = if let Some(handle) = handle {
-                        let ticket = state
-                            .read()
-                            .await
-                            .saves
-                            .recording(handle.3.clone(), saved_at);
+                        let ticket =
+                            state
+                                .read()
+                                .await
+                                .saves
+                                .recording(handle.3.clone(), saved_at, false);
                         let ticket = Arc::new(ticket);
                         let worker_ticket = ticket.clone();
                         let res = tokio::task::spawn_blocking(move || {
@@ -4445,6 +4535,81 @@ mod tests {
     use truongclips_core::{read_frame, write_frame};
 
     #[tokio::test]
+    async fn replay_chime_and_tray_wake_at_acceptance_for_voice_and_keybind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut cfg = AppConfig {
+            output_dir: dir.path().join("clips"),
+            ..AppConfig::default()
+        };
+        cfg.buffer.cache_dir = Some(dir.path().join("ring"));
+        cfg.ai.wake_word_post_secs = 3;
+        cfg.save_atomic(&path).unwrap();
+        let st = DaemonState::new(path);
+        let state = Arc::new(RwLock::new(st));
+        assert!(accept_replay(&state, None, None).await.is_err());
+        {
+            let mut guard = state.write().await;
+            assert!(!guard
+                .chimes
+                .lock()
+                .unwrap()
+                .contains(&ChimeKind::ReplayAccepted));
+            guard.chimes.lock().unwrap().clear();
+            let ring = guard.capture.ring_dir();
+            std::fs::create_dir_all(ring).unwrap();
+            std::fs::write(ring.join("seg_g000001_000000.mkv"), [0u8; 2048]).unwrap();
+            guard
+                .capture
+                .use_fixture(Instant::now() - Duration::from_secs(5));
+        }
+        for (voice, enabled) in [(false, true), (true, true), (false, false)] {
+            state.write().await.config.daemon.audio_chimes_enabled = enabled;
+            let intent = ReplayIntent {
+                at: Instant::now(),
+                voice,
+                custom: None,
+            };
+            let revision = *state.read().await.saves.subscribe().borrow();
+            let wait = dispatch_request(
+                &state,
+                IpcRequest::WaitForSave {
+                    pid: std::process::id(),
+                    revision,
+                },
+            );
+            // No main-window status polling. Wait just as the hidden tray
+            // does, with no save worker allowed to finish the file.
+            let receive_and_accept = async {
+                tokio::join!(biased; wait, async {
+                    tokio::task::yield_now().await;
+                    accept_replay(&state, None, Some(intent)).await.unwrap()
+                })
+            };
+            let ((response, _), job) =
+                tokio::time::timeout(Duration::from_millis(800), receive_and_accept)
+                    .await
+                    .expect("tray should wake without waiting for polling or post-roll");
+            let IpcResponse::SaveUpdate(update) = response else {
+                panic!("expected tray update")
+            };
+            assert!(update.enabled);
+            assert_ne!(revision, update.revision);
+            assert_eq!(update.notices[0].id, job.ticket.options.job_id);
+            assert!(matches!(
+                update.notices[0].phase,
+                SavePhase::Preparing | SavePhase::Collecting
+            ));
+            if voice {
+                assert!(job.plan.saved_at > Instant::now());
+            }
+            let heard = std::mem::take(&mut *state.read().await.chimes.lock().unwrap());
+            assert_eq!(heard, vec![ChimeKind::ReplayAccepted; usize::from(enabled)]);
+            drop(job);
+        }
+    }
+
+    #[tokio::test]
     async fn camera_stop_does_not_probe_storage_or_stop_other_capture() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -4643,6 +4808,10 @@ mod tests {
             custom: Some(command.clone()),
         };
         let (reply, _) = queue_replay(&state, None, Some(replay(now))).await;
+        assert_eq!(
+            *state.read().await.chimes.lock().unwrap(),
+            [ChimeKind::ReplayAccepted]
+        );
         tokio::time::timeout(Duration::from_secs(30), async {
             while !matches!(
                 saves.snapshot()[0].phase,
@@ -4657,6 +4826,10 @@ mod tests {
         let receipts = saves.snapshot();
         let receipt = &receipts[0];
         assert_eq!(receipt.phase, SavePhase::Ready);
+        assert_eq!(
+            *state.read().await.chimes.lock().unwrap(),
+            [ChimeKind::ReplayAccepted]
+        );
         assert!(receipt.can_undo);
         let clip = db
             .get_clip(receipt.clip_id.as_ref().unwrap())
@@ -4725,6 +4898,10 @@ mod tests {
         .unwrap();
         assert!(matches!(reply, IpcResponse::Ack { .. }));
         assert_eq!(saves.snapshot()[0].phase, SavePhase::Collecting);
+        assert_eq!(
+            *state.read().await.chimes.lock().unwrap(),
+            [ChimeKind::ReplayAccepted; 2]
+        );
         assert!(matches!(
             undo_replay(&state, None, Instant::now()).await.0,
             IpcResponse::Ack { .. }
@@ -4740,11 +4917,19 @@ mod tests {
         assert_eq!(db.list_clips(true).unwrap().len(), 1);
 
         // A later privacy boundary invalidates that historical moment.
+        state.read().await.chimes.lock().unwrap().clear();
         state.write().await.replay_boundary = Some(ago(5));
         assert!(matches!(
             queue_replay(&state, None, Some(replay(now))).await.0,
             IpcResponse::Error { .. }
         ));
+        assert!(!state
+            .read()
+            .await
+            .chimes
+            .lock()
+            .unwrap()
+            .contains(&ChimeKind::ReplayAccepted));
         assert_eq!(db.list_clips(true).unwrap().len(), 1);
         drop(state);
         drop(db);
