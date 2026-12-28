@@ -1,3 +1,7 @@
+import { ClipVideo } from './ClipVideo';
+import type { PlaybackStats } from '../lib/playbackStats';
+import { startScrub } from '../lib/scrub';
+import { indexCaptions } from '../lib/captionIndex';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
@@ -62,6 +66,8 @@ function formatClock(totalSecs: number): string {
 type VideoProps = Omit<React.VideoHTMLAttributes<HTMLVideoElement>, 'controls'>;
 
 interface VideoPlayerProps extends VideoProps {
+  onFrameTime?: (ms: number) => void;
+  diagnostics?: PlaybackStats;
   videoRef?: React.RefObject<HTMLVideoElement | null>;
   /** Drawn over the picture, under the controls (crop guides, error messages). */
   overlay?: React.ReactNode;
@@ -97,6 +103,8 @@ interface VideoPlayerProps extends VideoProps {
  */
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   videoRef: externalRef,
+  onFrameTime,
+  diagnostics,
   overlay,
   captions,
   captionFont,
@@ -124,12 +132,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const fillRef = useRef<HTMLDivElement | null>(null);
   const timeRef = useRef<HTMLSpanElement | null>(null);
   const captionRef = useRef<HTMLDivElement | null>(null);
-  const captionsDataRef = useRef<CaptionSegment[]>(captions ?? []);
-  captionsDataRef.current = captions ?? [];
+  const captionsAt = React.useMemo(() => indexCaptions(captions ?? []), [captions]);
+  const captionsDataRef = useRef(captionsAt);
+  captionsDataRef.current = captionsAt;
+  const wordsRef = useRef(new WeakMap<CaptionSegment, CaptionWord[]>());
+  const onFrame = useRef(onFrameTime);
+  onFrame.current = onFrameTime;
   const captionStyleRef = useRef<CaptionStyle>(captionStyle);
   captionStyleRef.current = captionStyle;
   const lastCaptionRenderKeyRef = useRef<string>('');
-  const scrubbingRef = useRef(false);
+  const scrubbingRef = useRef<ReturnType<typeof startScrub> | null>(null);
   const enteredNativeFsRef = useRef(false);
   const [paused, setPaused] = useState(true);
   const [duration, setDuration] = useState(0);
@@ -165,32 +177,29 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     [externalRef],
   );
 
-  const drawProgress = useCallback(() => {
+  const drawProgress = useCallback((presentedTime?: number) => {
     const v = innerRef.current;
-    if (!v) return;
+    if (!v || v.seeking) return;
+    const time = presentedTime ?? v.currentTime;
+    const ms = Math.round(time * 1000);
+    if (!v.dataset.scrubbing) onFrame.current?.(ms);
     const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
-    const pct = dur > 0 ? Math.min(100, (v.currentTime / dur) * 100) : 0;
-    if (fillRef.current) fillRef.current.style.width = `${pct}%`;
+    const pct = dur > 0 ? Math.min(100, (time / dur) * 100) : 0;
+    if (!scrubbingRef.current && fillRef.current) fillRef.current.style.width = `${pct}%`;
     if (timeRef.current) {
-      timeRef.current.textContent = `${formatClock(v.currentTime)} / ${formatClock(dur)}`;
+      const label = `${formatClock(time)} / ${formatClock(dur)}`;
+      if (timeRef.current.textContent !== label) timeRef.current.textContent = label;
     }
     if (captionRef.current) {
-      const segs = captionsDataRef.current;
       const styleMode = captionStyleRef.current;
-      if (!showCaptionsRef.current || segs.length === 0) {
+      if (!showCaptionsRef.current) {
         if (lastCaptionRenderKeyRef.current !== '') {
           captionRef.current.textContent = '';
           captionRef.current.style.display = 'none';
           lastCaptionRenderKeyRef.current = '';
         }
       } else {
-        const ms = Math.round(v.currentTime * 1000);
-        // Use half-open [start_ms, end_ms) so adjacent cues sharing a boundary millisecond never
-        // briefly stack/flash two captions on the transition frame.
-        const activeSegs = segs.filter(
-          (s) =>
-            ms >= s.start_ms && (ms < s.end_ms || (s.end_ms <= s.start_ms && ms === s.start_ms)),
-        );
+        const activeSegs = captionsDataRef.current(ms);
         if (activeSegs.length === 0) {
           if (lastCaptionRenderKeyRef.current !== '') {
             captionRef.current.textContent = '';
@@ -210,7 +219,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         } else {
           const renderedLines = activeSegs.map((seg) => {
-            const words = resolveCaptionWords(seg);
+            let words = wordsRef.current.get(seg);
+            if (!words) {
+              words = resolveCaptionWords(seg);
+              wordsRef.current.set(seg, words);
+            }
             let activeIdx = -1;
             for (let i = 0; i < words.length; i += 1) {
               const w = words[i];
@@ -265,20 +278,43 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     drawProgress();
   }, [captions, showCaptions, captionStyle, drawProgress]);
 
-  // Smooth progress only while playing; paused players cost nothing.
   useEffect(() => {
-    if (paused) {
+    const video = innerRef.current;
+    if (video && diagnostics) return diagnostics.attach(video);
+  }, [videoProps.src, diagnostics]);
+
+  // Match presentation (including 120 fps clips) rather than waking at the
+  // display refresh rate. Paused players use seek/load events only.
+  useEffect(() => {
+    const video = innerRef.current;
+    if (!video || paused) {
       drawProgress();
       return;
     }
-    let raf = 0;
+    let stopped = false;
+    let handle = 0;
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      const tick: VideoFrameRequestCallback = (_, frame) => {
+        if (stopped) return;
+        if (!video.seeking && !video.paused) {
+          diagnostics?.frame(frame, video);
+          drawProgress(frame.mediaTime);
+        }
+        handle = video.requestVideoFrameCallback(tick);
+      };
+      handle = video.requestVideoFrameCallback(tick);
+      return () => {
+        stopped = true;
+        video.cancelVideoFrameCallback(handle);
+      };
+    }
     const tick = () => {
-      drawProgress();
-      raf = window.requestAnimationFrame(tick);
+      if (!video.seeking && !video.paused) drawProgress();
+      handle = requestAnimationFrame(tick);
     };
-    raf = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(raf);
-  }, [paused, drawProgress]);
+    handle = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(handle);
+  }, [paused, drawProgress, videoProps.src, diagnostics]);
 
   useEffect(() => {
     const onChange = () => setFullscreen(document.fullscreenElement === stageRef.current);
@@ -295,27 +331,37 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     else v.pause();
   };
 
-  const seekToClientX = (clientX: number, bar: HTMLElement) => {
+  const scrubTime = (e: React.PointerEvent<HTMLDivElement>) => {
     const v = innerRef.current;
     if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
-    const rect = bar.getBoundingClientRect();
-    const frac = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    v.currentTime = frac * v.duration;
-    drawProgress();
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    if (fillRef.current) fillRef.current.style.width = frac * 100 + '%';
+    return frac * v.duration;
   };
-
   const onScrubDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    scrubbingRef.current = true;
+    const time = scrubTime(e);
+    if (!innerRef.current || time === undefined || scrubbingRef.current || e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    seekToClientX(e.clientX, e.currentTarget);
+    scrubbingRef.current = startScrub(innerRef.current, time);
   };
   const onScrubMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (scrubbingRef.current) seekToClientX(e.clientX, e.currentTarget);
+    if (!scrubbingRef.current) return;
+    const time = scrubTime(e);
+    if (time !== undefined) scrubbingRef.current.move(time);
   };
   const onScrubUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    scrubbingRef.current = false;
-    e.currentTarget.releasePointerCapture(e.pointerId);
+    scrubbingRef.current?.finish(e.type === 'pointerup' ? scrubTime(e) : undefined);
+    scrubbingRef.current = null;
   };
+  useEffect(
+    () => () => {
+      scrubbingRef.current?.dispose();
+      scrubbingRef.current = null;
+    },
+    [videoProps.src],
+  );
 
   const toggleMute = () => {
     if (onExternalToggleMute) {
@@ -482,7 +528,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         className={pictureStyle ? 'player-picture' : undefined}
         style={pictureStyle ?? { display: 'contents' }}
       >
-        <video
+        <ClipVideo
           {...videoProps}
           ref={setRefs}
           playsInline
@@ -556,6 +602,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             onPointerMove={onScrubMove}
             onPointerUp={onScrubUp}
             onPointerCancel={onScrubUp}
+            onLostPointerCapture={onScrubUp}
           >
             <div className="player-scrub-track">
               <div ref={fillRef} className="player-scrub-fill" />

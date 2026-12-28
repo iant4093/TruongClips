@@ -273,7 +273,7 @@ function renderPairedShare() {
   });
   const calls = mockCommands({
     get_clip_edit: () => saved,
-    facecam_source: () => 'camera.mp4',
+    facecam_source: () => ({ token: 'camera.mp4', revision: 'camera', stream: null }),
     discord_copy_path: () => '/exports/copy.mp4',
     clipboard_revision: () => 5,
     enqueue_and_run_export: () => ({ status: 'completed' }),

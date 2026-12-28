@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-share-preview-usage"
+description = "Enables the share_preview_usage command without any pre-configured scope."
+commands.allow = ["share_preview_usage"]
+
+[[permission]]
+identifier = "deny-share-preview-usage"
+description = "Denies the share_preview_usage command without any pre-configured scope."
+commands.deny = ["share_preview_usage"]

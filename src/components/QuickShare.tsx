@@ -1,3 +1,7 @@
+import { ClipVideo } from './ClipVideo';
+import { readDraft, waitForWrites } from '../lib/editDrafts';
+import { seekWhenReady } from '../lib/scrub';
+import { useClipMedia } from '../lib/playback';
 import {
   cameraTrack,
   canvasSize,
@@ -57,7 +61,9 @@ export function QuickShareHost() {
         Clip unavailable · Dismiss
       </button>
     );
-  return <QuickShare key={id} clip={clip} />;
+  return (
+    <QuickShare key={JSON.stringify([id, clip.file_path, clip.file_size_bytes])} clip={clip} />
+  );
 }
 
 function QuickShare({ clip }: { clip: ClipRecord }) {
@@ -95,14 +101,39 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
       : Math.min(99, Math.floor((exporter.elapsedMs * 100) / Math.max(1, to - from)));
   const preset = discordPreset(size);
   const key = JSON.stringify([clip.id, clip.file_size_bytes, preset, edit, from, to]);
-  const file = prepared?.key === key ? prepared.path : null;
+  const current = prepared?.key === key ? prepared : null;
+  const file = current?.path;
+  const rendered = current?.playback;
+  const [fallbackToken, setFallbackToken] = useState('');
+  const [sourceRevision, setSourceRevision] = useState<string>();
+  const mounted = useRef(false);
+  const renderedToken = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (renderedToken.current) api.releaseMedia(renderedToken.current);
+    };
+  }, []);
+  function remember(ready: PreparedFile | null) {
+    const token = ready?.playback?.token;
+    if (renderedToken.current && renderedToken.current !== token)
+      api.releaseMedia(renderedToken.current);
+    renderedToken.current = token;
+    if (token && !mounted.current) api.releaseMedia(token);
+    if (mounted.current) setPrepared(ready ? { ...ready, key } : null);
+  }
   const close = () => {
     if (!inFlight.current) useStudioStore.setState({ shareClipId: null, shareMinimized: false });
     else useStudioStore.setState({ shareMinimized: true });
   };
   const source = useRef<HTMLVideoElement>(null);
   const track = useMemo(() => cameraTrack(clip.health_json), [clip.health_json]);
-  const camera = useCameraSource(clip.id, track, !!edit?.facecam?.visible);
+  const showSource = !minimized && !(playing && rendered);
+  const media = useClipMedia(showSource ? clip : null);
+  const revision = media.ticket?.revision;
+  const changed = !!sourceRevision && !!revision && revision !== sourceRevision;
+  const camera = useCameraSource(clip, track, showSource && !!edit?.facecam?.visible);
   const sizePx = canvasSize(clip.width, clip.height);
   const box = edit ? cropBox(edit.crop, sizePx) : { x: 0, y: 0, ...sizePx };
   const changeCamera = (facecam: NonNullable<ClipEditPayload['facecam']>) => {
@@ -126,8 +157,12 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   }, [minimized]);
 
   useEffect(() => {
+    if (!revision || sourceRevision) return;
     let stopped = false;
     const load = async () => {
+      await waitForWrites(clip.id);
+      if (readDraft(clip.id, revision))
+        throw new Error('Open the editor to recover your unsaved changes first.');
       const [saved, captionsAvailable] = await Promise.all([
         api.getClipEdit(clip.id),
         api.hasCaptions(clip.id).catch(() => false),
@@ -145,6 +180,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
       const span = shareTimeline(current, clip.duration_ms);
       if (span.length < 200)
         throw new Error('This edit is too short. Check the trim in the editor.');
+      setSourceRevision(revision);
       setEdit(current);
       setTo(span.length);
     };
@@ -154,7 +190,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     return () => {
       stopped = true;
     };
-  }, [clip.id, clip.duration_ms, clip.tracks_json, tracks, track]);
+  }, [clip.id, clip.duration_ms, clip.tracks_json, tracks, track, revision, sourceRevision]);
 
   const firstMs = timeline?.sourceAt(from) ?? 0;
   const cameraStart = (track?.offset_ms ?? 0) + (edit?.facecam?.sync_ms ?? 0);
@@ -169,7 +205,8 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
         ? cameraSample
         : firstMs;
   const sourceTime = sampleMs / 1000;
-  const playable = !sourceFailed && edit && sourcePreview(edit, tracks, clip.is_hdr);
+  const playable =
+    !sourceFailed && !media.error && edit && sourcePreview(edit, tracks, clip.is_hdr);
   const stopAt = (timeline?.sourceAt(to, true) ?? 0) / 1000;
   const pauseSource = () => {
     const video = source.current;
@@ -214,7 +251,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   };
   useEffect(() => {
     const video = source.current;
-    if (video && !playing && !minimized && video.paused) video.currentTime = sourceTime;
+    if (video && !playing && !minimized && video.paused) return seekWhenReady(video, sourceTime);
   }, [sourceTime, minimized, playing]);
 
   const range = (a: number, b: number, label = 'Custom') => {
@@ -253,7 +290,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
       else setNote('Use Copy again to replace the current clipboard.');
     } catch (err) {
       if (preparedFileChanged(err)) {
-        setPrepared(null);
+        remember(null);
         setPlaying(false);
         setError('The exported file changed or is missing. Copy for Discord creates a new one.');
         return;
@@ -263,7 +300,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
   };
 
   const run = async (mode: 'copy' | 'preview' | 'save') => {
-    if (inFlight.current || !timeline || !edit) return;
+    if (inFlight.current || !timeline || !edit || changed || !sourceRevision) return;
     pauseSource();
     inFlight.current = true;
     setError('');
@@ -273,30 +310,61 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
     let exported = false;
     try {
       const selection = timeline.range(from, to);
-      if (file && prepared && mode !== 'save') {
-        if (mode === 'copy') await copy(prepared);
-        else setPlaying(true);
+      if (mode === 'preview' && rendered) {
+        setPlaying(true);
         return;
       }
+      if (mode === 'copy' && current && file) {
+        await copy(current);
+        return;
+      }
+      await waitForWrites(clip.id);
+      if (readDraft(clip.id, sourceRevision))
+        throw new Error('Open the editor to recover unsaved changes first.');
       const revision = mode === 'copy' ? await api.clipboardRevision().catch(() => null) : null;
       const output =
         mode === 'save'
           ? await api.pickSavePath('Save a Discord copy', 'TruongClips-' + size + 'MB.mp4', [
               { name: 'MP4', extensions: ['mp4'] },
             ])
-          : await api.discordCopyPath(clip.game_name);
-      if (!output) return;
-      setBusy('Exporting ' + formatDuration(to - from) + ' for Discord');
-      exported = true;
-      const ready = await exporter.run(clip.id, preset, output, selection, true);
-      setPrepared({ ...ready, key });
+          : mode === 'copy'
+            ? await api.discordCopyPath(clip.game_name)
+            : '';
+      if (!output && mode !== 'preview') return;
+      exported = mode !== 'preview';
+      let ready: PreparedFile;
+      if (current?.temporary && rendered && output) {
+        setBusy('Saving a copy');
+        const kept = await api.keepSharePreview(rendered.token, output);
+        ready = { path: kept.output_path, stamp: kept.stamp ?? undefined, playback: rendered };
+      } else {
+        setBusy(
+          mode === 'preview'
+            ? 'Rendering preview'
+            : 'Exporting ' + formatDuration(to - from) + ' for Discord',
+        );
+        ready = await exporter.run(clip.id, preset, output || '', selection, {
+          durationMs: to - from,
+          sourceRevision,
+          quickShare: true,
+          previewOnly: mode === 'preview',
+        });
+      }
+      remember(ready);
       setCopyAttempted(false);
       if (mode === 'preview') {
+        if (!ready.playback) throw new Error('Could not open the preview.');
         setPlaying(true);
       }
       if (mode === 'save') setNote('Copy saved.');
       if (mode === 'copy') await copy(ready, revision);
     } catch (e) {
+      if (preparedFileChanged(e)) {
+        remember(null);
+        setPlaying(false);
+        setError('Preview missing or changed. Render it again.');
+        return;
+      }
       setError(String(e) === 'Canceled.' ? 'Export canceled.' : String(e));
     } finally {
       inFlight.current = false;
@@ -365,23 +433,34 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
         </button>
       </header>
       <div className="share-content">
-        {edit && timeline ? (
+        {edit && timeline && !changed ? (
           <>
             <div className="share-media">
               <div className="share-preview">
-                {playing && file ? (
-                  <video
-                    key={file}
+                {playing && rendered ? (
+                  <ClipVideo
+                    key={rendered.token}
                     controls
                     autoPlay
-                    src={api.toAssetUrl(file)}
-                    onError={() =>
-                      setError('Cannot play this file here. Use Show file to open it.')
+                    crossOrigin="anonymous"
+                    src={
+                      (rendered.token !== fallbackToken && rendered.stream) ||
+                      api.mediaUrl(rendered.token)
                     }
+                    onError={() => {
+                      if (rendered.stream && fallbackToken !== rendered.token)
+                        setFallbackToken(rendered.token);
+                      else
+                        setError(
+                          file
+                            ? 'Cannot play this file here. Use Show file to open it.'
+                            : 'Cannot play this preview.',
+                        );
+                    }}
                   />
                 ) : (
                   <div className="player-picture" style={fitPicture(box)}>
-                    <video
+                    <ClipVideo
                       style={pictureStyle(box, sizePx)}
                       ref={source}
                       muted={playable !== 'audio'}
@@ -391,10 +470,13 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                       }}
                       onPause={() => setPlayingSource(false)}
                       onEnded={() => setPlayingSource(false)}
-                      onError={() => setSourceFailed(true)}
+                      onError={() => {
+                        if (!media.fallback()) setSourceFailed(true);
+                      }}
                       playsInline
                       preload="metadata"
-                      src={api.toAssetUrl(clip.file_path)}
+                      crossOrigin="anonymous"
+                      src={media.url}
                       onLoadedMetadata={(e) => {
                         e.currentTarget.currentTime = sourceTime;
                       }}
@@ -426,7 +508,7 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                     {formatDuration(to - from)} · MP4{clip.is_hdr ? ' · HDR → SDR' : ''}
                   </div>
                 </div>
-                {!!playable && !playing && !file && (
+                {!!playable && !playing && !rendered && (
                   <button
                     type="button"
                     className="button"
@@ -439,12 +521,12 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                 )}
                 <button
                   type="button"
-                  className={playable && !playing && !file ? 'capture-link' : 'button'}
+                  className={playable && !playing && !rendered ? 'capture-link' : 'button'}
                   disabled={!!busy}
                   title={
                     playing
                       ? 'Return to the clip'
-                      : file
+                      : rendered
                         ? 'Play the exported file'
                         : 'Render once and reuse for Discord'
                   }
@@ -455,10 +537,10 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
                 >
                   {playing ? (
                     <ArrowLeft size={14} />
-                  ) : !playable || file ? (
+                  ) : !playable || rendered ? (
                     <Play size={14} />
                   ) : null}
-                  {playing ? 'Back' : file ? 'Play export' : 'Preview export'}
+                  {playing ? 'Back' : rendered ? 'Play export' : 'Render preview'}
                 </button>
               </div>
               {!playing &&
@@ -657,6 +739,11 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
           </div>
         ) : (
           <>
+            {(changed || media.error) && (
+              <div role="alert">
+                {changed ? 'The source changed. Reopen Quick Share.' : media.error}
+              </div>
+            )}
             {(error || note || file) && (
               <div className="share-feedback">
                 {error ? (
@@ -690,12 +777,16 @@ function QuickShare({ clip }: { clip: ClipRecord }) {
               >
                 <Pencil size={13} /> Open editor
               </button>
-              <button className="button" disabled={!edit} onClick={() => void run('save')}>
+              <button
+                className="button"
+                disabled={!edit || changed}
+                onClick={() => void run('save')}
+              >
                 <Download size={14} /> Save a copy
               </button>
               <button
                 className="button button-primary"
-                disabled={!edit}
+                disabled={!edit || changed}
                 onClick={() => void run('copy')}
               >
                 <Clipboard size={14} /> {file && copyAttempted ? 'Copy again' : 'Copy for Discord'}

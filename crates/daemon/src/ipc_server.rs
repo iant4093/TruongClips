@@ -4008,7 +4008,8 @@ fn test_shortcut(state: &mut DaemonState, action: HotkeyAction) -> bool {
         }
         _ => return false,
     };
-    *result = Some(combo.clone());
+    // Freeze the first recognized binding until the UI acknowledges it.
+    result.get_or_insert_with(|| combo.clone());
     true
 }
 
@@ -5118,7 +5119,7 @@ mod tests {
             assert!(guard.session_bookmarks.is_empty());
             assert_eq!(
                 guard.shortcut_test.as_ref().unwrap().1.as_deref(),
-                Some("Alt+F6")
+                Some(guard.config.hotkeys.save_replay.as_str())
             );
             guard.shortcut_test = Some((at, None));
         }

@@ -883,6 +883,33 @@ impl Database {
         Ok(out)
     }
 
+    /// Use a stable cursor, including when several saves have the same timestamp.
+    /// A concurrent insert at the front must not duplicate or shift later pages.
+    pub fn active_clip_page(
+        &self,
+        before: Option<(i64, &str)>,
+        size: u32,
+    ) -> Result<Vec<ClipRecord>, DbError> {
+        let columns="SELECT id, file_path, drive_uuid, game_name, session_id, created_at,
+                    duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
+                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at, title
+             FROM clips WHERE deleted_at IS NULL";
+        let cursor = if before.is_some() {
+            "AND (created_at,id)<(?2,?3)"
+        } else {
+            ""
+        };
+        let sql = format!("{columns} {cursor} ORDER BY created_at DESC,id DESC LIMIT ?1");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let size = size.clamp(1, 512);
+        let rows = if let Some((at, id)) = before {
+            stmt.query_map(params![size, at, id], map_clip_row)?
+        } else {
+            stmt.query_map([size], map_clip_row)?
+        };
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Every clip's path, trashed ones included, folded the way path lookups compare them.
     pub fn all_clip_path_keys(&self) -> Result<std::collections::HashSet<String>, DbError> {
         let mut stmt = self.conn.prepare("SELECT file_path FROM clips")?;
@@ -923,12 +950,13 @@ impl Database {
         let fav: Option<i32> = self
             .conn
             .query_row(
-                "UPDATE clips SET is_favorite = 1 - is_favorite WHERE id = ?1 RETURNING is_favorite",
+                "UPDATE clips SET is_favorite = 1 - is_favorite WHERE id = ?1 AND deleted_at IS NULL RETURNING is_favorite",
                 params![clip_id],
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(fav.unwrap_or(0) != 0)
+        fav.map(|v| v != 0)
+            .ok_or_else(|| DbError::InvalidInput("Clip no longer available.".into()))
     }
 
     pub fn set_cover_frame(&self, clip_id: &str, cover_frame_ms: i64) -> Result<bool, DbError> {
@@ -1252,6 +1280,21 @@ impl Database {
         Ok(updated > 0)
     }
 
+    pub fn trash_clips(&self, ids: &[String], at: i64) -> Result<Vec<String>, DbError> {
+        self.with_immediate_tx(|| {
+            let mut changed = Vec::new();
+            let mut statement = self.conn.prepare_cached(
+                "UPDATE clips SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            )?;
+            for id in ids {
+                if statement.execute(params![at, id])? == 1 {
+                    changed.push(id.clone());
+                }
+            }
+            Ok(changed)
+        })
+    }
+
     pub fn restore_clip(&self, clip_id: &str) -> Result<bool, DbError> {
         let updated = self.conn.execute(
             "UPDATE clips SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
@@ -1482,35 +1525,65 @@ impl Database {
             .map_err(DbError::from)
     }
 
-    pub fn upsert_transcript(&self, record: &TranscriptRecord) -> Result<(), DbError> {
+    pub fn save_edit_snapshot(
+        &self,
+        clip_id: &str,
+        expected_path: &str,
+        edit: Option<&ClipEditRecord>,
+        transcript: Option<&TranscriptRecord>,
+    ) -> Result<(), DbError> {
         self.with_immediate_tx(|| {
-            self.conn.execute(
-                "INSERT INTO transcripts (clip_id, segments_json, full_text, updated_at)
+            if !self
+                .get_clip(clip_id)?
+                .is_some_and(|clip| clip.deleted_at.is_none() && clip.file_path == expected_path)
+                || edit.is_some_and(|e| e.clip_id != clip_id)
+                || transcript.is_some_and(|t| t.clip_id != clip_id)
+            {
+                return Err(DbError::InvalidInput(
+                    "Clip changed. Reopen it before saving.".into(),
+                ));
+            }
+            if let Some(edit) = edit {
+                self.upsert_clip_edit(edit)?;
+            }
+            if let Some(tr) = transcript {
+                self.write_transcript(tr)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn upsert_transcript(&self, record: &TranscriptRecord) -> Result<(), DbError> {
+        self.with_immediate_tx(|| self.write_transcript(record))
+    }
+
+    fn write_transcript(&self, record: &TranscriptRecord) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO transcripts (clip_id, segments_json, full_text, updated_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(clip_id) DO UPDATE SET
                     segments_json = excluded.segments_json,
                     full_text = excluded.full_text,
                     updated_at = excluded.updated_at",
-                params![
-                    record.clip_id,
-                    record.segments_json,
-                    record.full_text,
-                    record.updated_at,
-                ],
-            )?;
+            params![
+                record.clip_id,
+                record.segments_json,
+                record.full_text,
+                record.updated_at,
+            ],
+        )?;
+        self.conn.execute(
+            "DELETE FROM transcripts_fts WHERE clip_id = ?1 AND source_kind = 'transcript'",
+            params![record.clip_id],
+        )?;
+        if !record.full_text.trim().is_empty() {
             self.conn.execute(
-                "DELETE FROM transcripts_fts WHERE clip_id = ?1 AND source_kind = 'transcript'",
-                params![record.clip_id],
-            )?;
-            if !record.full_text.trim().is_empty() {
-                self.conn.execute(
-                    "INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
+                "INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
                      VALUES (?1, 'transcript', ?1, ?2)",
-                    params![record.clip_id, record.full_text],
-                )?;
-            }
-            Ok(())
-        })
+                params![record.clip_id, record.full_text],
+            )?;
+        }
+        Ok(())
     }
 
     /// Searches indexed transcripts & bookmark notes safely (never crashes on FTS5 punctuation
@@ -2252,6 +2325,105 @@ mod tests {
             tracks_json: r#"[{"index":0,"role":"game","label":"Game"}]"#.into(),
             health_json: r#"{"dropped_frames":0,"avg_fps":60.0}"#.into(),
         }
+    }
+
+    #[test]
+    fn active_pages_skip_trash_and_keep_earlier_rows_with_identical_timestamps() {
+        let db = Database::open_in_memory().unwrap();
+        let mut rows = Vec::new();
+        let mut input = sample_clip();
+        for i in 0..540 {
+            input.file_path = format!("C:/clips/replay{i}.mp4");
+            input.created_at = 100 + (i % 2);
+            rows.push(db.insert_clip(&input).unwrap());
+        }
+        let gone = rows.remove(7);
+        assert!(db.soft_delete_clip(&gone.id, 123).unwrap());
+        rows.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        let first = db.active_clip_page(None, 256).unwrap();
+        assert_eq!(first, rows[..256]);
+        let tail = first.last().unwrap();
+        input.created_at += 1;
+        input.file_path = "C:/clips/just-saved.mp4".into();
+        db.insert_clip(&input).unwrap();
+        let second = db
+            .active_clip_page(Some((tail.created_at, &tail.id)), 256)
+            .unwrap();
+        assert_eq!(second, rows[256..512]);
+        let tail = second.last().unwrap();
+        assert_eq!(
+            db.active_clip_page(Some((tail.created_at, &tail.id)), 256)
+                .unwrap(),
+            rows[512..]
+        );
+        assert_eq!(db.active_clip_page(None, u32::MAX).unwrap().len(), 512);
+    }
+
+    #[test]
+    fn batch_deletion_counts_each_change_once_and_rolls_back_on_storage_errors() {
+        let db = Database::open_in_memory().unwrap();
+        let one = db.insert_clip(&sample_clip()).unwrap().id;
+        let two = db
+            .insert_clip(&NewClip {
+                file_path: "C:/clips/second.mp4".into(),
+                ..sample_clip()
+            })
+            .unwrap()
+            .id;
+        db.conn.execute_batch("CREATE TRIGGER reject_delete BEFORE UPDATE OF deleted_at ON clips
+            WHEN OLD.file_path LIKE '%second.mp4' BEGIN SELECT RAISE(ABORT,'storage unavailable'); END;").unwrap();
+        assert!(db.trash_clips(&[one.clone(), two.clone()], 123).is_err());
+        assert!(db.list_trashed_clips().unwrap().is_empty());
+        db.conn.execute_batch("DROP TRIGGER reject_delete").unwrap();
+        assert!(db.toggle_favorite(&one).unwrap());
+        assert_eq!(
+            db.trash_clips(&[one.clone(), "absent".into(), one.clone()], 124)
+                .unwrap(),
+            vec![one.clone()]
+        );
+        assert!(db.toggle_favorite(&one).is_err());
+        assert_eq!(db.trash_clips(&[one, two.clone()], 125).unwrap(), vec![two]);
+    }
+
+    #[test]
+    fn snapshot_rolls_back_both_halves_and_rejects_relinked_or_trashed_media() {
+        let db = Database::open_in_memory().unwrap();
+        let clip = db.insert_clip(&sample_clip()).unwrap();
+        let edit = ClipEditRecord {
+            clip_id: clip.id.clone(),
+            trim_start_ms: 350,
+            trim_end_ms: Some(7000),
+            middle_cuts_json: "[]".into(),
+            track_settings_json: "{}".into(),
+            crop_json: "{}".into(),
+            updated_at: 20,
+        };
+        let captions = TranscriptRecord {
+            clip_id: clip.id.clone(),
+            segments_json: "[]".into(),
+            full_text: "sample".into(),
+            updated_at: 20,
+        };
+        let save = |path: &str| db.save_edit_snapshot(&clip.id, path, Some(&edit), Some(&captions));
+        assert!(save("C:/clips/relinked.mp4").is_err());
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER full_disk BEFORE INSERT ON transcripts
+            BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert!(save(&clip.file_path).is_err());
+        assert!(db.get_clip_edit(&clip.id).unwrap().is_none());
+        assert!(db.get_transcript(&clip.id).unwrap().is_none());
+        db.conn.execute_batch("DROP TRIGGER full_disk").unwrap();
+        save(&clip.file_path).unwrap();
+        assert_eq!(db.get_clip_edit(&clip.id).unwrap().as_ref(), Some(&edit));
+        assert_eq!(
+            db.get_transcript(&clip.id).unwrap().as_ref(),
+            Some(&captions)
+        );
+        assert!(db.soft_delete_clip(&clip.id, 40).unwrap());
+        assert!(save(&clip.file_path).is_err());
     }
 
     #[test]

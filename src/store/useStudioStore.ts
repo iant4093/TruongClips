@@ -1,3 +1,4 @@
+import { navigate } from '../lib/editDrafts';
 import { create } from 'zustand';
 import {
   buildBaselineWatermark,
@@ -101,6 +102,31 @@ interface StudioState {
 
 let daemonReqSeq = 0;
 let libraryReqSeq = 0;
+let exportsSeq = 0;
+// A paged refresh can cross a user action. Keep newer confirmed row
+// changes when merging a response that started before the action.
+function reconcileClips(rows: ClipRecord[], before: ClipRecord[], current: ClipRecord[]) {
+  if (before === current) return rows;
+  const original = new Map(before.map((c) => [c.id, c]));
+  const now = new Map(current.map((c) => [c.id, c]));
+  // Trashing and restoring clips can complete after the snapshot was read.
+  const fetched = new Set(rows.map((c) => c.id));
+  const added = current.filter((c) => !original.has(c.id) && !fetched.has(c.id));
+  return added.concat(
+    rows
+      .filter((c) => !original.has(c.id) || now.has(c.id))
+      .map((c) => {
+        const old = original.get(c.id),
+          latest = now.get(c.id);
+        if (!old || !latest || old === latest) return c;
+        return {
+          ...c,
+          is_favorite: old.is_favorite === latest.is_favorite ? c.is_favorite : latest.is_favorite,
+          title: old.title === latest.title ? c.title : latest.title,
+        };
+      }),
+  );
+}
 let configReqSeq = 0;
 let deferredLibraryRefresh = false;
 let uiTriggerSavesInFlight = 0;
@@ -136,41 +162,46 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   loading: false,
 
   setActiveView: (view) =>
-    set((s) => ({
-      activeView: view,
-      // When leaving the Clips grid, drop visit-only New highlights for clips already seen.
-      highlightedNewClipIds:
-        s.activeView === 'library' && view !== 'library'
-          ? s.highlightedNewClipIds.filter((id) => s.unseenClipIds.includes(id))
-          : s.highlightedNewClipIds,
-    })),
+    navigate(() =>
+      set((s) => ({
+        activeView: view,
+        // When leaving the Clips grid, drop visit-only New highlights for clips already seen.
+        highlightedNewClipIds:
+          s.activeView === 'library' && view !== 'library'
+            ? s.highlightedNewClipIds.filter((id) => s.unseenClipIds.includes(id))
+            : s.highlightedNewClipIds,
+      })),
+    ),
 
   showLibrary: (scope) =>
-    set((s) => ({
-      activeView: 'library',
-      libraryScope: scope,
-      highlightedNewClipIds:
-        s.activeView === 'library' && s.libraryScope !== scope
-          ? s.highlightedNewClipIds.filter((id) => s.unseenClipIds.includes(id))
-          : s.highlightedNewClipIds,
-    })),
+    navigate(() =>
+      set((s) => ({
+        activeView: 'library',
+        libraryScope: scope,
+        highlightedNewClipIds:
+          s.activeView === 'library' && s.libraryScope !== scope
+            ? s.highlightedNewClipIds.filter((id) => s.unseenClipIds.includes(id))
+            : s.highlightedNewClipIds,
+      })),
+    ),
 
-  openClipInEditor: (clipId) => {
-    if (get().daemonConnected && get().config?.ai.wake_word_enabled) {
-      void api.captureControl('protect', clipId).catch(() => {});
-    }
-    get().markClipsSeen([clipId]);
-    set((s) => ({
-      selectedClipId: clipId,
-      activeView: 'editor',
-      highlightedNewClipIds: s.highlightedNewClipIds.filter(
-        (id) => id !== clipId && s.unseenClipIds.includes(id),
-      ),
-    }));
-    if (api.isTauriRuntime()) {
-      void api.markClipWatched(clipId).catch(() => {});
-    }
-  },
+  openClipInEditor: (clipId) =>
+    navigate(() => {
+      if (get().daemonConnected && get().config?.ai.wake_word_enabled) {
+        void api.captureControl('protect', clipId).catch(() => {});
+      }
+      get().markClipsSeen([clipId]);
+      set((s) => ({
+        selectedClipId: clipId,
+        activeView: 'editor',
+        highlightedNewClipIds: s.highlightedNewClipIds.filter(
+          (id) => id !== clipId && s.unseenClipIds.includes(id),
+        ),
+      }));
+      if (api.isTauriRuntime()) {
+        void api.markClipWatched(clipId).catch(() => {});
+      }
+    }),
 
   markClipsSeen: (clipIds) => {
     if (clipIds.length === 0) return;
@@ -198,6 +229,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   hydrate: async () => {
     const dSeq = ++daemonReqSeq;
     const lSeq = ++libraryReqSeq;
+    const { clips: before, trashedClips: beforeTrash } = get();
     const cSeq = ++configReqSeq;
     set({ loading: true });
     try {
@@ -205,12 +237,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         api.getAppInfo(),
         api.getDaemonStatus(),
         api.getConfig(),
-        api.listClips(false),
+        api.listClips(false, () => lSeq === libraryReqSeq),
         api.listTrashedClips(),
         api.listCollections(),
         api.listTags(),
-        api.storageBreakdown(),
-        api.listExportJobs(),
         api.listMonitors(),
         api.listAudioDevices(),
         api.detectCompetingRecorders(),
@@ -233,7 +263,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           patch.daemonConnected = false;
           patch.daemonError = String(results[1].reason);
         }
-        if (results[11].status === 'fulfilled') patch.competingRecorders = results[11].value;
+        if (results[9].status === 'fulfilled') patch.competingRecorders = results[9].value;
       }
 
       if (cSeq === configReqSeq) {
@@ -243,7 +273,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
       if (lSeq === libraryReqSeq) {
         if (results[3].status === 'fulfilled') {
-          const loadedClips = results[3].value;
+          const loadedClips = reconcileClips(results[3].value, before, get().clips);
           patch.clips = loadedClips;
           let watermark = loadSeenWatermark();
           if (!watermark) {
@@ -257,17 +287,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           failures.push('clips');
         }
 
-        if (results[4].status === 'fulfilled') patch.trashedClips = results[4].value;
+        if (results[4].status === 'fulfilled')
+          patch.trashedClips = reconcileClips(results[4].value, beforeTrash, get().trashedClips);
         if (results[5].status === 'fulfilled') patch.collections = results[5].value;
         if (results[6].status === 'fulfilled') patch.tags = results[6].value;
-        if (results[7].status === 'fulfilled') patch.storage = results[7].value;
-        if (results[8].status === 'fulfilled') patch.exportJobs = results[8].value;
       }
 
-      if (results[9].status === 'fulfilled') patch.monitors = results[9].value;
-      if (results[10].status === 'fulfilled') patch.audioDevices = results[10].value;
-      if (results[12].status === 'fulfilled') patch.macPermissions = results[12].value;
-      if (results[13].status === 'fulfilled') patch.whisperModels = results[13].value;
+      if (results[7].status === 'fulfilled') patch.monitors = results[7].value;
+      if (results[8].status === 'fulfilled') patch.audioDevices = results[8].value;
+      if (results[10].status === 'fulfilled') patch.macPermissions = results[10].value;
+      if (results[11].status === 'fulfilled') patch.whisperModels = results[11].value;
 
       set(patch);
 
@@ -280,28 +309,29 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   refreshExports: async () => {
-    try {
-      const exportJobs = await api.listExportJobs();
-      set({ exportJobs });
-    } catch {
-      // A temporary lock is retried by the next normal library refresh.
-    }
+    if (get().activeView !== 'exports') return;
+    const seq = ++exportsSeq;
+    const [jobs, totals] = await Promise.allSettled([api.listExportJobs(), api.storageBreakdown()]);
+    if (seq !== exportsSeq) return;
+    set({
+      ...(jobs.status === 'fulfilled' ? { exportJobs: jobs.value } : {}),
+      ...(totals.status === 'fulfilled' ? { storage: totals.value } : {}),
+    });
   },
 
   refreshLibrary: async () => {
     const seq = ++libraryReqSeq;
+    const { clips: before, trashedClips: beforeTrash } = get();
     const results = await Promise.allSettled([
-      api.listClips(false),
+      api.listClips(false, () => seq === libraryReqSeq),
       api.listTrashedClips(),
       api.listCollections(),
       api.listTags(),
-      api.storageBreakdown(),
-      api.listExportJobs(),
     ]);
     if (seq !== libraryReqSeq) return;
     const patch: Partial<StudioState> = {};
     if (results[0].status === 'fulfilled') {
-      const loadedClips = results[0].value;
+      const loadedClips = reconcileClips(results[0].value, before, get().clips);
       patch.clips = loadedClips;
       let watermark = loadSeenWatermark();
       if (!watermark) {
@@ -316,7 +346,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       patch.unseenClipIds = unseen;
       patch.highlightedNewClipIds = mergedHighlights;
     }
-    if (results[1].status === 'fulfilled') patch.trashedClips = results[1].value;
+    if (results[1].status === 'fulfilled')
+      patch.trashedClips = reconcileClips(results[1].value, beforeTrash, get().trashedClips);
     if (results[2].status === 'fulfilled') {
       patch.collections = results[2].value;
       const scope = get().libraryScope;
@@ -325,9 +356,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
     }
     if (results[3].status === 'fulfilled') patch.tags = results[3].value;
-    if (results[4].status === 'fulfilled') patch.storage = results[4].value;
-    if (results[5].status === 'fulfilled') patch.exportJobs = results[5].value;
     set(patch);
+    if (get().activeView === 'exports') void get().refreshExports();
   },
 
   removeClipsLocally: (clipIds) => {
@@ -354,7 +384,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }));
     if (!api.isTauriRuntime()) return;
     try {
-      await api.renameClip(clipId, cleaned);
+      if (!(await api.renameClip(clipId, cleaned))) throw new Error('Clip no longer available.');
     } catch (err) {
       get().pushToast('error', `Could not rename clip: ${String(err)}`);
       await get().refreshLibrary();

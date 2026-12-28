@@ -105,7 +105,10 @@ function editor(generate: (payload: Record<string, unknown>) => unknown, read?: 
       saved = segments as typeof saved;
       return null;
     },
-    save_clip_edit: () => null,
+    save_clip_edit: ({ segments }) => {
+      if (segments) saved = segments as typeof saved;
+      return null;
+    },
     set_auto_update_busy: () => null,
     set_caption_model: () => null,
     cancel_captions: () => true,
@@ -438,8 +441,11 @@ it('separates apply, retry and shortcut testing from draft changes', async () =>
     useStudioStore.setState({ daemonStatus: { ...status, shortcut_test: [9000, 'Alt+F10'] } }),
   );
   expect(screen.getByText('Alt+F10 detected')).toBeInTheDocument();
-  fireEvent.click(button('End test'));
+  await waitFor(() =>
+    expect(calls).toContainEqual(['capture_control', { action: 'end_test_keys', id: null }]),
+  );
   act(() => useStudioStore.setState({ daemonStatus: status }));
+  expect(screen.getByText(/Alt\+F10 detected · No action/)).toBeInTheDocument();
   await waitFor(() => expect(button('Alt+F10')).toBeEnabled());
   fireEvent.click(button('Alt+F10'));
   fireEvent.keyDown(window, { key: 'F5', code: 'F5', altKey: true });
@@ -554,4 +560,125 @@ it('shows a closed recording track independently of a camera reconnected for rep
   expect(screen.getByText('Camera track ended')).toBeInTheDocument();
   expect(screen.getByText('Camera on')).toBeInTheDocument();
   expect(screen.queryByText('Camera enabled')).toBeNull();
+});
+
+it('never opens a neighbor while an editor deep link is missing or in Trash', async () => {
+  useStudioStore.setState({
+    selectedClipId: 'requested',
+    clips: [clip, { ...clip, id: 'requested', deleted_at: 2 }],
+  });
+  const { calls, view } = editor(() => []);
+  expect(screen.getByText('Clip unavailable')).toBeInTheDocument();
+  expect(view.container.querySelector('video')).toBeNull();
+  expect(calls.some(([cmd]) => cmd === 'open_clip_media' || cmd === 'get_clip_edit')).toBe(false);
+  act(() => useStudioStore.setState({ clips: [clip, { ...clip, id: 'requested' }] }));
+  await screen.findByDisplayValue('Corrected');
+  expect(calls.filter(([cmd]) => cmd === 'open_clip_media')).toEqual([
+    ['open_clip_media', expect.objectContaining({ clipId: 'requested' })],
+  ]);
+  act(() => useStudioStore.getState().removeClipsLocally(['requested']));
+  expect(screen.getByText('Clip unavailable')).toBeInTheDocument();
+  expect(view.container.querySelector('video')).toBeNull();
+  expect(
+    calls.some(
+      ([cmd, args]) => cmd === 'release_media' && JSON.stringify(args).includes('test-requested'),
+    ),
+  ).toBe(true);
+});
+
+it('keeps the current edit when saving fails during navigation, then retries the same snapshot', async () => {
+  useStudioStore.setState({ activeView: 'editor' });
+  const write = vi.spyOn(api, 'saveClipEdit').mockRejectedValue(new Error('disk full'));
+  const { calls } = editor(() => []);
+  const input = await screen.findByDisplayValue('Corrected');
+  fireEvent.keyDown(window, { key: 'i' });
+  fireEvent.click(button('Cut 2.5s'));
+  fireEvent.change(input, { target: { value: 'Follow the trim' } });
+  act(() => useStudioStore.getState().setActiveView('library'));
+  const stay = await screen.findByRole('button', { name: 'Stay' });
+  expect(useStudioStore.getState().activeView).toBe('editor');
+  expect(write).toHaveBeenCalledWith(
+    'one',
+    expect.objectContaining({ middle_cuts: expect.any(Array) }),
+    'original',
+    expect.arrayContaining([expect.objectContaining({ text: 'Follow the trim' })]),
+  );
+  fireEvent.click(stay);
+  expect(screen.getByDisplayValue('Follow the trim')).toBeInTheDocument();
+  act(() => useStudioStore.getState().openClipInEditor('two'));
+  expect(useStudioStore.getState().selectedClipId).toBe('one');
+  write.mockRestore();
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+  await waitFor(() => expect(useStudioStore.getState().selectedClipId).toBe('two'));
+  expect(calls.some(([cmd]) => cmd === 'save_clip_edit')).toBe(true);
+  expect(Object.keys(localStorage).filter((k) => k.startsWith('truongclips.draft.'))).toHaveLength(
+    0,
+  );
+});
+
+it('recovers a failed caption save on remount and only discards it on request', async () => {
+  useStudioStore.setState({ activeView: 'editor' });
+  const save = vi.spyOn(api, 'saveTranscript').mockRejectedValue(new Error('read only'));
+  const { view } = editor(() => []);
+  fireEvent.change(await screen.findByDisplayValue('Corrected'), {
+    target: { value: 'Keep this line' },
+  });
+  view.unmount();
+  await waitFor(() => expect(save).toHaveBeenCalled());
+  expect(Object.keys(localStorage).some((k) => k.startsWith('truongclips.draft.'))).toBe(true);
+  const reopened = render(<EditorView />);
+  await screen.findByDisplayValue('Keep this line');
+  act(() => useStudioStore.getState().showLibrary('all'));
+  fireEvent.click(await screen.findByRole('button', { name: 'Discard' }));
+  expect(useStudioStore.getState().activeView).toBe('library');
+  reopened.unmount();
+  expect(Object.keys(localStorage).filter((k) => k.startsWith('truongclips.draft.'))).toHaveLength(
+    0,
+  );
+  render(<EditorView />);
+  await screen.findByDisplayValue('Corrected');
+});
+
+it('does not restore edits for the same clip ID and size after file replacement', async () => {
+  const key = 'truongclips.draft.1/one/old-revision';
+  localStorage.setItem(
+    key,
+    JSON.stringify({ id: 'one', revision: 'old-revision', captions: [line('Wrong version')] }),
+  );
+  editor(() => []);
+  await screen.findByDisplayValue('Corrected');
+  expect(screen.queryByDisplayValue('Wrong version')).toBeNull();
+  expect(localStorage.getItem(key)).not.toBeNull();
+});
+
+it('closes an abandoned media request that resolves after switching clips', async () => {
+  let open!: (t: api.PlaybackTicket) => void;
+  vi.spyOn(api, 'openClipMedia').mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        open = resolve;
+      }),
+  );
+  const { calls, view } = editor(() => []);
+  act(() =>
+    useStudioStore.setState({ selectedClipId: 'two', clips: [clip, { ...clip, id: 'two' }] }),
+  );
+  await screen.findByDisplayValue('Corrected');
+  await act(async () => open({ token: 'unused', revision: 'original', stream: null }));
+  expect(calls).toContainEqual(['release_media', { tokens: ['unused'] }]);
+  expect(view.container.querySelector('video')?.src).toContain('test-two');
+});
+
+it('allows a cut edge to move a frame at a time and retains keyboard focus', async () => {
+  editor(() => []);
+  await screen.findByDisplayValue('Corrected');
+  fireEvent.click(button('Cut 2.5s'));
+  const end = screen.getByRole('slider', { name: 'Adjust cut 1 end' });
+  expect(end.tabIndex).toBe(0);
+  end.focus();
+  const before = Number(end.getAttribute('aria-valuenow'));
+  fireEvent.keyDown(end, { key: 'ArrowRight' });
+  expect(Number(end.getAttribute('aria-valuenow'))).toBe(before + 17);
+  expect(end).toHaveFocus();
+  expect(end.getAttribute('aria-valuetext')).toMatch(/\d:\d\d\.\d{3}/);
 });

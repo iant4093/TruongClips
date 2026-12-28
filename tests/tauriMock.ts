@@ -15,6 +15,14 @@ type Handler = (args: Record<string, unknown>) => unknown;
 
 /** Commands every app shares, answered the way a fresh install would. */
 const SHARED: Record<string, Handler> = {
+  open_clip_media: ({ clipId }) => ({
+    token: 'test-' + clipId,
+    revision: 'original',
+    stream: null,
+    peaks: null,
+    compact_audio: true,
+  }),
+  release_media: () => null,
   settings_all: () => ({}),
   settings_set: () => null,
   get_theme: () => null,

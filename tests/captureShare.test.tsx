@@ -241,7 +241,10 @@ it('does not overwrite a clipboard changed while exporting', async () => {
     enqueue_and_run_export: () => ({ status: 'completed' }),
   });
   render(<QuickShareHost />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Copy for Discord' }));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Copy for Discord' })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
   expect(await screen.findByText(/replace the current clipboard/)).toBeInTheDocument();
   expect(calls.some(([n]) => n === 'copy_file_to_clipboard')).toBe(false);
 });
@@ -270,7 +273,10 @@ it('minimizes one share, cancels that request and immediately permits a fresh ex
     copy_file_to_clipboard: () => undefined,
   });
   render(<QuickShareHost />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Copy for Discord' }));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Copy for Discord' })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
   await waitFor(() => expect(attempts).toBe(1));
   fireEvent.click(await screen.findByRole('button', { name: 'Minimize' }));
   act(() => useStudioStore.setState({ activeView: 'live', clips: [{ ...clip }] }));
@@ -409,7 +415,10 @@ it('discards an export that was moved or overwritten instead of retrying the sta
     list_export_jobs: () => [],
   });
   render(<QuickShareHost />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Copy for Discord' }));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Copy for Discord' })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
   expect(await screen.findByText(/changed or is missing/)).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Copy again' })).not.toBeInTheDocument();
   expect(jobs).toBe(1);
@@ -438,15 +447,40 @@ it('previews once and offers the first clipboard copy with an accurate label', a
   const calls = mockCommands({
     get_clip_edit: () => null,
     discord_copy_path: () => '/exports/review.mp4',
-    enqueue_and_run_export: () => ({ status: 'completed' }),
+    clipboard_revision: () => 22,
+    keep_share_preview: () => ({
+      status: 'completed',
+      output_path: '/exports/review.mp4',
+      stamp: 'kept',
+    }),
+    enqueue_and_run_export: () => ({
+      status: 'completed',
+      output_path: '',
+      playback: { token: 'temp', stream: null },
+    }),
     copy_file_to_clipboard: () => {},
   });
   render(<QuickShareHost />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Preview export' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Render preview' }));
   await screen.findByRole('button', { name: 'Back' });
+  expect(calls.find(([name]) => name === 'enqueue_and_run_export')?.[1]).toMatchObject({
+    previewOnly: true,
+    quickShare: true,
+    outputPath: '',
+    sourceRevision: 'original',
+  });
+  expect(calls.some(([name]) => name === 'discord_copy_path')).toBe(false);
+  expect(screen.queryByRole('button', { name: 'Show file' })).toBeNull();
   expect(calls.some(([name]) => name === 'copy_file_to_clipboard')).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
   expect(await screen.findByText('Copied to clipboard')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Copy again' })).toBeEnabled();
   expect(calls.filter(([name]) => name === 'enqueue_and_run_export')).toHaveLength(1);
+  expect(calls).toContainEqual([
+    'keep_share_preview',
+    { token: 'temp', outputPath: '/exports/review.mp4' },
+  ]);
+  expect(screen.getByRole('button', { name: 'Show file' })).toBeEnabled();
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+  await waitFor(() => expect(calls).toContainEqual(['release_media', { tokens: ['temp'] }]));
 });

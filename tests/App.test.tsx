@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The shared update card listens for download progress; there is no app backend in these tests.
@@ -7,6 +7,8 @@ vi.mock('@tauri-apps/api/event', () => ({
   emit: vi.fn().mockResolvedValue(undefined),
 }));
 import App from '../src/App';
+import { mockCommands, resetTauriMock } from './tauriMock';
+import { mockConvertFileSrc } from '@tauri-apps/api/mocks';
 import * as api from '../src/lib/tauri';
 import { useStudioStore } from '../src/store/useStudioStore';
 
@@ -158,8 +160,16 @@ describe('TruongClips Studio Shell', () => {
     const refreshLibrary = vi.fn(() => new Promise<void>(() => {}));
     const pushToast = vi.fn();
     useStudioStore.setState({ clips: [sampleClip], refreshLibrary, pushToast });
+    mockConvertFileSrc('windows');
+    mockCommands({
+      get_clip_edit: () => null,
+      list_bookmarks: () => [],
+      list_custom_caption_fonts: () => [],
+      get_transcript: () => null,
+      clip_thumbnail: () => null,
+      set_auto_update_busy: () => null,
+    });
     const view = render(<App />);
-    const runtime = vi.spyOn(api, 'isTauriRuntime');
     const path = vi.spyOn(api, 'discordCopyPath');
     const revision = vi.spyOn(api, 'clipboardRevision').mockResolvedValue(14);
     const jobs = vi.spyOn(api, 'listExportJobs').mockResolvedValue([]);
@@ -169,7 +179,10 @@ describe('TruongClips Studio Shell', () => {
     try {
       fireEvent.click(screen.getByText('Valorant', { selector: 'strong' }));
       await screen.findByText('Discord 10 MB');
-      runtime.mockReturnValue(true);
+      const actions = within(view.container.querySelector<HTMLElement>('.editor-export-footer')!);
+      await waitFor(() =>
+        expect(actions.getByRole('button', { name: 'Copy for Discord' })).toBeEnabled(),
+      );
       path.mockResolvedValue('C:/Discord.mp4');
       copy.mockRejectedValueOnce(new Error('Busy clipboard')).mockResolvedValue(undefined);
       let stop!: () => void;
@@ -196,25 +209,27 @@ describe('TruongClips Studio Shell', () => {
         return true;
       });
       fireEvent.click(screen.getByText('Discord 10 MB'));
-      fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
-      fireEvent.click(await screen.findByRole('button', { name: 'Cancel export' }));
+      fireEvent.click(actions.getByRole('button', { name: 'Copy for Discord' }));
+      fireEvent.click(await actions.findByRole('button', { name: 'Cancel export' }));
       await waitFor(() =>
-        expect(screen.getByRole('button', { name: 'Export Clip' })).toBeEnabled(),
+        expect(actions.getByRole('button', { name: 'Export Clip' })).toBeEnabled(),
       );
       expect(cancel).toHaveBeenCalledWith(encode.mock.calls[0][0]);
       expect(copy).not.toHaveBeenCalled();
-      expect(jobs).toHaveBeenCalledOnce();
+      expect(jobs).not.toHaveBeenCalled();
       expect(refreshLibrary).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole('button', { name: 'Copy for Discord' }));
+      fireEvent.click(actions.getByRole('button', { name: 'Copy for Discord' }));
       await waitFor(() => expect(copy).toHaveBeenCalledWith('C:/Discord.mp4', 14));
-      fireEvent.click(await screen.findByRole('button', { name: 'Retry clipboard copy' }));
+      fireEvent.click(await actions.findByRole('button', { name: 'Retry clipboard copy' }));
       await waitFor(() => expect(copy).toHaveBeenCalledTimes(2));
       expect(encode).toHaveBeenCalledTimes(2);
       expect(encode.mock.calls[1][0]).not.toBe(encode.mock.calls[0][0]);
-      expect(screen.getByRole('button', { name: 'Export Clip' })).toBeEnabled();
+      expect(actions.getByRole('button', { name: 'Export Clip' })).toBeEnabled();
     } finally {
-      for (const spy of [runtime, path, copy, encode, cancel, revision, jobs]) spy.mockRestore();
+      for (const spy of [path, copy, encode, cancel, revision, jobs]) spy.mockRestore();
       view.unmount();
+      await resetTauriMock();
+      Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
       useStudioStore.setState(previous, true);
     }
   });

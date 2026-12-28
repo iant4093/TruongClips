@@ -848,30 +848,128 @@ fn camera_for_export(
     verified_camera(clip)
 }
 
+fn active_clip(st: &AppState, clip_id: &str) -> Result<ClipRecord, String> {
+    st.db()
+        .lock()
+        .map_err(|_| "Library busy")?
+        .get_clip(clip_id)
+        .map_err(|e| e.to_string())?
+        .filter(|c| c.deleted_at.is_none())
+        .ok_or_else(|| "This clip is no longer in the library.".into())
+}
+
+#[derive(Serialize)]
+pub struct ClipMedia {
+    #[serde(flatten)]
+    ticket: crate::playback::Ticket,
+    peaks: Option<Vec<f32>>,
+    compact_audio: bool,
+}
+
 #[tauri::command]
-pub async fn facecam_source(app: AppHandle, clip_id: String) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        let clip = st
-            .db()
-            .lock()
-            .map_err(|_| "DB busy")?
-            .get_clip(&clip_id)
-            .map_err(|e| e.to_string())?
-            .ok_or("Clip unavailable.")?;
+pub async fn open_clip_media(
+    app: AppHandle,
+    clip_id: String,
+    expected_path: String,
+    editor: bool,
+) -> Result<ClipMedia, String> {
+    let prep = app.clone();
+    let id = clip_id.clone();
+    let requested = expected_path.clone();
+    let (file, mime, peaks, compact_audio, duration_ms) = tokio::task::spawn_blocking(move || {
+        let st = prep.state::<AppState>();
+        let clip = active_clip(&st, &id)?;
+        if clip.file_path != requested {
+            return Err("This clip moved. Refresh your library.".to_string());
+        }
+        let path = validate_media_input_path(&clip.file_path)?;
+        if path_is_within_dir(&path, &canonical_data_dir(&st)) {
+            return Err("Invalid clip folder.".into());
+        }
+        let mime = match path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "mp4" | "m4v" => "video/mp4",
+            "mov" => "video/quicktime",
+            "webm" => "video/webm",
+            "mkv" => "video/x-matroska",
+            _ => return Err("Unsupported clip format.".into()),
+        };
+        let file = fs::File::open(&path).map_err(|e| e.to_string())?;
+        let (peaks, compact) = if editor {
+            let dir =
+                clip_audio_stems_dir(&canonical_cache_dir(&st), &id).ok_or("Invalid clip ID.")?;
+            verify_no_symlink_ancestors(&dir)?;
+            truongclips_media::ffmpeg::editor_audio_cache(&path, &dir, clip.duration_ms)
+        } else {
+            (None, false)
+        };
+        Ok((file, mime, peaks, compact, clip.duration_ms))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let st = app.state::<AppState>();
+    let ticket = st
+        .playback
+        .open(clip_id.clone(), file, mime, duration_ms, editor)
+        .await?;
+    if !active_clip(&st, &clip_id).is_ok_and(|clip| clip.file_path == expected_path) {
+        st.playback.close(&ticket.token);
+        return Err("This clip changed. Refresh your library.".into());
+    }
+    Ok(ClipMedia {
+        ticket,
+        peaks,
+        compact_audio,
+    })
+}
+
+#[tauri::command]
+pub fn release_media(state: State<'_, AppState>, tokens: Vec<String>) {
+    for token in tokens {
+        state.playback.close(&token);
+    }
+}
+
+#[tauri::command]
+pub async fn facecam_source(
+    app: AppHandle,
+    clip_id: String,
+) -> Result<Option<crate::playback::Ticket>, String> {
+    let prep = app.clone();
+    let id = clip_id.clone();
+    let file = tokio::task::spawn_blocking(move || {
+        let st = prep.state::<AppState>();
+        let clip = active_clip(&st, &id)?;
         let Some(source) = verified_camera(&clip)? else {
             return Ok(None);
         };
         if path_is_within_dir(&source.path, &canonical_data_dir(&st)) {
             return Err("Invalid camera folder.".into());
         }
-        app.asset_protocol_scope()
-            .allow_file(&source.path)
-            .map_err(|e| e.to_string())?;
-        Ok(Some(source.path.to_string_lossy().into_owned()))
+        fs::File::open(source.path)
+            .map(|file| Some((file, source.duration_ms, clip.file_path)))
+            .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    let Some((file, duration_ms, path)) = file else {
+        return Ok(None);
+    };
+    let st = app.state::<AppState>();
+    let ticket = st
+        .playback
+        .open(clip_id.clone(), file, "video/mp4", duration_ms, false)
+        .await?;
+    if !active_clip(&st, &clip_id).is_ok_and(|clip| clip.file_path == path) {
+        st.playback.close(&ticket.token);
+        return Err("This clip changed. Refresh your library.".into());
+    }
+    Ok(Some(ticket))
 }
 
 fn remove_camera_file(clip: &ClipRecord) -> Result<(), String> {
@@ -1620,9 +1718,6 @@ pub async fn update_config(
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app
-        .asset_protocol_scope()
-        .allow_directory(&resolved_out, true);
     let reload = ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
         &IpcRequest::ReloadConfig,
@@ -1708,17 +1803,6 @@ pub async fn import_portable_config(
     })
     .await
     .map_err(|e| e.to_string())??;
-    if verify_no_symlink_ancestors(&cfg.output_dir).is_ok() {
-        if let Ok(resolved_out) = resolve_path_with_existing_ancestor(&cfg.output_dir) {
-            let canon_data = canonical_data_dir(&state);
-            if !is_bare_filesystem_root(&resolved_out) && !paths_overlap(&resolved_out, &canon_data)
-            {
-                let _ = app
-                    .asset_protocol_scope()
-                    .allow_directory(&resolved_out, true);
-            }
-        }
-    }
     let _ = ipc_client::send_request_with_timeout(
         state.ipc_endpoint(),
         &IpcRequest::ReloadConfig,
@@ -2060,6 +2144,7 @@ fn match_missing_clips_in_folder(
 
 #[tauri::command]
 pub async fn check_missing_clips(
+    background: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<MissingClipsReport, String> {
@@ -2074,24 +2159,50 @@ pub async fn check_missing_clips(
     let app_clone = app.clone();
     tokio::task::spawn_blocking(move || {
         let st = app_clone.state::<AppState>();
-        let clips = {
-            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
-            db.list_clips(false).map_err(|e| e.to_string())?
+        // Drop the database lock between pages, before touching any drive.
+        // An explicit relink check can finish even if an editor is open.
+        let mut report = MissingClipsReport {
+            missing_count: 0,
+            missing_cameras: 0,
+            missing_clip_ids: Vec::new(),
+            sample_paths: Vec::new(),
         };
-        let missing = find_missing_clips_sync(clips);
-        let sample_paths = missing
-            .iter()
-            .take(5)
-            .map(|c| c.file_path.clone())
-            .collect();
-        let missing_cameras = missing.iter().filter(|c| camera_missing(c)).count();
-        let missing_clip_ids = missing.into_iter().map(|c| c.id).collect::<Vec<_>>();
-        Ok(MissingClipsReport {
-            missing_count: missing_clip_ids.len(),
-            missing_cameras,
-            missing_clip_ids,
-            sample_paths,
-        })
+        let mut before: Option<(i64, String)> = None;
+        const PAGE: u32 = 64;
+        loop {
+            if st.is_quiescing_or_shutting_down()
+                || (background.unwrap_or(false) && st.playback.is_editing())
+            {
+                return Err("Library check interrupted.".to_string());
+            }
+            let clips = st
+                .db()
+                .lock()
+                .map_err(|_| "DB poisoned".to_string())?
+                .active_clip_page(before.as_ref().map(|(at, id)| (*at, id.as_str())), PAGE)
+                .map_err(|e| e.to_string())?;
+            let complete = clips.len() < PAGE as usize;
+            before = clips.last().map(|last| (last.created_at, last.id.clone()));
+            for clip in clips {
+                let camera = camera_missing(&clip);
+                if !camera
+                    && fs::symlink_metadata(&clip.file_path)
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                {
+                    continue;
+                }
+                if report.sample_paths.len() < 5 {
+                    report.sample_paths.push(clip.file_path);
+                }
+                report.missing_clip_ids.push(clip.id);
+                report.missing_cameras += usize::from(camera);
+            }
+            if complete {
+                break;
+            }
+        }
+        report.missing_count = report.missing_clip_ids.len();
+        Ok(report)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2173,7 +2284,6 @@ pub async fn apply_relink_folder(
             .map(|v| v.drive_uuid);
 
         let mut relinked_count = 0usize;
-        let mut allowed_files: Vec<PathBuf> = Vec::with_capacity(matched.len());
         {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             for (clip, new_pb) in matched {
@@ -2195,13 +2305,8 @@ pub async fn apply_relink_folder(
                     .unwrap_or(false)
                 {
                     relinked_count += 1;
-                    allowed_files.push(new_pb);
+                    st.playback.revoke(&clip.id);
                 }
-            }
-        }
-        for path in allowed_files {
-            if let Ok(canon) = fs::canonicalize(&path) {
-                let _ = app_clone.asset_protocol_scope().allow_file(&canon);
             }
         }
         Ok(RelinkResult {
@@ -2214,14 +2319,21 @@ pub async fn apply_relink_folder(
 }
 
 #[tauri::command]
-pub fn list_clips(
+pub async fn list_clips(
     state: State<'_, AppState>,
     include_deleted: Option<bool>,
+    before: Option<(i64, String)>,
+    page_size: Option<u32>,
 ) -> Result<Vec<ClipRecord>, String> {
     let db = state
         .db()
         .lock()
         .map_err(|_| "Database mutex poisoned".to_string())?;
+    if let (Some(size), false) = (page_size, include_deleted.unwrap_or(false)) {
+        return db
+            .active_clip_page(before.as_ref().map(|(at, id)| (*at, id.as_str())), size)
+            .map_err(|e| e.to_string());
+    }
     db.list_clips(include_deleted.unwrap_or(false))
         .map_err(|e| e.to_string())
 }
@@ -2392,13 +2504,6 @@ pub async fn import_folder(
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
 
-    // Grant asset protocol scope strictly to each discovered video file (never sibling files).
-    for clip in &probed_clips {
-        let _ = app
-            .asset_protocol_scope()
-            .allow_file(Path::new(&clip.file_path));
-    }
-
     let new_found = probed_clips.len();
     let db_app = app.clone();
     let imported = tokio::task::spawn_blocking(move || {
@@ -2513,11 +2618,13 @@ pub fn toggle_favorite(
 }
 
 #[tauri::command]
-pub fn set_cover_frame(
+pub async fn set_cover_frame(
+    revision: String,
     state: State<'_, AppState>,
     clip_id: String,
     cover_frame_ms: i64,
 ) -> Result<bool, String> {
+    verify_edit_revision(&state, &clip_id, &revision)?;
     let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
     db.set_cover_frame(&clip_id, cover_frame_ms)
         .map_err(|e| e.to_string())
@@ -2546,9 +2653,41 @@ pub fn rename_clip(
 
 #[tauri::command]
 pub fn soft_delete_clip(state: State<'_, AppState>, clip_id: String) -> Result<bool, String> {
+    let _guard = state.try_lock_clip_op(&clip_id)?;
     let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    db.soft_delete_clip(&clip_id, Utc::now().timestamp())
-        .map_err(|e| e.to_string())
+    let deleted = db
+        .soft_delete_clip(&clip_id, Utc::now().timestamp())
+        .map_err(|e| e.to_string())?;
+    if deleted {
+        state.playback.revoke(&clip_id);
+    }
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub async fn trash_clips(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    // Do not move a clip out from under an in-progress trim or export.
+    let mut guards = Vec::new();
+    let mut available = Vec::new();
+    for id in ids {
+        if let Ok(guard) = state.try_lock_clip_op(&id) {
+            guards.push(guard);
+            available.push(id);
+        }
+    }
+    let changed = state
+        .db()
+        .lock()
+        .map_err(|_| "Library busy")?
+        .trash_clips(&available, Utc::now().timestamp())
+        .map_err(|e| e.to_string())?;
+    for id in &changed {
+        state.playback.revoke(id);
+    }
+    Ok(changed)
 }
 
 #[tauri::command]
@@ -3022,34 +3161,45 @@ pub fn list_cleanup_candidates(
 
 #[tauri::command]
 pub fn get_clip_edit(
-    app: AppHandle,
     state: State<'_, AppState>,
     clip_id: String,
 ) -> Result<Option<ClipEditRecord>, String> {
-    let (edit, clip_path) = {
-        let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-        let edit = db.get_clip_edit(&clip_id).map_err(|e| e.to_string())?;
-        let clip_path = db.get_clip(&clip_id).ok().flatten().map(|c| c.file_path);
-        (edit, clip_path)
-    };
-    // Ensure newly recorded or freshly imported clips are explicitly allowed by the Tauri asset
-    // protocol scope before the editor mounts `<video src={convertFileSrc(...)}>`.
-    if let Some(raw_path) = clip_path {
-        if let Ok(validated) = validate_media_input_path(&raw_path) {
-            let canon_data = canonical_data_dir(&state);
-            if !path_is_within_dir(&validated, &canon_data) {
-                let _ = app.asset_protocol_scope().allow_file(&validated);
-            }
-        }
+    state
+        .db()
+        .lock()
+        .map_err(|_| "DB poisoned".to_string())?
+        .get_clip_edit(&clip_id)
+        .map_err(|e| e.to_string())
+}
+
+fn verify_edit_revision(state: &AppState, id: &str, revision: &str) -> Result<String, String> {
+    verified_edit_source(state, id, revision).map(|(clip, _)| clip.file_path)
+}
+
+fn verified_edit_source(
+    state: &AppState,
+    id: &str,
+    revision: &str,
+) -> Result<(ClipRecord, PathBuf), String> {
+    let clip = active_clip(state, id)?;
+    let path = validate_media_input_path(&clip.file_path)?;
+    if path_is_within_dir(&path, &canonical_data_dir(state)) {
+        return Err("Invalid clip folder.".into());
     }
-    Ok(edit)
+    let identity = truongclips_core::media_revision::at(&path).map_err(|e| e.to_string())?;
+    if identity != revision {
+        return Err("The file changed. Reopen the clip before saving.".into());
+    }
+    Ok((clip, path))
 }
 
 #[tauri::command]
-pub fn save_clip_edit(
+pub async fn save_clip_edit(
     state: State<'_, AppState>,
     clip_id: String,
     edit: ClipEditPayload,
+    revision: String,
+    segments: Option<Vec<CaptionSegment>>,
 ) -> Result<ClipEditRecord, String> {
     let record = ClipEditRecord {
         clip_id,
@@ -3070,8 +3220,13 @@ pub fn save_clip_edit(
         crop_json: serde_json::to_string(&edit.crop).map_err(|e| e.to_string())?,
         updated_at: Utc::now().timestamp(),
     };
+    let path = verify_edit_revision(&state, &record.clip_id, &revision)?;
+    let transcript = segments
+        .map(|s| make_transcript(record.clip_id.clone(), s))
+        .transpose()?;
     let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    db.upsert_clip_edit(&record).map_err(|e| e.to_string())?;
+    db.save_edit_snapshot(&record.clip_id, &path, Some(&record), transcript.as_ref())
+        .map_err(|e| e.to_string())?;
     Ok(record)
 }
 
@@ -3108,35 +3263,12 @@ pub fn delete_bookmark(state: State<'_, AppState>, bookmark_id: String) -> Resul
     db.delete_bookmark(&bookmark_id).map_err(|e| e.to_string())
 }
 
-fn ensure_known_media_path(state: &AppState, canonical: &Path) -> Result<(), String> {
-    // Allow live buffer snapshots inside `data_dir/live_snapshots`
-    let snap_dir = state.cache_dir().join("live_snapshots");
-    if let Ok(canon_snap) = fs::canonicalize(&snap_dir) {
-        if path_is_within_dir(canonical, &canon_snap) {
-            return Ok(());
-        }
-    }
-    let norm = normalize_clip_path(canonical);
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    let matches = db
-        .find_clip_id_by_path(&norm)
-        .map_err(|e| e.to_string())?
-        .is_some();
-    if matches {
-        Ok(())
-    } else {
-        Err(
-            "Refusing to read media path that is not an indexed library clip or live snapshot."
-                .into(),
-        )
-    }
-}
-
 #[tauri::command]
 pub async fn grab_frame(
     app: AppHandle,
     state: State<'_, AppState>,
-    file_path: String,
+    clip_id: String,
+    revision: String,
     timestamp_ms: i64,
     output_path: String,
 ) -> Result<String, String> {
@@ -3145,8 +3277,7 @@ pub async fn grab_frame(
     let out_for_ret = output_path.clone();
     tokio::task::spawn_blocking(move || {
         let st = app.state::<AppState>();
-        let input = validate_media_input_path(&file_path)?;
-        ensure_known_media_path(&st, &input)?;
+        let (_, input) = verified_edit_source(&st, &clip_id, &revision)?;
         let output =
             validate_output_path(&output_path, &["png", "webp", "jpg", "jpeg"], st.home_dir())?;
         truongclips_media::extract_frame_grab_cancellable(
@@ -3256,6 +3387,12 @@ pub fn cancel_audio_preview(state: State<'_, AppState>, request_id: String) -> b
     state.audio_previews.cancel(&request_id)
 }
 
+#[derive(Serialize)]
+pub struct PreviewTrack {
+    track_index: u32,
+    key: String,
+}
+
 /// Extracts separate audio tracks into lightweight cached `.m4a` stems so the editor preview can
 /// play back the live multi-track audio mix (volumes, mutes, sync offset, spot-mutes, ducking).
 #[tauri::command]
@@ -3266,7 +3403,12 @@ pub async fn prepare_audio_preview_tracks(
     waveform: tauri::ipc::Channel<Vec<f32>>,
     request_id: String,
     mix_single: bool,
-) -> Result<Vec<truongclips_media::AudioPreviewStem>, String> {
+    token: String,
+) -> Result<Vec<PreviewTrack>, String> {
+    let (source, revision) = state
+        .playback
+        .for_clip(&token, &clip_id)
+        .ok_or("Player closed.")?;
     let request = state.audio_previews.register(request_id)?;
     let _bg_guard = state.try_lock_bg_op()?;
     let cancel_flag = request.flag.clone();
@@ -3289,9 +3431,16 @@ pub async fn prepare_audio_preview_tracks(
                 .ok_or_else(|| "Clip not found.".to_string())?
         };
         let orig = validate_media_input_path(&clip.file_path)?;
+        if !truongclips_core::media_revision::at(&orig).is_ok_and(|value| value == revision) {
+            return Err("The clip changed. Reopen it to load the audio.".into());
+        }
         let Some(dir) = clip_audio_stems_dir(&canonical_cache_dir(&st), &clip.id) else {
             return Err("Invalid clip ID.".into());
         };
+        verify_no_symlink_ancestors(&dir)?;
+        if clip.deleted_at.is_some() {
+            return Err("Clip removed.".into());
+        }
         Ok::<(ClipRecord, PathBuf, PathBuf), String>((clip, orig, dir))
     })
     .await
@@ -3320,7 +3469,7 @@ pub async fn prepare_audio_preview_tracks(
         .join("audio_stems");
     tokio::task::spawn_blocking(move || {
         let before = fs::metadata(&stems_dir).and_then(|m| m.modified()).ok();
-        let result = truongclips_media::prepare_editor_audio(
+        let result = truongclips_media::ffmpeg::prepare_prioritized_audio(
             &orig,
             &target_tracks,
             &stems_dir,
@@ -3329,6 +3478,7 @@ pub async fn prepare_audio_preview_tracks(
             move |peaks| {
                 let _ = waveform.send(peaks);
             },
+            source.scan(),
         )
         .map_err(|e| e.to_string());
         if result.is_ok() && before != fs::metadata(&stems_dir).and_then(|m| m.modified()).ok() {
@@ -3339,7 +3489,32 @@ pub async fn prepare_audio_preview_tracks(
                 truongclips_media::ffmpeg::STEM_BUDGET,
             );
         }
-        result
+        let mut handles = std::collections::HashMap::new();
+        let mut tracks = Vec::new();
+        for stem in result? {
+            let path = Path::new(&stem.file_path);
+            if path.parent() != Some(stems_dir.as_path()) {
+                return Err("Invalid audio cache path.".to_string());
+            }
+            verify_no_symlink_ancestors(path)?;
+            let file = fs::File::open(path).map_err(|e| e.to_string())?;
+            let key = format!("audio-{}", stem.track_index);
+            handles.insert(
+                key.clone(),
+                crate::playback::Source::new(file, "audio/mp4").map_err(|e| e.to_string())?,
+            );
+            tracks.push(PreviewTrack {
+                track_index: stem.track_index,
+                key,
+            });
+        }
+        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Canceled.".into());
+        }
+        app.state::<AppState>()
+            .playback
+            .attach_tracks(&token, handles)?;
+        Ok(tracks)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3405,6 +3580,7 @@ pub async fn replace_original_lossless_trim(
     clip_id: String,
     edit: ClipEditPayload,
     smart_cut: bool,
+    revision: String,
 ) -> Result<String, String> {
     if state.is_quiescing_or_shutting_down() {
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
@@ -3412,19 +3588,13 @@ pub async fn replace_original_lossless_trim(
     let _clip_guard = state.try_lock_clip_op(&clip_id)?;
     let prep_app = app.clone();
     let prep_id = clip_id.clone();
+    let expected = revision.clone();
     let (clip, orig) = tokio::task::spawn_blocking(move || {
-        let st = prep_app.state::<AppState>();
-        let clip = {
-            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
-            db.get_clip(&prep_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Clip not found.".to_string())?
-        };
-        let orig = validate_media_input_path(&clip.file_path)?;
-        Ok::<(ClipRecord, PathBuf), String>((clip, orig))
+        verified_edit_source(&prep_app.state::<AppState>(), &prep_id, &expected)
     })
     .await
     .map_err(|e| e.to_string())??;
+    state.playback.revoke(&clip_id);
     if truongclips_core::facecam::FacecamTrack::from_health(&clip.health_json).is_some() {
         return Err("This clip has a separate camera track. Use the saved edit or Export Clip to keep both originals aligned.".into());
     }
@@ -3502,10 +3672,11 @@ pub async fn replace_original_lossless_trim(
             let _ = fs::remove_file(&tmp_for_swap);
             return Err(err);
         }
-        truongclips_media::atomic_write_verify_swap_cancellable(
+        truongclips_media::ffmpeg::replace_verified_revision(
             &orig_for_swap,
             &tmp_for_swap,
             Some(&cancel_flag),
+            Some(&revision),
         )
     })
     .await
@@ -3742,13 +3913,7 @@ fn discord_file_stamp(path: &Path) -> Result<String, String> {
     if &header[4..8] != b"ftyp" {
         return Err("The Discord export does not have a readable MP4 header.".into());
     }
-    let metadata = file.metadata().map_err(|e| e.to_string())?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    Ok(format!("{}-{modified}", metadata.len()))
+    truongclips_core::media_revision::of(&file).map_err(|e| e.to_string())
 }
 
 #[derive(serde::Serialize)]
@@ -3756,6 +3921,7 @@ pub struct FinishedExport {
     #[serde(flatten)]
     job: ExportJobRecord,
     stamp: Option<String>,
+    playback: Option<crate::playback::Ticket>,
 }
 
 #[tauri::command]
@@ -3770,7 +3936,17 @@ pub async fn enqueue_and_run_export(
     preset: ExportPreset,
     output_path: String,
     edit: ClipEditPayload,
+    quick_share: Option<bool>,
+    preview_only: Option<bool>,
+    source_revision: Option<String>,
 ) -> Result<FinishedExport, String> {
+    let quick_share = quick_share.unwrap_or(false);
+    let preview_only = preview_only.unwrap_or(false);
+    if (preview_only && !quick_share)
+        || (quick_share && (webview.label() != "main" || preset.discord_target_mb().is_none()))
+    {
+        return Err("Quick Share needs a Discord video preset.".into());
+    }
     if state.is_quiescing_or_shutting_down() {
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
@@ -3778,12 +3954,13 @@ pub async fn enqueue_and_run_export(
     if state.is_quiescing_or_shutting_down() {
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
-    let progress: Option<truongclips_media::ffmpeg::MediaProgress> = on_progress.map(|id| {
-        let channel = id.channel_on::<_, u64>(webview);
-        std::sync::Arc::new(move |ms| {
-            let _ = channel.send(ms);
-        }) as truongclips_media::ffmpeg::MediaProgress
-    });
+    let channel = on_progress.map(|id| id.channel_on::<_, serde_json::Value>(webview));
+    let progress: Option<truongclips_media::ffmpeg::MediaProgress> =
+        channel.clone().map(|channel| {
+            std::sync::Arc::new(move |ms: u64| {
+                let _ = channel.send(serde_json::Value::from(ms));
+            }) as truongclips_media::ffmpeg::MediaProgress
+        });
     let cancel_flag = request.flag.clone();
     let config_app = app.clone();
     let cfg = tokio::task::spawn_blocking(move || {
@@ -3847,16 +4024,35 @@ pub async fn enqueue_and_run_export(
     let prep_app = app.clone();
     let prep_clip_id = clip_id.clone();
     let prep_edit = edit.clone();
-    let (out_path, clip, job, timeline) = tokio::task::spawn_blocking(move || {
+    let (out_path, clip, job, timeline, source_revision) = tokio::task::spawn_blocking(move || {
         let st = prep_app.state::<AppState>();
-        let out_path =
-            validate_output_path(&output_path, allowed_exts_for_preset(preset), st.home_dir())?;
+        let out_path = if preview_only {
+            let active = st.playback.active_previews()?;
+            let _ = crate::share_cache::maintain(
+                st.cache_dir(),
+                &active,
+                crate::share_cache::Cleanup::Prune,
+            );
+            crate::share_cache::destination(st.cache_dir()).map_err(|e| e.to_string())?
+        } else {
+            validate_output_path(&output_path, allowed_exts_for_preset(preset), st.home_dir())?
+        };
+        let source_revision = if let Some(revision) = source_revision {
+            verify_edit_revision(&st, &prep_clip_id, &revision)?;
+            revision
+        } else {
+            // The corner popup does not have an editor playback session.
+            let clip = active_clip(&st, &prep_clip_id)?;
+            truongclips_core::media_revision::at(&validate_media_input_path(&clip.file_path)?)
+                .map_err(|e| e.to_string())?
+        };
         let now = Utc::now().timestamp();
         let (clip, job, timeline) = {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             let clip = db
                 .get_clip(&prep_clip_id)
                 .map_err(|e| e.to_string())?
+                .filter(|c| c.deleted_at.is_none())
                 .ok_or_else(|| "Clip not found.".to_string())?;
             let timeline =
                 truongclips_core::timeline::EditTimeline::new(&prep_edit, clip.duration_ms)?;
@@ -3875,21 +4071,37 @@ pub async fn enqueue_and_run_export(
                     "That name is taken by a clip in your library. Pick another name.".into(),
                 );
             }
-            let job = db
-                .enqueue_export_job(
+            let job = if preview_only {
+                ExportJobRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    clip_id: prep_clip_id.clone(),
+                    preset: preset.as_str().into(),
+                    output_path: String::new(),
+                    status: "running".into(),
+                    progress_pct: 0.0,
+                    error_message: None,
+                    created_at: now,
+                    updated_at: now,
+                }
+            } else {
+                db.enqueue_export_job(
                     &prep_clip_id,
                     preset.as_str(),
                     &out_path.to_string_lossy(),
                     now,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+            };
             (clip, job, timeline)
         };
-        Ok::<_, String>((out_path, clip, job, timeline))
+        Ok::<_, String>((out_path, clip, job, timeline, source_revision))
     })
     .await
     .map_err(|e| e.to_string())??;
 
+    if let Some(channel) = channel.filter(|_| !preview_only) {
+        let _ = channel.send(serde_json::json!(&job));
+    }
     let caps = state.gpu_caps();
     let edit = share_edit(edit, preset, clip.is_hdr);
     let can_burn_subs = !matches!(
@@ -3908,13 +4120,15 @@ pub async fn enqueue_and_run_export(
         let st = stage_app.state::<AppState>();
         let mark_failed = |msg: &str| {
             if let Ok(db) = st.db().lock() {
-                let _ = db.update_export_job_status(
-                    &stage_job_id,
-                    "failed",
-                    0.0,
-                    Some(msg),
-                    Utc::now().timestamp(),
-                );
+                if !preview_only {
+                    let _ = db.update_export_job_status(
+                        &stage_job_id,
+                        "failed",
+                        0.0,
+                        Some(msg),
+                        Utc::now().timestamp(),
+                    );
+                }
             }
         };
         let input_path = match validate_media_input_path(&stage_clip.file_path) {
@@ -4012,13 +4226,15 @@ pub async fn enqueue_and_run_export(
                 }
                 let st = fail_app.state::<AppState>();
                 if let Ok(db) = st.db().lock() {
-                    let _ = db.update_export_job_status(
-                        &fail_job_id,
-                        "failed",
-                        0.0,
-                        Some(&fail_msg),
-                        Utc::now().timestamp(),
-                    );
+                    if !preview_only {
+                        let _ = db.update_export_job_status(
+                            &fail_job_id,
+                            "failed",
+                            0.0,
+                            Some(&fail_msg),
+                            Utc::now().timestamp(),
+                        );
+                    }
                 };
             })
             .await;
@@ -4041,13 +4257,15 @@ pub async fn enqueue_and_run_export(
                 }
                 let st = fail_app.state::<AppState>();
                 if let Ok(db) = st.db().lock() {
-                    let _ = db.update_export_job_status(
-                        &fail_job_id,
-                        if canceled { "cancelled" } else { "failed" },
-                        0.0,
-                        Some(&fail_msg),
-                        Utc::now().timestamp(),
-                    );
+                    if !preview_only {
+                        let _ = db.update_export_job_status(
+                            &fail_job_id,
+                            if canceled { "cancelled" } else { "failed" },
+                            0.0,
+                            Some(&fail_msg),
+                            Utc::now().timestamp(),
+                        );
+                    }
                 };
             })
             .await;
@@ -4079,6 +4297,8 @@ pub async fn enqueue_and_run_export(
     let final_for_commit = out_path.clone();
     let strip_meta = cfg.export.strip_metadata_on_share;
     let clip_dur_for_export = clip.duration_ms;
+    let expected_revision = source_revision.clone();
+    let expected_clip = clip_id.clone();
     let join_res = tokio::task::spawn_blocking(move || {
         // Keep the clip protected until FFmpeg has exited and its temporary
         // files are gone, including when the requesting window closes.
@@ -4098,13 +4318,15 @@ pub async fn enqueue_and_run_export(
         let st = run_app.state::<AppState>();
         {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
-            let _ = db.update_export_job_status(
-                &run_job_id,
-                "running",
-                15.0,
-                None,
-                Utc::now().timestamp(),
-            );
+            if !preview_only {
+                let _ = db.update_export_job_status(
+                    &run_job_id,
+                    "running",
+                    15.0,
+                    None,
+                    Utc::now().timestamp(),
+                );
+            }
         }
 
         let exec_res = (|| -> Result<Option<String>, String> {
@@ -4165,6 +4387,7 @@ pub async fn enqueue_and_run_export(
             if canceled() {
                 return Err("Canceled.".into());
             }
+            verify_edit_revision(&st, &expected_clip, &expected_revision)?;
             check_export_size(preset, size()?)?;
             let stamp = preset
                 .discord_target_mb()
@@ -4182,29 +4405,33 @@ pub async fn enqueue_and_run_export(
         match exec_res {
             Ok(stamp) => {
                 if let Ok(db) = st.db().lock() {
-                    let _ = db.update_export_job_status(
-                        &run_job_id,
-                        "completed",
-                        100.0,
-                        None,
-                        updated_at,
-                    );
+                    if !preview_only {
+                        let _ = db.update_export_job_status(
+                            &run_job_id,
+                            "completed",
+                            100.0,
+                            None,
+                            updated_at,
+                        );
+                    }
                 }
                 Ok((updated_at, stamp))
             }
             Err(msg) => {
                 if let Ok(db) = st.db().lock() {
-                    let _ = db.update_export_job_status(
-                        &run_job_id,
-                        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
-                            "cancelled"
-                        } else {
-                            "failed"
-                        },
-                        0.0,
-                        Some(&msg),
-                        updated_at,
-                    );
+                    if !preview_only {
+                        let _ = db.update_export_job_status(
+                            &run_job_id,
+                            if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                "cancelled"
+                            } else {
+                                "failed"
+                            },
+                            0.0,
+                            Some(&msg),
+                            updated_at,
+                        );
+                    }
                 }
                 Err(msg)
             }
@@ -4221,8 +4448,29 @@ pub async fn enqueue_and_run_export(
         Ok((updated_at, stamp)) => {
             // The app copies Discord exports to the clipboard itself (`copy_file_to_clipboard`),
             // so it can say whether the copy worked.
+            let playback = if quick_share {
+                let file = fs::File::open(&out_path).map_err(|e| e.to_string())?;
+                let ticket = state
+                    .playback
+                    .open(clip_id.clone(), file, "video/mp4", 0, false)
+                    .await?;
+                if preview_only {
+                    let preview = crate::share_cache::Preview {
+                        clip_id,
+                        source_revision,
+                        preset: preset.as_str().into(),
+                        path: out_path,
+                        stamp: stamp.clone().ok_or("Preview did not finish.")?,
+                    };
+                    state.playback.mark_preview(&ticket.token, preview)?;
+                }
+                Some(ticket)
+            } else {
+                None
+            };
             Ok(FinishedExport {
                 stamp,
+                playback,
                 job: ExportJobRecord {
                     status: "completed".into(),
                     progress_pct: 100.0,
@@ -4233,6 +4481,134 @@ pub async fn enqueue_and_run_export(
         }
         Err(msg) => Err(msg),
     }
+}
+
+#[tauri::command]
+pub async fn share_preview_usage(
+    app: AppHandle,
+    clear: bool,
+) -> Result<crate::share_cache::Usage, String> {
+    tokio::task::spawn_blocking(move || {
+        use crate::share_cache::{maintain, Cleanup};
+        let st = app.state::<AppState>();
+        if clear && st.exports.busy() {
+            return Err("Wait for the current export to finish.".into());
+        }
+        let active = st.playback.active_previews()?;
+        maintain(
+            st.cache_dir(),
+            &active,
+            if clear {
+                Cleanup::Clear
+            } else {
+                Cleanup::Inspect
+            },
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn copy_render(
+    preview: &crate::share_cache::Preview,
+    dest: &Path,
+    id: &str,
+) -> Result<String, String> {
+    use std::io::Read;
+    let source = &preview.path;
+    verify_no_symlink_ancestors(source)?;
+    if discord_file_stamp(source).as_ref() != Ok(&preview.stamp) {
+        return Err("prepared_file_changed".into());
+    }
+    let parent = dest.parent().ok_or("Missing destination folder.")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    verify_no_symlink_ancestors(dest)?;
+    let temp = crate::state::export_temp_path(dest, id);
+    let mut input = fs::File::open(source)
+        .map_err(|e| e.to_string())?
+        .take(64 * 1024 * 1024 + 1);
+    let mut output = fs::File::create_new(&temp).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let copied = std::io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
+        output.sync_all().map_err(|e| e.to_string())?;
+        drop(output);
+        if copied > 64 * 1024 * 1024 || discord_file_stamp(source).as_ref() != Ok(&preview.stamp) {
+            return Err("prepared_file_changed".into());
+        }
+        let stamp = discord_file_stamp(&temp)?;
+        fs::rename(&temp, dest).map_err(|e| e.to_string())?;
+        Ok(stamp)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+// A preview is promoted only after an explicit Save or Copy. The renderer
+// supplies a live playback ticket, never an input path in the cache.
+#[tauri::command]
+pub async fn keep_share_preview(
+    app: AppHandle,
+    token: String,
+    output_path: String,
+) -> Result<FinishedExport, String> {
+    tokio::task::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let _guard = st.try_lock_bg_op()?;
+        let preview = st.playback.preview(&token).ok_or("prepared_file_changed")?;
+        let _clip = st.try_lock_clip_op(&preview.clip_id)?;
+        let path = validate_output_path(&output_path, &["mp4"], st.home_dir())?;
+        verify_edit_revision(&st, &preview.clip_id, &preview.source_revision)?;
+        let job = {
+            let db = st.db().lock().map_err(|_| "Library busy")?;
+            if db
+                .find_clip_id_by_path(&normalize_clip_path(&path))
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err("Choose a name outside your library clips.".into());
+            }
+            db.enqueue_export_job(
+                &preview.clip_id,
+                &preview.preset,
+                &path.to_string_lossy(),
+                Utc::now().timestamp(),
+            )
+            .map_err(|e| e.to_string())?
+        };
+        let result = copy_render(&preview, &path, &job.id);
+        let at = Utc::now().timestamp();
+        let (status, pct) = if result.is_ok() {
+            ("completed", 100.)
+        } else {
+            ("failed", 0.)
+        };
+        st.db()
+            .lock()
+            .map_err(|_| "Library busy")?
+            .update_export_job_status(
+                &job.id,
+                status,
+                pct,
+                result.as_ref().err().map(String::as_str),
+                at,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(FinishedExport {
+            stamp: Some(result?),
+            playback: None,
+            job: ExportJobRecord {
+                status: status.into(),
+                progress_pct: pct,
+                updated_at: at,
+                ..job
+            },
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -4501,8 +4877,6 @@ pub async fn stitch_montage(
     .await
     .map_err(|e| e.to_string())??;
 
-    let _ = app.asset_protocol_scope().allow_file(&out_pb);
-
     let normalized_out = normalize_clip_path(&out_pb);
     let clean_title = title
         .as_deref()
@@ -4627,8 +5001,21 @@ pub fn get_transcript(
 }
 
 #[tauri::command]
-pub fn save_transcript(
+pub async fn save_transcript(
     state: State<'_, AppState>,
+    clip_id: String,
+    segments: Vec<CaptionSegment>,
+    revision: String,
+) -> Result<TranscriptRecord, String> {
+    let path = verify_edit_revision(&state, &clip_id, &revision)?;
+    let record = make_transcript(clip_id, segments)?;
+    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
+    db.save_edit_snapshot(&record.clip_id, &path, None, Some(&record))
+        .map_err(|e| e.to_string())?;
+    Ok(record)
+}
+
+fn make_transcript(
     clip_id: String,
     segments: Vec<CaptionSegment>,
 ) -> Result<TranscriptRecord, String> {
@@ -4692,13 +5079,12 @@ pub fn save_transcript(
         full_text,
         updated_at: Utc::now().timestamp(),
     };
-    let db = state.db().lock().map_err(|_| "DB poisoned".to_string())?;
-    db.upsert_transcript(&record).map_err(|e| e.to_string())?;
     Ok(record)
 }
 
 #[tauri::command]
 pub async fn generate_captions(
+    revision: String,
     app: AppHandle,
     request_id: String,
     state: State<'_, AppState>,
@@ -4717,16 +5103,9 @@ pub async fn generate_captions(
     let cancel_flag = std::sync::Arc::clone(&request.flag);
     let prep_app = app.clone();
     let prep_id = clip_id.clone();
+    let expected = revision.clone();
     let (clip, clip_path) = tokio::task::spawn_blocking(move || {
-        let st = prep_app.state::<AppState>();
-        let clip = {
-            let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
-            db.get_clip(&prep_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Clip not found.".to_string())?
-        };
-        let clip_path = validate_media_input_path(&clip.file_path)?;
-        Ok::<(ClipRecord, PathBuf), String>((clip, clip_path))
+        verified_edit_source(&prep_app.state::<AppState>(), &prep_id, &expected)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -4784,6 +5163,7 @@ pub async fn generate_captions(
     if request.flag.load(std::sync::atomic::Ordering::Acquire) {
         return Err("Canceled.".into());
     }
+    verify_edit_revision(&state, &clip_id, &revision)?;
     Ok(segments)
 }
 

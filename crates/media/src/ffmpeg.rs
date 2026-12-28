@@ -18,7 +18,10 @@ use truongclips_core::{
     AudioCodec, AudioTrackRole, CaptionSegment, CaptionStyle, CaptionWord, ClipEditPayload,
     ClipTrackMeta, CropPreset, EncoderBackend, ExportPreset, VideoCodec, MIX_TRACK_NAME,
 };
-pub use waveform::{cache_editor_input, discard_editor_input, prepare_editor_audio, STEM_BUDGET};
+pub use waveform::{
+    cache_editor_input, discard_editor_input, editor_audio_cache, prepare_editor_audio,
+    prepare_prioritized_audio, STEM_BUDGET,
+};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -2168,6 +2171,10 @@ fn prepare_stems(
             ]);
         }
 
+        let streamed = waveform
+            .as_ref()
+            .filter(|w| w.ready)
+            .and_then(|w| w.stream_args(&args));
         let res = if let Some(wave) = waveform.filter(|w| !w.ready) {
             wave.extract(input_path, &args, cancel)
         } else {
@@ -2179,7 +2186,16 @@ fn prepare_stems(
             {
                 args.extend(DISCARD_VIDEO_PACKETS.map(String::from));
             }
-            run_ffmpeg_background(&args, Duration::from_secs(60), cancel)
+            let run = |a: &[String]| run_ffmpeg_background(a, Duration::from_secs(60), cancel);
+            if let Some(mut local) = streamed {
+                local.extend(DISCARD_VIDEO_PACKETS.map(String::from));
+                match run(&local) {
+                    Err(MediaError::CommandFailed { .. }) => run(&args),
+                    result => result,
+                }
+            } else {
+                run(&args)
+            }
         };
         let res = if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             Err(MediaError::Cancelled)
@@ -2879,6 +2895,17 @@ pub fn atomic_write_verify_swap_cancellable(
     new_temp_path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<ProbedClipInfo, MediaError> {
+    replace_verified_revision(original_path, new_temp_path, cancel, None)
+}
+
+/// The encoder and verification probe can take minutes. Do not replace a
+/// different clip that arrived at the same path during either step.
+pub fn replace_verified_revision(
+    original_path: &Path,
+    new_temp_path: &Path,
+    cancel: Option<&AtomicBool>,
+    expected_revision: Option<&str>,
+) -> Result<ProbedClipInfo, MediaError> {
     if let Ok(orig_meta) = fs::symlink_metadata(original_path) {
         if orig_meta.file_type().is_symlink() {
             let _ = fs::remove_file(new_temp_path);
@@ -2931,6 +2958,20 @@ pub fn atomic_write_verify_swap_cancellable(
     ));
     let backup_path = PathBuf::from(backup_os);
 
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        let _ = fs::remove_file(new_temp_path);
+        return Err(MediaError::Cancelled);
+    }
+    if let Some(expected) = expected_revision {
+        if !truongclips_core::media_revision::at(original_path)
+            .is_ok_and(|actual| actual == expected)
+        {
+            let _ = fs::remove_file(new_temp_path);
+            return Err(MediaError::InvalidInput(
+                "The original changed while trimming. No files were replaced.".into(),
+            ));
+        }
+    }
     if let Err(err) = fs::rename(original_path, &backup_path) {
         let _ = fs::remove_file(new_temp_path);
         return Err(MediaError::Io(err));

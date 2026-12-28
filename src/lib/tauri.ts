@@ -43,6 +43,22 @@ export function toAssetUrl(filePath: string): string {
   return convertFileSrc(filePath);
 }
 
+export interface PlaybackTicket {
+  token: string;
+  revision: string;
+  stream: string | null;
+  peaks?: number[] | null;
+  compact_audio?: boolean;
+}
+export const openClipMedia = (clipId: string, expectedPath: string, editor: boolean) =>
+  invoke<PlaybackTicket>('open_clip_media', { clipId, expectedPath, editor });
+export function mediaUrl(token: string) {
+  return convertFileSrc(token, 'tcmedia');
+}
+export function releaseMedia(token: string) {
+  void invoke<void>('release_media', { tokens: [token] }).catch(() => {});
+}
+
 export async function pickFolder(title: string): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const selected = await openDialog({ directory: true, multiple: false, title });
@@ -169,11 +185,32 @@ export const loadPortableConfigFile = (inputPath: string) =>
   invoke<AppConfig>('load_portable_config_file', { inputPath });
 export const revealInFolder = (path: string) => invoke<void>('reveal_in_folder', { path });
 
-export const listClips = (includeDeleted = false) =>
-  isTauriRuntime() ? invoke<ClipRecord[]>('list_clips', { includeDeleted }) : Promise.resolve([]);
-export const checkMissingClips = () =>
+const pageSize = 256;
+export async function listClips(
+  includeDeleted = false,
+  current = () => true,
+): Promise<ClipRecord[]> {
+  if (!isTauriRuntime()) return [];
+  if (includeDeleted) return invoke<ClipRecord[]>('list_clips', { includeDeleted });
+  const rows: ClipRecord[] = [];
+  while (current()) {
+    const last = rows.at(-1);
+    const page = await invoke<ClipRecord[]>('list_clips', {
+      includeDeleted: false,
+      pageSize,
+      before: last ? [last.created_at, last.id] : null,
+    });
+    if (!page.length) break;
+    const tail = page[page.length - 1];
+    if (last && last.id === tail.id) throw new Error('Library position did not advance.');
+    rows.push(...page);
+    if (page.length < pageSize) break;
+  }
+  return rows;
+}
+export const checkMissingClips = (background = false) =>
   isTauriRuntime()
-    ? invoke<MissingClipsReport>('check_missing_clips')
+    ? invoke<MissingClipsReport>('check_missing_clips', { background })
     : Promise.resolve({ missing_count: 0, missing_clip_ids: [], sample_paths: [] });
 export const previewRelinkFolder = (folderPath: string) =>
   invoke<RelinkPreview>('preview_relink_folder', { folderPath });
@@ -187,11 +224,12 @@ export const markClipWatched = (clipId: string) => invoke<boolean>('mark_clip_wa
 export const toggleFavorite = (clipId: string) => invoke<boolean>('toggle_favorite', { clipId });
 export const clipThumbnail = (clipId: string) =>
   isTauriRuntime() ? invoke<string | null>('clip_thumbnail', { clipId }) : Promise.resolve(null);
-export const setCoverFrame = (clipId: string, coverFrameMs: number) =>
-  invoke<boolean>('set_cover_frame', { clipId, coverFrameMs });
+export const setCoverFrame = (clipId: string, coverFrameMs: number, revision: string | undefined) =>
+  invoke<boolean>('set_cover_frame', { clipId, coverFrameMs, revision });
 export const renameClip = (clipId: string, title: string | null) =>
   invoke<boolean>('rename_clip', { clipId, title });
 export const softDeleteClip = (clipId: string) => invoke<boolean>('soft_delete_clip', { clipId });
+export const trashClips = (ids: string[]) => invoke<string[]>('trash_clips', { ids });
 export const restoreClip = (clipId: string) => invoke<boolean>('restore_clip', { clipId });
 export const permanentlyDeleteClip = (clipId: string, deleteFileOnDisk = false) =>
   invoke<boolean>('permanently_delete_clip', { clipId, deleteFileOnDisk });
@@ -238,8 +276,12 @@ export const listCleanupCandidates = (olderThanDays: number) =>
 
 export const getClipEdit = (clipId: string) =>
   invoke<ClipEditRecord | null>('get_clip_edit', { clipId });
-export const saveClipEdit = (clipId: string, edit: ClipEditPayload) =>
-  invoke<ClipEditRecord>('save_clip_edit', { clipId, edit });
+export const saveClipEdit = (
+  clipId: string,
+  edit: ClipEditPayload,
+  revision: string,
+  segments?: CaptionSegment[],
+) => invoke<ClipEditRecord>('save_clip_edit', { clipId, edit, revision, segments });
 
 export const listBookmarks = (clipId: string) =>
   invoke<BookmarkRecord[]>('list_bookmarks', { clipId });
@@ -253,39 +295,60 @@ export const prepareAudioPreviewTracks = (
   onPeaks: (peaks: number[]) => void,
   requestId: string,
   mixSingle: boolean,
+  token: string,
 ) => {
   const waveform = new Channel<number[]>();
   waveform.onmessage = onPeaks;
-  return invoke<AudioPreviewStem[]>('prepare_audio_preview_tracks', {
+  return invoke<Array<{ track_index: number; key: string }>>('prepare_audio_preview_tracks', {
     clipId,
     waveform,
     requestId,
     mixSingle,
-  });
+    token,
+  }).then((tracks): AudioPreviewStem[] =>
+    tracks.map(({ track_index, key }) => ({ track_index, file_path: mediaUrl(token) + '/' + key })),
+  );
 };
 export const cancelAudioPreview = (requestId: string) =>
   invoke<boolean>('cancel_audio_preview', { requestId });
-export const grabFrame = (filePath: string, timestampMs: number, outputPath: string) =>
-  invoke<string>('grab_frame', { filePath, timestampMs, outputPath });
+export const grabFrame = (
+  clipId: string,
+  timestampMs: number,
+  outputPath: string,
+  revision: string | undefined,
+) => invoke<string>('grab_frame', { clipId, timestampMs, outputPath, revision });
 export const replaceOriginalLosslessTrim = (
   clipId: string,
   edit: ClipEditPayload,
   smartCut: boolean,
-) => invoke<string>('replace_original_lossless_trim', { clipId, edit, smartCut });
+  revision: string | undefined,
+) => invoke<string>('replace_original_lossless_trim', { clipId, edit, smartCut, revision });
 
 export const listExportJobs = () =>
   isTauriRuntime() ? invoke<ExportJobRecord[]>('list_export_jobs') : Promise.resolve([]);
 export const cancelExport = (requestId: string) => invoke<boolean>('cancel_export', { requestId });
+export interface ExportOptions {
+  quickShare?: boolean;
+  previewOnly?: boolean;
+  sourceRevision?: string;
+}
+type FinishedExport = ExportJobRecord & { stamp?: string | null; playback?: PlaybackTicket | null };
+export const sharePreviewUsage = (clear = false) =>
+  invoke<{ bytes: number; unused: number }>('share_preview_usage', { clear });
+export const keepSharePreview = (token: string, outputPath: string) =>
+  invoke<FinishedExport>('keep_share_preview', { token, outputPath });
 export const enqueueAndRunExport = (
   requestId: string,
   clipId: string,
   preset: ExportPreset,
   outputPath: string,
   edit: ClipEditPayload,
-  report?: (elapsedMs: number) => void,
+  report?: (update: number | ExportJobRecord) => void,
+  options: ExportOptions = {},
 ) => {
-  const onProgress = report ? new Channel<number>(report) : null;
-  return invoke<ExportJobRecord & { stamp?: string | null }>('enqueue_and_run_export', {
+  const onProgress = report ? new Channel<number | ExportJobRecord>(report) : null;
+  return invoke<FinishedExport>('enqueue_and_run_export', {
+    ...options,
     requestId,
     clipId,
     preset,
@@ -325,14 +388,22 @@ export const cancelCaptions = (requestId: string) =>
 export const hasCaptions = (clipId: string) => invoke<boolean>('has_captions', { clipId });
 export const getTranscript = (clipId: string) =>
   invoke<TranscriptRecord | null>('get_transcript', { clipId });
-export const saveTranscript = (clipId: string, segments: CaptionSegment[]) =>
-  invoke<TranscriptRecord>('save_transcript', { clipId, segments });
+export const saveTranscript = (clipId: string, segments: CaptionSegment[], revision: string) =>
+  invoke<TranscriptRecord>('save_transcript', { clipId, segments, revision });
 export const generateCaptions = (
   clipId: string,
   trackIndex: number,
   modelId: string,
   requestId: string,
-) => invoke<CaptionSegment[]>('generate_captions', { clipId, trackIndex, modelId, requestId });
+  revision: string | undefined,
+) =>
+  invoke<CaptionSegment[]>('generate_captions', {
+    clipId,
+    trackIndex,
+    modelId,
+    requestId,
+    revision,
+  });
 export const listCustomCaptionFonts = () =>
   isTauriRuntime() ? invoke<CustomCaptionFont[]>('list_custom_caption_fonts') : Promise.resolve([]);
 export const importCaptionFont = (sourcePath: string) =>
@@ -352,4 +423,4 @@ export const copyFileToClipboard = (path: string, expected?: number, stamp?: str
 export const listCameras = () => invoke<CameraDevice[]>('list_cameras');
 export const testCamera = (device: CameraDevice) => invoke<ArrayBuffer>('test_camera', { device });
 export const facecamSource = (clipId: string) =>
-  invoke<string | null>('facecam_source', { clipId });
+  invoke<PlaybackTicket | null>('facecam_source', { clipId });

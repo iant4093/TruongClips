@@ -37,12 +37,48 @@ pub(super) struct Preview {
     samples: usize,
     report: Sink,
     pub(super) ready: bool,
+    scan: Option<(u16, u128)>,
 }
 
 impl Preview {
-    fn cached(&self) -> Option<Vec<f32>> {
+    // Only the native playback session can issue a reader. Construct a
+    // loopback address from numbers, never from a caller-supplied URL.
+    pub(super) fn stream_args(&self, args: &[String]) -> Option<Vec<String>> {
+        let (port, id) = self.scan?;
+        let mut streamed = if args.is_empty() {
+            vec![
+                "-v".to_string(),
+                "error".into(),
+                "-nostats".into(),
+                "-i".into(),
+                String::new(),
+            ]
+        } else {
+            args.to_vec()
+        };
+        let pos = streamed.iter().position(|arg| arg == "-i")?;
+        streamed.splice(
+            pos..pos + 2,
+            [
+                "-protocol_whitelist".into(),
+                "http,tcp".into(),
+                "-http_proxy".into(),
+                String::new(),
+                "-f".into(),
+                "mov".into(),
+                "-i".into(),
+                format!("http://127.0.0.1:{port}/{id:032x}"),
+            ],
+        );
+        Some(streamed)
+    }
+
+    fn cached(path: &Path) -> Option<Vec<f32>> {
+        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            return None;
+        }
         let mut bytes = Vec::new();
-        fs::File::open(&self.path)
+        fs::File::open(path)
             .ok()?
             .take((4 * BARS + 1) as u64)
             .read_to_end(&mut bytes)
@@ -74,7 +110,16 @@ impl Preview {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
         };
-        let peaks = waveform_pass(input, 0, BARS, cancel, stems, Some(progress))?;
+        let run =
+            |args: &[String]| waveform_pass(input, 0, BARS, cancel, args, Some(progress.clone()));
+        let peaks = match self.stream_args(stems) {
+            Some(args) => match run(&args) {
+                // A media tool without local HTTP support must still work.
+                Err(MediaError::CommandFailed { .. }) => run(stems)?,
+                result => result?,
+            },
+            None => run(stems)?,
+        };
         let bytes: Vec<_> = peaks.iter().flat_map(|v| v.to_le_bytes()).collect();
         (self.report)(peaks);
         self.ready = true;
@@ -95,13 +140,8 @@ impl Preview {
 }
 
 fn cache_prefix(input: &Path, duration_ms: i64) -> std::io::Result<String> {
-    let meta = fs::metadata(input)?;
-    let modified = meta
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    Ok(format!("s{}_{duration_ms}_{modified}_", meta.len()))
+    let revision = truongclips_core::media_revision::at(input)?;
+    Ok(format!("s{revision}_{duration_ms}_"))
 }
 
 // An optional, short-lived copy of the AAC packets, written during capture
@@ -127,6 +167,17 @@ fn input_path(dir: &Path, prefix: &str) -> Option<PathBuf> {
         return None;
     }
     Some(root.join(format!("{}{prefix}v1.mp4", input_key(dir)?)))
+}
+
+/// Check the small local cache before scheduling an expensive scan of the video.
+pub fn editor_audio_cache(input: &Path, dir: &Path, duration_ms: i64) -> (Option<Vec<f32>>, bool) {
+    let Ok(prefix) = cache_prefix(input, duration_ms) else {
+        return (None, false);
+    };
+    let peaks = Preview::cached(&dir.join(format!("{prefix}mix-v1.peaks")));
+    let packed = input_path(dir, &prefix)
+        .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0));
+    (peaks, packed)
 }
 
 fn clean_inputs(root: &Path, removing: Option<&str>) {
@@ -204,6 +255,18 @@ pub fn prepare_editor_audio(
     cancel: Option<&AtomicBool>,
     report: impl Fn(Vec<f32>) + Send + Sync + 'static,
 ) -> Result<Vec<AudioPreviewStem>, MediaError> {
+    prepare_prioritized_audio(input, stems, dir, duration_ms, cancel, report, None)
+}
+
+pub fn prepare_prioritized_audio(
+    input: &Path,
+    stems: &[ClipTrackMeta],
+    dir: &Path,
+    duration_ms: i64,
+    cancel: Option<&AtomicBool>,
+    report: impl Fn(Vec<f32>) + Send + Sync + 'static,
+    scan: Option<(u16, u128)>,
+) -> Result<Vec<AudioPreviewStem>, MediaError> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(MediaError::Cancelled);
     }
@@ -212,9 +275,10 @@ pub fn prepare_editor_audio(
         path: dir.join(format!("{prefix}mix-v1.peaks")),
         samples: duration_ms.clamp(0, 86_400_000) as usize * 4,
         report: Arc::new(report),
+        scan,
         ready: false,
     };
-    if let Some(peaks) = preview.cached() {
+    if let Some(peaks) = Preview::cached(&preview.path) {
         (preview.report)(peaks);
         preview.ready = true;
     }
@@ -230,6 +294,7 @@ pub fn prepare_editor_audio(
         // The compact input finishes quickly. Paint the whole waveform
         // together instead of progressively rescaling it while it fills in.
         preview.samples = 0;
+        preview.scan = None;
     }
     let source = packed.as_deref().unwrap_or(input);
     let mut result = prepare_stems(source, stems, dir, &prefix, cancel, Some(&mut preview));
@@ -244,6 +309,7 @@ pub fn prepare_editor_audio(
             let _ = fs::remove_file(path);
             if result.is_err() {
                 preview.samples = duration_ms.clamp(0, 86_400_000) as usize * 4;
+                preview.scan = scan;
                 result = prepare_stems(input, stems, dir, &prefix, cancel, Some(&mut preview));
             }
         }
@@ -318,13 +384,14 @@ mod tests {
             path: dir.path().join("fixture.peaks"),
             samples: 1,
             report: Arc::new(|_| {}),
+            scan: None,
             ready: false,
         };
         for bad in [vec![0; BARS], vec![0; BARS * 4 + 1], vec![255; BARS * 4]] {
             fs::write(&preview.path, bad).unwrap();
-            assert!(preview.cached().is_none());
+            assert!(Preview::cached(&preview.path).is_none());
         }
         fs::write(&preview.path, vec![0; BARS * 4]).unwrap();
-        assert_eq!(preview.cached().unwrap().len(), BARS);
+        assert_eq!(Preview::cached(&preview.path).unwrap().len(), BARS);
     }
 }

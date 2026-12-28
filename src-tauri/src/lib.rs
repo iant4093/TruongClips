@@ -5,8 +5,10 @@ mod clip_toast;
 mod command_check;
 mod commands;
 mod ipc_client;
+mod playback;
 mod post_update;
 mod save_notifications;
+mod share_cache;
 mod state;
 mod theme;
 mod tray_popover;
@@ -243,6 +245,30 @@ pub fn run() {
                 .with_filter(|label| label == "main")
                 .build(),
         )
+        .register_asynchronous_uri_scheme_protocol("tcmedia", |context, req, responder| {
+            let token = req.uri().path().trim_start_matches('/');
+            let source = (context.webview_label() == "main")
+                .then(|| {
+                    context
+                        .app_handle()
+                        .state::<AppState>()
+                        .playback
+                        .lookup(token)
+                })
+                .flatten();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(playback::respond(req, source));
+            });
+        })
+        .on_page_load(|view, payload| {
+            if view.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                if let Some(state) = view.try_state::<AppState>() {
+                    state.playback.reset();
+                }
+            }
+        })
         .setup(|app| {
             truongclips_core::error_log::init_tracing("app", "info");
             truongclips_core::error_log::install_panic_hook("app");
@@ -259,12 +285,9 @@ pub fn run() {
             let app_state = AppState::initialize()
                 .map_err(|e| format!("failed to initialize TruongClips state: {e}"))?;
             app.manage(app_state);
-            // Scope asset protocol strictly to verified preview/snapshot subdirectories (never
-            // exposing config.json or library.db), plus validated clip output_dir and indexed clip files.
+            // Video and audio are available only through open playback sessions.
             let state = app.state::<AppState>();
-            let canon_data = std::fs::canonicalize(state.home_dir())
-                .unwrap_or_else(|_| state.home_dir().to_path_buf());
-            let previews_dir = state.cache_dir().join("previews");
+            let previews_dir = state.cache_dir().join("previews").join("thumbs");
             let snapshots_dir = state.cache_dir().join("live_snapshots");
             let fonts_dir = state.data_dir().join("fonts");
             let _ = std::fs::create_dir_all(&previews_dir);
@@ -280,90 +303,6 @@ pub fn run() {
                     }
                 }
             }
-            let mut allowed_out_dir: Option<std::path::PathBuf> = None;
-            if let Ok(cfg) = AppConfig::load_or_default(state.config_path()) {
-                if state::has_no_symlink_ancestors(&cfg.output_dir) {
-                    if let Ok(resolved_out) =
-                        commands::resolve_path_with_existing_ancestor(&cfg.output_dir)
-                    {
-                        let overlaps_data =
-                            state::path_is_within_canonical(&resolved_out, &canon_data)
-                                || state::path_is_within_canonical(&canon_data, &resolved_out);
-                        let existing_non_dir =
-                            std::fs::symlink_metadata(&resolved_out).is_ok_and(|m| !m.is_dir());
-                        if !overlaps_data
-                            && !existing_non_dir
-                            && !commands::is_bare_filesystem_root(&resolved_out)
-                            && !truongclips_core::config::is_unc_or_network_path(&resolved_out)
-                        {
-                            let _ = app
-                                .asset_protocol_scope()
-                                .allow_directory(&resolved_out, true);
-                            allowed_out_dir = Some(resolved_out);
-                        }
-                    }
-                }
-            }
-            // Register external clips (outside `output_dir`) asynchronously off the UI startup
-            // thread so libraries with thousands of clips never block window creation and never
-            // bloat `asset_protocol_scope` with redundant per-file patterns already inside `output_dir`.
-            let scope_app = app.handle().clone();
-            let scope_data = canon_data.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let Some(st) = scope_app.try_state::<AppState>() else {
-                        return;
-                    };
-                    let clip_paths: Vec<String> = match st.db().lock() {
-                        Ok(db) => db
-                            .list_clips(true)
-                            .map(|list| list.into_iter().map(|c| c.file_path).collect())
-                            .unwrap_or_default(),
-                        Err(_) => Vec::new(),
-                    };
-                    let mut allowed = std::collections::HashSet::new();
-                    for raw_path in clip_paths {
-                        let p = std::path::PathBuf::from(&raw_path);
-                        let ext_ok = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-                            matches!(
-                                ext.to_ascii_lowercase().as_str(),
-                                "mp4" | "mkv" | "mov" | "webm"
-                            )
-                        });
-                        if !ext_ok
-                            || !p.is_absolute()
-                            || p.components()
-                                .any(|comp| matches!(comp, std::path::Component::ParentDir))
-                            || truongclips_core::config::is_unc_or_network_path(&p)
-                            || truongclips_core::config::has_windows_verbatim_or_device_prefix(&p)
-                            || truongclips_core::config::has_unsafe_windows_component(&p)
-                            || !state::has_no_symlink_ancestors(&p)
-                        {
-                            continue;
-                        }
-                        if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                            if meta.is_file() && !meta.file_type().is_symlink() {
-                                if let Ok(canon) = std::fs::canonicalize(&p) {
-                                    // Skip clips already covered by `allow_directory(&resolved_out, true)`.
-                                    if allowed_out_dir.as_ref().is_some_and(|out| {
-                                        state::path_is_within_canonical(&canon, out)
-                                    }) {
-                                        continue;
-                                    }
-                                    if !truongclips_core::config::is_unc_or_network_path(&canon)
-                                        && !state::path_is_within_canonical(&canon, &scope_data)
-                                        && allowed.insert(canon.clone())
-                                    {
-                                        let _ = scope_app.asset_protocol_scope().allow_file(&canon);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                })
-                .await;
-            });
-
             // Auto-start bundled headless daemon silently if it isn't already running.
             let startup_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -792,6 +731,7 @@ pub fn run() {
             commands::set_cover_frame,
             commands::rename_clip,
             commands::soft_delete_clip,
+            commands::trash_clips,
             commands::restore_clip,
             commands::permanently_delete_clip,
             commands::empty_trash,
@@ -812,6 +752,10 @@ pub fn run() {
             commands::storage_breakdown,
             commands::list_cleanup_candidates,
             commands::get_clip_edit,
+            commands::share_preview_usage,
+            commands::keep_share_preview,
+            commands::open_clip_media,
+            commands::release_media,
             commands::save_clip_edit,
             commands::list_bookmarks,
             commands::add_bookmark,

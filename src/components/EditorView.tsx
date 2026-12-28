@@ -1,3 +1,6 @@
+import { PlaybackStats } from '../lib/playbackStats';
+import { PlaybackDetails } from './PlaybackDetails';
+import { useClipMedia, afterPlaybackSettles } from '../lib/playback';
 import { openActionMenu, type ContextMenuItem } from './ContextMenu';
 import { Ellipsis } from 'lucide-react';
 import { CropControls, CropOverlay } from './CropControls';
@@ -50,7 +53,8 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
-import { useAutoUpdateBusy } from '../lib/autoUpdate';
+import { discardDraft, readDraft, waitForWrites } from '../lib/editDrafts';
+import { useEditAutosave } from '../lib/useEditAutosave';
 import { discordPreset, discordSize, hasExcludedSpeech, sourceAudio } from '../lib/shareOptions';
 import {
   copyPreparedFile,
@@ -244,6 +248,14 @@ const NO_STEMS: AudioPreviewStem[] = [];
 const NO_PEAKS: number[] = [];
 
 export const EditorView: React.FC = React.memo(function EditorView() {
+  const key = useStudioStore((s) => {
+    const clip = s.clips.find((c) => c.id === s.selectedClipId);
+    return JSON.stringify([s.selectedClipId, clip?.file_path, clip?.file_size_bytes]);
+  });
+  return <SelectedEditor key={key} />;
+});
+
+const SelectedEditor: React.FC = React.memo(function SelectedEditor() {
   const {
     appInfo,
     clips,
@@ -273,7 +285,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   );
 
   const clip = useMemo(
-    () => clips.find((c) => c.id === selectedClipId) ?? clips[0] ?? null,
+    () => clips.find((c) => c.id === selectedClipId && c.deleted_at == null) ?? null,
     [clips, selectedClipId],
   );
   const clipId = clip?.id ?? null;
@@ -284,6 +296,8 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   const tracks = useMemo<ClipTrackMeta[]>(() => parseClipTracks(clipTracksJson), [clipTracksJson]);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const stats = useMemo(() => new PlaybackStats(clip?.fps ?? 0), [clip?.fps]);
+  const progressRef = useRef<((ms: number) => void) | null>(null);
   const fullscreenControlRef = useRef<(() => void) | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playerMuted, setPlayerMuted] = useState(() => loadPreviewMuted());
@@ -296,6 +310,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   const [playbackRetry, setPlaybackRetry] = useState(0);
   const [mediaVersion, setMediaVersion] = useState(0);
   const [videoSuspended, setVideoSuspended] = useState(false);
+  const media = useClipMedia(videoSuspended ? null : clip, 'editor', mediaVersion);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const autoRetryCountRef = useRef(0);
   const pendingResumeRef = useRef<{ clipId: string; seconds: number; play: boolean } | null>(null);
@@ -494,34 +509,19 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     }
   };
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
-  const pendingWrite = useRef<symbol | null>(null);
-  useAutoUpdateBusy(
-    saveStatus === 'error'
-      ? 'The editor has unsaved changes'
-      : saveStatus === 'saving'
-        ? 'Edits are being saved'
-        : null,
-  );
   const [syncDrafts, setSyncDrafts] = useState<Record<number, string>>({});
   // Tracks which clipId has finished loading from SQLite and committed to React state,
   // so auto-save / unmount flush can never overwrite DB rows with pre-hydration empty defaults.
-  const [hydratedClipId, setHydratedClipId] = useState<string | null>(null);
+  const [hydratedKey, setHydratedKey] = useState<string | null>(null);
   const [unreadableEdit, setUnreadableEdit] = useState<string | null>(null);
-  const hydratedClipIdRef = useRef<string | null>(null);
-  hydratedClipIdRef.current = hydratedClipId;
-  const ready = hydratedClipId === clipId;
-  const layer = useCameraSource(clipId, track, ready && !!edit.facecam?.visible);
+  const [badDraft, setBadDraft] = useState(false);
+  const revision = media.ticket?.revision;
+  const editKey = JSON.stringify([clipId, revision, mediaVersion]);
+  const ready = !!clipId && hydratedKey === editKey && (!api.isTauriRuntime() || !!media.ticket);
+  const layer = useCameraSource(clip, track, ready && !!edit.facecam?.visible);
   // JSON of the edit/captions as last loaded or saved, used to detect unsaved changes
   const savedEditJsonRef = useRef('');
   const savedCaptionsJsonRef = useRef('[]');
-  const latestEditRef = useRef<{
-    clipId: string;
-    edit: ClipEditPayload;
-    normalized: ClipEditPayload;
-    captionReadError: boolean;
-    captions: CaptionSegment[];
-  } | null>(null);
 
   // Reset auto-retry budget when switching to a different clip
   useEffect(() => {
@@ -687,27 +687,27 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   // input when native volume and mute cannot represent the requested edit.
   const mixSingle =
     !!single && (single.volume > 1 || !!single.sync_offset_ms || single.spot_mutes.length > 0);
-  const previewKey = mediaKey + (mixSingle ? '-single' : '');
+  const previewKey = mediaKey + '-' + (media.ticket?.token ?? '') + (mixSingle ? '-single' : '');
   const preview = audioPreview?.key === previewKey ? audioPreview : null;
   const waitForEdit = tracks.length === 1 && !ready;
-  // A failed probe is recorded as zero duration and an empty track list.
-  // Give the backend another chance to resolve it while the player opens.
   const unknownAudio =
     !tracks.length && (!clipDurationMs || !/^\s*\[\s*\]\s*$/.test(clipTracksJson ?? ''));
+  const sound = sourceAudio(edit, tracks);
+  const needsMixer = ready && (tracks.length > 1 || mixSingle) && sound === null;
+  const startAudio = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (
-      !clipId ||
-      waitForEdit ||
-      (!tracks.length && !unknownAudio) ||
-      !api.isTauriRuntime() ||
-      videoSuspended
-    )
+    const ticket = media.ticket;
+    if (!clipId || waitForEdit || (!tracks.length && !unknownAudio) || !ticket || videoSuspended)
       return;
     const requestId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     let cancelled = false;
     let pending = false;
-    queueMicrotask(() => {
-      if (cancelled) return;
+    let started = false;
+    let dispose: (() => void) | undefined;
+    const run = () => {
+      if (cancelled || started) return;
+      started = true;
+      dispose?.();
       pending = true;
       void api
         .prepareAudioPreviewTracks(
@@ -723,6 +723,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
           },
           requestId,
           mixSingle,
+          ticket.token,
         )
         .catch(() => [])
         .then((stems) => {
@@ -730,20 +731,39 @@ export const EditorView: React.FC = React.memo(function EditorView() {
           if (!cancelled) {
             setAudioPreview((prev) => ({
               key: previewKey,
-              peaks: prev?.key === previewKey ? prev.peaks : [],
+              peaks: prev?.key === previewKey ? prev.peaks : (ticket.peaks ?? []),
               stems,
             }));
           }
         });
+    };
+    startAudio.current = run;
+    queueMicrotask(() => {
+      if (cancelled || started || ticket.peaks) return;
+      if (ticket.compact_audio || !videoRef.current) run();
+      else dispose = afterPlaybackSettles(videoRef.current, run);
     });
     return () => {
       cancelled = true;
+      startAudio.current = null;
+      dispose?.();
       if (pending) void api.cancelAudioPreview(requestId).catch(() => {});
     };
-  }, [clipId, previewKey, tracks.length, unknownAudio, videoSuspended, mixSingle, waitForEdit]);
+  }, [
+    clipId,
+    previewKey,
+    tracks.length,
+    unknownAudio,
+    videoSuspended,
+    mixSingle,
+    waitForEdit,
+    media.ticket,
+  ]);
 
-  const sound = sourceAudio(edit, tracks);
-  const needsMixer = ready && (tracks.length > 1 || mixSingle) && sound === null;
+  useEffect(() => {
+    // Don't restart a scan that already contains the required tracks.
+    if (needsMixer) startAudio.current?.();
+  }, [needsMixer, previewKey, waitForEdit]);
   const { active: mixerReady } = useMultiTrackAudioPreview({
     videoRef,
     stems: preview?.stems ?? NO_STEMS,
@@ -766,9 +786,10 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     video.volume = gain;
   }, [videoMountKey, videoSuspended, silent, gain]);
 
-  // Load SQLite metadata keyed ONLY on clipId + mediaVersion (never wiped on unrelated library refresh)
+  // Hydrate only after the source revision is known. Reloading a decoder
+  // must never overwrite an in-progress edit with database defaults.
   useEffect(() => {
-    if (!clipId) return;
+    if (!clipId || (api.isTauriRuntime() && !revision)) return;
     let cancelled = false;
     const parsedTracks = parseClipTracks(clipTracksJson);
     const base = defaultEdit(clipDurationMs, parsedTracks);
@@ -776,10 +797,9 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     setPositioning(false);
     setAdjusting(false);
     setRatio(0);
-    setHydratedClipId(null);
+    setHydratedKey(null);
     setUnreadableEdit(null);
-    pendingWrite.current = null;
-    setSaveStatus('saved');
+    setBadDraft(false);
     setEdit(base);
     savedEditJsonRef.current = JSON.stringify(base);
     savedCaptionsJsonRef.current = '[]';
@@ -795,69 +815,104 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     setWhisperTrackIdx(captionTrack(parsedTracks));
 
     if (!api.isTauriRuntime()) {
-      setHydratedClipId(clipId);
+      setHydratedKey(editKey);
       return;
     }
 
-    void Promise.all([
-      api.getClipEdit(clipId).catch(() => undefined),
-      api.listBookmarks(clipId).catch(() => []),
-      api.getTranscript(clipId).catch(() => undefined),
-    ]).then(([savedEdit, bms, tr]) => {
-      if (cancelled) return;
-      // A missing or malformed edit can hide mutes, cuts or the camera's
-      // visibility. Keep the draft unhydrated until it can be read safely.
-      if (savedEdit === undefined) {
-        setUnreadableEdit(clipId);
-        return;
-      }
-      if (savedEdit) {
-        try {
-          const loadedEdit = restoreEdit(savedEdit, parsedTracks, base, true);
-          savedEditJsonRef.current = JSON.stringify(loadedEdit);
-          setEdit(loadedEdit);
-        } catch {
+    void Promise.resolve(waitForWrites(clipId))
+      .then(() =>
+        Promise.all([
+          api.getClipEdit(clipId).catch(() => undefined),
+          api.listBookmarks(clipId).catch(() => []),
+          api.getTranscript(clipId).catch(() => undefined),
+        ]),
+      )
+      .then(([savedEdit, bms, tr]) => {
+        if (cancelled) return;
+        // A missing or malformed edit can hide mutes, cuts or the camera's
+        // visibility. Keep the draft unhydrated until it can be read safely.
+        if (savedEdit === undefined) {
           setUnreadableEdit(clipId);
           return;
         }
-      }
-      setBookmarks(Array.isArray(bms) ? bms : []);
-      if (tr === undefined) setCaptionReadError(true);
-      if (tr) {
-        try {
-          const parsedCaps: unknown = JSON.parse(tr.segments_json);
-          const loadedCaps = Array.isArray(parsedCaps)
-            ? parsedCaps.filter(
-                (seg): seg is CaptionSegment =>
-                  Boolean(seg) &&
-                  typeof seg === 'object' &&
-                  Number.isFinite((seg as { start_ms?: unknown }).start_ms) &&
-                  Number.isFinite((seg as { end_ms?: unknown }).end_ms) &&
-                  typeof (seg as { text?: unknown }).text === 'string',
-              )
-            : [];
-          if (!Array.isArray(parsedCaps) || parsedCaps.length !== loadedCaps.length)
-            throw new Error('Invalid transcript');
-          savedCaptionsJsonRef.current = JSON.stringify(loadedCaps);
-          setCaptions(loadedCaps);
-        } catch {
-          setCaptionReadError(true);
+        if (savedEdit) {
+          try {
+            const loadedEdit = restoreEdit(savedEdit, parsedTracks, base, true);
+            savedEditJsonRef.current = JSON.stringify(loadedEdit);
+            setEdit(loadedEdit);
+          } catch {
+            setUnreadableEdit(clipId);
+            return;
+          }
+        }
+        setBookmarks(Array.isArray(bms) ? bms : []);
+        let captionReadOk = tr !== undefined;
+        if (!captionReadOk) setCaptionReadError(true);
+        if (tr) {
+          try {
+            const parsedCaps: unknown = JSON.parse(tr.segments_json);
+            const loadedCaps = Array.isArray(parsedCaps)
+              ? parsedCaps.filter(
+                  (seg): seg is CaptionSegment =>
+                    Boolean(seg) &&
+                    typeof seg === 'object' &&
+                    Number.isFinite((seg as { start_ms?: unknown }).start_ms) &&
+                    Number.isFinite((seg as { end_ms?: unknown }).end_ms) &&
+                    typeof (seg as { text?: unknown }).text === 'string',
+                )
+              : [];
+            if (!Array.isArray(parsedCaps) || parsedCaps.length !== loadedCaps.length)
+              throw new Error('Invalid transcript');
+            savedCaptionsJsonRef.current = JSON.stringify(loadedCaps);
+            setCaptions(loadedCaps);
+          } catch {
+            captionReadOk = false;
+            setCaptionReadError(true);
+            setCaptions([]);
+          }
+        } else {
+          savedCaptionsJsonRef.current = '[]';
           setCaptions([]);
         }
-      } else {
-        savedCaptionsJsonRef.current = '[]';
-        setCaptions([]);
-      }
-      setHydratedClipId(clipId);
-    });
+        try {
+          const draft = revision ? readDraft(clipId, revision) : undefined;
+          if (draft?.edit) {
+            const value = draft.edit;
+            setEdit(
+              restoreEdit(
+                {
+                  clip_id: clipId,
+                  trim_start_ms: value.trim_start_ms,
+                  trim_end_ms: value.trim_end_ms,
+                  middle_cuts_json: JSON.stringify(value.middle_cuts),
+                  track_settings_json: JSON.stringify(value),
+                  crop_json: JSON.stringify(value.crop),
+                  updated_at: 0,
+                },
+                parsedTracks,
+                base,
+                true,
+              ),
+            );
+          }
+          if (draft?.captions) {
+            if (!captionReadOk) throw new Error('Cannot merge a draft without saved captions.');
+            setCaptions(draft.captions);
+          }
+          if (draft) pushToast('info', 'Recovered your unsaved changes.');
+        } catch {
+          setBadDraft(true);
+          return;
+        }
+        setHydratedKey(editKey);
+      });
 
     return () => {
       cancelled = true;
     };
-    // Intentionally keyed on clipId + mediaVersion so refreshing clips (e.g. Set Cover / Export)
-    // never discards unsaved editor edits.
+    // Track metadata and the camera description are immutable within a revision.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clipId, mediaVersion]);
+  }, [clipId, mediaVersion, revision, editKey]);
 
   // If user switches to a video-only clip while an audio-only preset is selected, reset preset safely
   useEffect(() => {
@@ -878,110 +933,18 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   const trimStart = Math.max(0, edit.trim_start_ms);
   const trimEndUnbounded = knownDurationMs === 0 && edit.trim_end_ms === null;
 
-  useEffect(() => {
-    latestEditRef.current = clipId
-      ? {
-          clipId,
-          edit,
-          normalized: {
-            ...edit,
-            trim_start_ms: trimStart,
-            trim_end_ms: trimEndUnbounded ? null : trimEnd,
-          },
-          captions,
-          captionReadError,
-        }
-      : null;
+  const autosave = useEditAutosave({
+    clipId,
+    revision: ready ? revision : undefined,
+    edit,
+    trimStart,
+    trimEnd: trimEndUnbounded ? null : trimEnd,
+    captions,
+    captionReadError,
+    savedEdit: savedEditJsonRef,
+    savedCaptions: savedCaptionsJsonRef,
   });
-
-  // Continuously auto-save edits and captions after a short debounce (600 ms) once the clip has
-  // finished loading from SQLite, and flush immediately on unmount, clip switch, or window close.
-  const persistDirtyForClip = (targetClipId: string, showToastOnSuccess: boolean): boolean => {
-    if (!api.isTauriRuntime() || hydratedClipIdRef.current !== targetClipId) return false;
-    const latest = latestEditRef.current;
-    if (!latest || latest.clipId !== targetClipId) return false;
-    const editJson = JSON.stringify(latest.edit);
-    const captionsJson = JSON.stringify(latest.captions);
-    const jobs: Promise<unknown>[] = [];
-    const editDirty = editJson !== savedEditJsonRef.current;
-    const captionsDirty = !latest.captionReadError && captionsJson !== savedCaptionsJsonRef.current;
-    if (!editDirty && !captionsDirty) return false;
-    // A second save while a previous one is outstanding owns the whole
-    // snapshot, so a late failure can't silently lose one of its fields.
-    const overlap = pendingWrite.current !== null;
-    const request = Symbol();
-    pendingWrite.current = request;
-    if (editDirty || overlap) {
-      savedEditJsonRef.current = editJson;
-      jobs.push(api.saveClipEdit(targetClipId, latest.normalized));
-    }
-    if (captionsDirty || (overlap && !latest.captionReadError)) {
-      savedCaptionsJsonRef.current = captionsJson;
-      jobs.push(api.saveTranscript(targetClipId, latest.captions));
-    }
-    if (activeClipIdRef.current === targetClipId) {
-      setSaveStatus('saving');
-    }
-    const { pushToast: toast } = useStudioStore.getState();
-    void Promise.all(jobs).then(
-      () => {
-        if (activeClipIdRef.current !== targetClipId || pendingWrite.current !== request) return;
-        pendingWrite.current = null;
-        // Edits made during the write still have a debounce timer.
-        const current = latestEditRef.current;
-        if (
-          !current ||
-          JSON.stringify(current.edit) !== editJson ||
-          (!current.captionReadError && JSON.stringify(current.captions) !== captionsJson)
-        )
-          return;
-        setSaveStatus('saved');
-        if (showToastOnSuccess) {
-          toast('info', 'All edits saved.');
-        }
-      },
-      (err) => {
-        // Restore dirty markers so the user can retry saving cleanly
-        if (activeClipIdRef.current === targetClipId && pendingWrite.current === request) {
-          pendingWrite.current = null;
-          savedEditJsonRef.current = '';
-          savedCaptionsJsonRef.current = '';
-          setSaveStatus('error');
-        }
-        toast('error', `Couldn't save your edits: ${String(err)}`);
-      },
-    );
-    return true;
-  };
-
-  useEffect(() => {
-    if (!clipId || !api.isTauriRuntime() || hydratedClipId !== clipId) return;
-    const editDirty = JSON.stringify(edit) !== savedEditJsonRef.current;
-    const captionsDirty =
-      !captionReadError && JSON.stringify(captions) !== savedCaptionsJsonRef.current;
-    if (!editDirty && !captionsDirty) {
-      // Undo during the debounce may return exactly to the saved state.
-      if (!pendingWrite.current) setSaveStatus('saved');
-      return;
-    }
-    setSaveStatus('saving');
-    const timer = window.setTimeout(() => {
-      persistDirtyForClip(clipId, false);
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, [clipId, hydratedClipId, edit, captions, captionReadError]);
-
-  useEffect(() => {
-    if (!clipId || !api.isTauriRuntime()) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (persistDirtyForClip(clipId, false) || pendingWrite.current) e.preventDefault();
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => {
-      window.removeEventListener('beforeunload', onBeforeUnload);
-      persistDirtyForClip(clipId, false);
-    };
-  }, [clipId]);
+  const { status: saveStatus, blocked, stay } = autosave;
 
   // Editor keyboard transport shortcuts (Space, J/K/L, I/O, Left/Right).
   // Like a dedicated NLE, Spacebar ALWAYS toggles video play/pause even while adjusting audio mix
@@ -999,6 +962,11 @@ export const EditorView: React.FC = React.memo(function EditorView() {
       return false;
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (blocked) {
+        if (e.key === 'Escape') stay();
+        return;
+      }
+      if (!ready) return;
       if (confirmReplace) {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -1006,8 +974,12 @@ export const EditorView: React.FC = React.memo(function EditorView() {
         }
         return;
       }
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('[data-framing]') || isTextEntryTarget(target)) {
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (
+        target?.closest('[data-framing],dialog,[role="slider"]') ||
+        isTextEntryTarget(target) ||
+        (target?.matches('input[type="range"]') && e.key.startsWith('Arrow'))
+      ) {
         return;
       }
       // Allow keyboard navigation inside an actively opened dropdown menu.
@@ -1077,7 +1049,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [clipId, knownDurationMs, maxDurationMs, confirmReplace]);
+  }, [clipId, knownDurationMs, maxDurationMs, confirmReplace, blocked, stay, ready]);
 
   const keptDurationMs = useMemo(() => {
     if (trimEnd <= trimStart) return 0;
@@ -1107,22 +1079,62 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     return Math.max(0, trimEnd - trimStart - cutTotal);
   }, [trimStart, trimEnd, edit.middle_cuts]);
 
-  if (!clip) {
+  if (!clip || media.error) {
     return (
       <div className="view-content">
-        <div className="empty-state">
+        <div className="empty-state" role={selectedClipId ? 'alert' : undefined}>
           <Scissors size={28} />
-          <div className="empty-state-title">Select a clip to edit</div>
-          <div className="empty-state-description">
-            Pick a clip in Clips to trim it, crop it or export it.
+          <div className="empty-state-title">
+            {selectedClipId ? 'Clip unavailable' : 'Select a clip to edit'}
           </div>
-          <button
-            type="button"
-            className="button button-primary"
-            style={{ marginTop: 14 }}
-            onClick={() => setActiveView('library')}
-          >
+          <div className="empty-state-description">
+            {media.error ??
+              (selectedClipId
+                ? 'Check the drive or look in Trash.'
+                : 'Pick a clip in Clips to trim it, crop it or export it.')}
+          </div>
+          <div className="row" style={{ marginTop: 14, gap: 8 }}>
+            <button type="button" className="button" onClick={() => setActiveView('library')}>
+              Back to Clips
+            </button>
+            {selectedClipId && (
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={async () => {
+                  await refreshLibrary();
+                  setMediaVersion((v) => v + 1);
+                }}
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (badDraft && revision) {
+    return (
+      <div className="empty-state" role="alert">
+        <div className="empty-state-title">Couldn’t recover this draft</div>
+        <p>Your last saved changes are still in place.</p>
+        <div className="row" style={{ gap: 8 }}>
+          <button className="button" onClick={() => setActiveView('library')}>
             Back to Clips
+          </button>
+          <button className="button" onClick={() => setMediaVersion((v) => v + 1)}>
+            Retry
+          </button>
+          <button
+            className="button button-danger"
+            onClick={() => {
+              discardDraft(clip.id, revision);
+              setMediaVersion((v) => v + 1);
+            }}
+          >
+            Discard draft
           </button>
         </div>
       </div>
@@ -1159,11 +1171,12 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     }
   };
 
-  const handleTimeUpdate = () => {
+  const handleTimeUpdate = (frameMs?: number) => {
     const v = videoRef.current;
-    if (!v) return;
-    const ms = Math.round(v.currentTime * 1000);
-    setCurrentMs(ms);
+    if (!v || v.seeking || v.dataset.scrubbing) return;
+    const ms = frameMs ?? Math.round(v.currentTime * 1000);
+    progressRef.current?.(ms);
+    if (frameMs === undefined) setCurrentMs(ms);
     if (v.paused) return;
 
     let targetMs = ms;
@@ -1302,7 +1315,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
         [{ name: 'Image', extensions: ['png', 'webp', 'jpg', 'jpeg'] }],
       );
       if (!out) return;
-      await api.grabFrame(clip.file_path, currentMs, out);
+      await api.grabFrame(clip.id, currentMs, out, revision);
       pushToast('success', 'Frame saved.');
     } catch (err) {
       pushToast('error', String(err));
@@ -1313,7 +1326,8 @@ export const EditorView: React.FC = React.memo(function EditorView() {
 
   const handleSetCoverFrame = async () => {
     try {
-      await api.setCoverFrame(clip.id, currentMs);
+      if (!(await api.setCoverFrame(clip.id, currentMs, revision)))
+        throw new Error('Clip unavailable.');
       pushToast('success', 'Thumbnail updated.');
       await refreshLibrary();
     } catch (err) {
@@ -1324,6 +1338,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   const handleReplaceOriginal = async () => {
     setConfirmReplace(false);
     if (!ready || outputIssue || busyAction !== null) return;
+    if (!(await autosave.flush())) return;
     setBusyAction('replace');
     // Explicitly tear down the media element and yield briefly so Windows WebView2 releases any open file handle before atomic swap
     const v = videoRef.current;
@@ -1339,6 +1354,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
         clip.id,
         normalizedEdit,
         config?.export.smart_cut_default ?? true,
+        revision,
       );
       pushToast('success', msg);
       await refreshLibrary();
@@ -1377,11 +1393,11 @@ export const EditorView: React.FC = React.memo(function EditorView() {
         ? await api.clipboardRevision().catch(() => null)
         : null;
       startedExport = true;
-      // Flush any edited captions before burning subtitles into the exported clip
-      if (normalizedEdit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
-        await api.saveTranscript(clip.id, captions);
-      }
-      const file = await clipExport.run(clip.id, exportPreset, out, normalizedEdit);
+      if (!(await autosave.flush())) throw new Error('Save your changes before exporting.');
+      const file = await clipExport.run(clip.id, exportPreset, out, normalizedEdit, {
+        durationMs: keptDurationMs,
+        sourceRevision: media.ticket?.revision,
+      });
       if (exportPreset.startsWith('discord')) {
         await copyDiscordFile(clip.id, file, revision);
       } else {
@@ -1408,10 +1424,11 @@ export const EditorView: React.FC = React.memo(function EditorView() {
       const revision = await api.clipboardRevision().catch(() => null);
       const out = await api.discordCopyPath(clip.game_name);
       startedExport = true;
-      if (normalizedEdit.burn_captions && captions.length > 0 && api.isTauriRuntime()) {
-        await api.saveTranscript(clip.id, captions);
-      }
-      const file = await clipExport.run(clip.id, preset, out, normalizedEdit);
+      if (!(await autosave.flush())) throw new Error('Save your changes before exporting.');
+      const file = await clipExport.run(clip.id, preset, out, normalizedEdit, {
+        durationMs: keptDurationMs,
+        sourceRevision: media.ticket?.revision,
+      });
       await copyDiscordFile(clip.id, file, revision);
     } catch (err) {
       if (String(err) === 'Canceled.') pushToast('info', 'Discord copy canceled.');
@@ -1468,6 +1485,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
         whisperTrackIdx,
         selectedWhisperModel,
         request.id,
+        revision,
       );
       if (stale()) return;
       if (!lines.some((s) => s.text.trim())) {
@@ -1529,10 +1547,15 @@ export const EditorView: React.FC = React.memo(function EditorView() {
       {
         label: 'Save Frame',
         icon: <Camera size={14} />,
-        disabled: busyAction !== null,
+        disabled: !ready || busyAction !== null,
         run: handleGrabFrame,
       },
-      { label: 'Set thumbnail', icon: <ImageIcon size={14} />, run: handleSetCoverFrame },
+      {
+        label: 'Set thumbnail',
+        icon: <ImageIcon size={14} />,
+        disabled: !ready || busyAction !== null,
+        run: handleSetCoverFrame,
+      },
     ];
     if (api.isTauriRuntime())
       items.push({
@@ -1757,9 +1780,11 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                   </>
                 );
               })()}
-              <span className="badge tabular">
-                {displayResP}p · {Math.round(clip.fps)} fps
-              </span>
+              <PlaybackDetails
+                video={videoRef}
+                stats={stats}
+                label={`${displayResP}p · ${Math.round(clip.fps)} fps`}
+              />
               {isVerticalClip && <span className="badge">Vertical</span>}
               {clip.is_hdr && <span className="badge badge-info">HDR</span>}
             </div>
@@ -1862,11 +1887,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
             <Ellipsis size={15} /> Clip options
           </button>
           {saveStatus === 'error' ? (
-            <button
-              type="button"
-              className="button button-danger"
-              onClick={() => persistDirtyForClip(clip.id, true)}
-            >
+            <button type="button" className="button button-danger" onClick={autosave.retry}>
               <RotateCcw size={13} /> Retry Save
             </button>
           ) : (
@@ -1889,7 +1910,11 @@ export const EditorView: React.FC = React.memo(function EditorView() {
       </div>
 
       {/* Viewport-Locked Studio Split: Always-Visible Video + Timeline on Left, Scrollable Tools + Export on Right */}
-      <div className="editor-studio-split">
+      <div
+        className="editor-studio-split"
+        inert={!ready || !!blocked || confirmReplace}
+        aria-busy={!ready}
+      >
         <div className="editor-preview-pane">
           <div className="card editor-monitor-card">
             {cropping && (
@@ -1918,7 +1943,8 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                   externalVolume={playerVolume}
                   onExternalToggleMute={handleMasterToggleMute}
                   onExternalChangeVolume={handleMasterChangeVolume}
-                  src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}-${playbackRetry}`}
+                  crossOrigin="anonymous"
+                  src={media.url}
                   preload="auto"
                   captions={captions}
                   captionFont={activeFontId}
@@ -1952,7 +1978,10 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                       }
                     }
                   }}
-                  onTimeUpdate={handleTimeUpdate}
+                  onTimeUpdate={() => handleTimeUpdate()}
+                  onSeeked={() => handleTimeUpdate()}
+                  onFrameTime={handleTimeUpdate}
+                  diagnostics={stats}
                   onEnded={() => {
                     setIsPlaying(false);
                     handleEnded();
@@ -1961,7 +1990,8 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                     const code = e.currentTarget.error?.code;
                     if (code === 1) return;
                     setIsPlaying(false);
-                    if ((code === 2 || code === 3) && autoRetryCountRef.current < 1) {
+                    const fallback = media.fallback();
+                    if (fallback || ((code === 2 || code === 3) && autoRetryCountRef.current < 1)) {
                       autoRetryCountRef.current += 1;
                       pendingResumeRef.current = {
                         clipId: clip.id,
@@ -1999,6 +2029,11 @@ export const EditorView: React.FC = React.memo(function EditorView() {
           <div className="card editor-timeline-card">
             <div className="card-body" style={{ padding: '10px 14px' }}>
               <TimelineEditor
+                key={mediaKey}
+                videoRef={videoRef}
+                progressRef={progressRef}
+                fps={clip.fps}
+                onScrubComplete={setCurrentMs}
                 durationMs={maxDurationMs}
                 currentMs={currentMs}
                 trimStartMs={trimStart}
@@ -2006,7 +2041,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                 trimEndUnbounded={trimEndUnbounded}
                 middleCuts={edit.middle_cuts}
                 bookmarks={bookmarks}
-                waveform={preview?.peaks ?? NO_PEAKS}
+                waveform={preview?.peaks ?? media.ticket?.peaks ?? NO_PEAKS}
                 abLoop={abLoop}
                 isPlaying={isPlaying}
                 muted={playerMuted}
@@ -2045,973 +2080,1036 @@ export const EditorView: React.FC = React.memo(function EditorView() {
         </div>
 
         {/* Independently Scrollable Inspector Pane: Edit While Watching Preview Live */}
-        <div className="editor-inspector-pane">
-          {/* Audio Mix Card */}
-          <div className="card">
-            <div
-              className={`editor-card-header is-collapsible ${collapsedSections.audio ? 'is-collapsed' : ''}`}
-              onClick={() => toggleSection('audio')}
-            >
-              <button
-                type="button"
-                className="editor-card-toggle"
-                aria-expanded={!collapsedSections.audio}
-                aria-controls="inspector-section-audio"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleSection('audio');
-                }}
+        <div className="editor-inspector">
+          <div className="editor-inspector-pane">
+            {/* Audio Mix Card */}
+            <div className="card">
+              <div
+                className={`editor-card-header is-collapsible ${collapsedSections.audio ? 'is-collapsed' : ''}`}
+                onClick={() => toggleSection('audio')}
               >
-                {collapsedSections.audio ? (
-                  <ChevronRight size={14} className="editor-card-chevron" />
-                ) : (
-                  <ChevronDown size={14} className="editor-card-chevron" />
+                <button
+                  type="button"
+                  className="editor-card-toggle"
+                  aria-expanded={!collapsedSections.audio}
+                  aria-controls="inspector-section-audio"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSection('audio');
+                  }}
+                >
+                  {collapsedSections.audio ? (
+                    <ChevronRight size={14} className="editor-card-chevron" />
+                  ) : (
+                    <ChevronDown size={14} className="editor-card-chevron" />
+                  )}
+                  <Volume2 size={14} />
+                  <strong>Audio Mix</strong>
+                </button>
+                {collapsedSections.audio && (
+                  <span className="editor-card-summary">
+                    {tracks.length === 0
+                      ? 'No sound'
+                      : `${Math.max(1, tracks.filter((t) => t.role !== 'mix').length || tracks.length)} track${(tracks.filter((t) => t.role !== 'mix').length || tracks.length) === 1 ? '' : 's'}`}
+                  </span>
                 )}
-                <Volume2 size={14} />
-                <strong>Audio Mix</strong>
-              </button>
-              {collapsedSections.audio && (
-                <span className="editor-card-summary">
-                  {tracks.length === 0
-                    ? 'No sound'
-                    : `${Math.max(1, tracks.filter((t) => t.role !== 'mix').length || tracks.length)} track${(tracks.filter((t) => t.role !== 'mix').length || tracks.length) === 1 ? '' : 's'}`}
-                </span>
-              )}
-            </div>
-            {!collapsedSections.audio && (
-              <div id="inspector-section-audio" className="card-body stack-md">
-                {needsMixer && !mixerReady && (
-                  <div className="muted" role="status">
-                    {preview?.stems
-                      ? 'Audio tracks unavailable. Reopen the clip to retry.'
-                      : 'Preparing audio tracks…'}
-                  </div>
-                )}
-                {tracks.length === 0 && (
-                  <div className="audio-track-card muted" style={{ fontSize: 12 }}>
-                    {unknownAudio ? 'Audio track details unavailable.' : 'No sound in this clip.'}
-                  </div>
-                )}
+              </div>
+              {!collapsedSections.audio && (
+                <div id="inspector-section-audio" className="card-body stack-md">
+                  {needsMixer && !mixerReady && (
+                    <div className="muted" role="status">
+                      {preview?.stems
+                        ? 'Audio tracks unavailable. Reopen the clip to retry.'
+                        : 'Preparing audio tracks…'}
+                    </div>
+                  )}
+                  {tracks.length === 0 && (
+                    <div className="audio-track-card muted" style={{ fontSize: 12 }}>
+                      {unknownAudio ? 'Audio track details unavailable.' : 'No sound in this clip.'}
+                    </div>
+                  )}
 
-                {(() => {
-                  // Recordings store Track 1 (`mix`) only for basic players and keep individual
-                  // source tracks on subsequent streams for clean mixing; hide the muted
-                  // compatibility mix track when separate source tracks exist.
-                  const hasSeparateSources = tracks.some((t) => t.role !== 'mix');
-                  const visibleTracks = edit.tracks.filter((trk) => {
-                    const meta = tracks.find((t) => t.index === trk.track_index);
-                    if (meta?.role === 'mix' && hasSeparateSources && trk.muted) {
-                      return false;
-                    }
-                    return true;
-                  });
-                  const trackIcon = (role: ClipTrackMeta['role'] | undefined) => {
-                    switch (role) {
-                      case 'game':
-                        return <Gamepad2 size={13} />;
-                      case 'voice':
-                        return <Headphones size={13} />;
-                      case 'system_other':
-                        return <Monitor size={13} />;
-                      case 'mic':
-                        return <Mic size={13} />;
-                      default:
-                        return <Volume2 size={13} />;
-                    }
-                  };
-                  return visibleTracks.map((trk) => {
-                    const meta = tracks.find((t) => t.index === trk.track_index);
-                    const trackLabel = meta?.label ?? `Track ${trk.track_index + 1}`;
-                    const isModified = Math.abs(trk.volume - 1) > 0.01 || trk.sync_offset_ms !== 0;
-                    return (
-                      <div
-                        key={trk.track_index}
-                        className={`audio-track-card ${trk.muted ? 'is-muted' : ''}`}
-                      >
-                        <div className="row-between" style={{ marginBottom: 10 }}>
-                          <div className="row" style={{ gap: 9, minWidth: 0 }}>
-                            <span className="audio-track-icon" aria-hidden="true">
-                              {trackIcon(meta?.role)}
-                            </span>
-                            <div
-                              className="path-label"
-                              title={trackLabel}
-                              style={{ fontWeight: 500 }}
-                            >
-                              {trackLabel}
+                  {(() => {
+                    // Recordings store Track 1 (`mix`) only for basic players and keep individual
+                    // source tracks on subsequent streams for clean mixing; hide the muted
+                    // compatibility mix track when separate source tracks exist.
+                    const hasSeparateSources = tracks.some((t) => t.role !== 'mix');
+                    const visibleTracks = edit.tracks.filter((trk) => {
+                      const meta = tracks.find((t) => t.index === trk.track_index);
+                      if (meta?.role === 'mix' && hasSeparateSources && trk.muted) {
+                        return false;
+                      }
+                      return true;
+                    });
+                    const trackIcon = (role: ClipTrackMeta['role'] | undefined) => {
+                      switch (role) {
+                        case 'game':
+                          return <Gamepad2 size={13} />;
+                        case 'voice':
+                          return <Headphones size={13} />;
+                        case 'system_other':
+                          return <Monitor size={13} />;
+                        case 'mic':
+                          return <Mic size={13} />;
+                        default:
+                          return <Volume2 size={13} />;
+                      }
+                    };
+                    return visibleTracks.map((trk) => {
+                      const meta = tracks.find((t) => t.index === trk.track_index);
+                      const trackLabel = meta?.label ?? `Track ${trk.track_index + 1}`;
+                      const isModified =
+                        Math.abs(trk.volume - 1) > 0.01 || trk.sync_offset_ms !== 0;
+                      return (
+                        <div
+                          key={trk.track_index}
+                          className={`audio-track-card ${trk.muted ? 'is-muted' : ''}`}
+                        >
+                          <div className="row-between" style={{ marginBottom: 10 }}>
+                            <div className="row" style={{ gap: 9, minWidth: 0 }}>
+                              <span className="audio-track-icon" aria-hidden="true">
+                                {trackIcon(meta?.role)}
+                              </span>
+                              <div
+                                className="path-label"
+                                title={trackLabel}
+                                style={{ fontWeight: 500 }}
+                              >
+                                {trackLabel}
+                              </div>
                             </div>
-                          </div>
-                          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-                            <span className="badge tabular">
-                              {trk.muted ? 'Muted' : `${Math.round(trk.volume * 100)}%`}
-                            </span>
-                            {isModified && (
+                            <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                              <span className="badge tabular">
+                                {trk.muted ? 'Muted' : `${Math.round(trk.volume * 100)}%`}
+                              </span>
+                              {isModified && (
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  style={{ width: 24, height: 24 }}
+                                  title="Reset track volume and sync offset"
+                                  aria-label={`Reset ${trackLabel}`}
+                                  onClick={() => {
+                                    updateTrack(trk.track_index, {
+                                      volume: 1.0,
+                                      sync_offset_ms: 0,
+                                    });
+                                    setSyncDrafts((prev) => {
+                                      const next = { ...prev };
+                                      delete next[trk.track_index];
+                                      return next;
+                                    });
+                                  }}
+                                >
+                                  <RotateCcw size={11} />
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                className="icon-button"
-                                style={{ width: 24, height: 24 }}
-                                title="Reset track volume and sync offset"
-                                aria-label={`Reset ${trackLabel}`}
-                                onClick={() => {
-                                  updateTrack(trk.track_index, { volume: 1.0, sync_offset_ms: 0 });
+                                className={`button timeline-mini-btn ${trk.muted ? 'button-danger' : ''}`}
+                                onClick={() => updateTrack(trk.track_index, { muted: !trk.muted })}
+                                aria-label={`Mute ${trackLabel}`}
+                                aria-pressed={trk.muted}
+                              >
+                                {trk.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                                {trk.muted ? 'Muted' : 'Mute'}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="audio-slider-wrap">
+                            <input
+                              type="range"
+                              className="studio-range"
+                              aria-label={`${trackLabel} volume`}
+                              min={0}
+                              max={2}
+                              step={0.05}
+                              disabled={trk.muted}
+                              value={trk.volume}
+                              onChange={(e) =>
+                                updateTrack(trk.track_index, { volume: Number(e.target.value) })
+                              }
+                            />
+                            <div className="audio-slider-scale muted tabular" aria-hidden="true">
+                              <span>0%</span>
+                              <span>100%</span>
+                              <span>200%</span>
+                            </div>
+                          </div>
+
+                          <div className="audio-track-footer">
+                            <button
+                              type="button"
+                              className="button button-quiet timeline-mini-btn"
+                              title="Silence 1.5 seconds of this track starting at the current playhead"
+                              onClick={() =>
+                                updateTrack(trk.track_index, {
+                                  spot_mutes: [
+                                    ...trk.spot_mutes,
+                                    { start_ms: currentMs, end_ms: currentMs + 1500 },
+                                  ],
+                                })
+                              }
+                            >
+                              <VolumeX size={11} /> Mute 1.5s
+                            </button>
+                            <label
+                              className="row muted"
+                              style={{ gap: 5, fontSize: 11 }}
+                              title="Shift this track earlier (negative) or later (positive) if audio is out of sync"
+                            >
+                              Sync (ms)
+                              <input
+                                type="number"
+                                step={1}
+                                min={-5000}
+                                max={5000}
+                                className="text-input"
+                                style={{
+                                  width: 66,
+                                  minHeight: 24,
+                                  padding: '2px 6px',
+                                  fontSize: 11,
+                                }}
+                                value={syncDrafts[trk.track_index] ?? String(trk.sync_offset_ms)}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setSyncDrafts((prev) => ({ ...prev, [trk.track_index]: raw }));
+                                  if (/^-?\d+$/.test(raw.trim())) {
+                                    const clamped = Math.max(
+                                      -5000,
+                                      Math.min(5000, Math.trunc(Number(raw))),
+                                    );
+                                    updateTrack(trk.track_index, { sync_offset_ms: clamped });
+                                  }
+                                }}
+                                onBlur={(e) => {
+                                  const raw = e.target.value.trim();
+                                  const n = Math.trunc(Number(raw));
+                                  const clamped =
+                                    raw === '' || !Number.isFinite(n)
+                                      ? 0
+                                      : Math.max(-5000, Math.min(5000, n));
+                                  updateTrack(trk.track_index, { sync_offset_ms: clamped });
                                   setSyncDrafts((prev) => {
                                     const next = { ...prev };
                                     delete next[trk.track_index];
                                     return next;
                                   });
                                 }}
-                              >
-                                <RotateCcw size={11} />
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className={`button timeline-mini-btn ${trk.muted ? 'button-danger' : ''}`}
-                              onClick={() => updateTrack(trk.track_index, { muted: !trk.muted })}
-                              aria-label={`Mute ${trackLabel}`}
-                              aria-pressed={trk.muted}
-                            >
-                              {trk.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
-                              {trk.muted ? 'Muted' : 'Mute'}
-                            </button>
+                              />
+                            </label>
                           </div>
+                          {trk.spot_mutes.length > 0 && (
+                            <div className="row-wrap" style={{ marginTop: 8, gap: 4 }}>
+                              {trk.spot_mutes.map((sm, smIdx) => (
+                                <span key={`${sm.start_ms}-${smIdx}`} className="badge tabular">
+                                  Bleeped {formatMs(sm.start_ms)}–{formatMs(sm.end_ms)}
+                                  <button
+                                    type="button"
+                                    className="icon-button"
+                                    style={{ width: 14, height: 14 }}
+                                    aria-label={`Remove spot-mute ${smIdx + 1}`}
+                                    onClick={() =>
+                                      updateTrack(trk.track_index, {
+                                        spot_mutes: trk.spot_mutes.filter(
+                                          (_, idx) => idx !== smIdx,
+                                        ),
+                                      })
+                                    }
+                                  >
+                                    <X size={9} />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
+                      );
+                    });
+                  })()}
 
-                        <div className="audio-slider-wrap">
+                  {tracks.length > 0 && (
+                    <div className="editor-audio-toggles">
+                      {canDuck && (
+                        <label className="toggle-row" style={{ marginBottom: 0 }}>
+                          <div>
+                            <div>Lower game volume when speaking</div>
+                          </div>
                           <input
-                            type="range"
-                            className="studio-range"
-                            aria-label={`${trackLabel} volume`}
-                            min={0}
-                            max={2}
-                            step={0.05}
-                            disabled={trk.muted}
-                            value={trk.volume}
+                            type="checkbox"
+                            className="toggle-switch"
+                            checked={canDuck && edit.ducking.enabled}
                             onChange={(e) =>
-                              updateTrack(trk.track_index, { volume: Number(e.target.value) })
+                              setEdit((prev) => ({
+                                ...prev,
+                                ducking: { ...prev.ducking, enabled: e.target.checked },
+                              }))
                             }
                           />
-                          <div className="audio-slider-scale muted tabular" aria-hidden="true">
-                            <span>0%</span>
-                            <span>100%</span>
-                            <span>200%</span>
-                          </div>
-                        </div>
-
-                        <div className="audio-track-footer">
-                          <button
-                            type="button"
-                            className="button button-quiet timeline-mini-btn"
-                            title="Silence 1.5 seconds of this track starting at the current playhead"
-                            onClick={() =>
-                              updateTrack(trk.track_index, {
-                                spot_mutes: [
-                                  ...trk.spot_mutes,
-                                  { start_ms: currentMs, end_ms: currentMs + 1500 },
-                                ],
-                              })
-                            }
-                          >
-                            <VolumeX size={11} /> Mute 1.5s
-                          </button>
-                          <label
-                            className="row muted"
-                            style={{ gap: 5, fontSize: 11 }}
-                            title="Shift this track earlier (negative) or later (positive) if audio is out of sync"
-                          >
-                            Sync (ms)
-                            <input
-                              type="number"
-                              step={1}
-                              min={-5000}
-                              max={5000}
-                              className="text-input"
-                              style={{ width: 66, minHeight: 24, padding: '2px 6px', fontSize: 11 }}
-                              value={syncDrafts[trk.track_index] ?? String(trk.sync_offset_ms)}
-                              onChange={(e) => {
-                                const raw = e.target.value;
-                                setSyncDrafts((prev) => ({ ...prev, [trk.track_index]: raw }));
-                                if (/^-?\d+$/.test(raw.trim())) {
-                                  const clamped = Math.max(
-                                    -5000,
-                                    Math.min(5000, Math.trunc(Number(raw))),
-                                  );
-                                  updateTrack(trk.track_index, { sync_offset_ms: clamped });
-                                }
-                              }}
-                              onBlur={(e) => {
-                                const raw = e.target.value.trim();
-                                const n = Math.trunc(Number(raw));
-                                const clamped =
-                                  raw === '' || !Number.isFinite(n)
-                                    ? 0
-                                    : Math.max(-5000, Math.min(5000, n));
-                                updateTrack(trk.track_index, { sync_offset_ms: clamped });
-                                setSyncDrafts((prev) => {
-                                  const next = { ...prev };
-                                  delete next[trk.track_index];
-                                  return next;
-                                });
-                              }}
-                            />
-                          </label>
-                        </div>
-                        {trk.spot_mutes.length > 0 && (
-                          <div className="row-wrap" style={{ marginTop: 8, gap: 4 }}>
-                            {trk.spot_mutes.map((sm, smIdx) => (
-                              <span key={`${sm.start_ms}-${smIdx}`} className="badge tabular">
-                                Bleeped {formatMs(sm.start_ms)}–{formatMs(sm.end_ms)}
-                                <button
-                                  type="button"
-                                  className="icon-button"
-                                  style={{ width: 14, height: 14 }}
-                                  aria-label={`Remove spot-mute ${smIdx + 1}`}
-                                  onClick={() =>
-                                    updateTrack(trk.track_index, {
-                                      spot_mutes: trk.spot_mutes.filter((_, idx) => idx !== smIdx),
-                                    })
-                                  }
-                                >
-                                  <X size={9} />
-                                </button>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  });
-                })()}
-
-                {tracks.length > 0 && (
-                  <div className="editor-audio-toggles">
-                    {canDuck && (
+                        </label>
+                      )}
                       <label className="toggle-row" style={{ marginBottom: 0 }}>
                         <div>
-                          <div>Lower game volume when speaking</div>
+                          <div>Normalize audio</div>
                         </div>
                         <input
                           type="checkbox"
                           className="toggle-switch"
-                          checked={canDuck && edit.ducking.enabled}
+                          checked={tracks.length > 0 && edit.auto_normalize_lufs !== null}
                           onChange={(e) =>
                             setEdit((prev) => ({
                               ...prev,
-                              ducking: { ...prev.ducking, enabled: e.target.checked },
+                              auto_normalize_lufs: e.target.checked ? -14.0 : null,
                             }))
                           }
                         />
                       </label>
-                    )}
-                    <label className="toggle-row" style={{ marginBottom: 0 }}>
-                      <div>
-                        <div>Normalize audio</div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        className="toggle-switch"
-                        checked={tracks.length > 0 && edit.auto_normalize_lufs !== null}
-                        onChange={(e) =>
-                          setEdit((prev) => ({
-                            ...prev,
-                            auto_normalize_lufs: e.target.checked ? -14.0 : null,
-                          }))
-                        }
-                      />
-                    </label>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Crop & Framing Card */}
-          <div className="card">
-            <div
-              className={`editor-card-header is-collapsible ${collapsedSections.crop ? 'is-collapsed' : ''}`}
-              onClick={() => toggleSection('crop')}
-            >
-              <button
-                type="button"
-                className="editor-card-toggle"
-                aria-expanded={!collapsedSections.crop}
-                aria-controls="inspector-section-crop"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleSection('crop');
-                }}
-              >
-                {collapsedSections.crop ? (
-                  <ChevronRight size={14} className="editor-card-chevron" />
-                ) : (
-                  <ChevronDown size={14} className="editor-card-chevron" />
-                )}
-                <Crop size={14} />
-                <strong>Crop &amp; Framing</strong>
-              </button>
-              {collapsedSections.crop && (
-                <span className="editor-card-summary">
-                  {cropPresets.find((p) => p.id === edit.crop.preset)?.label ?? 'Full Frame'}
-                </span>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
-            {!collapsedSections.crop && (
-              <div id="inspector-section-crop" className="card-body stack-md">
-                <CropControls
-                  crop={edit.crop}
-                  source={sourceSize}
-                  editing={cropping}
-                  ratio={ratio}
-                  setRatio={setRatio}
-                  onEdit={(enabled) => {
-                    if (enabled) focusFraming('crop');
-                    setPositioning(false);
-                    setAdjusting(enabled);
-                  }}
-                  onChange={(crop) => setEdit((prev) => ({ ...prev, crop }))}
-                />
-              </div>
-            )}
-          </div>
-          {track && edit.facecam && (
+
+            {/* Crop & Framing Card */}
             <div className="card">
               <div
-                className={
-                  'editor-card-header is-collapsible' +
-                  (collapsedSections.facecam ? ' is-collapsed' : '')
-                }
-                onClick={() => toggleSection('facecam')}
+                className={`editor-card-header is-collapsible ${collapsedSections.crop ? 'is-collapsed' : ''}`}
+                onClick={() => toggleSection('crop')}
               >
                 <button
-                  className="editor-card-toggle"
                   type="button"
-                  aria-expanded={!collapsedSections.facecam}
-                  aria-controls="inspector-facecam"
+                  className="editor-card-toggle"
+                  aria-expanded={!collapsedSections.crop}
+                  aria-controls="inspector-section-crop"
                   onClick={(e) => {
                     e.stopPropagation();
-                    toggleSection('facecam');
+                    toggleSection('crop');
                   }}
                 >
-                  {collapsedSections.facecam ? (
-                    <ChevronRight size={14} />
+                  {collapsedSections.crop ? (
+                    <ChevronRight size={14} className="editor-card-chevron" />
                   ) : (
-                    <ChevronDown size={14} />
+                    <ChevronDown size={14} className="editor-card-chevron" />
                   )}
-                  <Camera size={14} />
-                  <strong>Facecam</strong>
+                  <Crop size={14} />
+                  <strong>Crop &amp; Framing</strong>
                 </button>
-                {collapsedSections.facecam && (
-                  <span className="editor-card-summary">{cameraOn ? 'Visible' : 'Hidden'}</span>
+                {collapsedSections.crop && (
+                  <span className="editor-card-summary">
+                    {cropPresets.find((p) => p.id === edit.crop.preset)?.label ?? 'Full Frame'}
+                  </span>
                 )}
               </div>
-              {!collapsedSections.facecam && (
-                <div className="card-body" id="inspector-facecam">
-                  <FacecamControls
-                    size={box}
-                    editing={positioning}
-                    onEdit={editCamera}
-                    value={edit.facecam}
-                    hdr={clip.is_hdr}
-                    error={layer.error}
-                    onChange={(facecam) => {
-                      setAdjusting(false);
-                      setEdit((prev) => ({ ...prev, facecam }));
+              {!collapsedSections.crop && (
+                <div id="inspector-section-crop" className="card-body stack-md">
+                  <CropControls
+                    crop={edit.crop}
+                    source={sourceSize}
+                    editing={cropping}
+                    ratio={ratio}
+                    setRatio={setRatio}
+                    onEdit={(enabled) => {
+                      if (enabled) focusFraming('crop');
+                      setPositioning(false);
+                      setAdjusting(enabled);
                     }}
+                    onChange={(crop) => setEdit((prev) => ({ ...prev, crop }))}
                   />
                 </div>
               )}
             </div>
-          )}
-          {/* Captions Card */}
-          <div className="card">
-            <div
-              className={`editor-card-header is-collapsible ${collapsedSections.captions ? 'is-collapsed' : ''}`}
-              onClick={() => toggleSection('captions')}
-            >
-              <button
-                type="button"
-                className="editor-card-toggle"
-                aria-expanded={!collapsedSections.captions}
-                aria-controls="inspector-section-captions"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleSection('captions');
-                }}
-              >
-                {collapsedSections.captions ? (
-                  <ChevronRight size={14} className="editor-card-chevron" />
-                ) : (
-                  <ChevronDown size={14} className="editor-card-chevron" />
-                )}
-                <Subtitles size={14} />
-                <strong>Captions</strong>
-                {captions.length > 0 && <span className="editor-tab-count">{captions.length}</span>}
-              </button>
-              {collapsedSections.captions && captions.length > 0 && edit.burn_captions && (
-                <span className="editor-card-summary">Included in export</span>
-              )}
-            </div>
-            {!collapsedSections.captions && (
-              <div id="inspector-section-captions" className="card-body caption-panel">
-                {captions.length > 0 && (
-                  <>
-                    <div className="row-between">
-                      <label className="caption-switch">
-                        <input
-                          type="checkbox"
-                          checked={edit.burn_captions}
-                          onChange={(e) =>
-                            setEdit((prev) => ({ ...prev, burn_captions: e.target.checked }))
-                          }
-                        />
-                        Include in export
-                      </label>
-                      <button
-                        type="button"
-                        className="capture-link"
-                        aria-pressed={showCaptions}
-                        onClick={() => setShowCaptions((v) => !v)}
-                      >
-                        {showCaptions ? 'Hide preview' : 'Show preview'}
-                      </button>
-                    </div>
-                    {edit.burn_captions && hasExcludedSpeech(edit, tracks) && (
-                      <span className="muted">Captions may show words from muted audio.</span>
+            {track && edit.facecam && (
+              <div className="card">
+                <div
+                  className={
+                    'editor-card-header is-collapsible' +
+                    (collapsedSections.facecam ? ' is-collapsed' : '')
+                  }
+                  onClick={() => toggleSection('facecam')}
+                >
+                  <button
+                    className="editor-card-toggle"
+                    type="button"
+                    aria-expanded={!collapsedSections.facecam}
+                    aria-controls="inspector-facecam"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleSection('facecam');
+                    }}
+                  >
+                    {collapsedSections.facecam ? (
+                      <ChevronRight size={14} />
+                    ) : (
+                      <ChevronDown size={14} />
                     )}
-                    <div className="editor-captions-list">
-                      {captions.map((seg, i) => (
-                        <div key={`${seg.id}-${i}`} className="row" style={{ gap: 6 }}>
-                          <button
-                            type="button"
-                            className="badge tabular"
-                            style={{ cursor: 'pointer', flexShrink: 0 }}
-                            title="Jump video to this caption"
-                            onClick={() => seekTo(seg.start_ms)}
-                          >
-                            {formatMs(seg.start_ms)}
-                          </button>
+                    <Camera size={14} />
+                    <strong>Facecam</strong>
+                  </button>
+                  {collapsedSections.facecam && (
+                    <span className="editor-card-summary">{cameraOn ? 'Visible' : 'Hidden'}</span>
+                  )}
+                </div>
+                {!collapsedSections.facecam && (
+                  <div className="card-body" id="inspector-facecam">
+                    <FacecamControls
+                      size={box}
+                      editing={positioning}
+                      onEdit={editCamera}
+                      value={edit.facecam}
+                      hdr={clip.is_hdr}
+                      error={layer.error}
+                      onChange={(facecam) => {
+                        setAdjusting(false);
+                        setEdit((prev) => ({ ...prev, facecam }));
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+            {/* Captions Card */}
+            <div className="card">
+              <div
+                className={`editor-card-header is-collapsible ${collapsedSections.captions ? 'is-collapsed' : ''}`}
+                onClick={() => toggleSection('captions')}
+              >
+                <button
+                  type="button"
+                  className="editor-card-toggle"
+                  aria-expanded={!collapsedSections.captions}
+                  aria-controls="inspector-section-captions"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSection('captions');
+                  }}
+                >
+                  {collapsedSections.captions ? (
+                    <ChevronRight size={14} className="editor-card-chevron" />
+                  ) : (
+                    <ChevronDown size={14} className="editor-card-chevron" />
+                  )}
+                  <Subtitles size={14} />
+                  <strong>Captions</strong>
+                  {captions.length > 0 && (
+                    <span className="editor-tab-count">{captions.length}</span>
+                  )}
+                </button>
+                {collapsedSections.captions && captions.length > 0 && edit.burn_captions && (
+                  <span className="editor-card-summary">Included in export</span>
+                )}
+              </div>
+              {!collapsedSections.captions && (
+                <div id="inspector-section-captions" className="card-body caption-panel">
+                  {captions.length > 0 && (
+                    <>
+                      <div className="row-between">
+                        <label className="caption-switch">
                           <input
-                            type="text"
-                            aria-label={`Caption at ${formatMs(seg.start_ms)}`}
-                            className="text-input"
-                            disabled={captionBusy || !!replacement}
-                            value={seg.text}
-                            onChange={(e) => {
-                              const text = e.target.value;
-                              setCaptions((prev) =>
-                                prev.map((item, idx) =>
-                                  idx === i ? { ...item, text, words: undefined } : item,
-                                ),
-                              );
+                            type="checkbox"
+                            checked={edit.burn_captions}
+                            onChange={(e) =>
+                              setEdit((prev) => ({ ...prev, burn_captions: e.target.checked }))
+                            }
+                          />
+                          Include in export
+                        </label>
+                        <button
+                          type="button"
+                          className="capture-link"
+                          aria-pressed={showCaptions}
+                          onClick={() => setShowCaptions((v) => !v)}
+                        >
+                          {showCaptions ? 'Hide preview' : 'Show preview'}
+                        </button>
+                      </div>
+                      {edit.burn_captions && hasExcludedSpeech(edit, tracks) && (
+                        <span className="muted">Captions may show words from muted audio.</span>
+                      )}
+                      <div className="editor-captions-list">
+                        {captions.map((seg, i) => (
+                          <div key={`${seg.id}-${i}`} className="row" style={{ gap: 6 }}>
+                            <button
+                              type="button"
+                              className="badge tabular"
+                              style={{ cursor: 'pointer', flexShrink: 0 }}
+                              title="Jump video to this caption"
+                              onClick={() => seekTo(seg.start_ms)}
+                            >
+                              {formatMs(seg.start_ms)}
+                            </button>
+                            <input
+                              type="text"
+                              aria-label={`Caption at ${formatMs(seg.start_ms)}`}
+                              className="text-input"
+                              disabled={captionBusy || !!replacement}
+                              value={seg.text}
+                              onChange={(e) => {
+                                const text = e.target.value;
+                                setCaptions((prev) =>
+                                  prev.map((item, idx) =>
+                                    idx === i ? { ...item, text, words: undefined } : item,
+                                  ),
+                                );
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="icon-button"
+                              style={{ width: 26, height: 26, flexShrink: 0 }}
+                              disabled={captionBusy || !!replacement}
+                              title="Remove caption line"
+                              aria-label={`Remove caption ${i + 1}`}
+                              onClick={() =>
+                                setCaptions((prev) => prev.filter((_, idx) => idx !== i))
+                              }
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      {previousCaptions && !replacement && !captionBusy && (
+                        <button
+                          type="button"
+                          className="capture-link"
+                          onClick={() => {
+                            setCaptions(previousCaptions);
+                            setPreviousCaptions(null);
+                          }}
+                        >
+                          Undo replacement
+                        </button>
+                      )}
+                      <details className="inspector-more">
+                        <summary>Style</summary>
+                        <div className="row-wrap" style={{ gap: 6, alignItems: 'center' }}>
+                          <Dropdown
+                            label="Caption style"
+                            className="dropdown-compact"
+                            value={activeCaptionStyle}
+                            options={CAPTION_STYLES}
+                            onChange={(style) => {
+                              saveCaptionStyle(style);
+                              setEdit((prev) => ({ ...prev, caption_style: style }));
                             }}
                           />
+                          <Dropdown
+                            label="Caption font"
+                            className="dropdown-compact"
+                            value={activeFontId}
+                            options={fontDropdownOptions}
+                            onChange={(fontId) => {
+                              if (fontId === 'import') {
+                                void handleImportCaptionFont();
+                                return;
+                              }
+                              saveCaptionFont(fontId);
+                              setEdit((prev) => ({ ...prev, caption_font: fontId }));
+                            }}
+                          />
+                          {activeCustomFont && api.isTauriRuntime() && (
+                            <button
+                              type="button"
+                              className="icon-button"
+                              style={{ width: 28, height: 28, flexShrink: 0 }}
+                              title={`Remove imported font "${activeCustomFont.family}"`}
+                              aria-label="Remove imported font"
+                              onClick={() => void handleDeleteCustomFont(activeCustomFont.id)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
+                        </div>
+                      </details>
+                    </>
+                  )}
+                  {captionReadError ? (
+                    <span role="alert">
+                      Couldn't load your saved captions. Reopen this clip to try again.
+                    </span>
+                  ) : replacement ? (
+                    <div className="caption-replacement">
+                      <strong>Replace the current captions?</strong>
+                      <span className="muted">
+                        {replacement.length} new lines · {replacement[0].text.slice(0, 90)}
+                      </span>
+                      <div className="row-wrap">
+                        <button
+                          type="button"
+                          className="button"
+                          onClick={() => setReplacement(null)}
+                        >
+                          Keep current
+                        </button>
+                        <button
+                          type="button"
+                          className="button button-primary"
+                          onClick={() => {
+                            setPreviousCaptions(captions);
+                            setCaptions(replacement);
+                            setReplacement(null);
+                            setShowCaptions(true);
+                          }}
+                        >
+                          Replace
+                        </button>
+                      </div>
+                    </div>
+                  ) : tracks.length === 0 ? (
+                    <span className="muted">This clip has no audio.</span>
+                  ) : (
+                    <>
+                      {tracks.length > 1 && (
+                        <div className="row-between">
+                          <span>Audio</span>
+                          <Dropdown
+                            label="Audio track for captions"
+                            className="dropdown-compact"
+                            disabled={captionBusy}
+                            value={whisperTrackIdx}
+                            options={tracks.map(
+                              (t) => [t.index, t.role === 'mic' ? 'My mic' : t.label] as const,
+                            )}
+                            onChange={(idx) => {
+                              setWhisperTrackIdx(idx);
+                              setCaptionNotice('');
+                              const track = tracks.find((t) => t.index === idx);
+                              try {
+                                if (track) localStorage.setItem(captionTrackPref, track.role);
+                              } catch {
+                                /* optional */
+                              }
+                            }}
+                          />
+                        </div>
+                      )}
+                      {captionBusy ? (
+                        <>
+                          {busyAction === 'whisper-dl' && (
+                            <div className="caption-progress-box" role="status" aria-live="polite">
+                              <div className="row-between" style={{ fontSize: 12 }}>
+                                <span>Downloading captions model…</span>
+                                <span className="muted tabular">
+                                  {whisperDlText ?? 'Starting…'}
+                                </span>
+                              </div>
+                              <div className="caption-progress-track">
+                                <div
+                                  className={`caption-progress-fill ${whisperDlPct === null ? 'is-indeterminate' : ''}`}
+                                  style={
+                                    whisperDlPct !== null
+                                      ? { width: `${whisperDlPct}%` }
+                                      : undefined
+                                  }
+                                />
+                              </div>
+                            </div>
+                          )}
+                          {busyAction === 'whisper' && transcribeProgress && (
+                            <div className="caption-progress-box" role="status" aria-live="polite">
+                              <div className="row-between" style={{ fontSize: 12 }}>
+                                <span>{transcribeProgress.detail}</span>
+                                <span className="muted tabular">
+                                  {transcribeProgress.pct}% · {transcribeProgress.elapsedSec}s
+                                </span>
+                              </div>
+                              <div
+                                className="caption-progress-track"
+                                role="progressbar"
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={transcribeProgress.pct}
+                              >
+                                <div
+                                  className="caption-progress-fill is-active"
+                                  style={{ width: `${Math.max(4, transcribeProgress.pct)}%` }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            className="button"
+                            disabled={cancelingCaptions}
+                            onClick={cancelCaptions}
+                          >
+                            {cancelingCaptions ? 'Canceling…' : 'Cancel'}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className={captions.length ? 'button' : 'button button-primary'}
+                          disabled={
+                            !ready ||
+                            busyAction !== null ||
+                            selectedEngineUnavailable ||
+                            !selectedModelSpec
+                          }
+                          onClick={() => void handleGenerateCaptions()}
+                        >
+                          {selectedModelSpec?.installed ? (
+                            <Sparkles size={13} />
+                          ) : (
+                            <Download size={13} />
+                          )}
+                          {selectedModelSpec?.installed
+                            ? captions.length
+                              ? 'Regenerate…'
+                              : 'Generate captions'
+                            : selectedModelSpec
+                              ? 'Download & generate · ' + selectedModelSpec.size_mb + ' MB'
+                              : 'Choose a model'}
+                        </button>
+                      )}
+                      {captionNotice && (
+                        <span role="status" className="muted">
+                          {captionNotice}
+                        </span>
+                      )}
+                      {(selectedEngineUnavailable || !selectedModelSpec) && (
+                        <span role="alert">
+                          Choose another available model or reinstall TruongClips.
+                        </span>
+                      )}
+                      <details
+                        className="inspector-more"
+                        key={String(selectedEngineUnavailable || !selectedModelSpec)}
+                        open={selectedEngineUnavailable || !selectedModelSpec || undefined}
+                      >
+                        <summary>Advanced</summary>
+                        <div className="stack">
+                          <Dropdown
+                            label="Caption model"
+                            value={selectedWhisperModel}
+                            options={allCaptionModels.map(
+                              (m) => [m.id, friendlyWhisperTitle(m)] as const,
+                            )}
+                            disabled={captionBusy}
+                            onChange={handleSelectWhisperModel}
+                          />
+                          {selectedModelSpec && (
+                            <span className="muted">
+                              {selectedWhisperModel === 'parakeet-tdt-0.6b-v3'
+                                ? '25 languages'
+                                : selectedModelSpec.multilingual
+                                  ? 'Multilingual'
+                                  : 'English'}
+                              {selectedModelSpec.installed ? ' · Installed' : ''}
+                            </span>
+                          )}
+                        </div>
+                      </details>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Bookmarks Card */}
+            <div className="card">
+              <div
+                className={`editor-card-header is-collapsible ${collapsedSections.bookmarks ? 'is-collapsed' : ''}`}
+                onClick={() => toggleSection('bookmarks')}
+              >
+                <button
+                  type="button"
+                  className="editor-card-toggle"
+                  aria-expanded={!collapsedSections.bookmarks}
+                  aria-controls="inspector-section-bookmarks"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSection('bookmarks');
+                  }}
+                >
+                  {collapsedSections.bookmarks ? (
+                    <ChevronRight size={14} className="editor-card-chevron" />
+                  ) : (
+                    <ChevronDown size={14} className="editor-card-chevron" />
+                  )}
+                  <Bookmark size={14} />
+                  <strong>Bookmarks</strong>
+                  {bookmarks.length > 0 && (
+                    <span className="editor-tab-count">{bookmarks.length}</span>
+                  )}
+                </button>
+                {collapsedSections.bookmarks && (
+                  <span className="editor-card-summary">
+                    {bookmarks.length > 0 ? `${bookmarks.length} saved` : 'None'}
+                  </span>
+                )}
+              </div>
+              {!collapsedSections.bookmarks && (
+                <div id="inspector-section-bookmarks" className="card-body stack-md">
+                  <div className="row" style={{ gap: 6 }}>
+                    <input
+                      type="text"
+                      aria-label="Bookmark note"
+                      className="text-input"
+                      placeholder={`Add note at ${formatMs(currentMs)}…`}
+                      value={bookmarkNote}
+                      onChange={(e) => setBookmarkNote(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleAddBookmark();
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="button"
+                      onClick={() => void handleAddBookmark()}
+                    >
+                      Add
+                    </button>
+                  </div>
+                  {bookmarks.length === 0 ? (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      No bookmarks yet.
+                    </div>
+                  ) : (
+                    <div className="editor-bookmarks-list">
+                      {bookmarks.map((bm) => (
+                        <div key={bm.id} className="row-between" style={{ padding: '2px 0' }}>
+                          <button
+                            type="button"
+                            className="button button-quiet"
+                            onClick={() => seekTo(bm.timestamp_ms)}
+                          >
+                            <span className="badge tabular">{formatMs(bm.timestamp_ms)}</span>
+                            <span>{bm.note}</span>
+                          </button>
                           <button
                             type="button"
                             className="icon-button"
-                            style={{ width: 26, height: 26, flexShrink: 0 }}
-                            disabled={captionBusy || !!replacement}
-                            title="Remove caption line"
-                            aria-label={`Remove caption ${i + 1}`}
-                            onClick={() =>
-                              setCaptions((prev) => prev.filter((_, idx) => idx !== i))
-                            }
+                            title="Delete bookmark"
+                            aria-label={`Delete bookmark ${bm.note}`}
+                            onClick={() => void handleDeleteBookmark(bm.id)}
                           >
                             <Trash2 size={12} />
                           </button>
                         </div>
                       ))}
                     </div>
-
-                    {previousCaptions && !replacement && !captionBusy && (
-                      <button
-                        type="button"
-                        className="capture-link"
-                        onClick={() => {
-                          setCaptions(previousCaptions);
-                          setPreviousCaptions(null);
-                        }}
-                      >
-                        Undo replacement
-                      </button>
-                    )}
-                    <details className="inspector-more">
-                      <summary>Style</summary>
-                      <div className="row-wrap" style={{ gap: 6, alignItems: 'center' }}>
-                        <Dropdown
-                          label="Caption style"
-                          className="dropdown-compact"
-                          value={activeCaptionStyle}
-                          options={CAPTION_STYLES}
-                          onChange={(style) => {
-                            saveCaptionStyle(style);
-                            setEdit((prev) => ({ ...prev, caption_style: style }));
-                          }}
-                        />
-                        <Dropdown
-                          label="Caption font"
-                          className="dropdown-compact"
-                          value={activeFontId}
-                          options={fontDropdownOptions}
-                          onChange={(fontId) => {
-                            if (fontId === 'import') {
-                              void handleImportCaptionFont();
-                              return;
-                            }
-                            saveCaptionFont(fontId);
-                            setEdit((prev) => ({ ...prev, caption_font: fontId }));
-                          }}
-                        />
-                        {activeCustomFont && api.isTauriRuntime() && (
-                          <button
-                            type="button"
-                            className="icon-button"
-                            style={{ width: 28, height: 28, flexShrink: 0 }}
-                            title={`Remove imported font "${activeCustomFont.family}"`}
-                            aria-label="Remove imported font"
-                            onClick={() => void handleDeleteCustomFont(activeCustomFont.id)}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        )}
-                      </div>
-                    </details>
-                  </>
-                )}
-                {captionReadError ? (
-                  <span role="alert">
-                    Couldn't load your saved captions. Reopen this clip to try again.
+                  )}
+                </div>
+              )}
+            </div>
+            {/* Export Card at the Bottom of the Inspector */}
+            <div className="card editor-export-card">
+              <div
+                className={`editor-card-header is-collapsible ${collapsedSections.export ? 'is-collapsed' : ''}`}
+                onClick={() => toggleSection('export')}
+              >
+                <button
+                  type="button"
+                  className="editor-card-toggle"
+                  aria-expanded={!collapsedSections.export}
+                  aria-controls="inspector-section-export"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSection('export');
+                  }}
+                >
+                  {collapsedSections.export ? (
+                    <ChevronRight size={14} className="editor-card-chevron" />
+                  ) : (
+                    <ChevronDown size={14} className="editor-card-chevron" />
+                  )}
+                  <Download size={14} />
+                  <strong>Export</strong>
+                </button>
+                {!trimEndUnbounded && (
+                  <span className="badge tabular" title="Length of exported clip">
+                    Final {formatMs(keptDurationMs)}
                   </span>
-                ) : replacement ? (
-                  <div className="caption-replacement">
-                    <strong>Replace the current captions?</strong>
-                    <span className="muted">
-                      {replacement.length} new lines · {replacement[0].text.slice(0, 90)}
-                    </span>
-                    <div className="row-wrap">
-                      <button type="button" className="button" onClick={() => setReplacement(null)}>
-                        Keep current
-                      </button>
-                      <button
-                        type="button"
-                        className="button button-primary"
-                        onClick={() => {
-                          setPreviousCaptions(captions);
-                          setCaptions(replacement);
-                          setReplacement(null);
-                          setShowCaptions(true);
-                        }}
-                      >
-                        Replace
-                      </button>
-                    </div>
-                  </div>
-                ) : tracks.length === 0 ? (
-                  <span className="muted">This clip has no audio.</span>
-                ) : (
-                  <>
-                    {tracks.length > 1 && (
-                      <div className="row-between">
-                        <span>Audio</span>
-                        <Dropdown
-                          label="Audio track for captions"
-                          className="dropdown-compact"
-                          disabled={captionBusy}
-                          value={whisperTrackIdx}
-                          options={tracks.map(
-                            (t) => [t.index, t.role === 'mic' ? 'My mic' : t.label] as const,
-                          )}
-                          onChange={(idx) => {
-                            setWhisperTrackIdx(idx);
-                            setCaptionNotice('');
-                            const track = tracks.find((t) => t.index === idx);
-                            try {
-                              if (track) localStorage.setItem(captionTrackPref, track.role);
-                            } catch {
-                              /* optional */
-                            }
-                          }}
-                        />
-                      </div>
-                    )}
-                    {captionBusy ? (
-                      <>
-                        {busyAction === 'whisper-dl' && (
-                          <div className="caption-progress-box" role="status" aria-live="polite">
-                            <div className="row-between" style={{ fontSize: 12 }}>
-                              <span>Downloading captions model…</span>
-                              <span className="muted tabular">{whisperDlText ?? 'Starting…'}</span>
-                            </div>
-                            <div className="caption-progress-track">
-                              <div
-                                className={`caption-progress-fill ${whisperDlPct === null ? 'is-indeterminate' : ''}`}
-                                style={
-                                  whisperDlPct !== null ? { width: `${whisperDlPct}%` } : undefined
-                                }
-                              />
-                            </div>
-                          </div>
-                        )}
-                        {busyAction === 'whisper' && transcribeProgress && (
-                          <div className="caption-progress-box" role="status" aria-live="polite">
-                            <div className="row-between" style={{ fontSize: 12 }}>
-                              <span>{transcribeProgress.detail}</span>
-                              <span className="muted tabular">
-                                {transcribeProgress.pct}% · {transcribeProgress.elapsedSec}s
-                              </span>
-                            </div>
-                            <div
-                              className="caption-progress-track"
-                              role="progressbar"
-                              aria-valuemin={0}
-                              aria-valuemax={100}
-                              aria-valuenow={transcribeProgress.pct}
-                            >
-                              <div
-                                className="caption-progress-fill is-active"
-                                style={{ width: `${Math.max(4, transcribeProgress.pct)}%` }}
-                              />
-                            </div>
-                          </div>
-                        )}
-
-                        <button
-                          type="button"
-                          className="button"
-                          disabled={cancelingCaptions}
-                          onClick={cancelCaptions}
-                        >
-                          {cancelingCaptions ? 'Canceling…' : 'Cancel'}
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        className={captions.length ? 'button' : 'button button-primary'}
-                        disabled={
-                          !ready ||
-                          busyAction !== null ||
-                          selectedEngineUnavailable ||
-                          !selectedModelSpec
-                        }
-                        onClick={() => void handleGenerateCaptions()}
-                      >
-                        {selectedModelSpec?.installed ? (
-                          <Sparkles size={13} />
-                        ) : (
-                          <Download size={13} />
-                        )}
-                        {selectedModelSpec?.installed
-                          ? captions.length
-                            ? 'Regenerate…'
-                            : 'Generate captions'
-                          : selectedModelSpec
-                            ? 'Download & generate · ' + selectedModelSpec.size_mb + ' MB'
-                            : 'Choose a model'}
-                      </button>
-                    )}
-                    {captionNotice && (
-                      <span role="status" className="muted">
-                        {captionNotice}
-                      </span>
-                    )}
-                    {(selectedEngineUnavailable || !selectedModelSpec) && (
-                      <span role="alert">
-                        Choose another available model or reinstall TruongClips.
-                      </span>
-                    )}
-                    <details
-                      className="inspector-more"
-                      key={String(selectedEngineUnavailable || !selectedModelSpec)}
-                      open={selectedEngineUnavailable || !selectedModelSpec || undefined}
-                    >
-                      <summary>Advanced</summary>
-                      <div className="stack">
-                        <Dropdown
-                          label="Caption model"
-                          value={selectedWhisperModel}
-                          options={allCaptionModels.map(
-                            (m) => [m.id, friendlyWhisperTitle(m)] as const,
-                          )}
-                          disabled={captionBusy}
-                          onChange={handleSelectWhisperModel}
-                        />
-                        {selectedModelSpec && (
-                          <span className="muted">
-                            {selectedWhisperModel === 'parakeet-tdt-0.6b-v3'
-                              ? '25 languages'
-                              : selectedModelSpec.multilingual
-                                ? 'Multilingual'
-                                : 'English'}
-                            {selectedModelSpec.installed ? ' · Installed' : ''}
-                          </span>
-                        )}
-                      </div>
-                    </details>
-                  </>
                 )}
               </div>
-            )}
-          </div>
-
-          {/* Bookmarks Card */}
-          <div className="card">
-            <div
-              className={`editor-card-header is-collapsible ${collapsedSections.bookmarks ? 'is-collapsed' : ''}`}
-              onClick={() => toggleSection('bookmarks')}
-            >
-              <button
-                type="button"
-                className="editor-card-toggle"
-                aria-expanded={!collapsedSections.bookmarks}
-                aria-controls="inspector-section-bookmarks"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleSection('bookmarks');
-                }}
-              >
-                {collapsedSections.bookmarks ? (
-                  <ChevronRight size={14} className="editor-card-chevron" />
-                ) : (
-                  <ChevronDown size={14} className="editor-card-chevron" />
-                )}
-                <Bookmark size={14} />
-                <strong>Bookmarks</strong>
-                {bookmarks.length > 0 && (
-                  <span className="editor-tab-count">{bookmarks.length}</span>
-                )}
-              </button>
-              {collapsedSections.bookmarks && (
-                <span className="editor-card-summary">
-                  {bookmarks.length > 0 ? `${bookmarks.length} saved` : 'None'}
-                </span>
-              )}
-            </div>
-            {!collapsedSections.bookmarks && (
-              <div id="inspector-section-bookmarks" className="card-body stack-md">
-                <div className="row" style={{ gap: 6 }}>
-                  <input
-                    type="text"
-                    aria-label="Bookmark note"
-                    className="text-input"
-                    placeholder={`Add note at ${formatMs(currentMs)}…`}
-                    value={bookmarkNote}
-                    onChange={(e) => setBookmarkNote(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        void handleAddBookmark();
-                      }
-                    }}
-                  />
-                  <button type="button" className="button" onClick={() => void handleAddBookmark()}>
-                    Add
-                  </button>
-                </div>
-                {bookmarks.length === 0 ? (
-                  <div className="muted" style={{ fontSize: 12 }}>
-                    No bookmarks yet.
-                  </div>
-                ) : (
-                  <div className="editor-bookmarks-list">
-                    {bookmarks.map((bm) => (
-                      <div key={bm.id} className="row-between" style={{ padding: '2px 0' }}>
-                        <button
-                          type="button"
-                          className="button button-quiet"
-                          onClick={() => seekTo(bm.timestamp_ms)}
-                        >
-                          <span className="badge tabular">{formatMs(bm.timestamp_ms)}</span>
-                          <span>{bm.note}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-button"
-                          title="Delete bookmark"
-                          aria-label={`Delete bookmark ${bm.note}`}
-                          onClick={() => void handleDeleteBookmark(bm.id)}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-          {/* Export Card at the Bottom of the Inspector */}
-          <div className="card editor-export-card">
-            <div
-              className={`editor-card-header is-collapsible ${collapsedSections.export ? 'is-collapsed' : ''}`}
-              onClick={() => toggleSection('export')}
-            >
-              <button
-                type="button"
-                className="editor-card-toggle"
-                aria-expanded={!collapsedSections.export}
-                aria-controls="inspector-section-export"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleSection('export');
-                }}
-              >
-                {collapsedSections.export ? (
-                  <ChevronRight size={14} className="editor-card-chevron" />
-                ) : (
-                  <ChevronDown size={14} className="editor-card-chevron" />
-                )}
-                <Download size={14} />
-                <strong>Export</strong>
-              </button>
-              {!trimEndUnbounded && (
-                <span className="badge tabular" title="Length of exported clip">
-                  Final {formatMs(keptDurationMs)}
-                </span>
-              )}
-            </div>
-            {!collapsedSections.export && (
-              <div id="inspector-section-export" className="card-body stack-md">
-                <div className="export-preset-section">
-                  <div className="export-preset-group-label">Video</div>
-                  <div className="export-preset-grid is-video">
-                    {(
-                      [
-                        ['original_quality', 'Full Quality', 'MP4'],
-                        ['discord10_mb', 'Discord 10 MB', 'Free'],
-                        ['discord25_mb', 'Discord 25 MB', 'Nitro Basic'],
-                        ['discord50_mb', 'Discord 50 MB', 'Nitro'],
-                      ] as Array<[ExportPreset, string, string]>
-                    ).map(([id, label, sub]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        className={`export-preset-btn ${exportPreset === id ? 'is-selected' : ''}`}
-                        aria-pressed={exportPreset === id}
-                        onClick={() => setExportPreset(id)}
-                      >
-                        <span className="export-preset-title">{label}</span>
-                        <span className="export-preset-sub">{sub}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="export-preset-section">
-                  <div className="export-preset-group-label">Loop &amp; Audio Only</div>
-                  <div className="export-preset-grid is-compact">
-                    {(
-                      [
-                        ['gif', 'GIF'],
-                        ['animated_webp', 'WebP'],
-                        ['audio_mp3', 'MP3'],
-                        ['audio_wav', 'WAV'],
-                      ] as Array<[ExportPreset, string]>
-                    ).map(([id, label]) => {
-                      const audioOnly = id === 'audio_mp3' || id === 'audio_wav';
-                      const presetDisabled = audioOnly && tracks.length === 0;
-                      return (
+              {!collapsedSections.export && (
+                <div id="inspector-section-export" className="card-body stack-md">
+                  <div className="export-preset-section">
+                    <div className="export-preset-group-label">Video</div>
+                    <div className="export-preset-grid is-video">
+                      {(
+                        [
+                          ['original_quality', 'Full Quality', 'MP4'],
+                          ['discord10_mb', 'Discord 10 MB', 'Free'],
+                          ['discord25_mb', 'Discord 25 MB', 'Nitro Basic'],
+                          ['discord50_mb', 'Discord 50 MB', 'Nitro'],
+                        ] as Array<[ExportPreset, string, string]>
+                      ).map(([id, label, sub]) => (
                         <button
                           key={id}
                           type="button"
-                          className={`export-preset-btn is-compact ${exportPreset === id ? 'is-selected' : ''}`}
-                          disabled={presetDisabled}
-                          title={presetDisabled ? 'Needs sound' : undefined}
+                          className={`export-preset-btn ${exportPreset === id ? 'is-selected' : ''}`}
                           aria-pressed={exportPreset === id}
                           onClick={() => setExportPreset(id)}
                         >
                           <span className="export-preset-title">{label}</span>
+                          <span className="export-preset-sub">{sub}</span>
                         </button>
-                      );
-                    })}
+                      ))}
+                    </div>
                   </div>
-                </div>
 
-                <div className="export-preset-note muted">{exportPresetSummary[exportPreset]}</div>
+                  <div className="export-preset-section">
+                    <div className="export-preset-group-label">Loop &amp; Audio Only</div>
+                    <div className="export-preset-grid is-compact">
+                      {(
+                        [
+                          ['gif', 'GIF'],
+                          ['animated_webp', 'WebP'],
+                          ['audio_mp3', 'MP3'],
+                          ['audio_wav', 'WAV'],
+                        ] as Array<[ExportPreset, string]>
+                      ).map(([id, label]) => {
+                        const audioOnly = id === 'audio_mp3' || id === 'audio_wav';
+                        const presetDisabled = audioOnly && tracks.length === 0;
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            className={`export-preset-btn is-compact ${exportPreset === id ? 'is-selected' : ''}`}
+                            disabled={presetDisabled}
+                            title={presetDisabled ? 'Needs sound' : undefined}
+                            aria-pressed={exportPreset === id}
+                            onClick={() => setExportPreset(id)}
+                          >
+                            <span className="export-preset-title">{label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-                <div className="export-options-divider" />
+                  <div className="export-preset-note muted">
+                    {exportPresetSummary[exportPreset]}
+                  </div>
 
-                {(clip.is_hdr || edit.hdr_to_sdr) && (
-                  <label className="toggle-row" style={{ marginBottom: 0 }}>
-                    <div>
-                      <div>Convert HDR to standard color</div>
-                      <div className="toggle-description">
-                        {cameraOn && clip.is_hdr
-                          ? 'Convert gameplay before adding the SDR camera. Hide facecam to keep HDR in a full-quality export.'
-                          : 'Looks right on Discord and phones'}
+                  <div className="export-options-divider" />
+
+                  {(clip.is_hdr || edit.hdr_to_sdr) && (
+                    <label className="toggle-row" style={{ marginBottom: 0 }}>
+                      <div>
+                        <div>Convert HDR to standard color</div>
+                        <div className="toggle-description">
+                          {cameraOn && clip.is_hdr
+                            ? 'Convert gameplay before adding the SDR camera. Hide facecam to keep HDR in a full-quality export.'
+                            : 'Looks right on Discord and phones'}
+                        </div>
                       </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      className="toggle-switch"
-                      disabled={usesSdr}
-                      checked={usesSdr ? clip.is_hdr : edit.hdr_to_sdr}
-                      onChange={(e) =>
-                        setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))
-                      }
-                    />
-                  </label>
-                )}
-
-                <div className="stack" style={{ gap: 8 }}>
-                  {outputIssue && (
-                    <div role="alert" className="muted">
-                      {outputIssue}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    className="button button-primary"
-                    disabled={!ready || !!outputIssue || busyAction !== null}
-                    onClick={() => void handleExport()}
-                  >
-                    <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
-                  </button>
-                  <button
-                    type="button"
-                    className="button"
-                    disabled={
-                      !ready || !!outputIssue || busyAction !== null || !api.isTauriRuntime()
-                    }
-                    title="Makes a Discord-size copy and puts it on your clipboard"
-                    onClick={() => void handleCopyForDiscord()}
-                  >
-                    <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
-                  </button>
-                  {retryCopy?.id === clip.id &&
-                    retryCopy.edit === edit &&
-                    (!edit.burn_captions || retryCopy.captions === captions) && (
-                      <button
-                        type="button"
-                        className="button"
-                        disabled={busyAction !== null}
-                        title={retryCopy.file.path}
-                        onClick={() => {
-                          setBusyAction('clipboard');
-                          void copyDiscordFile(clip.id, retryCopy.file).finally(() =>
-                            setBusyAction(null),
-                          );
-                        }}
-                      >
-                        <Copy size={14} /> Retry clipboard copy
-                      </button>
-                    )}
-                  {clipExport.running && (
-                    <button
-                      type="button"
-                      className="button"
-                      disabled={clipExport.stopping}
-                      onClick={() => void clipExport.cancel()}
-                    >
-                      <X size={14} /> {clipExport.stopping ? 'Canceling…' : 'Cancel export'}
-                    </button>
+                      <input
+                        type="checkbox"
+                        className="toggle-switch"
+                        disabled={usesSdr}
+                        checked={usesSdr ? clip.is_hdr : edit.hdr_to_sdr}
+                        onChange={(e) =>
+                          setEdit((prev) => ({ ...prev, hdr_to_sdr: e.target.checked }))
+                        }
+                      />
+                    </label>
                   )}
                 </div>
+              )}
+            </div>
+          </div>
+          <div className="editor-export-footer">
+            {outputIssue && (
+              <div role="alert" className="muted">
+                {outputIssue}
               </div>
+            )}
+            <button
+              type="button"
+              className="button button-primary"
+              disabled={!ready || !!outputIssue || busyAction !== null}
+              onClick={() => void handleExport()}
+            >
+              <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
+            </button>
+            <button
+              type="button"
+              className="button"
+              disabled={!ready || !!outputIssue || busyAction !== null || !api.isTauriRuntime()}
+              title="Makes a Discord-size copy and puts it on your clipboard"
+              onClick={() => void handleCopyForDiscord()}
+            >
+              <Copy size={14} /> {busyAction === 'discord' ? 'Copying…' : 'Copy for Discord'}
+            </button>
+            {retryCopy?.id === clip.id &&
+              retryCopy.edit === edit &&
+              (!edit.burn_captions || retryCopy.captions === captions) && (
+                <button
+                  type="button"
+                  className="button"
+                  disabled={busyAction !== null}
+                  title={retryCopy.file.path}
+                  onClick={() => {
+                    setBusyAction('clipboard');
+                    void copyDiscordFile(clip.id, retryCopy.file).finally(() =>
+                      setBusyAction(null),
+                    );
+                  }}
+                >
+                  <Copy size={14} /> Retry clipboard copy
+                </button>
+              )}
+            {clipExport.running && (
+              <>
+                <progress aria-label="Export progress" value={clipExport.percent} max={100} />
+                <button
+                  type="button"
+                  className="button"
+                  disabled={clipExport.stopping}
+                  onClick={() => void clipExport.cancel()}
+                >
+                  <X size={14} /> {clipExport.stopping ? 'Canceling…' : 'Cancel export'}
+                </button>
+              </>
             )}
           </div>
         </div>
       </div>
 
+      {autosave.blocked && (
+        <div
+          className="modal-backdrop"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="save-error-title"
+        >
+          <div className="panel confirm-dialog">
+            <h3 id="save-error-title">Couldn’t save your edits</h3>
+            <p>Check the drive and try again. Discarding leaves your last saved edit in place.</p>
+            <div className="confirm-actions">
+              <button className="button" type="button" autoFocus onClick={autosave.stay}>
+                Stay
+              </button>
+              <button
+                className="button button-danger"
+                type="button"
+                disabled={saveStatus === 'saving'}
+                onClick={autosave.discard}
+              >
+                Discard
+              </button>
+              <button
+                className="button button-primary"
+                type="button"
+                disabled={saveStatus === 'saving'}
+                onClick={autosave.retry}
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {/* Confirmation dialog for atomic in-place original replacement */}
       {confirmReplace && (
         <div

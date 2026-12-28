@@ -1,3 +1,4 @@
+import { startScrub } from '../lib/scrub';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Maximize,
@@ -19,6 +20,10 @@ import {
 import type { BookmarkRecord, TimeRangeMs } from '../types/ipc';
 
 interface TimelineEditorProps {
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  progressRef: React.MutableRefObject<((ms: number) => void) | null>;
+  onScrubComplete: (ms: number) => void;
+  fps: number;
   durationMs: number;
   currentMs: number;
   trimStartMs: number;
@@ -57,6 +62,10 @@ type DragMode =
   | { kind: 'cut_end'; index: number };
 
 const ZOOM_LEVELS = [1, 2, 4, 8] as const;
+
+function preciseTime(ms: number) {
+  return Math.floor(ms / 60000) + ':' + ((ms % 60000) / 1000).toFixed(3).padStart(6, '0');
+}
 
 function formatTimecode(ms: number): string {
   const s = Math.max(0, ms / 1000);
@@ -108,6 +117,10 @@ function computeKeptDurationMs(trimStart: number, trimEnd: number, cuts: TimeRan
 export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   durationMs,
   currentMs,
+  videoRef,
+  progressRef,
+  fps,
+  onScrubComplete,
   trimStartMs,
   trimEndMs,
   trimEndUnbounded,
@@ -141,11 +154,60 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   const [drag, setDrag] = useState<DragMode | null>(null);
   const [pendingCutStart, setPendingCutStart] = useState<number | null>(null);
   const [zoom, setZoom] = useState<number>(1);
-  const [hoverMs, setHoverMs] = useState<number | null>(null);
   const [canvasWidth, setCanvasWidth] = useState<number>(600);
 
   const safeDur = Math.max(1000, durationMs);
   const toPct = (ms: number) => `${Math.min(100, Math.max(0, (ms / safeDur) * 100)).toFixed(3)}%`;
+
+  const needle = useRef<HTMLDivElement>(null);
+  const timeReadout = useRef<HTMLElement>(null);
+  const hoverLine = useRef<HTMLDivElement>(null);
+  const hoverMs = useRef<number | null>(null);
+  const gesture = useRef<{
+    mode: DragMode;
+    pointer: number;
+    ms: number;
+    scrub: ReturnType<typeof startScrub> | null;
+  } | null>(null);
+  const paint = (ms: number) => {
+    if (needle.current) needle.current.style.left = toPct(ms);
+    const text = formatTimecode(ms);
+    if (timeReadout.current && timeReadout.current.textContent !== text)
+      timeReadout.current.textContent = text;
+  };
+  const hover = (ms: number | null) => {
+    hoverMs.current = ms;
+    const line = hoverLine.current;
+    if (!line) return;
+    line.hidden = ms === null;
+    if (ms === null) return;
+    line.style.left = toPct(ms);
+    const tip = line.firstElementChild;
+    if (tip) {
+      tip.textContent = formatTimecode(ms);
+      tip.classList.toggle('is-flip-left', canvasWidth * (1 - ms / safeDur) < 58);
+    }
+  };
+  React.useLayoutEffect(() => {
+    progressRef.current = (ms) => {
+      if (!gesture.current) paint(ms);
+    };
+    if (!gesture.current && !isPlaying) paint(currentMs);
+    return () => {
+      progressRef.current = null;
+    };
+  });
+  useEffect(() => {
+    const blur = () => endDrag();
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('blur', blur);
+      gesture.current?.scrub?.dispose();
+      gesture.current = null;
+    };
+    // Blur commits the last pointer position stored in gesture, with no coordinates.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Track inner timeline pixel width so the HiDPI waveform canvas stays razor-sharp at any zoom.
   useEffect(() => {
@@ -185,59 +247,102 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return 0;
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    const snapMs = zoom >= 4 ? 20 : 50;
-    return Math.round((ratio * safeDur) / snapMs) * snapMs;
+    return Math.round(ratio * safeDur);
   };
 
-  const applyDrag = (mode: DragMode, ms: number) => {
-    if (mode.kind === 'playhead') {
-      onSeek(ms);
-    } else if (mode.kind === 'trim_start') {
-      const clamped = Math.min(ms, Math.max(0, trimEndMs - 250));
-      onChangeTrimStart(clamped);
-      onSeek(clamped);
-    } else if (mode.kind === 'trim_end') {
-      const clamped = Math.max(ms, Math.min(safeDur, trimStartMs + 250));
-      onChangeTrimEnd(clamped);
-      onSeek(clamped);
-    } else if (mode.kind === 'cut_start') {
-      const cut = middleCuts[mode.index];
-      if (!cut) return;
-      const nextStart = Math.max(trimStartMs, Math.min(ms, cut.end_ms - 100));
-      onUpdateCut(mode.index, { start_ms: nextStart, end_ms: cut.end_ms });
-      onSeek(nextStart);
-    } else if (mode.kind === 'cut_end') {
-      const cut = middleCuts[mode.index];
-      if (!cut) return;
-      const nextEnd = Math.min(trimEndMs, Math.max(ms, cut.start_ms + 100));
-      onUpdateCut(mode.index, { start_ms: cut.start_ms, end_ms: nextEnd });
-      onSeek(nextEnd);
+  const dragTarget = (mode: DragMode, ms: number) => {
+    switch (mode.kind) {
+      case 'playhead':
+        return ms;
+      case 'trim_start': {
+        const value = Math.min(ms, Math.max(0, trimEndMs - 250));
+        if (value !== trimStartMs) onChangeTrimStart(value);
+        return value;
+      }
+      case 'trim_end': {
+        const value = Math.max(ms, Math.min(safeDur, trimStartMs + 250));
+        if (value !== trimEndMs) onChangeTrimEnd(value);
+        return value;
+      }
+      case 'cut_start':
+      case 'cut_end': {
+        const cut = middleCuts[mode.index];
+        if (!cut) return ms;
+        const start = mode.kind === 'cut_start';
+        const value = start
+          ? Math.max(trimStartMs, Math.min(ms, cut.end_ms - 100))
+          : Math.min(trimEndMs, Math.max(ms, cut.start_ms + 100));
+        if (value !== (start ? cut.start_ms : cut.end_ms))
+          onUpdateCut(mode.index, start ? { ...cut, start_ms: value } : { ...cut, end_ms: value });
+        return value;
+      }
     }
   };
 
   const startDrag = (e: React.PointerEvent, mode: DragMode) => {
+    if (e.button !== 0 || gesture.current) return;
     e.stopPropagation();
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     setDrag(mode);
-    applyDrag(mode, clientXToMs(e.clientX));
+    const ms = dragTarget(mode, clientXToMs(e.clientX));
+    gesture.current = {
+      mode,
+      pointer: e.pointerId,
+      ms,
+      scrub: videoRef.current ? startScrub(videoRef.current, ms / 1000) : null,
+    };
+    paint(ms);
+    hover(ms);
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
+    const active = gesture.current;
     const ms = clientXToMs(e.clientX);
-    setHoverMs(ms);
-    if (!drag) return;
-    applyDrag(drag, ms);
+    if (!active) {
+      hover(ms);
+      return;
+    }
+    if (active.pointer !== e.pointerId || active.ms === ms) return;
+    active.ms = dragTarget(active.mode, ms);
+    paint(active.ms);
+    hover(active.ms);
+    active.scrub?.move(active.ms / 1000);
   };
 
-  const endDrag = (e: React.PointerEvent) => {
-    if (!drag) return;
-    try {
-      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore if already released
-    }
+  const endDrag = (e?: React.PointerEvent) => {
+    const active = gesture.current;
+    if (!active || (e && active.pointer !== e.pointerId)) return;
+    const ms =
+      e?.type === 'pointerup' ? dragTarget(active.mode, clientXToMs(e.clientX)) : active.ms;
+    gesture.current = null;
     setDrag(null);
+    hover(null);
+    paint(ms);
+    if (active.scrub) {
+      active.scrub.finish(ms / 1000);
+      onScrubComplete(ms);
+    } else onSeek(ms);
+  };
+
+  const keyAdjust = (e: React.KeyboardEvent, mode: DragMode, value: number) => {
+    const sign =
+      e.key === 'ArrowLeft' || e.key === 'ArrowDown'
+        ? -1
+        : e.key === 'ArrowRight' || e.key === 'ArrowUp'
+          ? 1
+          : 0;
+    if (!sign && e.key !== 'Home' && e.key !== 'End') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const frame = 1000 / (fps > 0 ? fps : 60);
+    const next =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? safeDur
+          : Math.round(value + sign * (e.shiftKey ? 250 : frame));
+    onSeek(dragTarget(mode, Math.max(0, Math.min(safeDur, next))));
   };
 
   // Visually normalize waveform peaks with gentle perceptual lift so quiet voices stay detailed.
@@ -355,7 +460,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       const x = i * pitch + 0.5;
       ctx.fillRect(x, midY - halfH, barW, halfH * 2);
     }
-  }, [canvasWidth, normalizedPeaks, ticks]);
+  }, [canvasWidth, normalizedPeaks, ticks, safeDur]);
 
   const keptDurationMs = computeKeptDurationMs(trimStartMs, trimEndMs, middleCuts);
   const isTrimmed = trimStartMs > 0 || (!trimEndUnbounded && trimEndMs < safeDur);
@@ -392,7 +497,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       e.deltaY < 0
         ? Math.min(ZOOM_LEVELS.length - 1, (curIdx < 0 ? 0 : curIdx) + 1)
         : Math.max(0, (curIdx < 0 ? 0 : curIdx) - 1);
-    const ratio = hoverMs !== null ? hoverMs / safeDur : currentMs / safeDur;
+    const ratio = hoverMs.current !== null ? hoverMs.current / safeDur : currentMs / safeDur;
     applyZoom(ZOOM_LEVELS[nextIdx], ratio);
   };
 
@@ -465,7 +570,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
           <span className="editor-transport-sep" aria-hidden="true" />
 
           <span className="editor-timecode tabular" title="Playhead / Total duration">
-            <strong>{formatTimecode(currentMs)}</strong>
+            <strong ref={timeReadout} />
             <span className="muted"> / {trimEndUnbounded ? '—' : formatTimecode(safeDur)}</span>
           </span>
         </div>
@@ -628,7 +733,10 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             onPointerMove={onPointerMove}
             onPointerUp={endDrag}
             onPointerCancel={endDrag}
-            onPointerLeave={() => setHoverMs(null)}
+            onLostPointerCapture={endDrag}
+            onPointerLeave={() => {
+              if (!gesture.current) hover(null);
+            }}
           >
             {/* Time Ruler */}
             <div
@@ -711,7 +819,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
               {middleCuts.map((cut, idx) => (
                 <div
-                  key={`${cut.start_ms}-${cut.end_ms}-${idx}`}
+                  key={idx}
                   className="timeline-cut-block"
                   style={{
                     left: toPct(cut.start_ms),
@@ -725,8 +833,11 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                     role="slider"
                     aria-label={`Adjust cut ${idx + 1} start`}
                     aria-valuemin={trimStartMs}
-                    aria-valuemax={cut.end_ms}
+                    aria-valuemax={cut.end_ms - 100}
                     aria-valuenow={cut.start_ms}
+                    tabIndex={0}
+                    aria-valuetext={preciseTime(cut.start_ms)}
+                    onKeyDown={(e) => keyAdjust(e, { kind: 'cut_start', index: idx }, cut.start_ms)}
                     onPointerDown={(e) => startDrag(e, { kind: 'cut_start', index: idx })}
                   />
                   <button
@@ -745,9 +856,12 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                     className="timeline-cut-edge is-right"
                     role="slider"
                     aria-label={`Adjust cut ${idx + 1} end`}
-                    aria-valuemin={cut.start_ms}
+                    aria-valuemin={cut.start_ms + 100}
                     aria-valuemax={trimEndMs}
                     aria-valuenow={cut.end_ms}
+                    tabIndex={0}
+                    aria-valuetext={preciseTime(cut.end_ms)}
+                    onKeyDown={(e) => keyAdjust(e, { kind: 'cut_end', index: idx }, cut.end_ms)}
                     onPointerDown={(e) => startDrag(e, { kind: 'cut_end', index: idx })}
                   />
                 </div>
@@ -765,19 +879,8 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 aria-valuenow={trimStartMs}
                 title={`Trim start (${formatTimecode(trimStartMs)}) — drag to adjust`}
                 onPointerDown={(e) => startDrag(e, { kind: 'trim_start' })}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowLeft') {
-                    e.preventDefault();
-                    const v = Math.max(0, trimStartMs - 250);
-                    onChangeTrimStart(v);
-                    onSeek(v);
-                  } else if (e.key === 'ArrowRight') {
-                    e.preventDefault();
-                    const v = Math.min(Math.max(0, trimEndMs - 250), trimStartMs + 250);
-                    onChangeTrimStart(v);
-                    onSeek(v);
-                  }
-                }}
+                aria-valuetext={preciseTime(trimStartMs)}
+                onKeyDown={(e) => keyAdjust(e, { kind: 'trim_start' }, trimStartMs)}
               >
                 <span className="timeline-handle-grip" />
               </div>
@@ -794,58 +897,26 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
                 aria-valuenow={trimEndMs}
                 title={`Trim end (${trimEndUnbounded ? 'End' : formatTimecode(trimEndMs)}) — drag to adjust`}
                 onPointerDown={(e) => startDrag(e, { kind: 'trim_end' })}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowLeft') {
-                    e.preventDefault();
-                    const v = Math.max(Math.min(safeDur, trimStartMs + 250), trimEndMs - 250);
-                    onChangeTrimEnd(v);
-                    onSeek(v);
-                  } else if (e.key === 'ArrowRight') {
-                    e.preventDefault();
-                    const v = Math.min(safeDur, trimEndMs + 250);
-                    onChangeTrimEnd(v);
-                    onSeek(v);
-                  }
-                }}
+                aria-valuetext={preciseTime(trimEndMs)}
+                onKeyDown={(e) => keyAdjust(e, { kind: 'trim_end' }, trimEndMs)}
               >
                 <span className="timeline-handle-grip" />
               </div>
             </div>
 
-            {/* Hover / Drag Scrub Time Readout (flips left near right edge so it never clips off-screen) */}
-            {(() => {
-              const activeMs =
-                drag !== null
-                  ? drag.kind === 'trim_start'
-                    ? trimStartMs
-                    : drag.kind === 'trim_end'
-                      ? trimEndMs
-                      : drag.kind === 'cut_start'
-                        ? (middleCuts[drag.index]?.start_ms ?? currentMs)
-                        : drag.kind === 'cut_end'
-                          ? (middleCuts[drag.index]?.end_ms ?? currentMs)
-                          : currentMs
-                  : hoverMs;
-              if (activeMs === null) return null;
-              const px = (activeMs / safeDur) * canvasWidth;
-              const flipLeft = canvasWidth - px < 58;
-              return (
-                <div
-                  className={`timeline-hover-line ${drag ? 'is-dragging' : ''}`}
-                  style={{ left: toPct(activeMs) }}
-                  aria-hidden="true"
-                >
-                  <span className={`timeline-hover-tip tabular ${flipLeft ? 'is-flip-left' : ''}`}>
-                    {formatTimecode(activeMs)}
-                  </span>
-                </div>
-              );
-            })()}
+            <div
+              ref={hoverLine}
+              hidden
+              className={`timeline-hover-line ${drag ? 'is-dragging' : ''}`}
+              aria-hidden="true"
+            >
+              <span className="timeline-hover-tip tabular" />
+            </div>
 
             {/* Playhead Needle (spans full ruler + track inside timeline-canvas bounds) */}
             <div
               className="timeline-playhead"
-              style={{ left: toPct(currentMs) }}
+              ref={needle}
               onPointerDown={(e) => startDrag(e, { kind: 'playhead' })}
             >
               <span className="timeline-playhead-head" />

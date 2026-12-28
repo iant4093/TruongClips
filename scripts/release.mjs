@@ -2,7 +2,7 @@
 // scripts/release.mjs
 // One-command local Tauri release build + daemon/sidecar staging + latest.json generator.
 //
-// Usage: npm run app:build [-- --notes "What changed"] [--unsigned] [-- <extra tauri/cargo args>]
+// Usage: npm run app:build [-- --notes "What changed"] [--unsigned | --publisher] [-- <extra tauri/cargo args>]
 // Signing key: $TAURI_SIGNING_PRIVATE_KEY, or ~/.tauri/truongclips.key (`npx tauri signer generate`).
 
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -19,6 +19,12 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  appleKeys,
+  publisherSettings,
+  signStagedBinaries,
+  verifyPublisher,
+} from './publisher-signing.mjs';
 import { verifyArtifactSignature } from './verify-minisign.mjs';
 
 const APP_SLUG = 'truongclips';
@@ -54,6 +60,9 @@ function consumeBoolFlag(argv, name) {
 }
 
 const unsigned = consumeBoolFlag(args, '--unsigned');
+const publishSigned = consumeBoolFlag(args, '--publisher');
+if (unsigned && publishSigned) throw Error('Publisher builds require signed updater artifacts.');
+const publisher = publishSigned ? publisherSettings(process.platform, process.env) : null;
 const notes = extractFlag(args, '--notes', null, true) ?? '';
 const conf = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
 const cfgRaw = extractFlag(args, '--config', '-c', false);
@@ -66,6 +75,8 @@ if (cfgRaw) {
       ? JSON.parse(readFileSync(resolve(root, cfgArg), 'utf8'))
       : {};
 }
+if (publisher && (override.bundle?.windows || override.bundle?.macOS))
+  throw Error('Use the publisher settings for platform signing options.');
 const version = override.version ?? conf.version;
 const endpoint =
   override.plugins?.updater?.endpoints?.[0] ?? conf.plugins?.updater?.endpoints?.[0] ?? '';
@@ -107,7 +118,8 @@ delete buildEnv.TAURI_SIGNING_PRIVATE_KEY;
 delete buildEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
 delete buildEnv.TAURI_SIGNING_PRIVATE_KEY_PATH;
 
-const signEnv = { ...buildEnv };
+for (const key of appleKeys) delete buildEnv[key];
+const signEnv = { ...buildEnv, ...publisher?.environment };
 if (!unsigned) {
   if (process.env.TAURI_SIGNING_PRIVATE_KEY) {
     signEnv.TAURI_SIGNING_PRIVATE_KEY = process.env.TAURI_SIGNING_PRIVATE_KEY;
@@ -160,10 +172,13 @@ copyFileSync(builtDaemon, stagedDaemon);
 if (isMac) {
   chmodSync(stagedDaemon, 0o755);
   try {
-    execFileSync('xattr', ['-cr', stagedDaemon], { stdio: 'inherit' });
+    execFileSync('xattr', ['-cr', stagedDaemon], { env: buildEnv, stdio: 'inherit' });
   } catch {
     // best-effort
   }
+}
+if (publisher) signStagedBinaries(publisher, root, buildEnv);
+else if (isMac) {
   execFileSync(
     'codesign',
     [
@@ -176,7 +191,7 @@ if (isMac) {
       join(root, 'src-tauri', 'Entitlements.plist'),
       stagedDaemon,
     ],
-    { stdio: 'inherit' },
+    { env: buildEnv, stdio: 'inherit' },
   );
 }
 
@@ -216,7 +231,7 @@ const buildArgs = [
   '--config',
   JSON.stringify({
     build: { beforeBuildCommand: '' },
-    bundle: { createUpdaterArtifacts: !unsigned },
+    bundle: { createUpdaterArtifacts: !unsigned, ...publisher?.bundle },
   }),
   ...forwardedArgs,
 ];
@@ -238,6 +253,7 @@ if (isMac) {
   const appBundle = join(bundleDir, 'macos', 'TruongClips.app');
   if (existsSync(appBundle)) {
     execFileSync('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appBundle], {
+      env: buildEnv,
       stdio: 'inherit',
     });
   }
@@ -278,6 +294,7 @@ if (!pubkey) {
   console.error('[release] Missing plugins.updater.pubkey in tauri.conf.json');
   process.exit(1);
 }
+if (publisher) verifyPublisher(publisher, bundleDir, join(artifactDir, file), buildEnv);
 await verifyArtifactSignature(join(artifactDir, file), signature, pubkey);
 console.log(`[release] Cryptographically verified minisign signature for ${file}`);
 

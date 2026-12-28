@@ -1,6 +1,6 @@
 import { CameraSettings } from './CameraSettings';
 import { MicrophonePicker } from './MicrophonePicker';
-import { CommandSettings, bindings, commandConflict } from './CommandSettings';
+import { ShortcutWarning, CommandSettings, bindings, commandConflict } from './CommandSettings';
 import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
@@ -227,12 +227,7 @@ const targetSections: Record<string, SettingsSection> = {
   recording: 'Storage',
   shortcuts: 'Commands',
 };
-const registrationLabels = {
-  registered: 'Registered',
-  fallback: 'Fallback only',
-  conflict: 'Conflict',
-  unavailable: 'Unavailable',
-};
+
 export const SettingsView: React.FC = () => {
   const {
     appInfo,
@@ -296,6 +291,8 @@ export const SettingsView: React.FC = () => {
 
   const testing = daemonStatus?.shortcut_test;
   const testStarted = useRef(false);
+  const [detected, setDetected] = useState('');
+  const armed = !!testing;
   const [testPending, setTestPending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const stopTest = React.useCallback(() => {
@@ -316,6 +313,18 @@ export const SettingsView: React.FC = () => {
       stopTest();
     };
   }, [stopTest]);
+  useEffect(() => {
+    if (!armed || section !== 'Commands') return;
+    const refresh = window.setInterval(() => {
+      void useStudioStore.getState().refreshDaemon();
+    }, 300);
+    return () => window.clearInterval(refresh);
+  }, [armed, section]);
+  useEffect(() => {
+    if (!testing?.[1] || !testStarted.current) return;
+    setDetected(testing[1]);
+    stopTest();
+  }, [testing, stopTest]);
   async function toggleTest() {
     if (testing) {
       testStarted.current = true;
@@ -323,6 +332,7 @@ export const SettingsView: React.FC = () => {
       return;
     }
     setRecordingHotkey(null);
+    setDetected('');
     setTestPending(true);
     testStarted.current = true;
     try {
@@ -330,13 +340,17 @@ export const SettingsView: React.FC = () => {
       if (!testStarted.current) await api.captureControl('end_test_keys');
       await useStudioStore.getState().refreshDaemon();
     } catch (e) {
+      testStarted.current = false;
       pushToast('error', String(e));
     } finally {
       setTestPending(false);
     }
   }
   function navigate(to: SettingsSection, anchor = 'top') {
-    if (section === 'Commands') stopTest();
+    if (section === 'Commands') {
+      stopTest();
+      setDetected('');
+    }
     setRecordingHotkey(null);
     setHotkeyError(null);
     setSection(to);
@@ -840,6 +854,7 @@ export const SettingsView: React.FC = () => {
               readKeys={keyboardEventToHotkey}
               isMac={isMac}
               unsaved={unsaved}
+              testPending={testPending}
             />
           )}
           <div
@@ -887,9 +902,14 @@ export const SettingsView: React.FC = () => {
               <strong>
                 {testing[1]
                   ? displayHotkey(testing[1], isMac) + ' detected'
-                  : 'Press a saved shortcut'}
+                  : 'Press one shortcut to test it'}
               </strong>
               <span>Keyboard actions paused · {Math.ceil(testing[0] / 1000)}s left</span>
+            </div>
+          )}
+          {!testing && detected && !shortcutsChanged && (
+            <div className="shortcut-test" role="status">
+              {displayHotkey(detected, isMac)} detected · No action taken
             </div>
           )}
           <div className="card">
@@ -905,9 +925,7 @@ export const SettingsView: React.FC = () => {
                 <div key={field} className="folder-row">
                   <span>{label}</span>
 
-                  {status && (
-                    <span className={'shortcut-state ' + status}>{registrationLabels[status]}</span>
-                  )}
+                  <ShortcutWarning status={status} />
                   <button
                     type="button"
                     disabled={!draft || !!testing || testPending}

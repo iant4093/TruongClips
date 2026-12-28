@@ -1,3 +1,7 @@
+import { ClipVideo } from './ClipVideo';
+import { ClipPages, CARD_PAGE } from './ClipPages';
+import { missingFiles, queueThumbnail } from '../lib/libraryQueue';
+import { useClipMedia } from '../lib/playback';
 import { cameraTrack, clipStorageBytes } from '../lib/framing';
 import { SaveCards, UndoVoiceSave, pending } from './SaveCards';
 import { CheckSquare, Ellipsis, Share2 } from 'lucide-react';
@@ -45,8 +49,6 @@ function formatDuration(ms: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
-// Mounts the card's <video> only while the card is on (or near) screen, so a library with
-// hundreds of clips doesn't keep hundreds of decoders and metadata loads alive.
 // Each card shows a small saved still. The video itself loads only while the pointer is on the
 // card, so a library of hundreds of clips never holds hundreds of video decoders.
 const ClipThumb: React.FC<{ clip: ClipRecord; paused: boolean }> = ({ clip, paused }) => {
@@ -87,29 +89,31 @@ const ClipThumb: React.FC<{ clip: ClipRecord; paused: boolean }> = ({ clip, paus
 
   useEffect(() => {
     if (paused || !nearViewport || thumbDone) return;
-    let cancelled = false;
-    api
-      .clipThumbnail(clip.id)
-      .then((path) => {
-        if (path) setCachedThumbnail(cacheKey, path);
-        if (!cancelled) setThumb(path);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setThumbDone(true);
-      });
-    return () => {
-      cancelled = true;
-    };
+    return queueThumbnail(clip.id, (path) => {
+      if (path) setCachedThumbnail(cacheKey, path);
+      setThumb(path);
+      setThumbDone(true);
+    });
   }, [nearViewport, thumbDone, clip.id, cacheKey, paused]);
 
-  const showVideo = !paused && nearViewport && hovered && !videoFailed;
-  const noPicture = thumbDone && !thumb && (videoFailed || !hovered);
+  const [previewing, setPreviewing] = useState(false);
+  const canPreview = !paused && nearViewport && hovered && !videoFailed;
+  useEffect(() => {
+    if (!canPreview) {
+      setPreviewing(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setPreviewing(true), 220);
+    return () => window.clearTimeout(timer);
+  }, [canPreview]);
+  const media = useClipMedia(canPreview && previewing ? clip : null);
+  const showVideo = !!media.url && canPreview && previewing;
+  const noPicture = thumbDone && !thumb && (videoFailed || !!media.error || !hovered);
   const totalMs =
     videoDurationSec !== null && Number.isFinite(videoDurationSec) && videoDurationSec > 0
       ? videoDurationSec * 1000
       : clip.duration_ms;
-  const isScrubbing = hovered && scrubRatio !== null && !videoFailed && totalMs > 0;
+  const isScrubbing = hovered && scrubRatio !== null && !videoFailed && !media.error && totalMs > 0;
   const scrubPct = scrubRatio !== null ? scrubRatio * 100 : 0;
   const scrubMs = scrubRatio !== null ? scrubRatio * totalMs : 0;
   // Clamp the floating timestamp pill inside the thumbnail bounds so it never clips on the sides.
@@ -148,7 +152,7 @@ const ClipThumb: React.FC<{ clip: ClipRecord; paused: boolean }> = ({ clip, paus
         const now = performance.now();
         if (now - lastSeekRef.current < 70) return;
         const video = e.currentTarget.querySelector('video');
-        if (video && Number.isFinite(video.duration) && video.duration > 0) {
+        if (video && !video.seeking && Number.isFinite(video.duration) && video.duration > 0) {
           lastSeekRef.current = now;
           video.currentTime = ratio * video.duration;
         }
@@ -183,14 +187,28 @@ const ClipThumb: React.FC<{ clip: ClipRecord; paused: boolean }> = ({ clip, paus
         </div>
       )}
       {showVideo && (
-        <video
-          src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}`}
+        <ClipVideo
+          crossOrigin="anonymous"
+          src={media.url}
           muted
           playsInline
           preload="metadata"
-          onError={() => setVideoFailed(true)}
+          onError={() => {
+            if (!media.fallback()) setVideoFailed(true);
+          }}
           onLoadedData={() => setVideoReady(true)}
-          onSeeked={() => setVideoReady(true)}
+          onSeeked={(e) => {
+            setVideoReady(true);
+            const video = e.currentTarget;
+            if (
+              scrubRatioRef.current !== null &&
+              !video.seeking &&
+              Number.isFinite(video.duration)
+            ) {
+              const target = scrubRatioRef.current * video.duration;
+              if (Math.abs(video.currentTime - target) > 0.05) video.currentTime = target;
+            }
+          }}
           onLoadedMetadata={(e) => {
             const dur = e.currentTarget.duration;
             if (Number.isFinite(dur) && dur > 0) {
@@ -286,7 +304,7 @@ function formatClipDate(unixSecs: number): string {
   });
 }
 
-const CLIPS_PER_PAGE = 90;
+const CLIPS_PER_PAGE = CARD_PAGE;
 
 /**
  * Observes a newly captured clip card and marks it seen once it actually appears in the viewport
@@ -446,11 +464,15 @@ export const LibraryView: React.FC = React.memo(function LibraryView() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
+  const [deleting, setDeleting] = useState(false);
+  const [failedIds, setFailedIds] = useState<string[]>([]);
+  const toggling = useRef(new Set<string>());
   const [selecting, setSelecting] = useState(false);
   const inSelectMode = selecting || selectedIds.length > 0;
   const clearSelection = React.useCallback(() => {
     setSelecting(false);
     setSelectedIds([]);
+    setFailedIds([]);
     setNewCollectionForSelection(null);
     lastSelectedIdRef.current = null;
   }, []);
@@ -474,23 +496,27 @@ export const LibraryView: React.FC = React.memo(function LibraryView() {
   const [importing, setImporting] = useState(false);
   const searchSeqRef = useRef(0);
 
-  // Check for clips whose files moved (e.g. external drive letter changed) in the background.
+  // Only membership or a path change invalidates a recent disk check.
+  const fileKey = useMemo(() => clips.map((c) => c.id + '\0' + c.file_path).join('\n'), [clips]);
   useEffect(() => {
-    if (!api.isTauriRuntime() || clips.length === 0) {
+    if (!api.isTauriRuntime() || !fileKey) {
       setMissingReport(null);
       return;
     }
-    let cancelled = false;
-    api
-      .checkMissingClips()
-      .then((res) => {
-        if (!cancelled) setMissingReport(res.missing_count > 0 ? res : null);
-      })
-      .catch(() => {});
+    if (!windowVisible || inGame) return;
+    let canceled = false;
+    const timer = window.setTimeout(() => {
+      void missingFiles(fileKey)
+        .then((report) => {
+          if (!canceled) setMissingReport(report.missing_count > 0 ? report : null);
+        })
+        .catch(() => {});
+    }, 1600);
     return () => {
-      cancelled = true;
+      canceled = true;
+      window.clearTimeout(timer);
     };
-  }, [clips]);
+  }, [fileKey, windowVisible, inGame]);
 
   // Debounced, race-free FTS5 library search
   useEffect(() => {
@@ -1000,41 +1026,58 @@ export const LibraryView: React.FC = React.memo(function LibraryView() {
 
   const handleToggleFav = async (e: React.MouseEvent, clipId: string) => {
     e.stopPropagation();
+    if (toggling.current.has(clipId)) return;
+    toggling.current.add(clipId);
     try {
-      await api.toggleFavorite(clipId);
-      await refreshLibrary();
+      const favorite = await api.toggleFavorite(clipId);
+      useStudioStore.setState((s) => ({
+        clips: s.clips.map((c) => (c.id === clipId ? { ...c, is_favorite: favorite } : c)),
+      }));
     } catch (err) {
       pushToast('error', String(err));
+      void refreshLibrary();
+    } finally {
+      toggling.current.delete(clipId);
     }
   };
 
   const handleDelete = async (clipId: string) => {
     try {
-      await api.softDeleteClip(clipId);
-      // Remove from the visible list and selection in the same render frame so cards never flash.
+      if (!(await api.softDeleteClip(clipId))) throw new Error('This clip is no longer available.');
       removeClipsLocally([clipId]);
       setSelectedIds((prev) => prev.filter((id) => id !== clipId));
       pushToast('info', 'Moved to Recently Deleted.');
-      void refreshLibrary();
     } catch (err) {
       pushToast('error', String(err));
+      void refreshLibrary();
     }
   };
 
   const handleBulkDelete = async () => {
-    if (selectedIds.length === 0) return;
-    const idsToDelete = [...selectedIds];
-    const count = idsToDelete.length;
+    if (selectedIds.length === 0 || deleting) return;
+    const requested = [...selectedIds];
+    setDeleting(true);
     try {
-      await Promise.all(idsToDelete.map((clipId) => api.softDeleteClip(clipId)));
-      // Clear selection and remove all deleted cards atomically in one frame (zero flash).
-      removeClipsLocally(idsToDelete);
-      clearSelection();
-      pushToast('info', `Moved ${count} ${count === 1 ? 'clip' : 'clips'} to Recently Deleted.`);
-      void refreshLibrary();
+      const moved = new Set(await api.trashClips(requested));
+      const remaining = requested.filter((id) => !moved.has(id));
+      const count = requested.length - remaining.length;
+      removeClipsLocally(requested.filter((id) => moved.has(id)));
+      setFailedIds(remaining);
+      if (remaining.length) {
+        setSelectedIds(remaining);
+        pushToast(
+          'error',
+          `Moved ${count} of ${requested.length} clips. ${remaining.length} still selected.`,
+        );
+      } else {
+        clearSelection();
+        pushToast('info', `Moved ${count} ${count === 1 ? 'clip' : 'clips'} to Recently Deleted.`);
+      }
     } catch (err) {
+      setFailedIds(requested);
       pushToast('error', String(err));
-      void refreshLibrary();
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -1304,9 +1347,16 @@ export const LibraryView: React.FC = React.memo(function LibraryView() {
             <button
               type="button"
               className="button button-danger"
+              disabled={deleting}
               onClick={() => void handleBulkDelete()}
             >
-              <Trash2 size={13} /> Delete ({selectedIds.length})
+              <Trash2 size={13} />{' '}
+              {deleting
+                ? 'Moving…'
+                : failedIds.length === selectedIds.length &&
+                    failedIds.every((id) => selectedSet.has(id))
+                  ? 'Retry failed'
+                  : `Delete (${selectedIds.length})`}
             </button>
             <button type="button" className="button" onClick={clearSelection}>
               Clear
@@ -1701,16 +1751,19 @@ export const LibraryView: React.FC = React.memo(function LibraryView() {
         )
       ) : (
         <div className="stack-md">
-          {grouped.map(([sectionTitle, list]) => (
+          {grouped.map(([sectionTitle, list], sectionIndex) => (
             <div key={sectionTitle}>
               {groupBy !== 'none' && (
                 <div className="section-title">
                   {groupBy === 'day' ? sessionTitle(sectionTitle) : sectionTitle}
                 </div>
               )}
-              <div className="grid-3 clip-grid">
-                {groupBy === 'none' && <SaveCards />}
-                {list.map((clip) => {
+              <ClipPages
+                first={sectionIndex === 0}
+                leading={groupBy === 'none' ? <SaveCards /> : null}
+                clips={list}
+              >
+                {(clip) => {
                   const displayTitle = clip.title?.trim() || clip.game_name;
                   const isRenamed = Boolean(
                     clip.title?.trim() && clip.title.trim() !== clip.game_name,
@@ -1959,8 +2012,8 @@ export const LibraryView: React.FC = React.memo(function LibraryView() {
                       })()}
                     </div>
                   );
-                })}
-              </div>
+                }}
+              </ClipPages>
             </div>
           ))}
           {hasMore && (

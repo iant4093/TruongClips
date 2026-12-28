@@ -85,7 +85,7 @@ impl ExportRequests {
         false
     }
 
-    fn busy(&self) -> bool {
+    pub fn busy(&self) -> bool {
         self.0
             .lock()
             .map(|requests| !requests.is_empty())
@@ -113,6 +113,7 @@ pub struct AppState {
     pub exports: ExportRequests,
     pub captions: ExportRequests,
     pub audio_previews: ExportRequests,
+    pub playback: crate::playback::Sessions,
     data_dir: PathBuf,
     cache_dir: PathBuf,
     home_dir: PathBuf,
@@ -454,6 +455,11 @@ impl AppState {
         if cache_dir != data_dir {
             sweep_stale_temp_artifacts(&cache_dir);
         }
+        let _ = crate::share_cache::maintain(
+            &cache_dir,
+            &HashSet::new(),
+            crate::share_cache::Cleanup::Startup,
+        );
         let gpu_caps = probe_local_gpu_caps();
 
         Ok(Self::from_storage(
@@ -488,6 +494,7 @@ impl AppState {
             exports: ExportRequests::default(),
             captions: ExportRequests::default(),
             audio_previews: ExportRequests::default(),
+            playback: crate::playback::Sessions::default(),
             active_clip_ops: Arc::new(Mutex::new(HashSet::new())),
             active_model_downloads: Arc::new(Mutex::new(HashSet::new())),
             active_bg_ops: Arc::new(Mutex::new(0)),

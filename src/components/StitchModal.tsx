@@ -1,3 +1,5 @@
+import { ClipVideo } from './ClipVideo';
+import { useClipMedia } from '../lib/playback';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -86,6 +88,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({ clips, onClose, onSucc
     return idx >= 0 ? idx : 0;
   }, [rows, activeClipId]);
   const activeRow = rows[activeIdx] ?? null;
+  const media = useClipMedia(activeRow?.clip ?? null);
 
   // Pre-load each clip's saved trim points (if any) so existing trims carry into the stitch cleanly.
   useEffect(() => {
@@ -125,9 +128,11 @@ export const StitchModal: React.FC<StitchModalProps> = ({ clips, onClose, onSucc
     };
   }, [clips]);
 
+  const lastActive = useRef<string | null>(null);
   // Reset preview playhead when switching clips (auto-playing seamlessly when in Play All mode).
   useEffect(() => {
-    if (!activeRow) return;
+    if (!activeRow || lastActive.current === activeRow.clip.id) return;
+    lastActive.current = activeRow.clip.id;
     advancingRef.current = false;
     setPlayheadSec(activeRow.startSec);
     setFadeOpacity(1);
@@ -141,7 +146,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({ clips, onClose, onSucc
         }
       }
     }
-  }, [activeRow?.clip.id]);
+  }, [activeRow]);
 
   // Escape closes modal unless a stitch is actively running.
   useEffect(() => {
@@ -240,15 +245,18 @@ export const StitchModal: React.FC<StitchModalProps> = ({ clips, onClose, onSucc
     );
   };
 
-  const seekPreview = (sec: number) => {
-    if (!activeRow) return;
-    const clamped = Math.max(0, Math.min(activeRow.maxSec, sec));
-    setPlayheadSec(clamped);
-    const v = videoRef.current;
-    if (v && Number.isFinite(v.duration) && v.duration > 0) {
-      v.currentTime = Math.min(v.duration, clamped);
-    }
-  };
+  const seekPreview = React.useCallback(
+    (sec: number) => {
+      if (!activeRow) return;
+      const clamped = Math.max(0, Math.min(activeRow.maxSec, sec));
+      setPlayheadSec(clamped);
+      const v = videoRef.current;
+      if (v && Number.isFinite(v.duration) && v.duration > 0) {
+        v.currentTime = Math.min(v.duration, clamped);
+      }
+    },
+    [activeRow],
+  );
 
   const togglePlayClip = () => {
     const v = videoRef.current;
@@ -338,7 +346,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({ clips, onClose, onSucc
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
     };
-  }, [draggingHandle, activeRow]);
+  }, [draggingHandle, activeRow, seekPreview]);
 
   const handleJoin = async () => {
     if (busy || rows.length < 2) return;
@@ -419,10 +427,14 @@ export const StitchModal: React.FC<StitchModalProps> = ({ clips, onClose, onSucc
         {activeRow && (
           <div className="stitch-preview-card">
             <div className="stitch-preview-stage">
-              <video
+              <ClipVideo
                 ref={videoRef}
                 key={activeRow.clip.id}
-                src={`${api.toAssetUrl(activeRow.clip.file_path)}?v=${activeRow.clip.file_size_bytes}`}
+                crossOrigin="anonymous"
+                src={media.url}
+                onError={() => {
+                  if (!media.fallback()) onError('Couldn’t play this clip.');
+                }}
                 muted={muted}
                 playsInline
                 preload="auto"

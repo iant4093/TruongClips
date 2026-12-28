@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import * as api from './tauri';
 import type { AudioPreviewStem, DuckingSettings, TrackEditSettings } from '../types/ipc';
 
 interface StemNode {
@@ -88,7 +87,7 @@ export function useMultiTrackAudioPreview({
       const audio = new Audio();
       audio.crossOrigin = 'anonymous';
       audio.preload = 'auto';
-      audio.src = api.toAssetUrl(stem.file_path);
+      audio.src = stem.file_path;
       audio.playbackRate = video.playbackRate || 1;
 
       let gain: GainNode | null = null;

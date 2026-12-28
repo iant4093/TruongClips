@@ -18,6 +18,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 chrono.workspace = true
+uuid.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -37,6 +38,11 @@ truongclips-platform-mac.workspace = true
 truongclips-platform-win.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+bytes = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 webview2-com = "0.39"
 windows-core = "0.62"
 

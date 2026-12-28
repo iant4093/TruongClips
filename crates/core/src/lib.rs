@@ -5,6 +5,7 @@ pub mod error_log;
 pub mod facecam;
 pub mod ipc;
 pub mod layout;
+pub mod media_revision;
 pub mod naming;
 pub mod timeline;
 pub mod types;

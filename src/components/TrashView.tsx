@@ -1,3 +1,4 @@
+import { purgeDrafts } from '../lib/editDrafts';
 import { cameraTrack } from '../lib/framing';
 import React, { useEffect, useState } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
@@ -25,8 +26,8 @@ export const TrashView: React.FC = () => {
     if (busy) return;
     setBusy(true);
     try {
-      await api.restoreClip(clipId);
-      pushToast('success', 'Clip restored.');
+      if (await api.restoreClip(clipId)) pushToast('success', 'Clip restored.');
+      else pushToast('info', 'That clip is no longer in Recently Deleted.');
     } catch (err) {
       pushToast('error', String(err));
     } finally {
@@ -54,6 +55,7 @@ export const TrashView: React.FC = () => {
       if (target.kind === 'single') {
         const deleted = await api.permanentlyDeleteClip(target.clipId, removeDisk);
         if (deleted) {
+          purgeDrafts(target.clipId);
           pushToast(
             'info',
             removeDisk ? 'Clip deleted.' : 'Removed from TruongClips. Files kept on disk.',
@@ -63,6 +65,8 @@ export const TrashView: React.FC = () => {
         }
       } else {
         const count = await api.emptyTrash(removeDisk);
+        const remaining = new Set((await api.listTrashedClips()).map((c) => c.id));
+        for (const clip of trashedClips) if (!remaining.has(clip.id)) purgeDrafts(clip.id);
         pushToast(
           'info',
           removeDisk

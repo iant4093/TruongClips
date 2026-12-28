@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-keep-share-preview"
+description = "Enables the keep_share_preview command without any pre-configured scope."
+commands.allow = ["keep_share_preview"]
+
+[[permission]]
+identifier = "deny-keep-share-preview"
+description = "Denies the keep_share_preview command without any pre-configured scope."
+commands.deny = ["keep_share_preview"]

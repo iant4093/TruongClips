@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-clip-media"
+description = "Enables the open_clip_media command without any pre-configured scope."
+commands.allow = ["open_clip_media"]
+
+[[permission]]
+identifier = "deny-open-clip-media"
+description = "Denies the open_clip_media command without any pre-configured scope."
+commands.deny = ["open_clip_media"]

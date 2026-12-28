@@ -1,3 +1,4 @@
+import { ClipVideo } from './ClipVideo';
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent, RefObject } from 'react';
 import {
@@ -19,43 +20,27 @@ import {
   sizeCamera,
 } from '../lib/framing';
 import type { Size, CameraHandle } from '../lib/framing';
-import type { CameraTrack, FacecamEdit } from '../types/ipc';
-import * as api from '../lib/tauri';
+import type { ClipRecord, CameraTrack, FacecamEdit } from '../types/ipc';
+import { useClipMedia } from '../lib/playback';
 
 export function useCameraSource(
-  clipId: string | null,
+  clip: ClipRecord | null,
   track: CameraTrack | null,
   visible: boolean,
 ) {
-  const id = visible && track ? clipId : null;
-  const key = id && track ? id + '/' + track.id : null;
-  const [loaded, setLoaded] = useState<{ id: string; url: string; error: string } | null>(null);
-  useEffect(() => {
-    if (!id || !key) return;
-    let canceled = false;
-    void api
-      .facecamSource(id)
-      .then((path) => {
-        if (!path) throw new Error('Camera file missing. Hide facecam to export clean gameplay.');
-        if (!canceled) setLoaded({ id: key, url: api.toAssetUrl(path), error: '' });
-      })
-      .catch((err) => {
-        if (!canceled) setLoaded({ id: key, url: '', error: String(err) });
-      });
-    return () => {
-      canceled = true;
-    };
-  }, [id, key]);
+  const media = useClipMedia(visible && track ? clip : null, 'camera', track?.id ?? '');
+  const [failed, setFailed] = useState<string>();
+  const error =
+    media.error ||
+    (media.url && failed === media.url
+      ? 'Cannot play this camera file. Hide facecam to export clean gameplay.'
+      : '');
   return {
-    url: loaded?.id === key ? loaded.url : '',
-    error: loaded?.id === key ? loaded.error : '',
-    onError: () =>
-      key &&
-      setLoaded({
-        id: key,
-        url: '',
-        error: 'Cannot play this camera file. Hide facecam to export clean gameplay.',
-      }),
+    url: error ? '' : (media.url ?? ''),
+    error,
+    onError: () => {
+      if (!media.fallback()) setFailed(media.url);
+    },
   };
 }
 
@@ -71,6 +56,10 @@ export function syncCamera(
   let pending = 0;
   const sync = (force = false) => {
     window.clearTimeout(pending);
+    if (main.dataset.scrubbing || main.seeking) {
+      if (!cam.paused) cam.pause();
+      return;
+    }
     const t = main.currentTime - offsetMs / 1000;
     const end = Math.min(
       durationMs / 1000,
@@ -116,6 +105,8 @@ export function syncCamera(
     waiting,
     seeked: hard,
     seeking: hard,
+    scrubstart: normal,
+    scrubend: hard,
     pause: hard,
     timeupdate: normal,
     ratechange: normal,
@@ -267,7 +258,8 @@ export function FacecamLayer({
       aria-label="Facecam position"
       title="Drag to move facecam"
     >
-      <video
+      <ClipVideo
+        crossOrigin="anonymous"
         key={url}
         src={url}
         ref={video}

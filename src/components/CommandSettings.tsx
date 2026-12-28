@@ -82,13 +82,36 @@ export function commandConflict(draft: AppConfig) {
   return new Set(keys).size < keys.length ? 'That shortcut is already in use.' : '';
 }
 
+const warnings = {
+  fallback: 'Fallback only',
+  conflict: 'Conflict',
+  unavailable: 'Unavailable',
+};
+export function ShortcutWarning({ status }: { status?: keyof typeof warnings | 'registered' }) {
+  if (!status || status === 'registered') return null;
+  return (
+    <span
+      className={'shortcut-state ' + status}
+      title={
+        status === 'fallback'
+          ? 'Another app may own this shortcut. Use Test shortcuts to check it.'
+          : 'Choose another shortcut or check keyboard permissions.'
+      }
+    >
+      {warnings[status]}
+    </span>
+  );
+}
+
 export function CommandSettings({
   draft,
   change,
   isMac,
   readKeys,
   unsaved,
+  testPending = false,
 }: {
+  testPending?: boolean;
   draft: AppConfig;
   change: (cfg: AppConfig) => void;
   isMac: boolean;
@@ -96,6 +119,8 @@ export function CommandSettings({
   readKeys: (e: KeyboardEvent, mac: boolean) => { combo?: string; error?: string } | null;
 }) {
   const daemonStatus = useStudioStore((s) => s.daemonStatus);
+  const savedKeys = useStudioStore((s) => s.config?.hotkeys.commands);
+  const testingKeys = testPending || !!daemonStatus?.shortcut_test;
   const collections = useStudioStore((s) => s.collections);
   const refreshDaemon = useStudioStore((s) => s.refreshDaemon);
   const pushToast = useStudioStore((s) => s.pushToast);
@@ -197,6 +222,12 @@ export function CommandSettings({
                     {c.phrases[0] ? ' · “' + c.phrases[0] + '”' : ''}
                     {c.shortcut ? ' · ' + displayHotkey(c.shortcut, isMac) : ''}
                   </span>
+                  {c.enabled &&
+                    c.shortcut &&
+                    savedKeys?.[i]?.enabled &&
+                    savedKeys[i].shortcut === c.shortcut && (
+                      <ShortcutWarning status={daemonStatus?.shortcut_states?.[c.shortcut]} />
+                    )}
                   {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                 </button>
               </div>
@@ -260,6 +291,7 @@ export function CommandSettings({
                         <Plus size={12} /> {c.phrases.length ? 'Add alias' : 'Add phrase'}
                       </button>
                       <button
+                        disabled={testingKeys}
                         className={'hotkey-capture-btn ' + (armed ? 'is-recording' : '')}
                         onBlur={() => setArmed(false)}
                         onClick={() => setArmed(true)}
@@ -289,6 +321,7 @@ export function CommandSettings({
                       {c.shortcut && (
                         <button
                           className="icon-button"
+                          disabled={testingKeys}
                           aria-label="Clear shortcut"
                           onClick={() => patch({ shortcut: '' })}
                         >
