@@ -153,6 +153,8 @@ export const LiveBufferView: React.FC = () => {
   const blocked = !daemonConnected || screenPermissionMissing;
   const pause = daemonStatus?.replay_pause;
   const color = daemonStatus?.health?.capture_color;
+  const encoderActive =
+    recording || (replayEnabled && !pause && !daemonStatus?.health?.capture_retrying);
   const missingDisplay = !!daemonStatus?.health?.display_missing;
   React.useEffect(() => {
     if (!daemonConnected) return;
@@ -475,7 +477,7 @@ export const LiveBufferView: React.FC = () => {
       <div className="capture-strip">
         <span>
           {daemonStatus?.gpu.adapter_name ?? 'No active encoder'} ·{' '}
-          {(color && daemonStatus?.health?.active_encoder?.toUpperCase()) || 'Idle'}
+          {(encoderActive && daemonStatus?.health?.active_encoder?.toUpperCase()) || 'Idle'}
           {daemonStatus?.health?.native_capture === true && ' · D3D11'}
           {daemonStatus?.health?.native_capture === false && (
             <span title="The native capture worker was unavailable. The recorder is using the backup capture method.">
