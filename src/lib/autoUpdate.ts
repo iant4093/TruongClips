@@ -102,4 +102,12 @@ export function useAutoUpdateBusy(reason: string | null): void {
     if (!isTauri()) return;
     void invoke('set_auto_update_busy', { reason }).catch(() => {});
   }, [reason]);
+  // The editor and Settings mount one at a time. Clear the last hint
+  // on navigation, even if the user left before a save completed.
+  useEffect(
+    () => () => {
+      if (isTauri()) void invoke('set_auto_update_busy', { reason: null }).catch(() => {});
+    },
+    [],
+  );
 }

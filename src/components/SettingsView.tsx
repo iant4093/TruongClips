@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { displayHotkey, formatBytes } from '../lib/format';
 import * as api from '../lib/tauri';
+import { useAutoUpdateBusy } from '../lib/autoUpdate';
 import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig } from '../types/ipc';
 import { UpdateSettingsCard } from './UpdateSettingsCard';
@@ -498,6 +499,12 @@ export const SettingsView: React.FC = () => {
     (JSON.stringify(draft) !== JSON.stringify(config) ||
       numDrafts.duration_secs !== String(config.buffer.duration_secs) ||
       numDrafts.low_disk_threshold_gb !== String(config.buffer.low_disk_threshold_gb));
+  const updateBlocker = saving
+    ? 'Settings are being saved'
+    : unsaved
+      ? 'You have unsaved settings'
+      : null;
+  useAutoUpdateBusy(updateBlocker);
   const resId = draft ? resolutionId(draft) : 'native';
   const hdrMode = draft ? hdrModeOf(draft) : 'off';
   const fpsOptions = Array.from(new Set([30, 60, 120, 144, draft?.recording.fps ?? 60])).sort(
@@ -1432,6 +1439,7 @@ export const SettingsView: React.FC = () => {
           <div className="section-title">Updates</div>
           <div style={{ marginBottom: 10 }}>
             <UpdateSettingsCard
+              installBlocked={updateBlocker}
               appName={appInfo?.name ?? 'TruongClips'}
               currentVersion={appInfo?.version ?? '0.1.0'}
               releasesUrl={

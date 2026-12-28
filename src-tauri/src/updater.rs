@@ -295,6 +295,9 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Str
         }
     };
     let _daemon_guard = state.daemon_start_lock().lock().await;
+    if let Some(reason) = crate::window_work_reason(&app) {
+        return Err(busy(reason));
+    }
     let _quiesce_guard = state.enter_update_quiesce().map_err(&busy)?;
     let endpoint = state.ipc_endpoint().to_string();
     let ping = truongclips_core::IpcRequest::Ping {
@@ -431,6 +434,12 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Str
         return Err(
             "An export or download is still running. Try the update again when it finishes.".into(),
         );
+    }
+
+    // The window can still receive edits while the daemon is shutting down.
+    if let Some(reason) = crate::window_work_reason(&app) {
+        respawn_daemon_and_wait(&endpoint, &state).await;
+        return Err(busy(reason));
     }
 
     // Only write post_update_relaunch marker on macOS right before bundle swap.

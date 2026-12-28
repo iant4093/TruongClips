@@ -50,6 +50,7 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
+import { useAutoUpdateBusy } from '../lib/autoUpdate';
 import { discordPreset, discordSize, hasExcludedSpeech, sourceAudio } from '../lib/shareOptions';
 import {
   copyPreparedFile,
@@ -494,6 +495,14 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   };
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
+  const pendingWrite = useRef<symbol | null>(null);
+  useAutoUpdateBusy(
+    saveStatus === 'error'
+      ? 'The editor has unsaved changes'
+      : saveStatus === 'saving'
+        ? 'Edits are being saved'
+        : null,
+  );
   const [syncDrafts, setSyncDrafts] = useState<Record<number, string>>({});
   // Tracks which clipId has finished loading from SQLite and committed to React state,
   // so auto-save / unmount flush can never overwrite DB rows with pre-hydration empty defaults.
@@ -769,6 +778,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     setRatio(0);
     setHydratedClipId(null);
     setUnreadableEdit(null);
+    pendingWrite.current = null;
     setSaveStatus('saved');
     setEdit(base);
     savedEditJsonRef.current = JSON.stringify(base);
@@ -893,31 +903,47 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     const editJson = JSON.stringify(latest.edit);
     const captionsJson = JSON.stringify(latest.captions);
     const jobs: Promise<unknown>[] = [];
-    if (editJson !== savedEditJsonRef.current) {
+    const editDirty = editJson !== savedEditJsonRef.current;
+    const captionsDirty = !latest.captionReadError && captionsJson !== savedCaptionsJsonRef.current;
+    if (!editDirty && !captionsDirty) return false;
+    // A second save while a previous one is outstanding owns the whole
+    // snapshot, so a late failure can't silently lose one of its fields.
+    const overlap = pendingWrite.current !== null;
+    const request = Symbol();
+    pendingWrite.current = request;
+    if (editDirty || overlap) {
       savedEditJsonRef.current = editJson;
       jobs.push(api.saveClipEdit(targetClipId, latest.normalized));
     }
-    if (!latest.captionReadError && captionsJson !== savedCaptionsJsonRef.current) {
+    if (captionsDirty || (overlap && !latest.captionReadError)) {
       savedCaptionsJsonRef.current = captionsJson;
       jobs.push(api.saveTranscript(targetClipId, latest.captions));
     }
-    if (jobs.length === 0) return false;
     if (activeClipIdRef.current === targetClipId) {
       setSaveStatus('saving');
     }
     const { pushToast: toast } = useStudioStore.getState();
     void Promise.all(jobs).then(
       () => {
-        if (activeClipIdRef.current === targetClipId) {
-          setSaveStatus('saved');
-        }
+        if (activeClipIdRef.current !== targetClipId || pendingWrite.current !== request) return;
+        pendingWrite.current = null;
+        // Edits made during the write still have a debounce timer.
+        const current = latestEditRef.current;
+        if (
+          !current ||
+          JSON.stringify(current.edit) !== editJson ||
+          (!current.captionReadError && JSON.stringify(current.captions) !== captionsJson)
+        )
+          return;
+        setSaveStatus('saved');
         if (showToastOnSuccess) {
           toast('info', 'All edits saved.');
         }
       },
       (err) => {
         // Restore dirty markers so the user can retry saving cleanly
-        if (activeClipIdRef.current === targetClipId) {
+        if (activeClipIdRef.current === targetClipId && pendingWrite.current === request) {
+          pendingWrite.current = null;
           savedEditJsonRef.current = '';
           savedCaptionsJsonRef.current = '';
           setSaveStatus('error');
@@ -931,19 +957,24 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   useEffect(() => {
     if (!clipId || !api.isTauriRuntime() || hydratedClipId !== clipId) return;
     const editDirty = JSON.stringify(edit) !== savedEditJsonRef.current;
-    const captionsDirty = JSON.stringify(captions) !== savedCaptionsJsonRef.current;
-    if (!editDirty && !captionsDirty) return;
+    const captionsDirty =
+      !captionReadError && JSON.stringify(captions) !== savedCaptionsJsonRef.current;
+    if (!editDirty && !captionsDirty) {
+      // Undo during the debounce may return exactly to the saved state.
+      if (!pendingWrite.current) setSaveStatus('saved');
+      return;
+    }
     setSaveStatus('saving');
     const timer = window.setTimeout(() => {
       persistDirtyForClip(clipId, false);
     }, 600);
     return () => window.clearTimeout(timer);
-  }, [clipId, hydratedClipId, edit, captions]);
+  }, [clipId, hydratedClipId, edit, captions, captionReadError]);
 
   useEffect(() => {
     if (!clipId || !api.isTauriRuntime()) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (persistDirtyForClip(clipId, false)) e.preventDefault();
+      if (persistDirtyForClip(clipId, false) || pendingWrite.current) e.preventDefault();
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => {
@@ -1182,31 +1213,6 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     (!trimEndUnbounded && keptDurationMs < 200
       ? 'Leave at least 0.2 seconds after trimming and cutting.'
       : null);
-
-  const handleRetrySave = async () => {
-    if (!clip || !api.isTauriRuntime()) return;
-    setSaveStatus('saving');
-    const savedClipId = clip.id;
-    const editJson = JSON.stringify(edit);
-    const captionsJson = JSON.stringify(captions);
-    try {
-      await Promise.all([
-        api.saveClipEdit(savedClipId, normalizedEdit),
-        captionReadError ? Promise.resolve() : api.saveTranscript(savedClipId, captions),
-      ]);
-      if (activeClipIdRef.current === savedClipId) {
-        savedEditJsonRef.current = editJson;
-        savedCaptionsJsonRef.current = captionsJson;
-        setSaveStatus('saved');
-      }
-      pushToast('success', 'All edits saved.');
-    } catch (err) {
-      if (activeClipIdRef.current === savedClipId) {
-        setSaveStatus('error');
-      }
-      pushToast('error', String(err));
-    }
-  };
 
   const handleAddBookmark = async () => {
     const targetClipId = clip.id;
@@ -1859,7 +1865,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
             <button
               type="button"
               className="button button-danger"
-              onClick={() => void handleRetrySave()}
+              onClick={() => persistDirtyForClip(clip.id, true)}
             >
               <RotateCcw size={13} /> Retry Save
             </button>

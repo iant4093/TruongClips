@@ -24,6 +24,7 @@ interface UpdateProgressPayload {
 }
 
 interface UpdateSettingsCardProps {
+  installBlocked?: string | null;
   appName: string;
   currentVersion: string;
   releasesUrl: string;
@@ -72,6 +73,7 @@ export const UpdateSettingsCard: React.FC<UpdateSettingsCardProps> = ({
   releasesUrl,
   onError,
   autoUpdate = false,
+  installBlocked,
 }) => {
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -103,6 +105,7 @@ export const UpdateSettingsCard: React.FC<UpdateSettingsCardProps> = ({
   };
 
   const installUpdate = async () => {
+    if (installBlocked || installing) return;
     setInstalling(true);
     setProgress(null);
     try {
@@ -159,7 +162,8 @@ export const UpdateSettingsCard: React.FC<UpdateSettingsCardProps> = ({
                   <button
                     type="button"
                     className="button button-primary"
-                    disabled={installing}
+                    disabled={installing || !!installBlocked}
+                    title={installBlocked ?? undefined}
                     onClick={() => void installUpdate()}
                   >
                     <Download size={14} />{' '}
@@ -172,6 +176,7 @@ export const UpdateSettingsCard: React.FC<UpdateSettingsCardProps> = ({
                       : 'Download & Install Update'}
                   </button>
                 </div>
+                {installBlocked && !installing && <span className="muted">{installBlocked}.</span>}
                 {status.notes && (
                   <pre
                     className="mono muted"

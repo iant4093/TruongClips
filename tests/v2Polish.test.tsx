@@ -106,6 +106,7 @@ function editor(generate: (payload: Record<string, unknown>) => unknown, read?: 
       return null;
     },
     save_clip_edit: () => null,
+    set_auto_update_busy: () => null,
     set_caption_model: () => null,
     cancel_captions: () => true,
   });
@@ -248,6 +249,57 @@ it.each([true, false])(
     expect(play).toHaveBeenCalledTimes(playing ? 1 : 0);
   },
 );
+
+it('keeps the updater paused through an editor write failure and clears it on retry or undo', async () => {
+  vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+  vi.spyOn(api, 'saveTranscript').mockRejectedValueOnce(new Error('busy'));
+  const { calls, transcript } = editor(() => []);
+  const field = await screen.findByDisplayValue('Corrected');
+  const hint = () => calls.filter(([cmd]) => cmd === 'set_auto_update_busy').at(-1)?.[1];
+  const change = (value: string) => fireEvent.change(field, { target: { value } });
+  change('Reversible');
+  await waitFor(() => expect(hint()).toEqual({ reason: 'Edits are being saved' }));
+  change('Corrected');
+  await waitFor(() => expect(hint()).toEqual({ reason: null }));
+  change('Retry me');
+  await waitFor(() => expect(hint()).toEqual({ reason: 'The editor has unsaved changes' }), {
+    timeout: 3000,
+  });
+  fireEvent.click(button('Retry Save'));
+  await waitFor(() => expect(transcript()[0].text).toBe('Retry me'));
+  await waitFor(() => expect(hint()).toEqual({ reason: null }));
+});
+
+it('prevents manual installation while settings are dirty and clears its hint when leaving', async () => {
+  const calls = mockCommands({
+    check_update_feed: () => ({ available: true, version: '2.1.1000', notes: null }),
+    set_auto_update_busy: () => null,
+    install_native_update: () => null,
+  });
+  const view = render(<SettingsView />);
+  const hint = () => calls.filter(([cmd]) => cmd === 'set_auto_update_busy').at(-1)?.[1];
+  const edit = () => {
+    fireEvent.click(button('Audio & camera'));
+    fireEvent.change(screen.getByLabelText('Voice chat apps (separate track)'), {
+      target: { value: 'Discord, TeamSpeak' },
+    });
+  };
+  edit();
+  await waitFor(() => expect(hint()).toEqual({ reason: 'You have unsaved settings' }));
+  fireEvent.click(button('App'));
+  fireEvent.click(button('Check for Updates'));
+  const install = await screen.findByRole('button', { name: 'Download & Install Update' });
+  expect(install).toBeDisabled();
+  fireEvent.click(install);
+  expect(calls.some(([cmd]) => cmd === 'install_native_update')).toBe(false);
+  fireEvent.click(button('Revert'));
+  await waitFor(() => expect(hint()).toEqual({ reason: null }));
+  expect(install).toBeEnabled();
+  edit();
+  await waitFor(() => expect(hint()).toEqual({ reason: 'You have unsaved settings' }));
+  view.unmount();
+  await waitFor(() => expect(hint()).toEqual({ reason: null }));
+});
 
 it('uses the original mix without extra decoders, posters or losing edits on playback retry', async () => {
   const newAudio = vi.spyOn(window, 'Audio');

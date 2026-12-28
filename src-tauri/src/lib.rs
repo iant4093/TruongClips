@@ -865,7 +865,15 @@ async fn clips_busy_reason(app: tauri::AppHandle) -> Option<String> {
     clips_work_reason(&app, true).await
 }
 
+fn window_work_reason(app: &tauri::AppHandle) -> Option<String> {
+    app.try_state::<std::sync::Arc<auto_update::AutoUpdater>>()?
+        .ui_busy_reason()
+}
+
 async fn clips_work_reason(app: &tauri::AppHandle, include_game: bool) -> Option<String> {
+    if let Some(reason) = window_work_reason(app) {
+        return Some(reason);
+    }
     let st = app.try_state::<AppState>()?;
     if let Some(reason) = st.busy_reason() {
         return Some(reason);
