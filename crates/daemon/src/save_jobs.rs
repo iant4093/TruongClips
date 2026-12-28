@@ -103,13 +103,19 @@ impl Saves {
         &self.db_path
     }
 
-    // A retry may find an already indexed path. Without an exact receipt-to-row
-    // match we must never reapply actions, especially deletion, to that row.
+    pub fn conflict(&self, id: &str, detail: &str) {
+        self.finish_retry(id, Phase::Failed, detail);
+    }
+
     pub fn already_indexed(&self, id: &str) {
+        self.finish_retry(id, Phase::Ready, "This file is already in the library.");
+    }
+
+    fn finish_retry(&self, id: &str, phase: Phase, detail: &str) {
         self.change(id, |e| {
             if e.done.is_none() {
-                e.status.phase = Phase::Ready;
-                e.status.detail = Some("This file is already in the library.".into());
+                e.status.phase = phase;
+                e.status.detail = Some(detail.to_owned());
                 e.armed = false;
                 e.done = Some(Instant::now());
             }

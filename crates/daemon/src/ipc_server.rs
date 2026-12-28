@@ -900,41 +900,48 @@ impl Drop for DestReservation {
 }
 
 fn reserve_unique_dest_path(
-    mut path: PathBuf,
+    path: PathBuf,
     reserved: &Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    db_path: &std::path::Path,
 ) -> DestReservation {
+    use truongclips_core::db::clip_path_key;
+    let db = Database::open_for_capture(db_path).ok();
     let mut set = reserved.lock().unwrap_or_else(|e| e.into_inner());
-    let chosen = if !set.contains(&path) && !path_occupied(&path) {
-        path
-    } else {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("clip")
-            .to_string();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4")
-            .to_string();
-        let mut picked = None;
-        for idx in 1..=999 {
-            path.set_file_name(format!("{stem}_{idx}.{ext}"));
-            if !set.contains(&path) && !path_occupied(&path) {
-                picked = Some(path.clone());
-                break;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let mut picked = None;
+    if let Some(db) = db {
+        for idx in 0..=999 {
+            let name = if idx == 0 {
+                path.clone()
+            } else {
+                path.with_file_name(format!("{stem}_{idx}.{ext}"))
+            };
+            let key = clip_path_key(&name.to_string_lossy());
+            if set
+                .iter()
+                .any(|p| clip_path_key(&p.to_string_lossy()) == key)
+                || path_occupied(&name)
+            {
+                continue;
+            }
+            // The library can still own a path whose video was moved,
+            // including an entry in Recently Deleted.
+            match db.find_clip_id_by_path(&name.to_string_lossy()) {
+                Ok(None) => {
+                    picked = Some(name);
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Err(_) => break,
             }
         }
-        picked.unwrap_or_else(|| {
-            let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            path.set_file_name(format!("{stem}_{}_{}.{ext}", nanos, seq));
-            path
-        })
-    };
+    }
+    // A locked database must not cost the user the capture. Use a unique
+    // name and let the existing durable indexing queue handle the retry.
+    let chosen = picked.unwrap_or_else(|| {
+        path.with_file_name(format!("{stem}_{}.{ext}", uuid::Uuid::new_v4().simple()))
+    });
     set.insert(chosen.clone());
     DestReservation {
         path: chosen,
@@ -1004,11 +1011,19 @@ fn retry_pending(
         if busy || added >= 8 {
             continue;
         }
-        let Ok(row) = Database::open_for_capture(db_path)
+        let row = match Database::open_for_capture(db_path)
             .and_then(|db| index_with_options(&db, &clip, &rows, &options, Some(saves)))
-        else {
-            busy = true;
-            continue;
+        {
+            Ok(row) => row,
+            Err(e @ truongclips_core::DbError::CaptureConflict) => {
+                saves.conflict(&options.job_id, &e.to_string());
+                warn!("{e}");
+                None
+            }
+            Err(_) => {
+                busy = true;
+                continue;
+            }
         };
         let _ = std::fs::remove_file(entry.path());
         if row.is_some() {
@@ -1104,6 +1119,9 @@ fn index_saved_clip_detached(
             }
         }
     }
+    if let Some(ticket) = ticket {
+        health["capture_id"] = serde_json::json!(&ticket.options.job_id);
+    }
     let now_ts = ticket.map_or_else(|| Local::now().timestamp(), |t| t.created_ms / 1000);
     let new_clip = NewClip {
         file_path: normalize_clip_path(path),
@@ -1162,6 +1180,12 @@ fn index_saved_clip_detached(
             // video leads the earliest audio. Preserve the original gap.
             Ok(row.filter(|_| probed.is_some_and(|p| p.audio_starts_at_origin)))
         }
+        Err(err @ truongclips_core::DbError::CaptureConflict) => {
+            if let Some(ticket) = ticket {
+                ticket.fail(&err.to_string());
+            }
+            Err(err.to_string())
+        }
         Err(err) => {
             warn!("Library update delayed for '{}': {err}", path.display());
             let detail = match persist_pending(
@@ -1206,7 +1230,7 @@ struct RecoveryScan {
     started: std::time::SystemTime,
     root: Option<PathBuf>,
     work: Vec<PathBuf>,
-    published: std::collections::HashSet<PathBuf>,
+    published: std::collections::HashMap<PathBuf, PathBuf>,
 }
 impl RecoveryScan {
     fn new() -> Self {
@@ -1314,10 +1338,18 @@ impl RecoveryScan {
                 continue;
             };
             if !meta.is_file()
-                || (!self.published.contains(&source)
+                || (!self.published.contains_key(&source)
                     && !meta.modified().is_ok_and(|t| t < self.started))
             {
                 continue;
+            }
+            match db.recovery_excluded(&source) {
+                Ok(true) => continue,
+                Err(_) => {
+                    self.work.push(source);
+                    break;
+                }
+                Ok(false) => {}
             }
             let path = match name.strip_suffix(".session.mkv") {
                 Some(stem) => source.with_file_name(format!("{stem}.mp4")),
@@ -1343,7 +1375,7 @@ impl RecoveryScan {
                     warn!("Session recovery left the original in place: {e}");
                     continue;
                 }
-                self.published.insert(path.clone());
+                self.published.insert(path.clone(), source.clone());
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -1385,14 +1417,15 @@ impl RecoveryScan {
                 is_hdr: p.is_hdr,
                 file_size_bytes: p.file_size_bytes,
                 tracks_json: serde_json::to_string(&p.tracks).unwrap_or_default(),
-                health_json: if path != source {
+                health_json: if self.published.contains_key(&path) {
                     r#"{"recording_interrupted":true}"#.into()
                 } else {
                     "{}".into()
                 },
             };
 
-            match db.insert_clip_ignore_duplicate(&clip) {
+            let backup = self.published.get(&path).map(PathBuf::as_path);
+            match db.insert_recovered_clip(&clip, backup) {
                 Ok(Some(_)) => added += 1,
                 Ok(None) => {}
                 Err(_) => {
@@ -2073,10 +2106,11 @@ async fn write_replay(
     ticket.phase(SavePhase::Saving);
     let writer = Arc::clone(ticket);
     let res = tokio::task::spawn_blocking(move || {
-        let dest_reservation = reserve_unique_dest_path(raw_dest, &reserved);
+        let dest_reservation =
+            reserve_unique_dest_path(raw_dest, &reserved, writer.saves().db_path());
         let dest = dest_reservation.path.clone();
         let mut editor_input = EditorInput::new(&cache);
-        let count = remux_staged_segments_to_mp4_with_tail_trim(
+        let (count, dest) = remux_staged_segments_to_mp4_with_tail_trim(
             &stage_dir,
             &segments,
             &dest,
@@ -3017,6 +3051,7 @@ async fn dispatch_request(
                     _start_guard: AtomicFlagGuard,
                     ring_child_to_stop: Option<DetachedRingChild>,
                     raw_dest: PathBuf,
+                    db_path: PathBuf,
                     reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
                     game: String,
                     profile: crate::capture_engine::SessionSource,
@@ -3140,6 +3175,7 @@ async fn dispatch_request(
                             _start_guard: start_guard,
                             ring_child_to_stop,
                             raw_dest,
+                            db_path: guard.saves.db_path().to_owned(),
                             reserved: Arc::clone(&guard.reserved_dest_paths),
                             game,
                             profile,
@@ -3165,6 +3201,7 @@ async fn dispatch_request(
                     _start_guard,
                     ring_child_to_stop,
                     raw_dest,
+                    db_path,
                     reserved,
                     game,
                     profile,
@@ -3181,7 +3218,7 @@ async fn dispatch_request(
                         if let Some(prev_ring) = ring_child_to_stop {
                             prev_ring.stop_blocking();
                         }
-                        let mut dest_res = reserve_unique_dest_path(raw_dest, &reserved);
+                        let mut dest_res = reserve_unique_dest_path(raw_dest, &reserved, &db_path);
                         let handle = if cfg!(test) {
                             None
                         } else {
@@ -5091,6 +5128,197 @@ mod tests {
             19
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reserved_names_include_missing_active_files_trash_and_outstanding_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let db_path = root.join("db.sqlite");
+        let db = Database::open(&db_path).unwrap();
+        let path = root.join("game.mp4");
+        let saves = Saves::new(db_path.clone());
+        let now = Instant::now();
+        let replay = || {
+            saves
+                .begin("Game".into(), 30, now, now, Some(15), None)
+                .unwrap()
+        };
+        let ticket = replay();
+        std::fs::write(&path, b"vid").unwrap();
+        let clip = NewClip {
+            file_path: normalize_clip_path(&path),
+            drive_uuid: None,
+            game_name: "Game".into(),
+            session_id: None,
+            created_at: 1,
+            duration_ms: 30000,
+            width: 1280,
+            height: 720,
+            fps: 60.0,
+            codec: "h264".into(),
+            is_hdr: false,
+            file_size_bytes: 3,
+            tracks_json: "[]".into(),
+            health_json: serde_json::json!({"capture_id":ticket.options.job_id}).to_string(),
+        };
+        let first = db.insert_clip(&clip).unwrap();
+        let rows = vec![];
+        // Only the retry for the exact receipt can report success.
+        let retry = |t: &Ticket| index_with_options(&db, &clip, &rows, &t.options, Some(&saves));
+        assert!(retry(&ticket).unwrap().is_none());
+        assert_eq!(saves.snapshot()[0].phase, SavePhase::Ready);
+        let other = replay();
+        assert!(matches!(
+            retry(&other),
+            Err(truongclips_core::DbError::CaptureConflict)
+        ));
+        assert!(db.soft_delete_clip(&first.id, 5).unwrap());
+        assert!(matches!(
+            retry(&ticket),
+            Err(truongclips_core::DbError::CaptureConflict)
+        ));
+        let pending = root.join("pending");
+        persist_pending(&pending, &clip, &rows, &other.options).unwrap();
+        assert_eq!(
+            retry_pending(&pending, &db_path, &mut Default::default(), &saves),
+            0
+        );
+        assert_eq!(std::fs::read_dir(pending).unwrap().count(), 0);
+        assert!(saves
+            .snapshot()
+            .iter()
+            .any(|s| s.id == other.options.job_id && s.phase == SavePhase::Failed));
+        assert!(db
+            .get_clip(&first.id)
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_some());
+
+        std::fs::remove_file(&path).unwrap();
+        db.insert_clip(&NewClip {
+            file_path: root.join("game_1.mp4").to_string_lossy().into(),
+            ..clip
+        })
+        .unwrap();
+        std::fs::write(root.join("game_2.session.mkv"), b"backup").unwrap();
+        let reserved = Default::default();
+        let next = || reserve_unique_dest_path(path.clone(), &reserved, &db_path);
+        let one = next();
+        assert_eq!(one.path, root.join("game_3.mp4"));
+        let two = next();
+        assert_eq!(two.path, root.join("game_4.mp4"));
+        drop(one);
+        assert_eq!(next().path, root.join("game_3.mp4"));
+    }
+
+    #[test]
+    fn deleted_original_and_session_backup_stay_out_of_a_new_scan() {
+        if truongclips_media::locate_binary("ffmpeg").is_none()
+            || truongclips_media::locate_binary("ffprobe").is_none()
+        {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let db_path = root.join("db.sqlite");
+        let kept = root.join("Test Game 2026.12.21 - 13.14.15.11.DVR.mp4");
+        let backup = root.join("Crash.session.mkv");
+        let recovered = root.join("Crash.mp4");
+        let mut args = [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x64:r=5:d=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=0.5:r=48000",
+            "-map",
+            "0:v",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+        ]
+        .map(String::from)
+        .to_vec();
+        for (i, name) in [
+            "All Audio",
+            "Game Audio",
+            "Voice Chat",
+            "System Audio",
+            "Microphone",
+        ]
+        .iter()
+        .enumerate()
+        {
+            args.extend([
+                "-map".into(),
+                "1:a".into(),
+                format!("-metadata:s:a:{i}"),
+                format!("title={name}"),
+            ]);
+        }
+        args.push(backup.to_string_lossy().into_owned());
+        truongclips_media::run_ffmpeg(&args).unwrap();
+        let original = std::fs::read(&backup).unwrap();
+        let make_kept = |duration: &str| {
+            truongclips_media::run_ffmpeg(
+                &[
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    duration,
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "1",
+                    kept.to_str().unwrap(),
+                ]
+                .map(String::from),
+            )
+            .unwrap()
+        };
+        make_kept("color=s=64x64:d=0.8");
+        let rescan = || {
+            let mut scan = RecoveryScan::new();
+            scan.started += Duration::from_secs(1);
+            scan.batch(root, &db_path, &Default::default(), &AtomicBool::new(false))
+        };
+        assert_eq!(rescan(), 2);
+        let db = Database::open(&db_path).unwrap();
+        let stale = db.list_clips(false).unwrap();
+        assert_eq!(stale.len(), 2);
+        for row in &stale {
+            assert!(db.soft_delete_clip(&row.id, 100).unwrap());
+            assert!(db
+                .permanently_delete_trashed_clip(&row.id, |clip, _| {
+                    if clip.file_path == normalize_clip_path(&recovered) {
+                        std::fs::remove_file(&recovered).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap());
+        }
+        drop(db);
+        assert!(kept.exists() && !recovered.exists());
+        assert_eq!(rescan(), 0);
+        assert!(!recovered.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        make_kept("color=red:s=80x80:d=1.2");
+        assert_eq!(rescan(), 1);
+        let rows = Database::open(&db_path).unwrap().list_clips(false).unwrap();
+        assert_eq!(rows[0].width, 80);
+        assert_eq!(rescan(), 0);
     }
 
     #[test]

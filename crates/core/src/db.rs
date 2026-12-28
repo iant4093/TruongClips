@@ -6,12 +6,16 @@ use std::path::Path;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+mod recovery;
+
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 /// Finished export jobs kept in the Exports list.
 const MAX_EXPORT_JOB_HISTORY: i64 = 300;
 
 #[derive(Debug, Error)]
 pub enum DbError {
+    #[error("The file or library entry changed. Check the recording folder.")]
+    CaptureConflict,
     #[error("Library error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("Couldn't open the library: {0}")]
@@ -385,6 +389,14 @@ impl Database {
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (5, strftime('%s','now'))",
                     [],
                 )?;
+                current = 5;
+            }
+            if current < 6 {
+                self.conn.execute_batch(MIGRATION_V6)?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (6, strftime('%s','now'))",
+                    [],
+                )?;
             }
             Ok(())
         })
@@ -468,25 +480,7 @@ impl Database {
     }
 
     fn path_exists_in_db(&self, file_path: &str) -> Result<bool, DbError> {
-        #[cfg(target_os = "windows")]
-        let found: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM clips WHERE LOWER(REPLACE(file_path, '/', '\\')) = LOWER(REPLACE(?1, '/', '\\')) LIMIT 1",
-                params![file_path],
-                |r| r.get(0),
-            )
-            .optional()?;
-        #[cfg(not(target_os = "windows"))]
-        let found: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM clips WHERE file_path = ?1 LIMIT 1",
-                params![file_path],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
+        Ok(self.find_clip_id_by_path(file_path)?.is_some())
     }
 
     pub fn find_clip_id_by_path(&self, file_path: &str) -> Result<Option<String>, DbError> {
@@ -514,45 +508,29 @@ impl Database {
         }
     }
 
-    pub fn insert_clip_ignore_duplicate(
+    pub fn insert_recovered_clip(
         &self,
         clip: &NewClip,
+        recovered_from: Option<&Path>,
     ) -> Result<Option<ClipRecord>, DbError> {
         self.with_immediate_tx(|| {
-            if self.path_exists_in_db(&clip.file_path)? {
+            // A user could have emptied Trash during the probe.
+            if !self.can_recover(clip)? {
                 return Ok(None);
             }
-            let id = Uuid::new_v4().to_string();
-            let inserted = self.conn.execute(
-                "INSERT INTO clips (
-                    id, file_path, drive_uuid, game_name, session_id, created_at,
-                    duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
-                    cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, NULL)
-                ON CONFLICT(file_path) DO NOTHING",
-                params![
-                    id,
-                    clip.file_path,
-                    clip.drive_uuid,
-                    clip.game_name,
-                    clip.session_id,
-                    clip.created_at,
-                    clip.duration_ms.max(0),
-                    clip.width.max(0),
-                    clip.height.max(0),
-                    sanitize_fps(clip.fps),
-                    clip.codec,
-                    i32::from(clip.is_hdr),
-                    clip.file_size_bytes.max(0),
-                    clip.tracks_json,
-                    clip.health_json,
-                ],
-            )?;
-            if inserted == 0 {
-                return Ok(None);
+            let added = self.insert_capture_rows(clip, &[], &SaveOptions::default())?;
+            if let (Some(_), Some(source)) = (&added, recovered_from) {
+                self.exclude_recovery(source)?;
             }
-            self.get_clip(&id)
+            Ok(added)
         })
+    }
+
+    fn can_recover(&self, clip: &NewClip) -> Result<bool, DbError> {
+        let path = Path::new(&clip.file_path);
+        let present = std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.len() as i64 == clip.file_size_bytes);
+        Ok(present && !self.recovery_excluded(path)?)
     }
 
     /// Inserts a batch of imported clips inside a single `BEGIN IMMEDIATE` transaction so bulk
@@ -703,7 +681,9 @@ impl Database {
         clip: &NewClip,
         bookmarks: &[(i64, String, String, i64)],
     ) -> Result<Option<ClipRecord>, DbError> {
-        self.insert_capture(clip, bookmarks, &SaveOptions::default())
+        self.with_immediate_tx(|| {
+            self.insert_capture_rows(clip, bookmarks, &SaveOptions::default())
+        })
     }
 
     pub fn insert_capture(
@@ -713,11 +693,36 @@ impl Database {
         options: &SaveOptions,
     ) -> Result<Option<ClipRecord>, DbError> {
         self.with_immediate_tx(|| {
-            if self.path_exists_in_db(&clip.file_path)? {
-                return Ok(None);
+            // A queued retry and a deletion must not cross in flight.
+            if !self.can_recover(clip)? {
+                return Err(DbError::CaptureConflict);
             }
-            let clip_id = Uuid::new_v4().to_string();
-            let inserted = self.conn.execute(
+            self.insert_capture_rows(clip, bookmarks, options)
+        })
+    }
+
+    fn insert_capture_rows(
+        &self,
+        clip: &NewClip,
+        bookmarks: &[(i64, String, String, i64)],
+        options: &SaveOptions,
+    ) -> Result<Option<ClipRecord>, DbError> {
+        if let Some(id) = self.find_clip_id_by_path(&clip.file_path)? {
+            // A retry only acknowledges its own active receipt. Reapplying
+            // actions to another clip, especially undo, could lose footage.
+            if !options.job_id.is_empty()
+                && !self.get_clip(&id)?.is_some_and(|row| {
+                    row.deleted_at.is_none()
+                        && serde_json::from_str::<serde_json::Value>(&row.health_json)
+                            .is_ok_and(|h| h["capture_id"] == options.job_id)
+                })
+            {
+                return Err(DbError::CaptureConflict);
+            }
+            return Ok(None);
+        }
+        let clip_id = Uuid::new_v4().to_string();
+        let inserted = self.conn.execute(
                 "INSERT INTO clips (
                     id, file_path, drive_uuid, game_name, session_id, created_at,
                     duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
@@ -742,34 +747,37 @@ impl Database {
                     clip.health_json,
                 ],
             )?;
-            if inserted == 0 {
-                return Ok(None);
-            }
-            if options.favorite{
-                self.conn.execute("UPDATE clips SET is_favorite=1 WHERE id=?1",[&clip_id])?;
-            }
-            if let Some(id)=&options.collection_id {
-                self.conn.execute("INSERT INTO collection_clips(collection_id,clip_id,added_at)
-                    SELECT id,?2,?3 FROM collections WHERE id=?1",params![id,clip_id,clip.created_at])?;
-            }
-            for (ts_ms, note, source, _created_at) in bookmarks {
-                let safe_source = if source == "voice" { "voice" } else { "manual" };
-                let bm_id = Uuid::new_v4().to_string();
-                self.conn.execute(
-                    "INSERT INTO bookmarks (id, clip_id, timestamp_ms, note, source)
+        if inserted == 0 {
+            return Ok(None);
+        }
+        if options.favorite {
+            self.conn
+                .execute("UPDATE clips SET is_favorite=1 WHERE id=?1", [&clip_id])?;
+        }
+        if let Some(id) = &options.collection_id {
+            self.conn.execute(
+                "INSERT INTO collection_clips(collection_id,clip_id,added_at)
+                    SELECT id,?2,?3 FROM collections WHERE id=?1",
+                params![id, clip_id, clip.created_at],
+            )?;
+        }
+        for (ts_ms, note, source, _created_at) in bookmarks {
+            let safe_source = if source == "voice" { "voice" } else { "manual" };
+            let bm_id = Uuid::new_v4().to_string();
+            self.conn.execute(
+                "INSERT INTO bookmarks (id, clip_id, timestamp_ms, note, source)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![bm_id, clip_id, (*ts_ms).max(0), note, safe_source],
-                )?;
-                if !note.trim().is_empty() {
-                    self.conn.execute(
-                        "INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
+                params![bm_id, clip_id, (*ts_ms).max(0), note, safe_source],
+            )?;
+            if !note.trim().is_empty() {
+                self.conn.execute(
+                    "INSERT INTO transcripts_fts (clip_id, source_kind, source_id, body)
                          VALUES (?1, 'bookmark', ?2, ?3)",
-                        params![clip_id, bm_id, note],
-                    )?;
-                }
+                    params![clip_id, bm_id, note],
+                )?;
             }
-            self.get_clip(&clip_id)
-        })
+        }
+        self.get_clip(&clip_id)
     }
 
     pub fn get_clip(&self, clip_id: &str) -> Result<Option<ClipRecord>, DbError> {
@@ -1268,7 +1276,10 @@ impl Database {
                 } else {
                     false
                 };
+                self.exclude_legacy_backup(&clip)?;
                 cleanup(&clip, keep_camera).map_err(DbError::InvalidInput)?;
+                // Only retain an identity for an original intentionally left on disk.
+                self.exclude_recovery(Path::new(&clip.file_path))?;
             }
             Ok(true)
         })
@@ -1276,6 +1287,10 @@ impl Database {
 
     pub fn permanently_delete_clip(&self, clip_id: &str) -> Result<bool, DbError> {
         self.with_immediate_tx(|| {
+            if let Some(clip) = self.get_clip(clip_id)? {
+                self.exclude_legacy_backup(&clip)?;
+                self.exclude_recovery(Path::new(&clip.file_path))?;
+            }
             let deleted = self
                 .conn
                 .execute("DELETE FROM clips WHERE id = ?1", params![clip_id])?;
@@ -1930,6 +1945,13 @@ pub fn clip_path_key(path: &str) -> String {
     }
 }
 
+const MIGRATION_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS recovery_exclusions (
+    path_key TEXT PRIMARY KEY,
+    file_identity TEXT NOT NULL
+);
+"#;
+
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS clips (
     id TEXT PRIMARY KEY,
@@ -2087,6 +2109,43 @@ mod tests {
     use super::*;
     use crate::TimeRangeMs;
     use tempfile::tempdir;
+
+    #[test]
+    fn upgrade_v5_preserves_existing_clips_and_stops_stale_automatic_retries() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("game.mp4");
+        let library = root.path().join("library.sqlite");
+        std::fs::write(&path, b"vid").unwrap();
+        let clip = NewClip {
+            file_path: crate::normalize_clip_path(&path),
+            file_size_bytes: 3,
+            ..sample_clip()
+        };
+        let db = Database::open(&library).unwrap();
+        let old = db.insert_clip(&clip).unwrap();
+        db.conn
+            .execute_batch(
+                "DROP TABLE recovery_exclusions; DELETE FROM schema_migrations WHERE version=6;",
+            )
+            .unwrap();
+        drop(db);
+
+        let db = Database::open(&library).unwrap();
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(db.get_clip(&old.id).unwrap().as_ref(), Some(&old));
+        db.permanently_delete_clip(&old.id).unwrap();
+        assert!(matches!(
+            db.insert_capture(&clip, &[], &SaveOptions::default()),
+            Err(DbError::CaptureConflict)
+        ));
+        assert!(db.insert_recovered_clip(&clip, None).unwrap().is_none());
+        // A manual import still works.
+        let reimported = db.insert_clip(&clip).unwrap();
+        assert_ne!(old.id, reimported.id);
+        db.permanently_delete_clip(&reimported.id).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(db.insert_recovered_clip(&clip, None).unwrap().is_none());
+    }
 
     #[test]
     fn notification_reads_one_active_row_from_large_library() {

@@ -133,6 +133,9 @@ pub(crate) fn spawn_session_recording_off_lock(
     }
 
     let temp_mkv = dest_mp4.with_extension("session.mkv");
+    // Reserve the exact recovery source before FFmpeg can open it with -y.
+    fs::File::create_new(&temp_mkv)
+        .map_err(|e| format!("Couldn’t reserve the recording file: {e}"))?;
     let start = |profile: &CaptureProfile| -> Result<_, String> {
         // A stalled recording volume must never hold up replay on a faster disk.
         let can_share = config.buffer.enabled
@@ -195,19 +198,23 @@ pub(crate) fn spawn_session_recording_off_lock(
     // does not. Confirm an encoded packet before declaring it live. If the
     // driver rejected the new path, retry the same hardware, codec and HDR
     // conversion once while the session is still being opened off-lock.
-    let (child, clock, shared) = match start(&profile) {
-        Err(e) if profile.native.is_some() => {
-            let Some(fallback) = build_capture_profiles(config, gpu, monitors, preprobed)
+    let (child, clock, shared) = start(&profile)
+        .or_else(|error| {
+            if profile.native.is_none() {
+                return Err(error);
+            }
+            let fallback = build_capture_profiles(config, gpu, monitors, preprobed)
                 .into_iter()
                 .find(|p| profile.can_retry_with(p))
-            else {
-                return Err(e);
-            };
-            warn!("{e} Trying {}", fallback.label);
-            start(&fallback)?
-        }
-        result => result?,
-    };
+                .ok_or_else(|| error.clone())?;
+            warn!("{error} Trying {}", fallback.label);
+            start(&fallback)
+        })
+        .inspect_err(|_| {
+            if fs::symlink_metadata(&temp_mkv).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                let _ = fs::remove_file(&temp_mkv);
+            }
+        })?;
     Ok(((child, temp_mkv, dest_mp4, game_name), clock, shared))
 }
 
@@ -1845,33 +1852,46 @@ pub fn stop_child_blocking(mut child: CaptureChild) {
     graceful_stop_ffmpeg(&mut child);
 }
 
-struct AtomicTmpGuard(Option<PathBuf>);
-impl AtomicTmpGuard {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum RemuxMode {
+    Fixed,
+    Save,
+    Preview,
 }
-impl Drop for AtomicTmpGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
+
+fn make_sibling_temp_mp4(dest_mp4: &Path) -> Result<tempfile::TempPath, String> {
+    tempfile::Builder::new()
+        .prefix(".truongclips-")
+        .suffix(".tmp.mp4")
+        .tempfile_in(dest_mp4.parent().ok_or("Missing clip folder")?)
+        .map(|f| f.into_temp_path())
+        .map_err(|e| e.to_string())
+}
+
+/// A file may appear during a remux, even after the name was reserved.
+/// Keep the completed capture alongside that file and return its real name.
+fn commit_temp_mp4(
+    tmp: tempfile::TempPath,
+    dest: &Path,
+    mode: RemuxMode,
+) -> Result<PathBuf, String> {
+    match tmp.persist_noclobber(dest) {
+        Ok(()) => Ok(dest.to_owned()),
+        Err(e)
+            if mode == RemuxMode::Save
+                && (e.error.kind() == std::io::ErrorKind::AlreadyExists
+                    || fs::symlink_metadata(dest).is_ok()) =>
+        {
+            let stem = dest.file_stem().unwrap_or_default().to_string_lossy();
+            let other =
+                dest.with_file_name(format!("{stem}_{}.mp4", uuid::Uuid::new_v4().simple()));
+            e.path
+                .persist_noclobber(&other)
+                .map_err(|e| e.to_string())?;
+            Ok(other)
         }
+        Err(e) => Err(e.to_string()),
     }
-}
-
-fn make_sibling_temp_mp4(dest_mp4: &Path) -> PathBuf {
-    static REMUX_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = REMUX_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut os = dest_mp4.as_os_str().to_os_string();
-    os.push(format!(".{}.{}.tmp.mp4", std::process::id(), seq));
-    PathBuf::from(os)
-}
-
-fn commit_temp_mp4(tmp: &Path, dest: &Path) -> Result<(), String> {
-    fs::rename(tmp, dest).map_err(|e| e.to_string())
 }
 
 pub fn remux_staged_segments_to_mp4(
@@ -1895,7 +1915,7 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         segments,
         dest_mp4,
         active_codec,
-        false,
+        RemuxMode::Fixed,
         None,
         None,
         2.0,
@@ -1903,6 +1923,7 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         None,
         &mut EditorInput::default(),
     )
+    .map(|(count, _)| count)
 }
 
 /// Remuxes staged segments with an optional tail trim (`trim_tail_secs`) so voice-triggered clips
@@ -1920,13 +1941,13 @@ pub(crate) fn remux_staged_segments_to_mp4_with_tail_trim(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     percent: Option<Arc<AtomicU8>>,
     editor_input: &mut EditorInput,
-) -> Result<usize, String> {
+) -> Result<(usize, PathBuf), String> {
     remux_staged_segments_internal(
         stage_dir,
         segments,
         dest_mp4,
         active_codec,
-        false,
+        RemuxMode::Save,
         trim_tail_secs,
         window_secs,
         fallback_segment_secs,
@@ -1950,7 +1971,7 @@ pub fn remux_preview_segments_to_mp4(
         segments,
         dest_mp4,
         active_codec,
-        true,
+        RemuxMode::Preview,
         None,
         None,
         2.0,
@@ -1958,6 +1979,7 @@ pub fn remux_preview_segments_to_mp4(
         None,
         &mut EditorInput::default(),
     )
+    .map(|(count, _)| count)
 }
 
 fn compute_tail_trimmed_duration(
@@ -1984,14 +2006,14 @@ fn remux_staged_segments_internal(
     segments: &[PathBuf],
     dest_mp4: &Path,
     active_codec: Option<VideoCodec>,
-    mix_audio_only: bool,
+    mode: RemuxMode,
     trim_tail_secs: Option<f64>,
     window_secs: Option<u32>,
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     percent: Option<Arc<AtomicU8>>,
     editor_input: &mut EditorInput,
-) -> Result<usize, String> {
+) -> Result<(usize, PathBuf), String> {
     let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
     if segments.is_empty() {
         return Err("Nothing recorded yet. Try again in a few seconds.".into());
@@ -2050,8 +2072,7 @@ fn remux_staged_segments_internal(
     }
     fs::write(&manifest_path, content).map_err(|e| e.to_string())?;
 
-    let tmp_mp4 = make_sibling_temp_mp4(dest_mp4);
-    let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
+    let tmp_mp4 = make_sibling_temp_mp4(dest_mp4)?;
 
     // Serialize saves at background priority, but never throttle the demuxer by media
     // timestamps. With many short MKVs and five audio tracks that can stall for tens of
@@ -2073,7 +2094,7 @@ fn remux_staged_segments_internal(
         "-map".into(),
         "0:v?".into(),
         "-map".into(),
-        if mix_audio_only {
+        if mode == RemuxMode::Preview {
             "0:a:0?".into()
         } else {
             "0:a?".into()
@@ -2131,9 +2152,8 @@ fn remux_staged_segments_internal(
             }
         })
         .map_err(|e| e.to_string())?;
-    commit_temp_mp4(&tmp_mp4, dest_mp4)?;
-    tmp_guard.disarm();
-    Ok(segments.len())
+    let output = commit_temp_mp4(tmp_mp4, dest_mp4, mode)?;
+    Ok((segments.len(), output))
 }
 
 fn remux_session(
@@ -2240,11 +2260,9 @@ fn salvage_session_mkv(
         if let Some(parent) = dest_mp4.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let tmp_mp4 = make_sibling_temp_mp4(&dest_mp4);
-        let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
+        let tmp_mp4 = make_sibling_temp_mp4(&dest_mp4)?;
         remux_session(&temp_mkv, &tmp_mp4, cancel, editor_input)?;
-        commit_temp_mp4(&tmp_mp4, &dest_mp4)?;
-        tmp_guard.disarm();
+        let dest_mp4 = commit_temp_mp4(tmp_mp4, &dest_mp4, RemuxMode::Save)?;
         let _ = fs::remove_file(&temp_mkv);
         return Ok(Some((dest_mp4, game_name)));
     }
@@ -3511,6 +3529,28 @@ fn build_capture_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_preserves_a_file_created_during_remux() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("save.mp4");
+        for mode in [RemuxMode::Save, RemuxMode::Fixed, RemuxMode::Preview] {
+            let temp = make_sibling_temp_mp4(&target).unwrap();
+            fs::write(&temp, b"new capture").unwrap();
+            fs::write(&target, b"other clip").unwrap();
+            let former = temp.to_path_buf();
+            let result = commit_temp_mp4(temp, &target, mode);
+            assert_eq!(fs::read(&target).unwrap(), b"other clip");
+            assert!(!former.exists());
+            if mode == RemuxMode::Save {
+                let actual = result.unwrap();
+                assert_ne!(actual, target);
+                assert_eq!(fs::read(actual).unwrap(), b"new capture");
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
 
     #[test]
     fn native_retry_waits_out_gameplay_and_does_not_cycle_on_unsupported_hardware() {
