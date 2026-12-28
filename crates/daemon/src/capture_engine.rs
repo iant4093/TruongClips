@@ -121,6 +121,11 @@ pub(crate) fn spawn_session_recording_off_lock(
     let Some(ffmpeg) = locate_binary("ffmpeg") else {
         return Err("FFmpeg binary not found for full-session recording.".into());
     };
+    if display_missing(&config.recording.capture_target, monitors)
+        || !layout_is_current(pinned_layout(&config.recording.capture_target, monitors).as_deref())
+    {
+        return Err("The selected display changed. Check the display in Recorder.".into());
+    }
     let Some(profile) = source.profile.or_else(|| {
         build_capture_profiles(config, gpu, monitors, preprobed)
             .into_iter()
@@ -423,6 +428,8 @@ pub struct LiveCaptureSupervisor {
     cached_ring_stats: RingStats,
     produced_finalized_segment: bool,
     profiles: Vec<CaptureProfile>,
+    target: CaptureTarget,
+    pinned_layout: Option<Vec<MonitorInfo>>,
     active_profile_idx: usize,
     failed_profiles: HashMap<String, Instant>,
     native_retry: NativeRetry,
@@ -478,6 +485,8 @@ impl LiveCaptureSupervisor {
             },
             produced_finalized_segment: false,
             profiles,
+            target: config.recording.capture_target.clone(),
+            pinned_layout: pinned_layout(&config.recording.capture_target, monitors),
             active_profile_idx: 0,
             failed_profiles: HashMap::new(),
             native_retry: NativeRetry::default(),
@@ -624,7 +633,11 @@ impl LiveCaptureSupervisor {
         #[cfg(windows)]
         self.cache.set_budget(config.buffer.ram_cap_mb);
         let dir_changed = ring_dir != self.ring_dir;
+        let pinned = pinned_layout(&config.recording.capture_target, monitors);
+        let target_changed = self.target != config.recording.capture_target;
         let same_stream = !dir_changed
+            && !target_changed
+            && self.pinned_layout == pinned
             && segment_secs == self.segment_secs
             && profiles.len() == self.profiles.len()
             && profiles
@@ -637,6 +650,13 @@ impl LiveCaptureSupervisor {
             return None;
         }
         let prev = self.take_ring_child();
+        if target_changed {
+            self.target = config.recording.capture_target.clone();
+            self.kept_gens.clear();
+            self.last_spawn_sig = None;
+            self.generation = self.generation.saturating_add(1);
+            self.cached_ring_stats = RingStats::default();
+        }
         if dir_changed {
             let _ = fs::create_dir_all(&ring_dir);
             sweep_ring_dir(&ring_dir);
@@ -646,6 +666,7 @@ impl LiveCaptureSupervisor {
         }
         self.segment_secs = segment_secs;
         self.audio_kbps = audio_kbps;
+        self.pinned_layout = pinned;
         self.profiles = profiles;
         self.native_retry = NativeRetry::default();
         self.dxgi_recovery = DxgiRecovery::default();
@@ -976,7 +997,9 @@ impl LiveCaptureSupervisor {
         let Some(ffmpeg) = locate_binary("ffmpeg") else {
             return;
         };
-        if self.profiles.is_empty() {
+        if self.profiles.is_empty() || !layout_is_current(self.pinned_layout.as_deref()) {
+            // Never reopen an old output number on a rearranged desktop.
+            // The watcher rebuilds the profiles for the current layout.
             return;
         }
         // Skip methods that recently failed to start (unless all of them did).
@@ -2339,15 +2362,31 @@ fn gdigrab_input_spec(target: &CaptureTarget) -> String {
     }
 }
 
+pub(crate) fn display_missing(target: &CaptureTarget, monitors: &[MonitorInfo]) -> bool {
+    matches!(target, CaptureTarget::Monitor {id, ..} if !monitors.iter().any(|m| m.id == *id))
+}
+
+fn pinned_layout(target: &CaptureTarget, monitors: &[MonitorInfo]) -> Option<Vec<MonitorInfo>> {
+    matches!(target, CaptureTarget::Monitor { .. }).then(|| monitors.to_vec())
+}
+
+// Only re-enumerate when opening a pinned capture. DXGI and AVFoundation
+// take numeric indices that can be reassigned before the next watcher tick.
+fn layout_is_current(pinned: Option<&[MonitorInfo]>) -> bool {
+    pinned.is_none_or(|expected| {
+        crate::ipc_server::platform_detector()
+            .list_monitors()
+            .is_ok_and(|now| now == expected)
+    })
+}
+
 #[cfg(target_os = "windows")]
 fn resolve_windows_monitor<'a>(
     monitors: &'a [MonitorInfo],
     target: &CaptureTarget,
 ) -> Option<(usize, &'a MonitorInfo)> {
     if let CaptureTarget::Monitor { id, .. } = target {
-        if let Some(hit) = monitors.iter().enumerate().find(|(_, m)| m.id == *id) {
-            return Some(hit);
-        }
+        return monitors.iter().enumerate().find(|(_, m)| m.id == *id);
     }
     monitors
         .iter()
@@ -2361,16 +2400,15 @@ fn probe_avfoundation_indices(
     target: &CaptureTarget,
     cancel: Option<&AtomicBool>,
 ) -> (String, Option<String>) {
-    let desired_screen_num: usize = match target {
-        CaptureTarget::Monitor { id, .. } => id
-            .strip_prefix("screen-")
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(0),
-        _ => 0,
-    };
-    let target_label = format!("Capture screen {desired_screen_num}");
+    // Pinned display names are resolved from the same monitor list as
+    // the capture geometry, once that list has been checked.
+    let target_label = "Capture screen 0".to_string();
 
-    if !truongclips_platform_mac::has_screen_recording_permission() {
+    // AVFoundation accepts a screen name. A cached numeric input can
+    // become a different screen or even a camera after a hotplug.
+    if matches!(target, CaptureTarget::Monitor { .. })
+        || !truongclips_platform_mac::has_screen_recording_permission()
+    {
         return (target_label, None);
     }
 
@@ -2876,6 +2914,9 @@ fn build_capture_profiles(
     let cqp = config.recording.cqp.clamp(14, 38);
     let codec = pick_preferred_codec(config, gpu);
     let mut profiles = Vec::new();
+    if display_missing(&config.recording.capture_target, monitors) {
+        return profiles;
+    }
 
     if std::env::var("TRUONGCLIPS_SYNTHETIC_CAPTURE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -3431,11 +3472,23 @@ fn build_capture_profiles(
         let scale_vf = shrink_to_fit_vf(target_w, target_h, "nv12");
         let x264_scale_vf =
             shrink_to_fit_vf(target_w.min(cpu_max_w), target_h.min(cpu_max_h), "yuv420p");
-        let screen_idx = preprobed
-            .avfoundation
-            .clone()
-            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target, None))
-            .0;
+        let screen_idx = match &config.recording.capture_target {
+            CaptureTarget::Monitor { id, .. } => {
+                let Some(index) = monitors.iter().position(|m| m.id == *id) else {
+                    return profiles;
+                };
+                format!("Capture screen {index}")
+            }
+            _ => {
+                preprobed
+                    .avfoundation
+                    .clone()
+                    .unwrap_or_else(|| {
+                        probe_avfoundation_indices(&config.recording.capture_target, None)
+                    })
+                    .0
+            }
+        };
         // Sound comes from the daemon's own feeds (FFmpeg's AVFoundation input cannot record
         // system audio), so the screen is opened video-only.
         let mut input_args = base_args();

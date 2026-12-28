@@ -152,6 +152,20 @@ export const LiveBufferView: React.FC = () => {
   const length = daemonStatus?.buffer.target_secs ?? config?.buffer.duration_secs ?? 120;
   const blocked = !daemonConnected || screenPermissionMissing;
   const pause = daemonStatus?.replay_pause;
+  const missingDisplay = !!daemonStatus?.health?.display_missing;
+  React.useEffect(() => {
+    if (!daemonConnected) return;
+    let active = true;
+    void api
+      .listMonitors()
+      .then((items) => {
+        if (active) useStudioStore.setState({ monitors: items });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [daemonConnected, missingDisplay]);
   const busy = recordingBusy || daemonStatus?.recording_transition;
   const mac = appInfo?.platform === 'mac_os';
   const settings = (settingsTarget: string) => {
@@ -303,6 +317,12 @@ export const LiveBufferView: React.FC = () => {
           >
             Fix Permissions
           </button>
+        </div>
+      )}
+
+      {missingDisplay && (
+        <div className="warn-banner" role="alert" style={{ marginBottom: 16 }}>
+          Reconnect the selected display or choose another one below.
         </div>
       )}
 
@@ -554,7 +574,7 @@ export const LiveBufferView: React.FC = () => {
                   <button
                     type="button"
                     className={`button ${daemonStatus?.capture_target.kind === 'active_game_or_display' ? 'button-primary' : ''}`}
-                    disabled={!daemonConnected}
+                    disabled={!daemonConnected || recording || busy}
                     onClick={() => void handlePinMonitor({ kind: 'active_game_or_display' })}
                   >
                     Main screen
@@ -569,7 +589,7 @@ export const LiveBufferView: React.FC = () => {
                         type="button"
                         className={`button ${isPinned ? 'button-primary' : ''}`}
                         aria-pressed={isPinned}
-                        disabled={!daemonConnected}
+                        disabled={!daemonConnected || recording || busy}
                         onClick={() =>
                           void handlePinMonitor({ kind: 'monitor', id: m.id, name: m.name })
                         }

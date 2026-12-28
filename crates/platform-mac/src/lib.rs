@@ -1127,7 +1127,7 @@ impl AppDetector for MacAppDetector {
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>, CaptureError> {
         #[cfg(target_os = "macos")]
         {
-            let mut monitors: Vec<MonitorInfo> = window_probe::active_displays()
+            let monitors: Vec<MonitorInfo> = window_probe::active_displays()
                 .into_iter()
                 .enumerate()
                 .map(|(idx, d)| {
@@ -1137,7 +1137,7 @@ impl AppDetector for MacAppDetector {
                         format!("Screen {}", idx + 1)
                     };
                     MonitorInfo {
-                        id: format!("screen-{idx}"),
+                        id: d.id,
                         name: if d.is_main {
                             format!("{base} (Main)")
                         } else {
@@ -1152,18 +1152,7 @@ impl AppDetector for MacAppDetector {
                     }
                 })
                 .collect();
-            if monitors.is_empty() {
-                monitors.push(MonitorInfo {
-                    id: "screen-0".into(),
-                    name: "Screen 1 (Main)".into(),
-                    width: 2560,
-                    height: 1440,
-                    offset_x: 0,
-                    offset_y: 0,
-                    refresh_hz: 60,
-                    is_primary: true,
-                });
-            }
+
             Ok(monitors)
         }
         #[cfg(not(target_os = "macos"))]

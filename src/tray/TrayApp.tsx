@@ -159,7 +159,9 @@ export const TrayApp: React.FC = () => {
             ? 'Needs permission'
             : status.state === 'buffering' && buffer && buffer.buffered_secs < buffer.target_secs
               ? 'Filling'
-              : stateText(status.state)}
+              : status.health?.display_missing
+                ? 'Waiting for display'
+                : stateText(status.state)}
       </MiniRow>
       <MiniRow label="Replay buffer">
         {!status

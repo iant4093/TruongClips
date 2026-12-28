@@ -38,7 +38,7 @@ impl EditTimeline {
             OPEN_END
         };
         let end = edit.trim_end_ms.unwrap_or(limit).min(limit);
-        if start < 0 || start >= OPEN_END || end > OPEN_END || end <= start {
+        if !(0..OPEN_END).contains(&start) || end > OPEN_END || end <= start {
             return Err("Choose a trim range inside the clip.");
         }
         let kept = compute_kept_intervals_rel(start, end, &edit.middle_cuts);

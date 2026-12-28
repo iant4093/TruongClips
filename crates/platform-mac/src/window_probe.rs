@@ -46,6 +46,7 @@ extern "C" {
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGDisplayRotation(display: u32) -> f64;
+    fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> *const c_void;
     fn CGDisplayIsMain(display: u32) -> u32;
     fn CGDisplayIsBuiltin(display: u32) -> u32;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
@@ -75,6 +76,13 @@ extern "C" {
         c_str: *const c_char,
         encoding: u32,
     ) -> *const c_void;
+    fn CFUUIDCreateString(allocator: *const c_void, uuid: *const c_void) -> *const c_void;
+    fn CFStringGetCString(
+        string: *const c_void,
+        buffer: *mut c_char,
+        size: isize,
+        encoding: u32,
+    ) -> u8;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -146,8 +154,40 @@ fn display_rects() -> Vec<CGRect> {
         .collect()
 }
 
+/// The AVFoundation screen number is a position in a list. A saved
+/// selection must follow the display when that list is reordered.
+fn display_key(id: u32) -> String {
+    let fallback = || format!("display-{id}");
+    // SAFETY: `id` is from CGGetActiveDisplayList. Both Create functions
+    // return retained objects. The UUID text is 36 ASCII bytes plus NUL.
+    unsafe {
+        let uuid = CGDisplayCreateUUIDFromDisplayID(id);
+        if uuid.is_null() {
+            return fallback();
+        }
+        let text = CFUUIDCreateString(std::ptr::null(), uuid);
+        CFRelease(uuid);
+        if text.is_null() {
+            return fallback();
+        }
+        let mut buf = [0u8; 37];
+        let ok = CFStringGetCString(
+            text,
+            buf.as_mut_ptr().cast(),
+            buf.len() as isize,
+            CF_STRING_UTF8,
+        );
+        CFRelease(text);
+        if ok == 0 {
+            return fallback();
+        }
+        format!("display-{}", String::from_utf8_lossy(&buf[..36]))
+    }
+}
+
 /// One screen as the recorder sees it.
 pub struct ActiveDisplay {
+    pub id: String,
     pub width: u32,
     pub height: u32,
     pub offset_x: i32,
@@ -209,6 +249,7 @@ pub fn active_displays() -> Vec<ActiveDisplay> {
                 refresh_hz = nominal_refresh_hz(id).unwrap_or(60);
             }
             ActiveDisplay {
+                id: display_key(id),
                 width,
                 height,
                 offset_x: bounds.origin.x as i32,

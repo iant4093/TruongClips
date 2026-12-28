@@ -63,6 +63,8 @@ pub struct HealthSnapshot {
     #[serde(default)]
     pub native_capture: Option<bool>,
     #[serde(default)]
+    pub display_missing: bool,
+    #[serde(default)]
     pub active_mic_id: Option<String>,
     #[serde(default)]
     pub fps_measured: bool,

@@ -1,9 +1,9 @@
 use crate::capture_engine::{
-    finalize_session_recording, probe_capture_devices, recover_interrupted_session,
-    remux_preview_segments_to_mp4, remux_staged_segments_to_mp4_with_tail_trim,
-    spawn_session_recording_off_lock, stage_remux_segments_off_lock_limited,
-    stage_remux_segments_with_timing, stop_child_blocking, Delivery, DetachedRingChild,
-    LiveCaptureSupervisor, PreprobedCaptureDevices,
+    display_missing, finalize_session_recording, probe_capture_devices,
+    recover_interrupted_session, remux_preview_segments_to_mp4,
+    remux_staged_segments_to_mp4_with_tail_trim, spawn_session_recording_off_lock,
+    stage_remux_segments_off_lock_limited, stage_remux_segments_with_timing, stop_child_blocking,
+    Delivery, DetachedRingChild, LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
 use crate::capture_engine::{finalize_session_with_preview, CaptureChild, EditorInput};
 use crate::facecam::{Facecam, Window as CameraWindow};
@@ -57,7 +57,8 @@ struct WatcherProbeResult {
     volume: Option<VolumeInfo>,
     /// The drive that holds the replay cache, when it is not the one clips are saved to.
     cache_volume: Option<VolumeInfo>,
-    slow_poll: Option<(bool, Vec<CompetingRecorderSummary>, Vec<MonitorInfo>)>,
+    slow_poll: Option<(bool, Vec<CompetingRecorderSummary>)>,
+    monitors: Option<Vec<MonitorInfo>>,
 }
 
 struct JobGuard(Arc<AtomicUsize>);
@@ -292,7 +293,7 @@ impl DaemonState {
         let capture_target = config.recording.capture_target.clone();
         let ring_dir = effective_ring_dir(&cache_dir, &config);
         let mut capture = LiveCaptureSupervisor::new(ring_dir, &config, &gpu, &monitors_cached);
-        if !replay_enabled {
+        if !replay_enabled || display_missing(&capture_target, &monitors_cached) {
             let _ = capture.set_paused(true);
         }
 
@@ -523,19 +524,31 @@ impl DaemonState {
 
         // 3. Slow-poll updates (battery + competing recorders + display geometry/HDR/rotation)
         let mut should_reconfigure = false;
-        if let Some((on_batt, recorders, monitors)) = probe.slow_poll {
+        let slow = probe.slow_poll.is_some();
+        if let Some((on_batt, recorders)) = probe.slow_poll {
             self.last_slow_poll = Some(Instant::now());
             self.on_battery_cached = on_batt;
             self.competing_recorders = recorders;
-            if !monitors.is_empty() {
+        }
+        if let Some(monitors) = probe.monitors {
+            if !monitors.is_empty() || matches!(self.capture_target, CaptureTarget::Monitor { .. })
+            {
                 let monitors_changed = monitors != self.monitors_cached;
                 if monitors_changed {
+                    let was_missing = self.display_missing();
                     self.monitors_cached = monitors;
+                    if was_missing != self.display_missing() {
+                        self.replay_boundary = Some(Instant::now());
+                        self.saves.interrupt(false);
+                        if !was_missing {
+                            self.play_chime(ChimeKind::Warning);
+                        }
+                    }
                 }
                 // On Windows, HDR state or display rotation can change without altering monitor
                 // rectangles; on macOS, only reconfigure when display geometry actually changed
                 // so we never spawn `ffmpeg -f avfoundation -list_devices` every 10s on-lock.
-                should_reconfigure = cfg!(target_os = "windows") || monitors_changed;
+                should_reconfigure = (cfg!(target_os = "windows") && slow) || monitors_changed;
             }
         }
         if should_reconfigure {
@@ -578,8 +591,12 @@ impl DaemonState {
             effects.ring_children_to_stop.push(prev);
         }
 
-        if self.low_disk_paused || self.sensitive_paused {
+        if self.low_disk_paused || self.sensitive_paused || self.display_missing() {
             if self.recorder_state == RecorderState::RecordingSession {
+                if self.display_missing() {
+                    self.recording_interrupted = true;
+                    effects.meta.3.interrupted = true;
+                }
                 effects.session_to_finalize = self.capture.take_session_recording();
                 if effects.session_to_finalize.is_some() {
                     effects.bookmarks = std::mem::take(&mut self.session_bookmarks);
@@ -592,8 +609,10 @@ impl DaemonState {
             }
             self.recorder_state = if self.low_disk_paused {
                 RecorderState::PausedLowDisk
-            } else {
+            } else if self.sensitive_paused {
                 RecorderState::PausedSensitiveWindow
+            } else {
+                RecorderState::Idle
             };
         } else if !self.replay_enabled {
             if self.recorder_state != RecorderState::RecordingSession {
@@ -657,7 +676,10 @@ impl DaemonState {
 
     fn sync_facecam(&mut self) {
         let cam = &self.config.facecam;
-        let allowed = !self.shutting_down && !self.sensitive_paused && !self.low_disk_paused;
+        let allowed = !self.shutting_down
+            && !self.sensitive_paused
+            && !self.low_disk_paused
+            && !self.display_missing();
         let replay = allowed && self.replay_enabled && self.capture.ring_running();
         let recording = allowed
             && self.recorder_state == RecorderState::RecordingSession
@@ -682,8 +704,13 @@ impl DaemonState {
         }
     }
 
+    fn display_missing(&self) -> bool {
+        display_missing(&self.capture_target, &self.monitors_cached)
+    }
+
     fn should_pause_ring(&self) -> bool {
         !self.replay_enabled
+            || self.display_missing()
             || self.sensitive_paused
             || self.low_disk_paused
             || (cfg!(target_os = "macos")
@@ -736,7 +763,11 @@ impl DaemonState {
             pid: std::process::id(),
             platform: PlatformKind::current(),
             uptime_secs: self.started_at.elapsed().as_secs(),
-            state: self.recorder_state,
+            state: if self.display_missing() && self.recorder_state == RecorderState::Buffering {
+                RecorderState::Idle
+            } else {
+                self.recorder_state
+            },
             active_game: self.active_game.clone(),
             game_in_foreground: self.game_in_foreground,
             capture_target: self.capture_target.clone(),
@@ -758,6 +789,7 @@ impl DaemonState {
                 recording_reconnecting: recording.recovering,
                 recording_interrupted: self.recording_interrupted,
                 native_capture: self.capture.native_capture_active(),
+                display_missing: self.display_missing(),
                 active_mic_id: crate::audio_feed::active_mic_id(),
                 capture_stalled: delivery.stalled,
                 fps_measured: delivery.fps.is_some(),
@@ -821,6 +853,8 @@ impl DaemonState {
                 Some("Private window".into())
             } else if self.low_disk_paused {
                 Some("Low disk space".into())
+            } else if self.display_missing() {
+                Some("Waiting for the selected display".into())
             } else if self.replay_enabled && self.should_pause_ring() {
                 Some("Recording in progress".into())
             } else {
@@ -1439,7 +1473,7 @@ impl RecoveryScan {
 }
 
 async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
-    let (output_dir, ring_dir, do_slow_poll) = {
+    let (output_dir, ring_dir, do_slow_poll, probe_displays) = {
         let guard = state.read().await;
         if guard.shutting_down {
             return;
@@ -1452,6 +1486,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
             guard.config.output_dir.clone(),
             guard.capture.ring_dir().to_path_buf(),
             slow,
+            slow || (!focus_only && matches!(guard.capture_target, CaptureTarget::Monitor { .. })),
         )
     };
 
@@ -1481,8 +1516,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
                     pid: r.pid,
                 })
                 .collect();
-            let monitors = detector.list_monitors().unwrap_or_default();
-            (vol, cache_vol, Some((on_batt, recorders, monitors)))
+            (vol, cache_vol, Some((on_batt, recorders)))
         } else {
             (None, None, None)
         };
@@ -1491,6 +1525,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
             volume,
             cache_volume,
             slow_poll,
+            monitors: probe_displays.then(|| detector.list_monitors().unwrap_or_default()),
         }
     });
     // A slow volume (including a disconnected output drive) must not queue
@@ -1509,7 +1544,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
             _=crate::hotkeys::FOCUS_CHANGED.notified(), if do_slow_poll=>{
                 interrupted=true;
                 let fg=tokio::task::spawn_blocking(||platform_detector().foreground_app().ok().flatten()).await.ok().flatten();
-                apply_watcher_result(state,WatcherProbeResult{fg,volume:None,cache_volume:None,slow_poll:None}).await;
+                apply_watcher_result(state,WatcherProbeResult{fg,volume:None,cache_volume:None,slow_poll:None,monitors:None}).await;
             }
         }
     }
@@ -1587,7 +1622,11 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
         let mut session_res_opt = effects.session_dest_reservation;
         let saved_at = effects.saved_at;
         if let Some(session_handle) = effects.session_to_finalize {
-            let ticket = saves.recording(session_handle.3.clone(), saved_at, false);
+            let ticket = saves.recording(
+                session_handle.3.clone(),
+                saved_at,
+                effects.meta.3.interrupted,
+            );
             let (w, h, fps, delivery) = effects.meta;
             let bms = bookmarks_opt.take().unwrap_or_default();
             let res_guard = session_res_opt.take();
@@ -2334,30 +2373,24 @@ async fn dispatch_request(
         IpcRequest::ListMonitors => {
             let res = tokio::task::spawn_blocking(|| platform_detector().list_monitors()).await;
             match res {
-                Ok(Ok(list)) => {
-                    {
-                        let mut guard = state.write().await;
-                        guard.monitors_cached = list.clone();
-                    }
-                    (
-                        IpcResponse::Monitors {
-                            items: list
-                                .into_iter()
-                                .map(|m| MonitorSummary {
-                                    id: m.id,
-                                    name: m.name,
-                                    width: m.width,
-                                    height: m.height,
-                                    offset_x: m.offset_x,
-                                    offset_y: m.offset_y,
-                                    refresh_hz: m.refresh_hz,
-                                    is_primary: m.is_primary,
-                                })
-                                .collect(),
-                        },
-                        false,
-                    )
-                }
+                Ok(Ok(list)) => (
+                    IpcResponse::Monitors {
+                        items: list
+                            .into_iter()
+                            .map(|m| MonitorSummary {
+                                id: m.id,
+                                name: m.name,
+                                width: m.width,
+                                height: m.height,
+                                offset_x: m.offset_x,
+                                offset_y: m.offset_y,
+                                refresh_hz: m.refresh_hz,
+                                is_primary: m.is_primary,
+                            })
+                            .collect(),
+                    },
+                    false,
+                ),
                 Ok(Err(e)) => (
                     IpcResponse::Error {
                         code: "list_monitors_failed".into(),
@@ -2612,6 +2645,16 @@ async fn dispatch_request(
                 crate::audio_feed::set_mic_muted(guard.privacy_mode);
                 crate::audio_feed::set_mic_device_id(cfg.audio.mic_device_id.clone());
                 crate::audio_feed::set_voice_apps(cfg.audio.voice_apps.clone());
+                if guard.capture_target != cfg.recording.capture_target {
+                    if guard.recorder_state == RecorderState::RecordingSession
+                        || guard.session_finalizing.load(Ordering::Acquire) != 0
+                    {
+                        cfg.recording.capture_target = guard.capture_target.clone();
+                    } else {
+                        guard.replay_boundary = Some(Instant::now());
+                        guard.saves.interrupt(false);
+                    }
+                }
                 guard.capture_target = cfg.recording.capture_target.clone();
                 guard.monitors_cached = mons;
                 if guard.config.hotkeys != cfg.hotkeys {
@@ -2821,6 +2864,30 @@ async fn dispatch_request(
                         false,
                     );
                 }
+                if guard.recorder_state == RecorderState::RecordingSession
+                    || guard.session_finalizing.load(Ordering::Acquire) != 0
+                {
+                    return (
+                        IpcResponse::Error {
+                            code: "session_busy".into(),
+                            message: "Finish the recording before switching displays.".into(),
+                        },
+                        false,
+                    );
+                }
+                if display_missing(&target, &mons) {
+                    return (
+                        IpcResponse::Error {
+                            code: "display_missing".into(),
+                            message: "That display is no longer connected.".into(),
+                        },
+                        false,
+                    );
+                }
+                if guard.capture_target != target {
+                    guard.replay_boundary = Some(Instant::now());
+                    guard.saves.interrupt(false);
+                }
                 guard.capture_target = target.clone();
                 guard.config.recording.capture_target = target.clone();
                 guard.monitors_cached = mons;
@@ -2831,6 +2898,9 @@ async fn dispatch_request(
                 let prev = guard
                     .capture
                     .reconfigure(ring_dir, &cfg, &gpu, &cached, &preprobed);
+                let paused = guard.should_pause_ring();
+                let paused_child = guard.capture.set_paused(paused);
+                let prev = prev.or(paused_child);
                 let job = prev
                     .as_ref()
                     .map(|_| JobGuard::acquire(&guard.in_flight_jobs));
@@ -2852,7 +2922,7 @@ async fn dispatch_request(
             }
             (
                 IpcResponse::Ack {
-                    message: "Recording the screen you picked.".into(),
+                    message: "Display selected.".into(),
                 },
                 false,
             )
@@ -3133,6 +3203,17 @@ async fn dispatch_request(
                                 false,
                             );
                         };
+                        if guard.display_missing() || guard.capture_target != target {
+                            return (
+                                IpcResponse::Error {
+                                    code: "display_missing".into(),
+                                    message:
+                                        "Check the selected display in Recorder before starting."
+                                            .into(),
+                                },
+                                false,
+                            );
+                        }
                         if guard.sensitive_paused {
                             return (
                                 IpcResponse::Error {
@@ -3295,7 +3376,12 @@ async fn dispatch_request(
 
                     let abort_payload = {
                         let mut guard = state.write().await;
-                        if guard.shutting_down || guard.low_disk_paused || guard.sensitive_paused {
+                        if guard.shutting_down
+                            || guard.low_disk_paused
+                            || guard.sensitive_paused
+                            || guard.display_missing()
+                            || guard.capture_target != target
+                        {
                             Some((
                                 handle,
                                 sleep_guard,
@@ -3307,6 +3393,12 @@ async fn dispatch_request(
                                     )
                                 } else if guard.sensitive_paused {
                                     ("private_window", "Recording stopped for a private window.")
+                                } else if guard.display_missing() || guard.capture_target != target
+                                {
+                                    (
+                                        "display_missing",
+                                        "Recording stopped because the selected display changed.",
+                                    )
                                 } else {
                                     (
                                         "low_disk",
@@ -3666,7 +3758,7 @@ fn probe_platform_gpu() -> GpuCapabilities {
     }
 }
 
-fn platform_detector() -> Box<dyn AppDetector> {
+pub(crate) fn platform_detector() -> Box<dyn AppDetector> {
     #[cfg(target_os = "windows")]
     {
         Box::new(truongclips_platform_win::WinAppDetector::new())
@@ -5021,6 +5113,62 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
+    #[tokio::test]
+    async fn a_missing_pinned_display_never_switches_to_the_primary_or_starts_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut cfg = AppConfig::default();
+        cfg.buffer.cache_dir = Some(dir.path().join("ring"));
+        cfg.buffer.enabled = true;
+        cfg.recording.capture_target = CaptureTarget::Monitor {
+            id: "pinned".into(),
+            name: "Screen 2".into(),
+        };
+        cfg.save_atomic(&path).unwrap();
+        let mut state = DaemonState::new(path);
+        let monitor = |id: &str| MonitorInfo {
+            id: id.into(),
+            name: id.into(),
+            width: 1920,
+            height: 1080,
+            offset_x: 0,
+            offset_y: 0,
+            refresh_hz: 60,
+            is_primary: id == "primary",
+        };
+        let poll = |monitors| WatcherProbeResult {
+            fg: None,
+            volume: None,
+            cache_volume: None,
+            slow_poll: None,
+            monitors: Some(monitors),
+        };
+        assert!(state.capture.is_paused());
+        state.apply_watcher_probe(poll(vec![monitor("primary"), monitor("pinned")]));
+        assert!(!state.capture.is_paused());
+        assert!(state.snapshot().replay_pause.is_none());
+        state.recorder_state = RecorderState::RecordingSession;
+        for screens in [vec![monitor("primary")], vec![], vec![monitor("other")]] {
+            state.apply_watcher_probe(poll(screens));
+            let snapshot = state.snapshot();
+            assert_eq!(snapshot.capture_target, cfg.recording.capture_target);
+            assert!(snapshot.health.display_missing && snapshot.health.recording_interrupted);
+            assert!(snapshot.replay_pause.is_some());
+            assert_eq!(snapshot.state, RecorderState::Idle);
+            assert!(state.should_pause_ring());
+            assert!(state.capture.is_paused());
+            assert!(state.capture.active_profile().is_none());
+        }
+        let state = Arc::new(RwLock::new(state));
+        let (res, _) = dispatch_request(&state, IpcRequest::SetRecording { enabled: true }).await;
+        assert!(matches!(res,IpcResponse::Error{code,..} if code=="display_missing"));
+        let mut state = state.write().await;
+        state.apply_watcher_probe(poll(vec![monitor("pinned"), monitor("primary")]));
+        assert_eq!(state.snapshot().state, RecorderState::Buffering);
+        assert!(!state.snapshot().health.display_missing);
+        assert!(!state.should_pause_ring() && !state.capture.is_paused());
+    }
+
     #[test]
     fn private_window_ends_session_and_prevents_replay_even_when_buffer_was_off() {
         let root = std::env::temp_dir().join(format!("tc-private-{}", std::process::id()));
@@ -5047,6 +5195,7 @@ mod tests {
                 volume: None,
                 cache_volume: None,
                 slow_poll: None,
+                monitors: None,
             };
             let _ = state.apply_watcher_probe(probe);
             assert!(state.should_pause_ring());
@@ -5062,6 +5211,7 @@ mod tests {
                 volume: None,
                 cache_volume: None,
                 slow_poll: None,
+                monitors: None,
             });
             assert_ne!(state.recorder_state, RecorderState::RecordingSession);
             assert!(state.sensitive_paused);
@@ -5077,6 +5227,7 @@ mod tests {
                 volume: None,
                 cache_volume: None,
                 slow_poll: None,
+                monitors: None,
             });
             assert_eq!(state.should_pause_ring(), !enabled);
         }

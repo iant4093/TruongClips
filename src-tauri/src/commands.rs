@@ -1680,7 +1680,7 @@ pub async fn import_portable_config(
             cfg.daemon.sensitive_window_auto_pause = existing.daemon.sensitive_window_auto_pause;
             cfg.audio.privacy_mode_active = existing.audio.privacy_mode_active;
             cfg.ai.wake_word_enabled = existing.ai.wake_word_enabled;
-            cfg.recording.capture_target = CaptureTarget::ActiveGameOrDisplay;
+            cfg.recording.capture_target = existing.recording.capture_target;
             cfg.last_page = existing.last_page;
             if cfg.theme.is_none() {
                 cfg.theme = existing.theme;
