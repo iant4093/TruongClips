@@ -336,6 +336,71 @@ it('uses the original mix without extra decoders, posters or losing edits on pla
   expect(newAudio).not.toHaveBeenCalled();
 });
 
+it('waits for the replacement player to settle after a failed seek', async () => {
+  vi.spyOn(api, 'openClipMedia').mockResolvedValueOnce({
+    token: 'video',
+    revision: 'original',
+    stream: 'http://127.0.0.1:12345/video',
+    compact_audio: false,
+  });
+  const prepare = vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+  const { view } = editor(() => []);
+  await screen.findByDisplayValue('Corrected');
+  const first = view.container.querySelector('video')!;
+  vi.useFakeTimers();
+  try {
+    Object.defineProperty(first, 'seeking', { value: true });
+    fireEvent.seeking(first);
+    fireEvent.error(first);
+    const replacement = view.container.querySelector('video')!;
+    expect(replacement).not.toBe(first);
+    fireEvent.waiting(replacement);
+    await act(() => vi.advanceTimersByTimeAsync(1500));
+    expect(prepare).not.toHaveBeenCalled();
+    fireEvent.canPlay(replacement);
+    await act(() => vi.advanceTimersByTimeAsync(1200));
+    expect(prepare).toHaveBeenCalledOnce();
+    fireEvent.canPlay(replacement);
+    await act(() => vi.advanceTimersByTimeAsync(1600));
+    expect(prepare).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('finishes a drag on the replacement player even if release comes before metadata', async () => {
+  vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+  const { view } = editor(() => []);
+  await screen.findByDisplayValue('Corrected');
+  const first = view.container.querySelector('video')!;
+  const track = view.container.querySelector<HTMLElement>('.timeline-track')!;
+  const canvas = view.container.querySelector<HTMLElement>('.timeline-canvas')!;
+  vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 1200, 60));
+  track.setPointerCapture = vi.fn();
+  Object.defineProperties(first, {
+    paused: { value: false },
+    error: { value: { code: 3 } },
+  });
+  first.currentTime = 2;
+  vi.spyOn(first, 'pause').mockImplementation(() => {});
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+  const pointer = (name: string, clientX: number) =>
+    Object.assign(new MouseEvent(name, { bubbles: true, clientX, button: 0 }), { pointerId: 4 });
+  fireEvent(track, pointer('pointerdown', 400));
+  expect(first.dataset.scrubbing).toBe('true');
+  fireEvent.error(first);
+  const replacement = view.container.querySelector('video')!;
+  expect(replacement).not.toBe(first);
+  fireEvent(canvas, pointer('pointerup', 875));
+  Object.defineProperty(replacement, 'duration', { value: 12 });
+  fireEvent.loadedMetadata(replacement);
+  expect(replacement.currentTime).toBe(8.75);
+  expect(replacement.dataset.scrubbing).toBeUndefined();
+  expect(first.dataset.scrubbing).toBeUndefined();
+  expect(play).toHaveBeenCalledOnce();
+  expect(play.mock.contexts[0]).toBe(replacement);
+});
+
 it('keeps corrections on silence, failure and rejection, then saves an undo across reopening', async () => {
   const generate = vi
     .fn()

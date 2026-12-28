@@ -1,10 +1,13 @@
 // Drag feedback follows the pointer, independent of how quickly the drive
 // can present another frame. Only the most recent pending target matters.
-export function startScrub(video: HTMLVideoElement, seconds: number) {
-  const resume = !video.paused && !video.ended;
+export function startScrub(
+  video: HTMLVideoElement,
+  seconds: number,
+  resume = !video.paused && !video.ended,
+) {
   video.dataset.scrubbing = 'true';
   video.dispatchEvent(new Event('scrubstart'));
-  if (resume) video.pause();
+  if (!video.paused) video.pause();
   let wanted = seconds;
   let last = Number.NaN;
   let fast = false;
@@ -44,6 +47,8 @@ export function startScrub(video: HTMLVideoElement, seconds: number) {
     video.dispatchEvent(new Event('scrubend'));
   };
   return {
+    video,
+    resume,
     move(time: number) {
       wanted = time;
       schedule();

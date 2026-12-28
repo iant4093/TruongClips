@@ -694,20 +694,19 @@ const SelectedEditor: React.FC = React.memo(function SelectedEditor() {
     !tracks.length && (!clipDurationMs || !/^\s*\[\s*\]\s*$/.test(clipTracksJson ?? ''));
   const sound = sourceAudio(edit, tracks);
   const needsMixer = ready && (tracks.length > 1 || mixSingle) && sound === null;
+  const audioTicket =
+    !videoSuspended && !waitForEdit && (tracks.length > 0 || unknownAudio)
+      ? media.ticket
+      : undefined;
   const startAudio = useRef<(() => void) | null>(null);
   useEffect(() => {
-    const ticket = media.ticket;
-    if (!clipId || waitForEdit || (!tracks.length && !unknownAudio) || !ticket || videoSuspended)
-      return;
+    if (!clipId || !audioTicket) return;
     const requestId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     let cancelled = false;
     let pending = false;
-    let started = false;
-    let dispose: (() => void) | undefined;
     const run = () => {
-      if (cancelled || started) return;
-      started = true;
-      dispose?.();
+      if (cancelled || startAudio.current !== run) return;
+      startAudio.current = null;
       pending = true;
       void api
         .prepareAudioPreviewTracks(
@@ -723,7 +722,7 @@ const SelectedEditor: React.FC = React.memo(function SelectedEditor() {
           },
           requestId,
           mixSingle,
-          ticket.token,
+          audioTicket.token,
         )
         .catch(() => [])
         .then((stems) => {
@@ -731,39 +730,29 @@ const SelectedEditor: React.FC = React.memo(function SelectedEditor() {
           if (!cancelled) {
             setAudioPreview((prev) => ({
               key: previewKey,
-              peaks: prev?.key === previewKey ? prev.peaks : (ticket.peaks ?? []),
+              peaks: prev?.key === previewKey ? prev.peaks : (audioTicket.peaks ?? []),
               stems,
             }));
           }
         });
     };
     startAudio.current = run;
-    queueMicrotask(() => {
-      if (cancelled || started || ticket.peaks) return;
-      if (ticket.compact_audio || !videoRef.current) run();
-      else dispose = afterPlaybackSettles(videoRef.current, run);
-    });
     return () => {
       cancelled = true;
       startAudio.current = null;
-      dispose?.();
       if (pending) void api.cancelAudioPreview(requestId).catch(() => {});
     };
-  }, [
-    clipId,
-    previewKey,
-    tracks.length,
-    unknownAudio,
-    videoSuspended,
-    mixSingle,
-    waitForEdit,
-    media.ticket,
-  ]);
+  }, [clipId, previewKey, audioTicket, mixSingle]);
 
+  // A pending scan follows the current decoder. A running scan belongs to
+  // the clip and must survive a decoder retry without a second disk pass.
   useEffect(() => {
-    // Don't restart a scan that already contains the required tracks.
-    if (needsMixer) startAudio.current?.();
-  }, [needsMixer, previewKey, waitForEdit]);
+    const run = startAudio.current;
+    if (!audioTicket || !run || (!needsMixer && audioTicket.peaks)) return;
+    const video = videoRef.current;
+    if (needsMixer || audioTicket.compact_audio || !video) queueMicrotask(run);
+    else return afterPlaybackSettles(video, run);
+  }, [audioTicket, needsMixer, previewKey, videoMountKey]);
   const { active: mixerReady } = useMultiTrackAudioPreview({
     videoRef,
     stems: preview?.stems ?? NO_STEMS,
@@ -1961,7 +1950,7 @@ const SelectedEditor: React.FC = React.memo(function SelectedEditor() {
                     }
                     const resume = pendingResumeRef.current;
                     pendingResumeRef.current = null;
-                    if (resume?.clipId === clip.id) {
+                    if (resume?.clipId === clip.id && !e.currentTarget.dataset.scrubbing) {
                       if (
                         Number.isFinite(dur) &&
                         dur > 0 &&
@@ -2033,7 +2022,11 @@ const SelectedEditor: React.FC = React.memo(function SelectedEditor() {
                 videoRef={videoRef}
                 progressRef={progressRef}
                 fps={clip.fps}
-                onScrubComplete={setCurrentMs}
+                onScrubComplete={(ms) => {
+                  // A release before loadedmetadata supersedes the retry position.
+                  pendingResumeRef.current = null;
+                  setCurrentMs(ms);
+                }}
                 durationMs={maxDurationMs}
                 currentMs={currentMs}
                 trimStartMs={trimStart}

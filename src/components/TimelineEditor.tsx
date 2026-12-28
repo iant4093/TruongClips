@@ -189,6 +189,15 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     }
   };
   React.useLayoutEffect(() => {
+    // The timeline keeps pointer capture across a decoder retry. Transfer
+    // the gesture and its original play state to the replacement element.
+    const active = gesture.current;
+    const video = videoRef.current;
+    if (active && video && active.scrub?.video !== video) {
+      const previous = active.scrub;
+      previous?.dispose();
+      active.scrub = startScrub(video, active.ms / 1000, previous?.resume);
+    }
     progressRef.current = (ms) => {
       if (!gesture.current) paint(ms);
     };
