@@ -1624,9 +1624,14 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
                 if let Some(child) = fatal_child {
                     stop_child_blocking(child);
                 }
-                if std::fs::metadata(&temp_mkv).is_ok_and(|f| f.len() <= 1024) {
-                    ticket.fail("Recording stopped before any video was saved.");
-                    return;
+                if let Ok(meta) = std::fs::symlink_metadata(&temp_mkv) {
+                    if meta.is_file() && meta.len() == 0 {
+                        let _ = std::fs::remove_file(&temp_mkv);
+                    }
+                    if meta.len() <= 1024 {
+                        ticket.fail("Recording stopped before any video was saved.");
+                        return;
+                    }
                 }
                 // A stopped writer can leave a readable header but a truncated
                 // tail. Verify duration, audio tracks and color before retiring
