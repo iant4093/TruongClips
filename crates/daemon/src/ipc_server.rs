@@ -1044,6 +1044,32 @@ fn persist_pending(
     std::fs::rename(tmp, dir.join(format!("{id}.json")))
 }
 
+fn defer_index(
+    dir: &std::path::Path,
+    clip: &NewClip,
+    rows: &BookmarkRows,
+    mut options: SaveOptions,
+    ticket: Option<&Ticket>,
+) -> std::io::Result<()> {
+    if ticket.is_some_and(Ticket::freeze_pending_undo) {
+        options.undone_at = Some(Local::now().timestamp());
+    }
+    let result = persist_pending(dir, clip, rows, &options);
+    if let Some(ticket) = ticket {
+        if result.is_ok() {
+            ticket.pending(
+                clip.file_path.clone(),
+                "The library will retry automatically.".into(),
+            );
+        } else {
+            ticket
+                .saves()
+                .conflict(&options.job_id, "File saved. Import it from its folder.");
+        }
+    }
+    result
+}
+
 // Idempotent even if the daemon exited between committing the row and deleting the receipt.
 fn retry_pending(
     dir: &std::path::Path,
@@ -1075,12 +1101,26 @@ fn retry_pending(
             continue;
         };
         let path = std::path::Path::new(&clip.file_path);
-        if !std::fs::symlink_metadata(path)
-            .is_ok_and(|m| m.is_file() && m.len() as i64 == clip.file_size_bytes)
+        // Unplugged drives are retryable. A different file at the same
+        // name must not inherit the original's edits, camera or Undo.
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        let key = truongclips_core::db::clip_path_key(&clip.file_path);
+        if !meta.is_file()
+            || meta.len() as i64 != clip.file_size_bytes
+            || options.file_identity.as_ref().is_some_and(|id| {
+                truongclips_core::db::file_identity(&meta).is_ok_and(|current| &current != id)
+            })
         {
+            saves.conflict(
+                &options.job_id,
+                &truongclips_core::DbError::CaptureConflict.to_string(),
+            );
+            let _ = std::fs::remove_file(entry.path());
             continue;
         }
-        pending.insert(truongclips_core::db::clip_path_key(&clip.file_path));
+        pending.insert(key.clone());
         if busy || added >= 8 {
             continue;
         }
@@ -1090,9 +1130,11 @@ fn retry_pending(
             Ok(row) => row,
             Err(e @ truongclips_core::DbError::CaptureConflict) => {
                 saves.conflict(&options.job_id, &e.to_string());
+                pending.remove(&key);
                 warn!("{e}");
                 None
             }
+            Err(truongclips_core::DbError::Io(_)) => continue,
             Err(_) => {
                 busy = true;
                 continue;
@@ -1114,6 +1156,12 @@ fn index_with_options(
     saves: Option<&Saves>,
 ) -> Result<Option<truongclips_core::ClipRecord>, truongclips_core::db::DbError> {
     let row = db.insert_capture(clip, rows, options)?;
+    if options.undone_at.is_some() {
+        if let Some(saves) = saves {
+            saves.trashed(&options.job_id, true);
+        }
+        return Ok(None);
+    }
     if let (Some(saves), Some(record)) = (saves, row.as_ref()) {
         let missing = options.collection_id.as_ref().is_some_and(|id| {
             db.list_clip_collection_ids(&record.id)
@@ -1151,6 +1199,10 @@ fn index_saved_clip_detached(
     ticket: Option<&Ticket>,
     camera: Option<&CameraWindow>,
 ) -> Result<Option<truongclips_core::ClipRecord>, String> {
+    let metadata = std::fs::symlink_metadata(path).ok();
+    let identity = metadata
+        .as_ref()
+        .and_then(|m| truongclips_core::db::file_identity(m).ok());
     let detector = platform_detector();
     let drive_uuid = detector
         .resolve_volume_for_path(path)
@@ -1159,7 +1211,10 @@ fn index_saved_clip_detached(
         .map(|v| v.drive_uuid);
 
     let probed = truongclips_media::probe_clip_cancellable(path, cancel).ok();
-    let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+    let size = metadata
+        .map(|m| m.len() as i64)
+        .or_else(|| probed.as_ref().map(|p| p.file_size_bytes))
+        .unwrap_or(0);
     let duration_ms = probed.as_ref().map_or(0, |p| p.duration_ms);
     let mut health = serde_json::json!({
         "dropped_frames": delivery.dropped,
@@ -1239,11 +1294,17 @@ fn index_saved_clip_detached(
         bm_rows.push((ts_ms, bm.note, safe_source, now_ts));
     }
 
-    let empty = SaveOptions::default();
-    let options = ticket.map_or(&empty, |t| &t.options);
+    let mut options = ticket.map(|t| t.options.clone()).unwrap_or_default();
+    options.file_identity = identity;
     let db_path = ticket.map_or_else(default_db_path, |t| t.saves().db_path().to_owned());
     match Database::open_for_capture(&db_path).and_then(|db| {
-        index_with_options(&db, &new_clip, &bm_rows, options, ticket.map(Ticket::saves))
+        index_with_options(
+            &db,
+            &new_clip,
+            &bm_rows,
+            &options,
+            ticket.map(Ticket::saves),
+        )
     }) {
         Ok(row) => {
             if row.is_some() {
@@ -1261,11 +1322,12 @@ fn index_saved_clip_detached(
         }
         Err(err) => {
             warn!("Library update delayed for '{}': {err}", path.display());
-            let detail = match persist_pending(
+            let detail = match defer_index(
                 &db_path.with_file_name("pending-clips"),
                 &new_clip,
                 &bm_rows,
                 options,
+                ticket,
             ) {
                 Ok(()) => "The library will retry automatically.",
                 Err(e) => {
@@ -1273,9 +1335,6 @@ fn index_saved_clip_detached(
                     "Import the file from its folder."
                 }
             };
-            if let Some(t) = ticket {
-                t.pending(new_clip.file_path.clone(), detail.to_string());
-            }
             Err(format!("File saved to {}. {detail}", path.display()))
         }
     }
@@ -1303,7 +1362,6 @@ struct RecoveryScan {
     started: std::time::SystemTime,
     root: Option<PathBuf>,
     work: Vec<PathBuf>,
-    published: std::collections::HashMap<PathBuf, PathBuf>,
 }
 impl RecoveryScan {
     fn new() -> Self {
@@ -1311,7 +1369,6 @@ impl RecoveryScan {
             started: std::time::SystemTime::now(),
             root: None,
             work: Vec::new(),
-            published: Default::default(),
         }
     }
 
@@ -1373,6 +1430,9 @@ impl RecoveryScan {
             }
         }
         self.root = Some(root.to_owned());
+        // pop() sessions first so an already published DVR is paired with
+        // its verified backup before a normal MP4 scan can claim it.
+        work.sort_unstable_by_key(|p| p.extension().is_some_and(|e| e == "mkv"));
         self.work = work;
     }
 
@@ -1410,10 +1470,7 @@ impl RecoveryScan {
             let Ok(meta) = std::fs::symlink_metadata(&source) else {
                 continue;
             };
-            if !meta.is_file()
-                || (!self.published.contains_key(&source)
-                    && !meta.modified().is_ok_and(|t| t < self.started))
-            {
+            if !meta.is_file() || !meta.modified().is_ok_and(|t| t < self.started) {
                 continue;
             }
             match db.recovery_excluded(&source) {
@@ -1432,24 +1489,55 @@ impl RecoveryScan {
             if pending.contains(&key) {
                 continue;
             }
-            if path != source {
-                if std::fs::symlink_metadata(&path).is_ok()
-                    || !matches!(db.find_clip_id_by_path(&path.to_string_lossy()), Ok(None))
-                {
-                    continue;
+            let backup = (path != source).then_some(source.as_path());
+            let probe = || {
+                truongclips_media::probe_clip_cancellable(&path, Some(cancel))
+                    .map_err(|e| e.to_string())
+            };
+            let result = if backup.is_some() {
+                match db.find_clip_id_by_path(&path.to_string_lossy()) {
+                    Ok(Some(_)) => continue,
+                    Err(_) => {
+                        self.work.push(source);
+                        break;
+                    }
+                    Ok(None) => {}
                 }
-                if let Err(e) =
-                    crate::capture_engine::recover_interrupted_session(&source, &path, cancel)
-                {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(m) if m.is_file() => match db.published_by_recovery(&source, &path) {
+                        Ok(true) => probe(),
+                        Ok(false) => continue,
+                        Err(_) => {
+                            self.work.push(source);
+                            break;
+                        }
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        crate::capture_engine::recover_interrupted_session(
+                            &source,
+                            &path,
+                            cancel,
+                            Some(&db),
+                        )
+                    }
+                    _ => continue,
+                }
+            } else {
+                probe()
+            };
+            let p = match result {
+                Ok(p) => p,
+                Err(e) => {
                     if cancel.load(Ordering::Acquire) {
                         self.work.push(source);
                         break;
                     }
-                    warn!("Session recovery left the original in place: {e}");
+                    if backup.is_some() {
+                        warn!("Session recovery left the original in place: {e}");
+                    }
                     continue;
                 }
-                self.published.insert(path.clone(), source.clone());
-            }
+            };
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -1462,13 +1550,6 @@ impl RecoveryScan {
                     .unwrap_or("Desktop");
                 (game, time.naive_local())
             });
-            let Ok(p) = truongclips_media::probe_clip_cancellable(&path, Some(cancel)) else {
-                if cancel.load(Ordering::Acquire) {
-                    self.work.push(path);
-                    break;
-                }
-                continue;
-            };
             if p.width <= 0 || p.duration_ms <= 0 {
                 continue;
             }
@@ -1490,19 +1571,18 @@ impl RecoveryScan {
                 is_hdr: p.is_hdr,
                 file_size_bytes: p.file_size_bytes,
                 tracks_json: serde_json::to_string(&p.tracks).unwrap_or_default(),
-                health_json: if self.published.contains_key(&path) {
+                health_json: if backup.is_some() {
                     r#"{"recording_interrupted":true}"#.into()
                 } else {
                     "{}".into()
                 },
             };
 
-            let backup = self.published.get(&path).map(PathBuf::as_path);
             match db.insert_recovered_clip(&clip, backup) {
                 Ok(Some(_)) => added += 1,
                 Ok(None) => {}
                 Err(_) => {
-                    self.work.push(path);
+                    self.work.push(source);
                     break;
                 }
             }
@@ -1724,7 +1804,13 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
                 // A stopped writer can leave a readable header but a truncated
                 // tail. Verify duration, audio tracks and color before retiring
                 // the live temporary file. Leave it intact on any failure.
-                if let Err(e) = recover_interrupted_session(&temp_mkv, &dest_mp4, &cancel_flag) {
+                let journal = Database::open_for_capture(ticket.saves().db_path()).ok();
+                if let Err(e) = recover_interrupted_session(
+                    &temp_mkv,
+                    &dest_mp4,
+                    &cancel_flag,
+                    journal.as_ref(),
+                ) {
                     warn!("Could not finish the interrupted recording: {e}");
                     ticket.fail(
                         "Recording interrupted. Check the recording folder for the original video.",
@@ -1745,8 +1831,11 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
                     _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
                 )
                 .is_ok()
+                    && std::fs::remove_file(&temp_mkv).is_ok()
                 {
-                    let _ = std::fs::remove_file(temp_mkv);
+                    if let Some(db) = journal {
+                        let _ = db.forget_publication(&temp_mkv);
+                    }
                 }
             })
             .await;
@@ -5518,6 +5607,82 @@ mod tests {
     }
 
     #[test]
+    fn deferred_undo_survives_restart_and_receipts_never_follow_replaced_files() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("library.sqlite");
+        let dir = root.path().join("pending");
+        let path = root.path().join("game.mp4");
+        let offline = root.path().join("offline.mp4");
+        let db = Database::open(&db_path).unwrap();
+        let rows = vec![(10, "bookmark".into(), "manual".into(), 1)];
+        for replacement in [true, false] {
+            let saves = Saves::new(db_path.clone());
+            let now = Instant::now();
+            let ticket = saves
+                .begin("Game".into(), 30, now, now, Some(15), None)
+                .unwrap();
+            let id = &ticket.options.job_id;
+            std::fs::write(&path, b"old").unwrap();
+            let clip = NewClip {
+                file_path: normalize_clip_path(&path),
+                drive_uuid: None,
+                game_name: "Game".into(),
+                session_id: None,
+                created_at: 1,
+                duration_ms: 1000,
+                width: 640,
+                height: 480,
+                fps: 60.0,
+                codec: "h264".into(),
+                is_hdr: false,
+                file_size_bytes: 3,
+                tracks_json: "[]".into(),
+                health_json: serde_json::json!({"capture_id":id,"facecam":"old"}).to_string(),
+            };
+            let mut options = ticket.options.clone();
+            options.file_identity = Some(
+                truongclips_core::db::file_identity(&std::fs::metadata(&path).unwrap()).unwrap(),
+            );
+            ticket.phase(SavePhase::FinishingFacecam);
+            assert!(saves.undo(Some(id), Instant::now()).unwrap().is_none());
+            defer_index(&dir, &clip, &rows, options, Some(&ticket)).unwrap();
+            assert!(!saves.writing());
+            assert!(saves.undo(Some(id), Instant::now()).is_err());
+            drop(ticket);
+            drop(saves);
+            std::fs::rename(&path, &offline).unwrap();
+            let restarted = Saves::new(db_path.clone());
+            let mut pending = std::collections::HashSet::new();
+            assert_eq!(retry_pending(&dir, &db_path, &mut pending, &restarted), 0);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            if replacement {
+                std::fs::write(&path, b"new").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(12345))
+                    .unwrap();
+                std::fs::remove_file(&offline).unwrap();
+            } else {
+                std::fs::rename(&offline, &path).unwrap();
+            }
+            assert_eq!(retry_pending(&dir, &db_path, &mut pending, &restarted), 0);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            assert!(db.list_clips(false).unwrap().is_empty());
+            if replacement {
+                assert!(pending.is_empty());
+                assert!(db.list_clips(true).unwrap().is_empty());
+            } else {
+                let trash = db.list_clips(true).unwrap();
+                assert_eq!(trash.len(), 1);
+                assert!(trash[0].deleted_at.is_some());
+                assert_eq!(db.list_bookmarks(&trash[0].id).unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn deleted_original_and_session_backup_stay_out_of_a_new_scan() {
         if truongclips_media::locate_binary("ffmpeg").is_none()
             || truongclips_media::locate_binary("ffprobe").is_none()
@@ -5598,8 +5763,32 @@ mod tests {
             scan.started += Duration::from_secs(1);
             scan.batch(root, &db_path, &Default::default(), &AtomicBool::new(false))
         };
-        assert_eq!(rescan(), 2);
+        // Crash after the verified no-clobber rename and before inserting
+        // the library row. A different video's file must never be adopted.
         let db = Database::open(&db_path).unwrap();
+        crate::capture_engine::recover_interrupted_session(
+            &backup,
+            &recovered,
+            &AtomicBool::new(false),
+            Some(&db),
+        )
+        .unwrap();
+        assert!(db.published_by_recovery(&backup, &recovered).unwrap());
+        let unrelated = root.join("other.mp4");
+        std::fs::rename(&recovered, &unrelated).unwrap();
+        std::fs::copy(&kept, &recovered).unwrap();
+        assert!(!db.published_by_recovery(&backup, &recovered).unwrap());
+        drop(db);
+        assert_eq!(rescan(), 1);
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            std::fs::read(&recovered).unwrap()
+        );
+        std::fs::remove_file(&recovered).unwrap();
+        std::fs::rename(&unrelated, &recovered).unwrap();
+        assert_eq!(rescan(), 1);
+        let db = Database::open(&db_path).unwrap();
+        assert!(!db.published_by_recovery(&backup, &recovered).unwrap());
         let stale = db.list_clips(false).unwrap();
         assert_eq!(stale.len(), 2);
         for row in &stale {

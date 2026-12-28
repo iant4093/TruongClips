@@ -271,6 +271,7 @@ impl Saves {
                 job_id: id,
                 favorite: command.is_some_and(|c| c.favorite),
                 collection_id: command.and_then(|c| c.collection_id.clone()),
+                ..Default::default()
             },
         })
     }
@@ -470,6 +471,19 @@ impl Ticket {
         self.saves
             .change(&self.options.job_id, |e| e.status.phase = phase);
     }
+    /// Once the decision goes to disk, a later Undo must not be reported as
+    /// accepted. Don't hold the receipt lock over filesystem I/O, or mark a
+    /// save as safely restartable before the receipt has been published.
+    pub fn freeze_pending_undo(&self) -> bool {
+        let mut undone = false;
+        self.saves.change(&self.options.job_id, |e| {
+            e.protected = true;
+            e.armed = false;
+            undone = e.explicit_undo;
+        });
+        undone
+    }
+
     pub fn pending(&self, path: String, detail: String) {
         self.saves.change(&self.options.job_id, |e| {
             if e.done.is_none() {

@@ -2251,7 +2251,8 @@ pub(crate) fn recover_interrupted_session(
     source: &Path,
     dest: &Path,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+    journal: Option<&truongclips_core::Database>,
+) -> Result<truongclips_media::ProbedClipInfo, String> {
     if fs::symlink_metadata(dest).is_ok() {
         return Err("Destination in use".into());
     }
@@ -2295,7 +2296,12 @@ pub(crate) fn recover_interrupted_session(
         return Err("Recording changed or recovery could not be verified".into());
     }
     // Publish without clobbering another save. The source remains as a backup.
-    tmp.persist_noclobber(dest).map_err(|e| e.to_string())
+    if let Some(db) = journal {
+        db.record_publication(source, &tmp)
+            .map_err(|e| e.to_string())?;
+    }
+    tmp.persist_noclobber(dest).map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 fn salvage_session_mkv(
@@ -4155,15 +4161,15 @@ mod tests {
         let bytes = fs::read(&source).unwrap();
         let dest = dir.join("Crash.mp4");
         let cancel = AtomicBool::new(true);
-        assert!(recover_interrupted_session(&source, &dest, &cancel).is_err());
+        assert!(recover_interrupted_session(&source, &dest, &cancel, None).is_err());
         assert!(!dest.exists());
         cancel.store(false, Ordering::Release);
-        recover_interrupted_session(&source, &dest, &cancel).unwrap();
+        recover_interrupted_session(&source, &dest, &cancel, None).unwrap();
         let recovered = truongclips_media::probe_clip(&dest).unwrap();
         assert_eq!(recovered.tracks.len(), 5);
         assert!(recovered.duration_ms >= 1900);
         assert_eq!(bytes, fs::read(&source).unwrap());
-        assert!(recover_interrupted_session(&source, &dest, &cancel).is_err());
+        assert!(recover_interrupted_session(&source, &dest, &cancel, None).is_err());
         let snap = RemuxSnapshot {
             ring_dir: dir.clone(),
             generations: vec![1, 2],

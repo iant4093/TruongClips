@@ -7,6 +7,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 mod recovery;
+pub use recovery::file_identity;
 
 pub const LATEST_SCHEMA_VERSION: i64 = 6;
 /// Finished export jobs kept in the Exports list.
@@ -54,6 +55,11 @@ pub struct SaveOptions {
     pub job_id: String,
     pub favorite: bool,
     pub collection_id: Option<String>,
+    /// Added to queued saves after the original v2 tuple format.
+    #[serde(default)]
+    pub file_identity: Option<String>,
+    #[serde(default)]
+    pub undone_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,8 +521,16 @@ impl Database {
     ) -> Result<Option<ClipRecord>, DbError> {
         self.with_immediate_tx(|| {
             // A user could have emptied Trash during the probe.
-            if !self.can_recover(clip)? {
-                return Ok(None);
+            match self.can_recover(clip, None) {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            if let Some(source) = recovered_from {
+                if !self.published_by_recovery(source, Path::new(&clip.file_path))? {
+                    return Ok(None);
+                }
             }
             let added = self.insert_capture_rows(clip, &[], &SaveOptions::default())?;
             if let (Some(_), Some(source)) = (&added, recovered_from) {
@@ -526,11 +540,21 @@ impl Database {
         })
     }
 
-    fn can_recover(&self, clip: &NewClip) -> Result<bool, DbError> {
+    fn can_recover(&self, clip: &NewClip, expected: Option<&str>) -> Result<bool, DbError> {
         let path = Path::new(&clip.file_path);
-        let present = std::fs::symlink_metadata(path)
-            .is_ok_and(|m| m.is_file() && m.len() as i64 == clip.file_size_bytes);
-        Ok(present && !self.recovery_excluded(path)?)
+        if self.recovery_excluded(path)? {
+            return Ok(false);
+        }
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() as i64 != clip.file_size_bytes {
+            return Ok(false);
+        }
+        if let Some(stamp) = expected {
+            if file_identity(&meta)? != stamp {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Inserts a batch of imported clips inside a single `BEGIN IMMEDIATE` transaction so bulk
@@ -694,7 +718,7 @@ impl Database {
     ) -> Result<Option<ClipRecord>, DbError> {
         self.with_immediate_tx(|| {
             // A queued retry and a deletion must not cross in flight.
-            if !self.can_recover(clip)? {
+            if !self.can_recover(clip, options.file_identity.as_deref())? {
                 return Err(DbError::CaptureConflict);
             }
             self.insert_capture_rows(clip, bookmarks, options)
@@ -712,7 +736,7 @@ impl Database {
             // actions to another clip, especially undo, could lose footage.
             if !options.job_id.is_empty()
                 && !self.get_clip(&id)?.is_some_and(|row| {
-                    row.deleted_at.is_none()
+                    row.deleted_at.is_some() == options.undone_at.is_some()
                         && serde_json::from_str::<serde_json::Value>(&row.health_json)
                             .is_ok_and(|h| h["capture_id"] == options.job_id)
                 })
@@ -727,7 +751,7 @@ impl Database {
                     id, file_path, drive_uuid, game_name, session_id, created_at,
                     duration_ms, width, height, fps, codec, is_hdr, file_size_bytes,
                     cover_frame_ms, tracks_json, health_json, watched_at, is_favorite, deleted_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, NULL)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, ?15, NULL, 0, ?16)
                 ON CONFLICT(file_path) DO NOTHING",
                 params![
                     clip_id,
@@ -745,6 +769,7 @@ impl Database {
                     clip.file_size_bytes.max(0),
                     clip.tracks_json,
                     clip.health_json,
+                    options.undone_at,
                 ],
             )?;
         if inserted == 0 {
@@ -1277,9 +1302,12 @@ impl Database {
                     false
                 };
                 self.exclude_legacy_backup(&clip)?;
+                let original = Path::new(&clip.file_path);
+                let available = original.is_file();
                 cleanup(&clip, keep_camera).map_err(DbError::InvalidInput)?;
-                // Only retain an identity for an original intentionally left on disk.
-                self.exclude_recovery(Path::new(&clip.file_path))?;
+                if !available || original.exists() {
+                    self.exclude_original(&clip)?;
+                }
             }
             Ok(true)
         })
@@ -1289,7 +1317,7 @@ impl Database {
         self.with_immediate_tx(|| {
             if let Some(clip) = self.get_clip(clip_id)? {
                 self.exclude_legacy_backup(&clip)?;
-                self.exclude_recovery(Path::new(&clip.file_path))?;
+                self.exclude_original(&clip)?;
             }
             let deleted = self
                 .conn
@@ -1950,6 +1978,11 @@ CREATE TABLE IF NOT EXISTS recovery_exclusions (
     path_key TEXT PRIMARY KEY,
     file_identity TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS recovery_publications (
+    source_key TEXT PRIMARY KEY,
+    source_identity TEXT NOT NULL,
+    output_identity TEXT NOT NULL
+);
 "#;
 
 const MIGRATION_V1: &str = r#"
@@ -2125,7 +2158,7 @@ mod tests {
         let old = db.insert_clip(&clip).unwrap();
         db.conn
             .execute_batch(
-                "DROP TABLE recovery_exclusions; DELETE FROM schema_migrations WHERE version=6;",
+                "DROP TABLE recovery_exclusions; DROP TABLE recovery_publications; DELETE FROM schema_migrations WHERE version=6;",
             )
             .unwrap();
         drop(db);
@@ -2145,6 +2178,38 @@ mod tests {
         db.permanently_delete_clip(&reimported.id).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(db.insert_recovered_clip(&clip, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn emptying_trash_while_a_drive_is_offline_does_not_resurrect_the_original() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("away.mp4");
+        let offline = root.path().join("offline.mp4");
+        let old_backup = path.with_extension("session.mkv");
+        std::fs::write(&path, b"old").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let mut clip = NewClip {
+            file_path: crate::normalize_clip_path(&path),
+            file_size_bytes: 3,
+            health_json: r#"{"recording_interrupted":true}"#.into(),
+            ..sample_clip()
+        };
+        let old = db.insert_clip(&clip).unwrap();
+        assert!(db.soft_delete_clip(&old.id, 1).unwrap());
+        std::fs::rename(&path, &offline).unwrap();
+        assert!(db
+            .permanently_delete_trashed_clip(&old.id, |_, _| Ok(()))
+            .unwrap());
+        std::fs::rename(&offline, &path).unwrap();
+        let f = std::fs::File::create(&old_backup).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345))
+            .unwrap();
+        drop(f);
+        assert!(db.recovery_excluded(&old_backup).unwrap());
+        assert!(db.insert_recovered_clip(&clip, None).unwrap().is_none());
+        std::fs::write(&path, b"new recording").unwrap();
+        clip.file_size_bytes = 13;
+        assert!(db.insert_recovered_clip(&clip, None).unwrap().is_some());
     }
 
     #[test]
