@@ -148,7 +148,7 @@ pub struct DaemonState {
     in_flight_jobs: Arc<AtomicUsize>,
     cancel_snapshots: Arc<AtomicBool>,
     cancel_remux: Arc<AtomicBool>,
-    reserved_dest_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    reserved_dest_paths: ReservedDestinations,
     session_dest_reservation: Option<DestReservation>,
     on_battery_cached: bool,
     last_slow_poll: Option<Instant>,
@@ -951,11 +951,14 @@ fn path_occupied(path: &std::path::Path) -> bool {
         || std::fs::symlink_metadata(path.with_extension("session.mkv")).is_ok()
 }
 
+type ReservedDestinations = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
 struct DestReservation {
+    key: String,
     path: PathBuf,
     clock: Option<crate::audio_feed::MediaClock>,
     camera: Option<CameraWindow>,
-    reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    reserved: ReservedDestinations,
 }
 
 fn low_space(output: Option<u64>, cache: Option<u64>, floor: u64, game: u64, camera: u64) -> bool {
@@ -967,18 +970,40 @@ fn low_space(output: Option<u64>, cache: Option<u64>, floor: u64, game: u64, cam
 impl Drop for DestReservation {
     fn drop(&mut self) {
         if let Ok(mut set) = self.reserved.lock() {
-            set.remove(&self.path);
+            set.remove(&self.key);
         }
     }
 }
 
+// Check both forms for pre-existing library rows that kept the path
+// exactly as entered. New captures are indexed by the normalized name.
+fn library_owns_path(
+    db: &Database,
+    path: &std::path::Path,
+    normalized: &str,
+) -> Result<bool, truongclips_core::DbError> {
+    let raw = path.to_string_lossy();
+    Ok(db.find_clip_id_by_path(normalized)?.is_some()
+        || (raw != normalized && db.find_clip_id_by_path(&raw)?.is_some()))
+}
+
 fn reserve_unique_dest_path(
     path: PathBuf,
-    reserved: &Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    reserved: &ReservedDestinations,
     db_path: &std::path::Path,
 ) -> DestReservation {
     use truongclips_core::db::clip_path_key;
     let db = Database::open_for_capture(db_path).ok();
+    let parent = path
+        .parent()
+        .map(|p| PathBuf::from(normalize_clip_path(p)))
+        .unwrap_or_default();
+    let normalized = |p: &std::path::Path| {
+        parent
+            .join(p.file_name().unwrap_or_default())
+            .to_string_lossy()
+            .into_owned()
+    };
     let mut set = reserved.lock().unwrap_or_else(|e| e.into_inner());
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
@@ -990,22 +1015,18 @@ fn reserve_unique_dest_path(
             } else {
                 path.with_file_name(format!("{stem}_{idx}.{ext}"))
             };
-            let key = clip_path_key(&name.to_string_lossy());
-            if set
-                .iter()
-                .any(|p| clip_path_key(&p.to_string_lossy()) == key)
-                || path_occupied(&name)
-            {
+            let full = normalized(&name);
+            if set.contains(&clip_path_key(&full)) || path_occupied(&name) {
                 continue;
             }
             // The library can still own a path whose video was moved,
             // including an entry in Recently Deleted.
-            match db.find_clip_id_by_path(&name.to_string_lossy()) {
-                Ok(None) => {
+            match library_owns_path(&db, &name, &full) {
+                Ok(false) => {
                     picked = Some(name);
                     break;
                 }
-                Ok(Some(_)) => {}
+                Ok(true) => {}
                 Err(_) => break,
             }
         }
@@ -1015,8 +1036,10 @@ fn reserve_unique_dest_path(
     let chosen = picked.unwrap_or_else(|| {
         path.with_file_name(format!("{stem}_{}.{ext}", uuid::Uuid::new_v4().simple()))
     });
-    set.insert(chosen.clone());
+    let key = clip_path_key(&normalized(&chosen));
+    set.insert(key.clone());
     DestReservation {
+        key,
         path: chosen,
         clock: None,
         camera: None,
@@ -1395,6 +1418,7 @@ impl RecoveryScan {
                 }
                 continue;
             };
+            let normalized_dir = PathBuf::from(normalize_clip_path(&dir));
             for entry in entries.flatten() {
                 if cancel.load(Ordering::Acquire) {
                     return;
@@ -1417,7 +1441,12 @@ impl RecoveryScan {
                     continue;
                 }
                 let key = clip_path_key(&path.to_string_lossy());
-                if known.contains(&key) || pending.contains(&key) {
+                let full = clip_path_key(&normalized_dir.join(name).to_string_lossy());
+                if known.contains(&key)
+                    || pending.contains(&key)
+                    || known.contains(&full)
+                    || pending.contains(&full)
+                {
                     continue;
                 }
                 if entry
@@ -1486,7 +1515,10 @@ impl RecoveryScan {
                 None => source.clone(),
             };
             let key = truongclips_core::db::clip_path_key(&path.to_string_lossy());
-            if pending.contains(&key) {
+            let normalized = normalize_clip_path(&path);
+            if pending.contains(&key)
+                || pending.contains(&truongclips_core::db::clip_path_key(&normalized))
+            {
                 continue;
             }
             let backup = (path != source).then_some(source.as_path());
@@ -1495,13 +1527,13 @@ impl RecoveryScan {
                     .map_err(|e| e.to_string())
             };
             let result = if backup.is_some() {
-                match db.find_clip_id_by_path(&path.to_string_lossy()) {
-                    Ok(Some(_)) => continue,
+                match library_owns_path(&db, &path, &normalized) {
+                    Ok(true) => continue,
                     Err(_) => {
                         self.work.push(source);
                         break;
                     }
-                    Ok(None) => {}
+                    Ok(false) => {}
                 }
                 match std::fs::symlink_metadata(&path) {
                     Ok(m) if m.is_file() => match db.published_by_recovery(&source, &path) {
@@ -3245,7 +3277,7 @@ async fn dispatch_at(
                     ring_child_to_stop: Option<DetachedRingChild>,
                     raw_dest: PathBuf,
                     db_path: PathBuf,
-                    reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+                    reserved: ReservedDestinations,
                     game: String,
                     profile: crate::capture_engine::SessionSource,
                     config: Box<AppConfig>,
@@ -5600,6 +5632,12 @@ mod tests {
         let next = || reserve_unique_dest_path(path.clone(), &reserved, &db_path);
         let one = next();
         assert_eq!(one.path, root.join("game_3.mp4"));
+        let sibling = root.join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        let alias = sibling.join("..").join("game_3.mp4");
+        // A second request may use a different spelling of the same folder.
+        let alt = reserve_unique_dest_path(alias, &reserved, &db_path);
+        assert_eq!(alt.path.file_name().unwrap(), "game_3_1.mp4");
         let two = next();
         assert_eq!(two.path, root.join("game_4.mp4"));
         drop(one);
