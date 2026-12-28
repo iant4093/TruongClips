@@ -3775,6 +3775,9 @@ pub async fn enqueue_and_run_export(
         return Err("TruongClips is closing or updating. Try again after it restarts.".into());
     }
     let request = state.exports.register(request_id)?;
+    if state.is_quiescing_or_shutting_down() {
+        return Err("TruongClips is closing or updating. Try again after it restarts.".into());
+    }
     let progress: Option<truongclips_media::ffmpeg::MediaProgress> = on_progress.map(|id| {
         let channel = id.channel_on::<_, u64>(webview);
         std::sync::Arc::new(move |ms| {

@@ -712,6 +712,20 @@ impl DaemonState {
         }
     }
 
+    fn update_blocker(&self) -> Option<&'static str> {
+        if self.shutting_down {
+            Some("The recorder is already stopping.")
+        } else if self.recorder_state == RecorderState::RecordingSession
+            || self.session_finalizing.load(Ordering::Acquire) != 0
+        {
+            Some("Finish the recording before updating.")
+        } else if self.saves.writing() {
+            Some("Wait for the clip to finish saving before updating.")
+        } else {
+            None
+        }
+    }
+
     fn valid_session_trigger(&self, at: Instant, voice: bool) -> bool {
         at >= self.session_boundary
             && !(voice
@@ -3664,6 +3678,19 @@ async fn dispatch_at(
                 cleanup_job,
             ) = {
                 let mut guard = state.write().await;
+                // Serialize the last check with replay acceptance and session
+                // transitions. A refusal must leave the recorder untouched.
+                if is_update {
+                    if let Some(message) = guard.update_blocker() {
+                        return (
+                            IpcResponse::Error {
+                                code: "update_busy".into(),
+                                message: message.into(),
+                            },
+                            false,
+                        );
+                    }
+                }
                 guard.shutting_down = true;
                 guard.pause_recovery.store(true, Ordering::Release);
                 guard.wake_listener = None;
@@ -4862,6 +4889,62 @@ mod tests {
         assert!(low_space(Some(1000), Some(99), 100, 0, 0));
         assert!(low_space(Some(0), None, 100, 0, 0));
         assert!(low_space(None, Some(0), 100, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn an_update_cannot_interrupt_an_accepted_save_or_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut config = AppConfig::default();
+        config.buffer.cache_dir = Some(dir.path().join("ring"));
+        config.save_atomic(&path).unwrap();
+        let state = Arc::new(RwLock::new(DaemonState::new(path)));
+        let saves = state.read().await.saves.clone();
+        let now = Instant::now();
+        let ticket = saves
+            .begin(
+                "Game".into(),
+                30,
+                now,
+                now + Duration::from_secs(10),
+                Some(12),
+                None,
+            )
+            .unwrap();
+        let refuse = || async {
+            let (response, exit) = dispatch_request(&state, IpcRequest::QuiesceForUpdate).await;
+            assert!(matches!(response,IpcResponse::Error {code,..} if code=="update_busy"));
+            assert!(!exit);
+            let guard = state.read().await;
+            assert!(!guard.shutting_down && !guard.cancel_remux.load(Ordering::Acquire));
+            assert!(!guard.cancel_snapshots.load(Ordering::Acquire));
+        };
+        for phase in [
+            SavePhase::Collecting,
+            SavePhase::Saving,
+            SavePhase::FinishingFacecam,
+        ] {
+            ticket.phase(phase);
+            refuse().await;
+            assert!(!ticket.canceled());
+            assert_eq!(saves.snapshot()[0].phase, phase);
+        }
+        drop(ticket);
+        {
+            let transition = AtomicFlagGuard::acquire(&state.read().await.session_finalizing);
+            refuse().await;
+            drop(transition);
+        }
+        state.write().await.recorder_state = RecorderState::RecordingSession;
+        refuse().await;
+        assert_eq!(
+            state.read().await.recorder_state,
+            RecorderState::RecordingSession
+        );
+        state.write().await.recorder_state = RecorderState::Idle;
+        let (ok, exit) = dispatch_request(&state, IpcRequest::QuiesceForUpdate).await;
+        assert!(exit && matches!(ok, IpcResponse::Ack { .. }));
+        assert!(state.read().await.shutting_down);
     }
 
     #[tokio::test]

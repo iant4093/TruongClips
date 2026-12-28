@@ -85,6 +85,13 @@ impl ExportRequests {
         false
     }
 
+    fn busy(&self) -> bool {
+        self.0
+            .lock()
+            .map(|requests| !requests.is_empty())
+            .unwrap_or(true)
+    }
+
     fn cancel_all(&self) {
         if let Ok(requests) = self.0.lock() {
             for flag in requests.values() {
@@ -449,7 +456,25 @@ impl AppState {
         }
         let gpu_caps = probe_local_gpu_caps();
 
-        Ok(Self {
+        Ok(Self::from_storage(
+            data_dir,
+            cache_dir,
+            home_dir,
+            config_path,
+            gpu_caps,
+            db,
+        ))
+    }
+
+    fn from_storage(
+        data_dir: PathBuf,
+        cache_dir: PathBuf,
+        home_dir: PathBuf,
+        config_path: PathBuf,
+        gpu_caps: GpuCapabilities,
+        db: Database,
+    ) -> Self {
+        Self {
             data_dir,
             cache_dir,
             home_dir,
@@ -472,7 +497,7 @@ impl AppState {
             quiescing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
-        })
+        }
     }
 
     /// Stills, audio previews, buffer snapshots: anything that can be rebuilt.
@@ -562,22 +587,26 @@ impl AppState {
             key: model_id.to_string(),
         })
     }
-    /// What an automatic update must not cut short in this window's process, or `None`.
     /// True while an update is downloading or installing.
     pub fn is_updating(&self) -> bool {
         self.update_lock.load(Ordering::Acquire)
     }
 
     pub fn busy_reason(&self) -> Option<String> {
-        let busy =
-            |set: &Mutex<HashSet<String>>| set.lock().map(|s| !s.is_empty()).unwrap_or(false);
+        let busy = |set: &Mutex<HashSet<String>>| set.lock().map(|s| !s.is_empty()).unwrap_or(true);
+        if self.exports.busy() {
+            return Some("A clip is being exported".into());
+        }
+        if self.captions.busy() {
+            return Some("Captions are in progress".into());
+        }
         if busy(&self.active_clip_ops) {
             return Some("A clip is being exported or edited".into());
         }
         if busy(&self.active_model_downloads) {
             return Some("A speech model is downloading".into());
         }
-        if self.active_bg_ops.lock().map(|c| *c > 0).unwrap_or(false) {
+        if self.active_bg_ops.lock().map(|c| *c > 0).unwrap_or(true) {
             return Some("An import is running".into());
         }
         None
@@ -603,16 +632,19 @@ impl UpdaterAppState for AppState {
         UpdateLockGuard::try_acquire(&self.update_lock)
     }
 
-    fn enter_update_quiesce(&self) -> UpdateLockGuard {
-        let guard = UpdateLockGuard::set_scoped_with_cancel(
-            &self.quiescing,
-            &self.cancel_flag,
-            &self.shutting_down,
-        );
-        self.exports.cancel_all();
-        self.captions.cancel_all();
-        self.audio_previews.cancel_all();
-        guard
+    fn enter_update_quiesce(&self) -> Result<UpdateLockGuard, String> {
+        // Close admission first. Each writer checks this flag under its
+        // registry lock or immediately after registering. Refusal drops the
+        // guard without sending any cancellation signals.
+        let guard = UpdateLockGuard::try_acquire(&self.quiescing)
+            .ok_or("An update is already installing.")?;
+        if self.is_shutting_down() {
+            return Err("TruongClips is closing.".into());
+        }
+        if let Some(reason) = self.busy_reason() {
+            return Err(format!("{reason}. Try again when it finishes."));
+        }
+        Ok(guard)
     }
 
     fn begin_shutdown(&self) {
@@ -624,6 +656,7 @@ impl UpdaterAppState for AppState {
     }
 
     fn cancel_all_and_wait(&self, timeout: std::time::Duration) -> bool {
+        self.audio_previews.cancel_all();
         // Wait up to `timeout` for any in-flight clip exports/trims, model downloads, or
         // background sidecar/import ops to drain while `quiescing`/`shutting_down` prevents new starts.
         let deadline = std::time::Instant::now() + timeout;
@@ -655,6 +688,56 @@ impl UpdaterAppState for AppState {
     fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+}
+
+#[test]
+fn update_refusal_preserves_work_and_closes_admission_only_while_installing() {
+    let gpu = GpuCapabilities {
+        adapter_name: "test".into(),
+        available_backends: vec![],
+        supported_codecs: vec![],
+        software_fallback_only: true,
+    };
+    let app = AppState::from_storage(
+        PathBuf::new(),
+        PathBuf::new(),
+        PathBuf::new(),
+        PathBuf::new(),
+        gpu,
+        Database::open_in_memory().unwrap(),
+    );
+    let download = app.try_lock_update().unwrap();
+    assert!(app.try_lock_update().is_none());
+    // Work is allowed while the installer is still downloading.
+    let preview = app.audio_previews.register("preview".into()).unwrap();
+    for registry in [&app.exports, &app.captions] {
+        let task = registry.register("active".into()).unwrap();
+        assert!(app.enter_update_quiesce().is_err());
+        assert!(!task.flag.load(Ordering::Acquire));
+        assert!(!app.is_quiescing_or_shutting_down());
+    }
+    {
+        let _clip = app.try_lock_clip_op("clip").unwrap();
+        assert!(app.enter_update_quiesce().is_err());
+    }
+    {
+        let _model = app.try_lock_model_download("model").unwrap();
+        assert!(app.enter_update_quiesce().is_err());
+    }
+    {
+        let _import = app.try_lock_bg_op().unwrap();
+        assert!(app.enter_update_quiesce().is_err());
+    }
+    assert!(!preview.flag.load(Ordering::Acquire));
+    assert!(!app.cancel_flag.load(Ordering::Acquire));
+    let gate = app.enter_update_quiesce().unwrap();
+    assert!(app.try_lock_clip_op("clip").is_err());
+    assert!(app.try_lock_model_download("model").is_err());
+    assert!(app.try_lock_bg_op().is_err());
+    drop(gate);
+    drop(download);
+    assert!(app.try_lock_clip_op("clip").is_ok());
+    assert!(!app.is_updating());
 }
 
 #[test]

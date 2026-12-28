@@ -19,7 +19,7 @@ pub struct UpdateFeedStatus {
 /// Minimal state contract expected from the app's `AppState`.
 pub trait UpdaterAppState: Send + Sync + 'static {
     fn try_lock_update(&self) -> Option<UpdateLockGuard>;
-    fn enter_update_quiesce(&self) -> UpdateLockGuard;
+    fn enter_update_quiesce(&self) -> Result<UpdateLockGuard, String>;
     fn begin_shutdown(&self);
     fn cancel_all_and_wait(&self, timeout: Duration) -> bool;
     fn data_dir(&self) -> &std::path::Path;
@@ -27,7 +27,6 @@ pub trait UpdaterAppState: Send + Sync + 'static {
 
 pub struct UpdateLockGuard {
     flag: Arc<AtomicBool>,
-    cancel_flag: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
 }
 
 impl UpdateLockGuard {
@@ -36,35 +35,13 @@ impl UpdateLockGuard {
             .ok()
             .map(|_| Self {
                 flag: Arc::clone(flag),
-                cancel_flag: None,
             })
-    }
-
-    pub fn set_scoped_with_cancel(
-        flag: &Arc<AtomicBool>,
-        cancel_flag: &Arc<AtomicBool>,
-        shutting_down: &Arc<AtomicBool>,
-    ) -> Self {
-        flag.store(true, Ordering::SeqCst);
-        cancel_flag.store(true, Ordering::SeqCst);
-        Self {
-            flag: Arc::clone(flag),
-            cancel_flag: Some((Arc::clone(cancel_flag), Arc::clone(shutting_down))),
-        }
     }
 }
 
 impl Drop for UpdateLockGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
-        if let Some((ref cancel, ref shutting_down)) = self.cancel_flag {
-            // SeqCst store-then-load Dekker recheck ensures a concurrent `begin_shutdown()`
-            // can never lose its `cancel_flag = true` signal.
-            cancel.store(false, Ordering::SeqCst);
-            if shutting_down.load(Ordering::SeqCst) {
-                cancel.store(true, Ordering::SeqCst);
-            }
-        }
     }
 }
 
@@ -222,6 +199,8 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Str
     };
     if auto {
         crate::auto_update::can_install_unattended(&app)?;
+    } else if let Some(reason) = crate::clips_work_reason(&app, false).await {
+        return Err(format!("{reason}. Try again when it finishes."));
     }
 
     let exit_handle = app.clone();
@@ -301,26 +280,38 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Str
         None
     };
 
-    // Quiesce & cleanly shut down the daemon while holding `daemon_start_lock` so no concurrent
-    // startup can respawn the daemon while files are being swapped.
-    let _quiesce_guard = state.enter_update_quiesce();
+    // Check again after the download. Manual installs allow a game to
+    // stay open, but never interrupt a save, recording or export.
+    if !auto {
+        if let Some(reason) = crate::clips_work_reason(&app, false).await {
+            return Err(format!("{reason}. Try again when it finishes."));
+        }
+    }
+    let busy = |reason: String| {
+        if auto {
+            format!("{}{reason}", crate::auto_update::BUSY_ERROR_PREFIX)
+        } else {
+            reason
+        }
+    };
     let _daemon_guard = state.daemon_start_lock().lock().await;
+    let _quiesce_guard = state.enter_update_quiesce().map_err(&busy)?;
     let endpoint = state.ipc_endpoint().to_string();
     let ping = truongclips_core::IpcRequest::Ping {
         client_version: option_env!("TRUONGCLIPS_BUILD_VERSION")
             .unwrap_or(env!("CARGO_PKG_VERSION"))
             .into(),
     };
-    let daemon_pid = match crate::ipc_client::send_request_with_timeout(
-        &endpoint,
-        &ping,
-        Duration::from_secs(2),
-    )
-    .await
-    {
-        Ok(truongclips_core::IpcResponse::Pong { pid, .. }) => Some(pid),
-        _ => None,
-    };
+    let daemon_pid =
+        match crate::ipc_client::send_if_running(&endpoint, &ping, Duration::from_secs(2)).await {
+            Ok(Some(truongclips_core::IpcResponse::Pong { pid, .. })) => Some(pid),
+            Ok(None) => None,
+            _ => {
+                return Err(busy(
+                    "The recorder isn't responding. Try again shortly.".into(),
+                ))
+            }
+        };
 
     async fn respawn_daemon_and_wait(endpoint: &str, state: &AppState) {
         let ep_restart = endpoint.to_string();
@@ -363,6 +354,9 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Str
         )
         .await;
         match quiesce_res {
+            Ok(truongclips_core::IpcResponse::Error { code, message }) if code == "update_busy" => {
+                return Err(busy(message));
+            }
             Ok(truongclips_core::IpcResponse::Error { message, .. }) => {
                 // Daemon refused/timed out quiesce (e.g. a clip save didn't finish). Wait briefly
                 // in case it exited anyway, and respawn if it did so capture isn't left dead.

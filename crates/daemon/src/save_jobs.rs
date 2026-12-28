@@ -358,6 +358,16 @@ impl Saves {
             e.armed = false;
         }
     }
+    // Indexing owns a durable receipt. The video and the pending data
+    // survive a restart, including when a removable drive is offline.
+    pub fn writing(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| e.done.is_none() && e.status.phase != Phase::Indexing)
+    }
+
     pub fn interrupt(&self, all: bool) {
         for e in self
             .entries
