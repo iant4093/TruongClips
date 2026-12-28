@@ -127,6 +127,9 @@ pub struct DaemonState {
     chimes: std::sync::Mutex<Vec<ChimeKind>>,
     started_at: Instant,
     session_started: Option<Instant>,
+    // Recognition can finish after a manual stop, restart, or interruption.
+    // Only recording controls are fenced by this timestamp.
+    session_boundary: Instant,
     recording_interrupted: bool,
     voice_since: Instant,
     replay_boundary: Option<Instant>,
@@ -302,6 +305,7 @@ impl DaemonState {
             chimes: std::sync::Mutex::default(),
             started_at: Instant::now(),
             session_started: None,
+            session_boundary: Instant::now(),
             recording_interrupted: false,
             voice_since: Instant::now(),
             replay_boundary: None,
@@ -570,6 +574,7 @@ impl DaemonState {
         if self.recorder_state == RecorderState::RecordingSession {
             if let Some(salvage) = self.capture.poll_session_exited() {
                 warn!("Full-session recording worker exited unexpectedly; recovering state.");
+                self.session_boundary = Instant::now();
                 self.recording_interrupted = true;
                 effects.meta.3.interrupted = true;
                 self.recorder_state = if self.replay_enabled {
@@ -595,6 +600,7 @@ impl DaemonState {
 
         if self.low_disk_paused || self.sensitive_paused || self.display_missing() {
             if self.recorder_state == RecorderState::RecordingSession {
+                self.session_boundary = Instant::now();
                 if self.display_missing() {
                     self.recording_interrupted = true;
                     effects.meta.3.interrupted = true;
@@ -704,6 +710,16 @@ impl DaemonState {
                 res.camera = res.clock.clone().and_then(|c| self.facecam.recording(c));
             }
         }
+    }
+
+    fn valid_session_trigger(&self, at: Instant, voice: bool) -> bool {
+        at >= self.session_boundary
+            && !(voice
+                && (at < self.voice_since
+                    || self.privacy_mode
+                    || self.sensitive_paused
+                    || (!self.replay_enabled
+                        && self.recorder_state != RecorderState::RecordingSession)))
     }
 
     fn display_missing(&self) -> bool {
@@ -2338,6 +2354,15 @@ async fn dispatch_request(
     state: &Arc<RwLock<DaemonState>>,
     request: IpcRequest,
 ) -> (IpcResponse, bool) {
+    dispatch_at(state, request, Instant::now(), false).await
+}
+
+async fn dispatch_at(
+    state: &Arc<RwLock<DaemonState>>,
+    request: IpcRequest,
+    triggered: Instant,
+    voice: bool,
+) -> (IpcResponse, bool) {
     match request {
         IpcRequest::Ping { .. } => (
             IpcResponse::Pong {
@@ -3087,6 +3112,15 @@ async fn dispatch_request(
             } else {
                 None
             };
+            let stale = || {
+                (
+                    IpcResponse::Error {
+                        code: "stale_recording_command".into(),
+                        message: "The recording changed before the command arrived.".into(),
+                    },
+                    false,
+                )
+            };
             let (already_recording, target, _probe_job, cancel_probe) = {
                 let guard = state.read().await;
                 if guard.shutting_down {
@@ -3097,6 +3131,9 @@ async fn dispatch_request(
                         },
                         false,
                     );
+                }
+                if !guard.valid_session_trigger(triggered, voice) {
+                    return stale();
                 }
                 if desired == Some(guard.recorder_state == RecorderState::RecordingSession) {
                     return (
@@ -3166,6 +3203,9 @@ async fn dispatch_request(
                             false,
                         );
                     }
+                    if !guard.valid_session_trigger(triggered, voice) {
+                        return stale();
+                    }
                     if desired == Some(guard.recorder_state == RecorderState::RecordingSession) {
                         return (
                             IpcResponse::Ack {
@@ -3175,6 +3215,7 @@ async fn dispatch_request(
                         );
                     }
                     if guard.recorder_state == RecorderState::RecordingSession {
+                        guard.session_boundary = Instant::now();
                         guard.recorder_state = if guard.replay_enabled {
                             RecorderState::Buffering
                         } else {
@@ -3397,6 +3438,7 @@ async fn dispatch_request(
                             || guard.sensitive_paused
                             || guard.display_missing()
                             || guard.capture_target != target
+                            || !guard.valid_session_trigger(triggered, voice)
                         {
                             Some((
                                 handle,
@@ -3409,6 +3451,11 @@ async fn dispatch_request(
                                     )
                                 } else if guard.sensitive_paused {
                                     ("private_window", "Recording stopped for a private window.")
+                                } else if !guard.valid_session_trigger(triggered, voice) {
+                                    (
+                                        "stale_recording_command",
+                                        "Recording canceled because the controls changed.",
+                                    )
                                 } else if guard.display_missing() || guard.capture_target != target
                                 {
                                     (
@@ -3441,7 +3488,8 @@ async fn dispatch_request(
                                             old.stop_blocking();
                                         });
                                     }
-                                    guard.session_started = Some(Instant::now());
+                                    guard.session_boundary = Instant::now();
+                                    guard.session_started = Some(guard.session_boundary);
                                     guard.recording_interrupted = false;
                                     guard.saves.disarm();
                                     guard.recorder_state = RecorderState::RecordingSession;
@@ -3454,7 +3502,8 @@ async fn dispatch_request(
                                 }
                             }
                         } else {
-                            guard.session_started = Some(Instant::now());
+                            guard.session_boundary = Instant::now();
+                            guard.session_started = Some(guard.session_boundary);
                             guard.recording_interrupted = false;
                             guard.saves.disarm();
                             guard.recorder_state = RecorderState::RecordingSession;
@@ -3972,7 +4021,7 @@ async fn handle_hotkey(
         let state = Arc::clone(state);
         tokio::spawn(async move {
             let _slot = slot;
-            let (resp, _) = dispatch_request(&state, req).await;
+            let (resp, _) = dispatch_at(&state, req, at, voice).await;
             info!("Recording control handled -> {resp:?}");
         });
     } else {
@@ -4813,6 +4862,62 @@ mod tests {
         assert!(low_space(Some(1000), Some(99), 100, 0, 0));
         assert!(low_space(Some(0), None, 100, 0, 0));
         assert!(low_space(None, Some(0), 100, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn delayed_spoken_stop_cannot_stop_a_new_session_or_restart_one_after_manual_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let mut cfg = AppConfig::default();
+        cfg.buffer.enabled = true;
+        cfg.buffer.cache_dir = Some(root.path().join("ring"));
+        let rule = Command {
+            name: "Stop".into(),
+            phrases: vec!["Stop recording".into()],
+            action: Action::Stop,
+            ..Default::default()
+        };
+        cfg.hotkeys.commands.push(rule.clone());
+        cfg.save_atomic(&path).unwrap();
+        let state = Arc::new(RwLock::new(DaemonState::new(path)));
+        let slot = Arc::new(Semaphore::new(1));
+        let before = Instant::now();
+        let start = || IpcRequest::SetRecording { enabled: true };
+        let stop = || IpcRequest::SetRecording { enabled: false };
+        dispatch_request(&state, start()).await;
+        let first = state.read().await.session_boundary;
+        let old_stop = Instant::now();
+        dispatch_request(&state, stop()).await;
+        let (resp, _) = dispatch_at(&state, start(), before, true).await;
+        assert!(matches!(resp,IpcResponse::Error{code,..} if code=="stale_recording_command"));
+        assert_ne!(
+            state.read().await.recorder_state,
+            RecorderState::RecordingSession
+        );
+        dispatch_request(&state, start()).await;
+        let second = state.read().await.session_boundary;
+        assert!(second > first);
+        let send = |when| HotkeyAction::Command {
+            index: 0,
+            binding_id: rule.binding_id(),
+            pressed_at: None,
+            seconds: None,
+            offset: false,
+            voice_at: Some(when),
+        };
+        handle_hotkey(&state, send(old_stop), &slot).await;
+        drop(slot.acquire().await.unwrap());
+        assert_eq!(
+            state.read().await.recorder_state,
+            RecorderState::RecordingSession
+        );
+        assert_eq!(state.read().await.session_boundary, second);
+        handle_hotkey(&state, send(Instant::now()), &slot).await;
+        drop(slot.acquire().await.unwrap());
+        assert_ne!(
+            state.read().await.recorder_state,
+            RecorderState::RecordingSession
+        );
     }
 
     #[tokio::test]
