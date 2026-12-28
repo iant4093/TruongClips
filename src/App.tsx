@@ -510,12 +510,14 @@ export const App: React.FC = () => {
                           ? 'Needs permission'
                           : daemonStatus?.health?.display_missing
                             ? 'Waiting for display'
-                            : formatStateLabel(
-                                st,
-                                !!daemonStatus &&
-                                  daemonStatus.buffer.buffered_secs <
-                                    daemonStatus.buffer.target_secs,
-                              )}
+                            : daemonStatus?.health?.capture_retrying
+                              ? 'Retrying capture'
+                              : formatStateLabel(
+                                  st,
+                                  !!daemonStatus &&
+                                    daemonStatus.buffer.buffered_secs <
+                                      daemonStatus.buffer.target_secs,
+                                )}
                     </span>
                   </div>
                   <div className="resource-row">

@@ -58,7 +58,7 @@ struct WatcherProbeResult {
     /// The drive that holds the replay cache, when it is not the one clips are saved to.
     cache_volume: Option<VolumeInfo>,
     slow_poll: Option<(bool, Vec<CompetingRecorderSummary>)>,
-    monitors: Option<Vec<MonitorInfo>>,
+    monitors: Option<(Vec<MonitorInfo>, PreprobedCaptureDevices)>,
 }
 
 struct JobGuard(Arc<AtomicUsize>);
@@ -523,14 +523,14 @@ impl DaemonState {
         }
 
         // 3. Slow-poll updates (battery + competing recorders + display geometry/HDR/rotation)
-        let mut should_reconfigure = false;
+        let mut reconfigure = None;
         let slow = probe.slow_poll.is_some();
         if let Some((on_batt, recorders)) = probe.slow_poll {
             self.last_slow_poll = Some(Instant::now());
             self.on_battery_cached = on_batt;
             self.competing_recorders = recorders;
         }
-        if let Some(monitors) = probe.monitors {
+        if let Some((monitors, devices)) = probe.monitors {
             if !monitors.is_empty() || matches!(self.capture_target, CaptureTarget::Monitor { .. })
             {
                 let monitors_changed = monitors != self.monitors_cached;
@@ -548,17 +548,19 @@ impl DaemonState {
                 // On Windows, HDR state or display rotation can change without altering monitor
                 // rectangles; on macOS, only reconfigure when display geometry actually changed
                 // so we never spawn `ffmpeg -f avfoundation -list_devices` every 10s on-lock.
-                should_reconfigure = (cfg!(target_os = "windows") && slow) || monitors_changed;
+                if (cfg!(target_os = "windows") && slow) || monitors_changed {
+                    reconfigure = Some(devices);
+                }
             }
         }
-        if should_reconfigure {
+        if let Some(devices) = reconfigure {
             let ring_dir = effective_ring_dir(&self.cache_dir, &self.config);
             if let Some(prev) = self.capture.reconfigure(
                 ring_dir,
                 &self.config,
                 &self.gpu,
                 &self.monitors_cached,
-                &PreprobedCaptureDevices::default(),
+                &devices,
             ) {
                 effects.ring_children_to_stop.push(prev);
             }
@@ -790,6 +792,8 @@ impl DaemonState {
                 recording_interrupted: self.recording_interrupted,
                 native_capture: self.capture.native_capture_active(),
                 display_missing: self.display_missing(),
+                capture_color: self.capture.capture_color(),
+                capture_retrying: self.capture.capture_retrying(),
                 active_mic_id: crate::audio_feed::active_mic_id(),
                 capture_stalled: delivery.stalled,
                 fps_measured: delivery.fps.is_some(),
@@ -1473,7 +1477,7 @@ impl RecoveryScan {
 }
 
 async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
-    let (output_dir, ring_dir, do_slow_poll, probe_displays) = {
+    let (output_dir, ring_dir, do_slow_poll, probe_displays, target) = {
         let guard = state.read().await;
         if guard.shutting_down {
             return;
@@ -1487,6 +1491,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
             guard.capture.ring_dir().to_path_buf(),
             slow,
             slow || (!focus_only && matches!(guard.capture_target, CaptureTarget::Monitor { .. })),
+            guard.capture_target.clone(),
         )
     };
 
@@ -1525,7 +1530,16 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
             volume,
             cache_volume,
             slow_poll,
-            monitors: probe_displays.then(|| detector.list_monitors().unwrap_or_default()),
+            monitors: probe_displays.then(|| {
+                let list = detector.list_monitors().unwrap_or_default();
+                let devices = PreprobedCaptureDevices::default();
+                let devices = if do_slow_poll {
+                    devices.with_display(&target, &list)
+                } else {
+                    devices
+                };
+                (list, devices)
+            }),
         }
     });
     // A slow volume (including a disconnected output drive) must not queue
@@ -2590,6 +2604,7 @@ async fn dispatch_request(
                     .as_ref()
                     .map(|c| {
                         probe_capture_devices(&c.recording.capture_target, Some(&cancel_probe))
+                            .with_display(&c.recording.capture_target, &mons)
                     })
                     .unwrap_or_default();
                 (cfg, mons, preprobed)
@@ -2848,7 +2863,8 @@ async fn dispatch_request(
             let probe_target = target.clone();
             let (mons, preprobed) = tokio::task::spawn_blocking(move || {
                 let mons = platform_detector().list_monitors().unwrap_or_default();
-                let preprobed = probe_capture_devices(&probe_target, Some(&cancel_probe));
+                let preprobed = probe_capture_devices(&probe_target, Some(&cancel_probe))
+                    .with_display(&probe_target, &mons);
                 (mons, preprobed)
             })
             .await
@@ -5141,7 +5157,7 @@ mod tests {
             volume: None,
             cache_volume: None,
             slow_poll: None,
-            monitors: Some(monitors),
+            monitors: Some((monitors, PreprobedCaptureDevices::default())),
         };
         assert!(state.capture.is_paused());
         state.apply_watcher_probe(poll(vec![monitor("primary"), monitor("pinned")]));

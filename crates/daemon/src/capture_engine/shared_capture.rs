@@ -274,6 +274,7 @@ mod tests {
             .map(String::from),
         );
         let profile = CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "synthetic D3D handoff".into(),
             input_args,
             video_inputs: 1,

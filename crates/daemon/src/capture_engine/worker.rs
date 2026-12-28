@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct CaptureChild {
     pub(super) mux: Child,
+    pub(super) color: CaptureColor,
     source: Option<Child>,
     pub(super) native_meter: Option<metrics::Meter>,
 }
@@ -15,6 +16,7 @@ impl CaptureChild {
     pub(super) fn plain(mux: Child) -> Self {
         Self {
             mux,
+            color: CaptureColor::Sdr,
             source: None,
             native_meter: None,
         }
@@ -55,6 +57,7 @@ impl CaptureChild {
             return match result {
                 Ok(mux) => Ok(Self {
                     mux,
+                    color: _profile.color,
                     source: Some(source),
                     native_meter: Some(meter),
                 }),
@@ -65,7 +68,9 @@ impl CaptureChild {
                 }
             };
         }
-        cmd.spawn().map(Self::plain)
+        let mut worker = Self::plain(cmd.spawn()?);
+        worker.color = _profile.color;
+        Ok(worker)
     }
 
     /// Session creation runs off the state lock. Do not report success for
@@ -178,7 +183,10 @@ mod tests {
             native.label
         );
         assert!(native.can_retry_with(&enabled[1]));
-        assert!(!native.can_retry_with(enabled.last().unwrap()));
+        assert!(enabled.iter().all(|p| p.color == CaptureColor::HdrToSdr));
+        let mut raw = enabled[1].clone();
+        raw.color = CaptureColor::Sdr;
+        assert!(!native.can_retry_with(&raw));
         assert!(native.is_dxgi());
         cfg.recording.codec_preference = vec![VideoCodec::Hevc];
         assert!(profiles(&cfg).iter().all(|p| p.native.is_none()));

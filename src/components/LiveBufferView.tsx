@@ -152,6 +152,7 @@ export const LiveBufferView: React.FC = () => {
   const length = daemonStatus?.buffer.target_secs ?? config?.buffer.duration_secs ?? 120;
   const blocked = !daemonConnected || screenPermissionMissing;
   const pause = daemonStatus?.replay_pause;
+  const color = daemonStatus?.health?.capture_color;
   const missingDisplay = !!daemonStatus?.health?.display_missing;
   React.useEffect(() => {
     if (!daemonConnected) return;
@@ -255,12 +256,7 @@ export const LiveBufferView: React.FC = () => {
           <h2>Recorder</h2>
           <div className="view-subtitle">
             {daemonStatus?.active_game ?? 'Desktop'} · {quality} · {config?.recording.fps ?? 60} fps
-            ·{' '}
-            {config?.recording.hdr_enabled
-              ? 'HDR'
-              : config?.recording.hdr_auto_tonemap
-                ? 'HDR → SDR'
-                : 'SDR'}
+            {color && ' · ' + (color === 'hdr_to_sdr' ? 'HDR → SDR' : color.toUpperCase())}
           </div>
         </div>
         <div className="view-actions">
@@ -317,6 +313,12 @@ export const LiveBufferView: React.FC = () => {
           >
             Fix Permissions
           </button>
+        </div>
+      )}
+
+      {daemonStatus?.health?.capture_retrying && !blocked && !pause && (
+        <div className="warn-banner" role="alert" style={{ marginBottom: 16 }}>
+          Capture unavailable. Retrying with your color settings.
         </div>
       )}
 
@@ -473,7 +475,7 @@ export const LiveBufferView: React.FC = () => {
       <div className="capture-strip">
         <span>
           {daemonStatus?.gpu.adapter_name ?? 'No active encoder'} ·{' '}
-          {daemonStatus?.health?.active_encoder?.toUpperCase() ?? 'Idle'}
+          {(color && daemonStatus?.health?.active_encoder?.toUpperCase()) || 'Idle'}
           {daemonStatus?.health?.native_capture === true && ' · D3D11'}
           {daemonStatus?.health?.native_capture === false && (
             <span title="The native capture worker was unavailable. The recorder is using the backup capture method.">

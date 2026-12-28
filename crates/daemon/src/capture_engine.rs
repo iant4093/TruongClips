@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use truongclips_capture_traits::MonitorInfo;
+use truongclips_core::ipc::CaptureColor;
 use truongclips_core::{AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec};
 use truongclips_media::{encoder_quality_args, ffmpeg_video_encoder_name, locate_binary};
 
@@ -74,11 +75,32 @@ static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
 /// inside `spawn_blocking` before acquiring the daemon state write lock.
 #[derive(Debug, Clone, Default)]
 pub struct PreprobedCaptureDevices {
+    #[cfg(windows)]
+    display: Option<(String, truongclips_platform_win::WindowsDisplayHdrInfo)>,
     #[cfg(target_os = "macos")]
     avfoundation: Option<(String, Option<String>)>,
 }
 
 impl PreprobedCaptureDevices {
+    /// The Windows watcher can do the DXGI lookups off the capture lock.
+    pub(crate) fn with_display(self, target: &CaptureTarget, monitors: &[MonitorInfo]) -> Self {
+        #[cfg(windows)]
+        {
+            let display = resolve_windows_monitor(monitors, target).map(|(_, m)| {
+                (
+                    m.id.clone(),
+                    truongclips_platform_win::windows_display_hdr_info(&m.id),
+                )
+            });
+            Self { display }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, monitors);
+            self
+        }
+    }
+
     pub fn is_populated(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -126,11 +148,22 @@ pub(crate) fn spawn_session_recording_off_lock(
     {
         return Err("The selected display changed. Check the display in Recorder.".into());
     }
-    let Some(profile) = source.profile.or_else(|| {
-        build_capture_profiles(config, gpu, monitors, preprobed)
-            .into_iter()
-            .next()
-    }) else {
+    // HDR can change between the watcher's last check and the user
+    // starting a recording. Reuse the running encoder only when its
+    // complete input and output settings are still valid.
+    let needs_check =
+        cfg!(windows) && (config.recording.hdr_enabled || config.recording.hdr_auto_tonemap);
+    let profiles = (needs_check || source.profile.is_none())
+        .then(|| build_capture_profiles(config, gpu, monitors, preprobed));
+    let preferred = source.profile.filter(|old| {
+        profiles.as_ref().is_none_or(|available| {
+            let sig = old.signature(config.audio.bitrate_kbps);
+            available
+                .iter()
+                .any(|p| p.signature(config.audio.bitrate_kbps) == sig)
+        })
+    });
+    let Some(profile) = preferred.or_else(|| profiles?.into_iter().next()) else {
         return Err("No screen capture method is available on this system.".into());
     };
     if let Some(parent) = dest_mp4.parent() {
@@ -246,6 +279,7 @@ pub fn probe_capture_devices(
 #[derive(Debug, Clone)]
 pub struct CaptureProfile {
     pub(crate) native: Option<NativeInput>,
+    pub(crate) color: CaptureColor,
     pub label: String,
     /// Global options and video input(s), plus `-filter_complex` for filter-source capture.
     pub input_args: Vec<String>,
@@ -271,10 +305,8 @@ impl CaptureProfile {
             && candidate.native.is_none()
             && self.backend == candidate.backend
             && self.codec == candidate.codec
-            && candidate
-                .input_args
-                .iter()
-                .any(|s| s.contains("tonemapping=bt.2390"))
+            && self.color == CaptureColor::HdrToSdr
+            && candidate.color == self.color
     }
 
     fn is_dxgi(&self) -> bool {
@@ -518,6 +550,21 @@ impl LiveCaptureSupervisor {
 
     pub fn active_profile(&self) -> Option<&CaptureProfile> {
         self.profiles.get(self.active_profile_idx)
+    }
+
+    pub fn capture_color(&self) -> Option<CaptureColor> {
+        self.session_child
+            .as_ref()
+            .map(|(child, ..)| child)
+            .or(self.child.as_ref())
+            .map(|child| child.color)
+    }
+
+    pub fn capture_retrying(&self) -> bool {
+        !self.paused
+            && self.session_child.is_none()
+            && self.child.is_none()
+            && (self.next_retry_at.is_some() || self.profiles.is_empty())
     }
 
     pub fn native_capture_active(&self) -> Option<bool> {
@@ -877,10 +924,11 @@ impl LiveCaptureSupervisor {
                     // cooldown has expired so the daemon doesn't stay stuck on CPU forever.
                     // A healthy standard DXGI path already has hardware encoding.
                     // Don't restart it every ten minutes on unsupported drivers.
-                    let normal_dxgi = self
+                    let compatible = self
                         .profiles
                         .first()
-                        .is_some_and(|p| p.native.is_some() || p.separate_d3d_input())
+                        .is_some_and(|p| p.native.is_some() || p.separate_d3d_input());
+                    let normal_dxgi = compatible
                         && self
                             .active_profile()
                             .is_some_and(|p| p.native.is_none() && p.is_dxgi());
@@ -889,10 +937,9 @@ impl LiveCaptureSupervisor {
                         && !busy
                         && self.session_child.is_none()
                         && self.active_profile_idx > 0;
-                    let compatible = self.profiles.first().is_some_and(|p| p.native.is_some());
                     let retry = self.native_retry.ready(
                         Instant::now(),
-                        idle && compatible && normal_dxgi && self.produced_finalized_segment,
+                        idle && normal_dxgi && self.produced_finalized_segment,
                         self.max_duration_secs,
                     );
                     if idle && (!normal_dxgi || retry) {
@@ -2534,6 +2581,7 @@ fn native_profile(input: NativeInput) -> Option<CaptureProfile> {
         .map(str::to_owned),
     );
     Some(CaptureProfile {
+        color: CaptureColor::HdrToSdr,
         label: format!(
             "Windows DXGI HDR->SDR D3D11 (monitor {}) + h264_nvenc",
             s.output
@@ -2938,6 +2986,7 @@ fn build_capture_profiles(
         if let Some(backend) = hw_backend {
             let enc = ffmpeg_video_encoder_name(backend, codec);
             profiles.push(CaptureProfile {
+                color: CaptureColor::Sdr,
                 label: format!("Synthetic 1080p + {enc}"),
                 input_args: input_args.clone(),
                 video_inputs: 1,
@@ -2955,6 +3004,7 @@ fn build_capture_profiles(
             });
         }
         profiles.push(CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "Synthetic 1080p + CPU x264".into(),
             input_args,
             video_inputs: 1,
@@ -2991,6 +3041,30 @@ fn build_capture_profiles(
         );
         let selected_mon = resolve_windows_monitor(monitors, &config.recording.capture_target);
         let selected_mon_info = selected_mon.map(|(_, m)| m);
+        let hdr_info = selected_mon_info
+            .filter(|_| !is_window_target)
+            .map(|m| {
+                preprobed
+                    .display
+                    .as_ref()
+                    .filter(|(id, _)| *id == m.id)
+                    .map(|(_, info)| *info)
+                    .unwrap_or_else(|| truongclips_platform_win::windows_display_hdr_info(&m.id))
+            })
+            .unwrap_or_default();
+        let protect_color = !is_window_target
+            && (config.recording.hdr_enabled || config.recording.hdr_auto_tonemap);
+        // An unsuccessful query during a mode switch is not evidence of SDR.
+        // Never reinterpret a pinned display's list index as an adapter output.
+        if (protect_color && !hdr_info.color_known)
+            || (matches!(
+                config.recording.capture_target,
+                CaptureTarget::Monitor { .. }
+            ) && hdr_info.dxgi.is_none())
+        {
+            return profiles;
+        }
+        let convert = protect_color && hdr_info.is_hdr;
         let (raw_target_w, raw_target_h) = recording_box(config);
         let (target_w, target_h) =
             orient_box_for_monitor(raw_target_w, raw_target_h, selected_mon_info);
@@ -3031,22 +3105,17 @@ fn build_capture_profiles(
             gdigrab_input_spec(&config.recording.capture_target),
         ]);
 
-        if let Some(backend) = hw_backend {
+        if let Some(backend) = hw_backend.or_else(|| convert.then_some(EncoderBackend::X264)) {
+            let software = backend == EncoderBackend::X264;
+            let codec = if software { VideoCodec::H264 } else { codec };
             let enc = ffmpeg_video_encoder_name(backend, codec);
             let hw_pix_fmt = capture_pixel_format(backend);
 
             if !is_window_target {
-                let (adapter_idx, output_idx) = selected_mon
-                    .and_then(|(_, m)| {
-                        truongclips_platform_win::dxgi_adapter_and_output_for_device(&m.id)
-                    })
+                let (adapter_idx, output_idx) = hdr_info
+                    .dxgi
                     .unwrap_or_else(|| (0, selected_mon.map_or(0, |(idx, _)| idx as u32)));
-                let hdr_info = selected_mon
-                    .map(|(_, m)| truongclips_platform_win::windows_display_hdr_info(&m.id))
-                    .unwrap_or_default();
-                let rotation_deg = selected_mon
-                    .map(|(_, m)| truongclips_platform_win::windows_display_rotation_deg(&m.id))
-                    .unwrap_or(0);
+                let rotation_deg = hdr_info.rotation_deg;
                 let unrotate_vf = dxgi_unrotate_filter(rotation_deg);
                 let mut dda_args = base_args();
                 if adapter_idx > 0 {
@@ -3091,6 +3160,7 @@ fn build_capture_profiles(
                             encoder_quality_args(backend, codec, cqp, true),
                         );
                         profiles.push(CaptureProfile {
+                            color: CaptureColor::Sdr,
                             label: format!("Windows {kind} direct (monitor {output_idx}) + {enc}"),
                             input_args,
                             video_inputs: 0,
@@ -3107,8 +3177,8 @@ fn build_capture_profiles(
                     fit_within(
                         m.width,
                         m.height,
-                        target_w.min(cpu_conv_w),
-                        target_h.min(cpu_conv_h),
+                        target_w.min(if software { cpu_max_w } else { cpu_conv_w }),
+                        target_h.min(if software { cpu_max_h } else { cpu_conv_h }),
                     )
                 });
                 let placebo_size = hdr_scaled_dims
@@ -3122,7 +3192,7 @@ fn build_capture_profiles(
                 if hdr_info.is_hdr {
                     let sources =
                         hdr_sources(wgc_mon_idx, output_idx, fps, hdr_scaled_dims, unrotate_vf);
-                    if config.recording.hdr_enabled {
+                    if config.recording.hdr_enabled && !software {
                         let hdr_codec = if gpu.supported_codecs.contains(&VideoCodec::Hevc) {
                             VideoCodec::Hevc
                         } else if gpu.supported_codecs.contains(&VideoCodec::Av1) {
@@ -3156,6 +3226,7 @@ fn build_capture_profiles(
                                 "tv".into(),
                             ]);
                             profiles.push(CaptureProfile {
+                                color: CaptureColor::Hdr,
                                 label: format!(
                                     "Windows {kind} HDR10 (monitor {output_idx}) + {hdr_enc}"
                                 ),
@@ -3226,6 +3297,7 @@ fn build_capture_profiles(
                             if backend == EncoderBackend::Nvenc && adapter_idx == 0 {
                                 if let Some(bridge) = nvenc_tonemap_input(&filter) {
                                     profiles.push(CaptureProfile {
+                                        color: CaptureColor::HdrToSdr,
                                         label: format!(
                                             "Windows DXGI HDR->SDR CUDA (monitor {output_idx}, {:.0} nits) + {enc}",
                                             hdr_info.sdr_white_nits
@@ -3242,6 +3314,7 @@ fn build_capture_profiles(
                                 }
                             }
                             profiles.push(CaptureProfile {
+                                color: CaptureColor::HdrToSdr,
                                 label: format!(
                                     "Windows {kind} HDR->SDR GPU (monitor {output_idx}, {:.0} nits) + {enc}",
                                     hdr_info.sdr_white_nits
@@ -3256,6 +3329,9 @@ fn build_capture_profiles(
                                 codec,
                             });
                         }
+                        // Keep every possible fallback in the requested color pipeline.
+                        // Exhaustion goes through the normal bounded restart backoff.
+                        return profiles;
                     }
                 }
 
@@ -3292,6 +3368,7 @@ fn build_capture_profiles(
                         "tv".into(),
                     ]);
                     profiles.push(CaptureProfile {
+                        color: CaptureColor::Sdr,
                         label: format!("Windows WGC Portrait GPU (monitor {wgc_mon_idx}) + {enc}"),
                         input_args: wgc_gpu_input,
                         video_inputs: 0,
@@ -3310,6 +3387,7 @@ fn build_capture_profiles(
                     let mut wgc_cpu_input = base_args();
                     wgc_cpu_input.extend(["-filter_complex".into(), wgc_cpu_filter]);
                     profiles.push(CaptureProfile {
+                        color: CaptureColor::Sdr,
                         label: format!("Windows WGC Portrait (monitor {wgc_mon_idx}) + {enc}"),
                         input_args: wgc_cpu_input,
                         video_inputs: 0,
@@ -3333,6 +3411,7 @@ fn build_capture_profiles(
                     let mut input_args = dda_args;
                     input_args.extend(["-filter_complex".into(), dda_rot_filter]);
                     profiles.push(CaptureProfile {
+                        color: CaptureColor::Sdr,
                         label: format!(
                             "Windows DXGI ddagrab rotated {rotation_deg}° (monitor {output_idx}) + {enc}"
                         ),
@@ -3371,6 +3450,7 @@ fn build_capture_profiles(
                         let mut input_args = dda_args.clone();
                         input_args.extend(["-filter_complex".into(), filter]);
                         profiles.push(CaptureProfile {
+                            color: CaptureColor::Sdr,
                             label: format!(
                                 "Windows DXGI ddagrab GPU (monitor {output_idx}) + {enc}"
                             ),
@@ -3397,6 +3477,7 @@ fn build_capture_profiles(
                     let mut input_args = dda_args;
                     input_args.extend(["-filter_complex".into(), filter]);
                     profiles.push(CaptureProfile {
+                        color: CaptureColor::Sdr,
                         label: format!("Windows DXGI ddagrab (monitor {output_idx}) + {enc}"),
                         input_args,
                         video_inputs: 0,
@@ -3416,6 +3497,7 @@ fn build_capture_profiles(
             }
 
             profiles.push(CaptureProfile {
+                color: CaptureColor::Sdr,
                 label: format!("Windows gdigrab + {enc}"),
                 input_args: gdi_input_args.clone(),
                 video_inputs: 1,
@@ -3434,6 +3516,7 @@ fn build_capture_profiles(
         }
 
         profiles.push(CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "Windows gdigrab + CPU x264 ultrafast".into(),
             input_args: gdi_input_args,
             video_inputs: 1,
@@ -3524,6 +3607,7 @@ fn build_capture_profiles(
         vt_video_args.extend(["-realtime".into(), "true".into()]);
         vt_video_args.extend(bt709_tags.iter().cloned());
         profiles.push(CaptureProfile {
+            color: CaptureColor::Sdr,
             label: format!("macOS AVFoundation + {vt_enc}"),
             input_args: input_args.clone(),
             video_inputs: 1,
@@ -3544,6 +3628,7 @@ fn build_capture_profiles(
             h264_vt_args.extend(["-realtime".into(), "true".into()]);
             h264_vt_args.extend(bt709_tags.iter().cloned());
             profiles.push(CaptureProfile {
+                color: CaptureColor::Sdr,
                 label: "macOS AVFoundation + h264_videotoolbox".into(),
                 input_args: input_args.clone(),
                 video_inputs: 1,
@@ -3559,6 +3644,7 @@ fn build_capture_profiles(
             video_encode_args(Some(x264_scale_vf), fps, "libx264", x264_quality(cqp));
         x264_args.extend(bt709_tags);
         profiles.push(CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "macOS AVFoundation + CPU x264".into(),
             input_args,
             video_inputs: 1,
@@ -3634,6 +3720,7 @@ mod tests {
         let mut capture = LiveCaptureSupervisor::new(dir.clone(), &AppConfig::default(), &gpu, &[]);
         capture.profiles = ["ddagrab", "gfxcapture"]
             .map(|source| CaptureProfile {
+                color: CaptureColor::Sdr,
                 label: source.into(),
                 input_args: vec!["-filter_complex".into(), format!("{source}=test[v]")],
                 video_inputs: 0,
@@ -3686,6 +3773,99 @@ mod tests {
         assert!(!recovery.retry(false, Some(AVERROR_EXTERNAL), true));
         assert!(!recovery.retry(true, Some(1), false));
         assert!(!recovery.retry(true, None, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn all_hdr_fallbacks_preserve_color_before_a_bounded_retry() {
+        use truongclips_platform_win::WindowsDisplayHdrInfo;
+        let monitor = MonitorInfo {
+            id: "test".into(),
+            name: "4K".into(),
+            width: 3840,
+            height: 2160,
+            offset_x: 0,
+            offset_y: 0,
+            refresh_hz: 144,
+            is_primary: true,
+        };
+        let monitors = [monitor];
+        let mut cfg = AppConfig::default();
+        cfg.recording.hdr_auto_tonemap = true;
+        cfg.recording.codec_preference = vec![VideoCodec::H264];
+        let mut gpu = GpuCapabilities {
+            adapter_name: "test".into(),
+            available_backends: vec![EncoderBackend::Nvenc],
+            supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+            software_fallback_only: false,
+        };
+        let info = WindowsDisplayHdrInfo {
+            dxgi: Some((0, 0)),
+            rotation_deg: 0,
+            color_known: true,
+            is_hdr: true,
+            sdr_white_nits: 192.0,
+        };
+        let display = |info| PreprobedCaptureDevices {
+            display: Some(("test".to_owned(), info)),
+        };
+        let devices = display(info);
+        let root = tempfile::tempdir().unwrap();
+        let mut capture = LiveCaptureSupervisor::new(root.path().to_owned(), &cfg, &gpu, &[]);
+        capture.reconfigure(root.path().to_owned(), &cfg, &gpu, &monitors, &devices);
+        let count = capture.profiles.len();
+        assert_eq!(count, 3);
+        assert!(capture.profiles[0].separate_d3d_input());
+        for i in 0..count {
+            assert_eq!(capture.active_profile_idx, i);
+            let p = capture.active_profile().unwrap();
+            assert_eq!(p.color, CaptureColor::HdrToSdr);
+            assert_eq!(
+                (p.backend, p.codec),
+                (EncoderBackend::Nvenc, VideoCodec::H264)
+            );
+            let source = p.input_args.join(" ");
+            assert!(source.contains("tonemapping=bt.2390") && source.contains("color_trc=bt709"));
+            assert!(source.contains("output_fmt=16bit") && !source.contains("gdigrab"));
+            capture.record_profile_failure("injected error");
+        }
+        assert!(capture.capture_retrying());
+        assert_eq!(capture.capture_color(), None);
+        assert_eq!(capture.active_profile_idx, 0);
+        assert!(capture.next_retry_at.unwrap() > Instant::now());
+        capture.reconfigure(root.path().to_owned(), &cfg, &gpu, &monitors, &devices);
+        assert!(capture.capture_retrying());
+        // Unconfirmed HDR during an output switch mustn't enable raw SDR.
+        let unknown = display(WindowsDisplayHdrInfo {
+            color_known: false,
+            is_hdr: false,
+            ..info
+        });
+        assert!(build_capture_profiles(&cfg, &gpu, &monitors, &unknown).is_empty());
+        let sdr = display(WindowsDisplayHdrInfo {
+            is_hdr: false,
+            ..info
+        });
+        capture.reconfigure(root.path().to_owned(), &cfg, &gpu, &monitors, &sdr);
+        assert!(!capture.capture_retrying());
+        assert_eq!(capture.active_profile().unwrap().color, CaptureColor::Sdr);
+        cfg.recording.hdr_enabled = true;
+        cfg.recording.hdr_auto_tonemap = false;
+        let hdr = build_capture_profiles(&cfg, &gpu, &monitors, &devices);
+        assert_eq!(hdr[0].color, CaptureColor::Hdr);
+        assert!(hdr.iter().all(|p| p.color != CaptureColor::Sdr));
+        cfg.recording.hdr_enabled = false;
+        cfg.recording.hdr_auto_tonemap = true;
+        gpu.available_backends.clear();
+        let software = build_capture_profiles(&cfg, &gpu, &monitors, &devices);
+        assert!(!software.is_empty());
+        assert!(software
+            .iter()
+            .all(|p| p.backend == EncoderBackend::X264 && p.color == CaptureColor::HdrToSdr));
+        cfg.recording.hdr_auto_tonemap = false;
+        assert!(build_capture_profiles(&cfg, &gpu, &monitors, &devices)
+            .iter()
+            .all(|p| p.color == CaptureColor::Sdr));
     }
 
     #[test]
@@ -3741,6 +3921,7 @@ mod tests {
         let graph = format!("{source},{tone}[v]");
         assert!(nvenc_tonemap_input(&format!("{wgc},{tone}[v]")).is_none());
         let profile = CaptureProfile {
+            color: CaptureColor::HdrToSdr,
             label: "bridge".into(),
             input_args: nvenc_tonemap_input(&graph).unwrap(),
             video_inputs: 1,
@@ -3896,6 +4077,7 @@ mod tests {
     #[ignore]
     fn ffmpeg_first_frame_releases_all_four_audio_feeds() {
         let profile = CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "synthetic filter source".into(),
             input_args: vec![
                 "-loglevel".into(),
@@ -3944,6 +4126,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let profile = CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "test".into(),
             input_args: vec![
                 "-hide_banner".into(),
