@@ -6,6 +6,7 @@ pub mod facecam;
 pub mod ipc;
 pub mod layout;
 pub mod naming;
+pub mod timeline;
 pub mod types;
 
 pub use config::{AppConfig, ConfigError};

@@ -78,6 +78,27 @@ export function defaultEdit(durationMs: number, tracks: ClipTrackMeta[]): ClipEd
   };
 }
 
+const validRange = (v: unknown): v is { start_ms: number; end_ms: number } => {
+  if (!v || typeof v !== 'object') return false;
+  const { start_ms: a, end_ms: b } = v as { start_ms: number; end_ms: number };
+  return Number.isSafeInteger(a) && Number.isSafeInteger(b) && a >= 0 && b > a;
+};
+
+export const MAX_RANGES = 64;
+
+export function editRangeIssue(edit: ClipEditPayload) {
+  if (edit.middle_cuts.length > MAX_RANGES)
+    return 'Remove or combine cuts. A clip can have up to 64 cuts.';
+  if (edit.tracks.some((t) => t.spot_mutes.length > MAX_RANGES))
+    return 'Remove or combine mutes. Each track can have up to 64 muted sections.';
+  if (
+    !edit.middle_cuts.every(validRange) ||
+    edit.tracks.some((t) => !t.spot_mutes.every(validRange))
+  )
+    return 'Check the start and end of each cut and muted section.';
+  return null;
+}
+
 export function restoreEdit(
   savedEdit: ClipEditRecord,
   parsedTracks: ClipTrackMeta[],
@@ -121,20 +142,17 @@ export function restoreEdit(
       fade_out_ms: Number.isFinite(Number(t.fade_out_ms))
         ? Math.max(0, Math.trunc(Number(t.fade_out_ms)))
         : 0,
-      spot_mutes: Array.isArray(t.spot_mutes)
-        ? t.spot_mutes.filter(
-            (m): m is { start_ms: number; end_ms: number } =>
-              Boolean(m) &&
-              typeof m === 'object' &&
-              Number.isFinite((m as { start_ms?: unknown }).start_ms) &&
-              Number.isFinite((m as { end_ms?: unknown }).end_ms),
-          )
-        : [],
+      spot_mutes: Array.isArray(t.spot_mutes) ? t.spot_mutes.filter(validRange) : [],
     }));
 
   if (
     strictAudio &&
     ((parsedTrackCfg.tracks != null && !Array.isArray(parsedTrackCfg.tracks)) ||
+      rawTracks.some(
+        (t) =>
+          t?.spot_mutes != null &&
+          (!Array.isArray(t.spot_mutes) || !t.spot_mutes.every(validRange)),
+      ) ||
       sanitizedTracks.length !== rawTracks.length ||
       new Set(sanitizedTracks.map((t) => t.track_index)).size !== sanitizedTracks.length)
   ) {
@@ -144,15 +162,19 @@ export function restoreEdit(
   }
 
   const rawCuts: unknown = JSON.parse(savedEdit.middle_cuts_json);
-  const safeCuts = Array.isArray(rawCuts)
-    ? rawCuts.filter(
-        (c): c is { start_ms: number; end_ms: number } =>
-          Boolean(c) &&
-          typeof c === 'object' &&
-          Number.isFinite((c as { start_ms?: unknown }).start_ms) &&
-          Number.isFinite((c as { end_ms?: unknown }).end_ms),
-      )
-    : [];
+  const safeCuts = Array.isArray(rawCuts) ? rawCuts.filter(validRange) : [];
+  if (
+    strictAudio &&
+    (!Array.isArray(rawCuts) ||
+      safeCuts.length !== rawCuts.length ||
+      !Number.isSafeInteger(savedEdit.trim_start_ms) ||
+      savedEdit.trim_start_ms < 0 ||
+      (savedEdit.trim_end_ms !== null &&
+        (!Number.isSafeInteger(savedEdit.trim_end_ms) ||
+          savedEdit.trim_end_ms <= savedEdit.trim_start_ms)))
+  ) {
+    throw new Error('Saved cuts or trim times could not be verified.');
+  }
 
   const rawCrop: unknown = JSON.parse(savedEdit.crop_json);
   const cropObj =
@@ -240,11 +262,13 @@ export function shareEdit(
 // Map a selection on the edited (post-cut) timeline to source time. Keep spot
 // mutes, captions and cuts in absolute source coordinates for the shared exporter.
 export function shareTimeline(edit: ClipEditPayload, duration: number) {
+  const issue = editRangeIssue(edit);
+  if (issue) throw new Error(issue);
   const start = Math.max(0, edit.trim_start_ms),
     end = Math.min(edit.trim_end_ms ?? duration, duration);
   const spans: Array<{ from: number; to: number }> = [];
   let cursor = start;
-  for (const cut of edit.middle_cuts.slice(0, 64).sort((a, b) => a.start_ms - b.start_ms)) {
+  for (const cut of edit.middle_cuts.slice().sort((a, b) => a.start_ms - b.start_ms)) {
     const a = Math.max(start, cut.start_ms),
       b = Math.min(end, cut.end_ms);
     if (b <= a) continue;
@@ -286,9 +310,9 @@ export function shareTimeline(edit: ClipEditPayload, duration: number) {
         ...edit,
         trim_start_ms,
         trim_end_ms,
-        middle_cuts: edit.middle_cuts
-          .slice(0, 64)
-          .filter((c) => c.start_ms < trim_end_ms && c.end_ms > trim_start_ms),
+        middle_cuts: edit.middle_cuts.filter(
+          (c) => c.start_ms < trim_end_ms && c.end_ms > trim_start_ms,
+        ),
       };
     },
   };

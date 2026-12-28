@@ -3171,7 +3171,8 @@ fn should_fallback_to_x264(selected_encoder: &str) -> bool {
 
 fn run_export_plan_with_x264_fallback(
     primary_plan: &truongclips_media::ExportPlan,
-    build_fallback: impl FnOnce() -> truongclips_media::ExportPlan,
+    build_fallback: impl FnOnce()
+        -> Result<truongclips_media::ExportPlan, truongclips_media::MediaError>,
     tmp_output: &Path,
     timeout: std::time::Duration,
     cancel_flag: &std::sync::atomic::AtomicBool,
@@ -3189,7 +3190,7 @@ fn run_export_plan_with_x264_fallback(
                 && should_fallback_to_x264(&primary_plan.selected_encoder) =>
         {
             let _ = fs::remove_file(tmp_output);
-            let fallback_plan = build_fallback();
+            let fallback_plan = build_fallback()?;
             truongclips_media::ffmpeg::run_export_with_progress(
                 &fallback_plan.args,
                 timeout,
@@ -3469,7 +3470,8 @@ pub async fn replace_original_lossless_trim(
         smart_cut,
         &caps.available_backends,
         &caps.supported_codecs,
-    );
+    )
+    .map_err(|e| e.to_string())?;
 
     let orig_for_swap = orig.clone();
     let tmp_for_swap = tmp.clone();
@@ -3841,17 +3843,20 @@ pub async fn enqueue_and_run_export(
     // never stalls Tokio async worker threads.
     let prep_app = app.clone();
     let prep_clip_id = clip_id.clone();
-    let (out_path, clip, job) = tokio::task::spawn_blocking(move || {
+    let prep_edit = edit.clone();
+    let (out_path, clip, job, timeline) = tokio::task::spawn_blocking(move || {
         let st = prep_app.state::<AppState>();
         let out_path =
             validate_output_path(&output_path, allowed_exts_for_preset(preset), st.home_dir())?;
         let now = Utc::now().timestamp();
-        let (clip, job) = {
+        let (clip, job, timeline) = {
             let db = st.db().lock().map_err(|_| "DB poisoned".to_string())?;
             let clip = db
                 .get_clip(&prep_clip_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "Clip not found.".to_string())?;
+            let timeline =
+                truongclips_core::timeline::EditTimeline::new(&prep_edit, clip.duration_ms)?;
             let norm_out = normalize_clip_path(&out_path);
             let clip_pb = PathBuf::from(&clip.file_path);
             let clip_canon = fs::canonicalize(&clip_pb)
@@ -3875,9 +3880,9 @@ pub async fn enqueue_and_run_export(
                     now,
                 )
                 .map_err(|e| e.to_string())?;
-            (clip, job)
+            (clip, job, timeline)
         };
-        Ok::<_, String>((out_path, clip, job))
+        Ok::<_, String>((out_path, clip, job, timeline))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -3933,30 +3938,7 @@ pub async fn enqueue_and_run_export(
             };
             if let Some(tr) = transcript_opt {
                 if let Ok(segs) = serde_json::from_str::<Vec<CaptionSegment>>(&tr.segments_json) {
-                    let trim_start = stage_edit.trim_start_ms.max(0);
-                    let kept_rel_opt = if stage_clip.duration_ms <= 0
-                        && stage_edit.trim_end_ms.is_none()
-                        && stage_edit.middle_cuts.is_empty()
-                    {
-                        None
-                    } else {
-                        let min_end = trim_start.saturating_add(200);
-                        let raw_end = match stage_edit.trim_end_ms {
-                            Some(end) if stage_clip.duration_ms > 0 => {
-                                end.min(stage_clip.duration_ms.max(min_end)).max(min_end)
-                            }
-                            Some(end) => end.max(min_end),
-                            None if stage_clip.duration_ms <= 0 => (i64::MAX / 4).max(min_end),
-                            None => stage_clip.duration_ms.max(min_end),
-                        };
-                        let bounded_cuts =
-                            &stage_edit.middle_cuts[..stage_edit.middle_cuts.len().min(64)];
-                        Some(truongclips_media::compute_kept_intervals_rel(
-                            trim_start,
-                            raw_end,
-                            bounded_cuts,
-                        ))
-                    };
+                    let trim_start = timeline.start;
                     if stage_edit.caption_style != truongclips_core::CaptionStyle::Classic {
                         let fonts_dir = st.data_dir().join("fonts");
                         let (font_name, bold, base_size) = stage_edit
@@ -3975,7 +3957,7 @@ pub async fn enqueue_and_run_export(
                         let rendered = truongclips_media::render_ass_for_intervals(
                             &segs,
                             trim_start,
-                            kept_rel_opt.as_deref(),
+                            Some(&timeline.kept),
                             stage_edit.caption_style,
                             &font_name,
                             bold,
@@ -3991,12 +3973,11 @@ pub async fn enqueue_and_run_export(
                             srt_path_opt = Some(p);
                         }
                     } else {
-                        let rendered = match kept_rel_opt.as_deref() {
-                            None => truongclips_media::render_srt_shifted(&segs, trim_start),
-                            Some(kept_rel) => truongclips_media::render_srt_for_intervals(
-                                &segs, trim_start, kept_rel,
-                            ),
-                        };
+                        let rendered = truongclips_media::render_srt_for_intervals(
+                            &segs,
+                            trim_start,
+                            &timeline.kept,
+                        );
                         if !rendered.is_empty() {
                             let p = st.data_dir().join(format!("burn_{}.srt", stage_job_id));
                             if let Err(err) = fs::write(&p, rendered) {
@@ -4128,6 +4109,7 @@ pub async fn enqueue_and_run_export(
             if canceled() {
                 return Err("Canceled.".into());
             }
+            let plan = plan.map_err(|e| e.to_string())?;
             let fallback = || {
                 truongclips_media::build_export_plan_with_facecam(
                     &input_path,
@@ -4166,7 +4148,7 @@ pub async fn enqueue_and_run_export(
                 if bytes > limit && !canceled() {
                     // Hardware encoders can overshoot on high-motion footage.
                     // Retry once with the original edits and a smaller rate budget.
-                    let mut retry = fallback();
+                    let mut retry = fallback().map_err(|e| e.to_string())?;
                     retry.reduce_discord_bitrate(limit, bytes);
                     truongclips_media::ffmpeg::run_export_with_progress(
                         &retry.args,
@@ -4321,7 +4303,8 @@ pub async fn preview_export_sample(
         None,
         true,
         camera.as_ref(),
-    );
+    )
+    .map_err(|e| e.to_string())?;
     let cancel_flag = state.cancel_flag();
     let tmp_for_task = tmp_path.clone();
     let final_for_task = final_path.clone();

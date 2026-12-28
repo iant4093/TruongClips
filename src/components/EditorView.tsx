@@ -12,7 +12,13 @@ import {
   fitPicture,
   pictureStyle,
 } from '../lib/framing';
-import { parseClipTracks, defaultEdit, restoreEdit } from '../lib/clipEdit';
+import {
+  parseClipTracks,
+  defaultEdit,
+  restoreEdit,
+  editRangeIssue,
+  MAX_RANGES,
+} from '../lib/clipEdit';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -858,8 +864,8 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     1000,
   );
   const rawTrimEnd = edit.trim_end_ms ?? maxDurationMs;
-  const trimEnd = Math.min(maxDurationMs, Math.max(rawTrimEnd, Math.min(maxDurationMs, 250)));
-  const trimStart = Math.min(Math.max(0, edit.trim_start_ms), Math.max(0, trimEnd - 250));
+  const trimEnd = Math.min(clipDurationMs || knownDurationMs || maxDurationMs, rawTrimEnd);
+  const trimStart = Math.max(0, edit.trim_start_ms);
   const trimEndUnbounded = knownDurationMs === 0 && edit.trim_end_ms === null;
 
   useEffect(() => {
@@ -1171,6 +1177,12 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     trim_end_ms: trimEndUnbounded ? null : trimEnd,
   };
 
+  const outputIssue =
+    editRangeIssue(normalizedEdit) ??
+    (!trimEndUnbounded && keptDurationMs < 200
+      ? 'Leave at least 0.2 seconds after trimming and cutting.'
+      : null);
+
   const handleRetrySave = async () => {
     if (!clip || !api.isTauriRuntime()) return;
     setSaveStatus('saving');
@@ -1222,6 +1234,10 @@ export const EditorView: React.FC = React.memo(function EditorView() {
 
   const handleAddMiddleCutRange = (start: number, end: number) => {
     if (end <= start) return;
+    if (edit.middle_cuts.length >= MAX_RANGES) {
+      pushToast('info', 'A clip can have up to 64 cuts. Remove one to add another.');
+      return;
+    }
     setEdit((prev) => ({
       ...prev,
       middle_cuts: [...prev.middle_cuts, { start_ms: start, end_ms: end }],
@@ -1301,6 +1317,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
 
   const handleReplaceOriginal = async () => {
     setConfirmReplace(false);
+    if (!ready || outputIssue || busyAction !== null) return;
     setBusyAction('replace');
     // Explicitly tear down the media element and yield briefly so Windows WebView2 releases any open file handle before atomic swap
     const v = videoRef.current;
@@ -1329,7 +1346,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   };
 
   const handleExport = async () => {
-    if (!ready || busyAction !== null) return;
+    if (!ready || outputIssue || busyAction !== null) return;
     const ext =
       exportPreset === 'gif'
         ? 'gif'
@@ -1375,7 +1392,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
 
   // Exports at Discord's size and puts the file on the clipboard, ready to paste into a chat.
   const handleCopyForDiscord = async () => {
-    if (!ready || busyAction !== null) return;
+    if (!ready || outputIssue || busyAction !== null) return;
     const preset: ExportPreset = exportPreset.startsWith('discord')
       ? exportPreset
       : discordPreset(discordSize(config?.export.discord_default_target_mb));
@@ -1473,6 +1490,14 @@ export const EditorView: React.FC = React.memo(function EditorView() {
 
   const updateTrack = (idx: number, patch: Partial<TrackEditSettings>) => {
     const before = edit.tracks.find((t) => t.track_index === idx);
+    if (
+      patch.spot_mutes &&
+      patch.spot_mutes.length > MAX_RANGES &&
+      patch.spot_mutes.length > (before?.spot_mutes.length ?? 0)
+    ) {
+      pushToast('info', 'A track can have up to 64 muted sections. Remove one to add another.');
+      return;
+    }
     const excludesAudio =
       patch.muted ||
       patch.volume === 0 ||
@@ -1513,7 +1538,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
       items.push({
         label: 'Trim File',
         icon: <Scissors size={14} />,
-        disabled: busyAction !== null,
+        disabled: !ready || !!outputIssue || busyAction !== null,
         run: () => setConfirmReplace(true),
       });
     openActionMenu(button, items);
@@ -2922,10 +2947,15 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                 )}
 
                 <div className="stack" style={{ gap: 8 }}>
+                  {outputIssue && (
+                    <div role="alert" className="muted">
+                      {outputIssue}
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="button button-primary"
-                    disabled={!ready || busyAction !== null}
+                    disabled={!ready || !!outputIssue || busyAction !== null}
                     onClick={() => void handleExport()}
                   >
                     <Download size={14} /> {busyAction === 'export' ? 'Exporting…' : 'Export Clip'}
@@ -2933,7 +2963,9 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                   <button
                     type="button"
                     className="button"
-                    disabled={!ready || busyAction !== null || !api.isTauriRuntime()}
+                    disabled={
+                      !ready || !!outputIssue || busyAction !== null || !api.isTauriRuntime()
+                    }
                     title="Makes a Discord-size copy and puts it on your clipboard"
                     onClick={() => void handleCopyForDiscord()}
                   >

@@ -86,6 +86,19 @@ it('builds an opt-in offset rule and detects conflicting aliases and shortcuts',
   expect(commandConflict(cfg)).toContain('shortcut');
   expect(draft.hotkeys.commands).toBeUndefined();
 });
+it('never truncates a saved cut or mute list when preparing a share', () => {
+  const edit = defaultEdit(2000, tracks);
+  const ranges = Array.from({ length: 65 }, (_, i) => ({ start_ms: i * 10, end_ms: i * 10 + 5 }));
+  edit.middle_cuts = ranges;
+  expect(() => shareTimeline(edit, 2000)).toThrow(/64 cuts/);
+  edit.middle_cuts = [];
+  edit.tracks[0].spot_mutes = ranges;
+  expect(() => shareTimeline(edit, 2000)).toThrow(/64 muted/);
+  edit.tracks[0].spot_mutes = [];
+  edit.middle_cuts = [{ start_ms: 50, end_ms: 2000 }];
+  expect(() => shareTimeline(edit, 2000).range(0, 50)).toThrow(/0.2 seconds/);
+});
+
 it('maps the last 15s across overlapping cuts, selecting the correct side of a splice', () => {
   const edit = defaultEdit(60000, tracks);
   edit.trim_start_ms = 5000;

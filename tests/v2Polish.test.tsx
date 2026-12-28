@@ -113,6 +113,19 @@ function editor(generate: (payload: Record<string, unknown>) => unknown, read?: 
   return { calls, view, transcript: () => saved };
 }
 
+it('blocks export and Discord copy when the quick cut removes the whole clip', async () => {
+  useStudioStore.setState({ clips: [{ ...clip, duration_ms: 2000 }] });
+  vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+  editor(() => []);
+  await screen.findByDisplayValue('Corrected');
+  const out = button('Export Clip');
+  expect(out).toBeEnabled();
+  fireEvent.click(button('Cut 2.5s'));
+  expect(await screen.findByText(/Leave at least 0.2 seconds/)).toBeInTheDocument();
+  expect(out).toBeDisabled();
+  expect(button('Copy for Discord')).toBeDisabled();
+});
+
 it('shows the first bars before the mixer finishes and ignores a previous clip arriving late', async () => {
   const paint = vi
     .spyOn(timeline, 'TimelineEditor')

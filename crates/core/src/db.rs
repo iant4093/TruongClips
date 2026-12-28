@@ -1,6 +1,5 @@
-use crate::types::{
-    CaptionSegment, CaptionWord, ClipEditPayload, StorageBreakdownEntry, TimeRangeMs,
-};
+use crate::timeline::{remap_captions, EditTimeline};
+use crate::types::{CaptionSegment, ClipEditPayload, StorageBreakdownEntry};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -971,71 +970,13 @@ impl Database {
                 params![clip_id],
             )?;
             if let Some((edit, orig_dur_ms)) = trim_context {
-                let kept_abs = compute_kept_intervals_abs(
-                    edit.trim_start_ms,
-                    edit.trim_end_ms,
-                    orig_dur_ms,
-                    &edit.middle_cuts,
-                );
-                // Remap surviving captions onto the trimmed timeline so `Trim File` never discards
-                // captions the user generated or edited.
+                let timeline = EditTimeline::new(edit, orig_dur_ms)
+                    .map_err(|e| DbError::InvalidInput(e.into()))?;
+                let kept_abs: Vec<_> = timeline.kept.iter()
+                    .map(|(a,b)| (a+timeline.start,b+timeline.start)).collect();
                 if let Some(raw_json) = existing_transcript_json {
                     if let Ok(segs) = serde_json::from_str::<Vec<CaptionSegment>>(&raw_json) {
-                        let mut remapped_caps: Vec<CaptionSegment> = Vec::new();
-                        for seg in segs {
-                            if seg.end_ms <= seg.start_ms || seg.text.trim().is_empty() {
-                                continue;
-                            }
-                            let mut prior_kept = 0i64;
-                            for &(s, e) in &kept_abs {
-                                let ov_s = seg.start_ms.max(s);
-                                let ov_e = seg.end_ms.min(e);
-                                if ov_e > ov_s {
-                                    let new_s = prior_kept
-                                        .saturating_add(ov_s.saturating_sub(s))
-                                        .clamp(0, safe_dur);
-                                    let new_e = prior_kept
-                                        .saturating_add(ov_e.saturating_sub(s))
-                                        .clamp(0, safe_dur);
-                                    if new_e > new_s {
-                                        let remapped_words: Vec<CaptionWord> = seg
-                                            .words
-                                            .iter()
-                                            .filter_map(|w| {
-                                                let w_s = w.start_ms.max(ov_s);
-                                                let w_e = w.end_ms.min(ov_e);
-                                                if w_e <= w_s || w.text.trim().is_empty() {
-                                                    return None;
-                                                }
-                                                let mapped_ws = prior_kept
-                                                    .saturating_add(w_s.saturating_sub(s))
-                                                    .clamp(new_s, new_e);
-                                                let mapped_we = prior_kept
-                                                    .saturating_add(w_e.saturating_sub(s))
-                                                    .clamp(mapped_ws, new_e);
-                                                if mapped_we > mapped_ws {
-                                                    Some(CaptionWord {
-                                                        text: w.text.clone(),
-                                                        start_ms: mapped_ws,
-                                                        end_ms: mapped_we,
-                                                    })
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .collect();
-                                        remapped_caps.push(CaptionSegment {
-                                            id: (remapped_caps.len() + 1) as u32,
-                                            start_ms: new_s,
-                                            end_ms: new_e,
-                                            text: seg.text.clone(),
-                                            words: remapped_words,
-                                        });
-                                    }
-                                }
-                                prior_kept = prior_kept.saturating_add(e.saturating_sub(s).max(0));
-                            }
-                        }
+                        let remapped_caps = remap_captions(&segs,timeline.start,&timeline.kept,safe_dur);
                         if !remapped_caps.is_empty() {
                             if let Ok(new_json) = serde_json::to_string(&remapped_caps) {
                                 let full_text = remapped_caps
@@ -1078,7 +1019,7 @@ impl Database {
                     let mut prior_kept = 0i64;
                     let mut remapped: Option<i64> = None;
                     for &(s, e) in &kept_abs {
-                        if ts >= s && ts <= e {
+                        if ts >= s && ts < e {
                             let shifted = prior_kept.saturating_add(ts.saturating_sub(s));
                             remapped = Some(shifted.clamp(0, safe_dur));
                             break;
@@ -2141,61 +2082,10 @@ CREATE INDEX IF NOT EXISTS idx_export_jobs_created ON export_jobs (created_at DE
 CREATE INDEX IF NOT EXISTS idx_clips_cleanup ON clips (file_size_bytes DESC) WHERE deleted_at IS NULL AND watched_at IS NULL AND is_favorite = 0;
 "#;
 
-fn compute_kept_intervals_abs(
-    trim_start_ms: i64,
-    trim_end_ms: Option<i64>,
-    orig_dur_ms: i64,
-    middle_cuts: &[TimeRangeMs],
-) -> Vec<(i64, i64)> {
-    let start = trim_start_ms.max(0);
-    let end = match trim_end_ms {
-        Some(e) if orig_dur_ms > 0 => e.min(orig_dur_ms).max(start),
-        Some(e) => e.max(start),
-        None if orig_dur_ms > 0 => orig_dur_ms.max(start),
-        None => i64::MAX / 4,
-    };
-    let mut cuts: Vec<(i64, i64)> = middle_cuts
-        .iter()
-        .take(64)
-        .filter_map(|c| {
-            let cs = c.start_ms.clamp(start, end);
-            let ce = c.end_ms.clamp(start, end);
-            (ce > cs).then_some((cs, ce))
-        })
-        .collect();
-    cuts.sort_by_key(|c| c.0);
-
-    let mut merged: Vec<(i64, i64)> = Vec::new();
-    for (cs, ce) in cuts {
-        if let Some(last) = merged.last_mut() {
-            if cs <= last.1 {
-                last.1 = last.1.max(ce);
-                continue;
-            }
-        }
-        merged.push((cs, ce));
-    }
-
-    let mut kept = Vec::new();
-    let mut cursor = start;
-    for (cs, ce) in merged {
-        if cs > cursor {
-            kept.push((cursor, cs));
-        }
-        cursor = cursor.max(ce);
-    }
-    if end > cursor {
-        kept.push((cursor, end));
-    }
-    if kept.is_empty() {
-        kept.push((start, end));
-    }
-    kept
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TimeRangeMs;
     use tempfile::tempdir;
 
     #[test]
@@ -2567,6 +2457,20 @@ mod tests {
             .expect("insert")
             .expect("clip");
 
+        let caption = serde_json::json!([{"id":1,"start_ms":6000,"end_ms":14000,
+            "text":"left SECRET right","words":[
+                {"text":"left","start_ms":6000,"end_ms":7000},
+                {"text":"SECRET","start_ms":9100,"end_ms":11600},
+                {"text":"right","start_ms":12100,"end_ms":13500}]}]);
+        db.upsert_transcript(&TranscriptRecord {
+            clip_id: clip.id.clone(),
+            segments_json: caption.to_string(),
+            full_text: "left SECRET right".into(),
+            updated_at: 1,
+        })
+        .unwrap();
+        assert_eq!(db.search_fts("SECRET", 10).unwrap().len(), 1);
+
         // Keep [3000, 8000] (5000ms) and [12000, 17000] (5000ms) -> 10_000ms output.
         let edit = ClipEditPayload {
             trim_start_ms: 3_000,
@@ -2602,6 +2506,10 @@ mod tests {
         assert_eq!(db.search_fts("kept", 10).expect("fts kept").len(), 1);
         assert_eq!(db.search_fts("after", 10).expect("fts after").len(), 1);
         assert!(db.search_fts("inside", 10).expect("fts cut").is_empty());
+        let transcript = db.get_transcript(&clip.id).unwrap().unwrap();
+        assert_eq!(transcript.full_text, "left right");
+        assert!(!transcript.segments_json.contains("SECRET"));
+        assert!(db.search_fts("SECRET", 10).unwrap().is_empty());
         assert!(db.search_fts("before", 10).expect("fts before").is_empty());
     }
 

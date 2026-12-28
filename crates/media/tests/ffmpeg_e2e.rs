@@ -258,7 +258,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
         true,
         None,
         false,
-    );
+    )
+    .unwrap();
     run_ffmpeg(&discord_plan.args).expect("Discord 10 MB multi-track export");
     let discord_info = probe_clip(&discord_out).expect("probe discord export");
     assert!(discord_info.file_size_bytes > 1000 && discord_info.file_size_bytes < 10 * 1024 * 1024);
@@ -282,7 +283,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
         true,
         None,
         true,
-    );
+    )
+    .unwrap();
     run_ffmpeg(&sdr_plan.args).expect("HDR-to-SDR tonemapping export");
     assert!(fs::metadata(&sdr_out).expect("sdr meta").len() > 1000);
 
@@ -306,7 +308,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
             true,
             None,
             true,
-        );
+        )
+        .unwrap();
         run_ffmpeg(&plan.args).unwrap_or_else(|e| panic!("Preset {name} failed: {e}"));
         assert!(fs::metadata(&out).expect(name).len() > 500);
     }
@@ -405,7 +408,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
         false,
         None,
         false,
-    );
+    )
+    .unwrap();
     run_ffmpeg(&trim_plan.args).expect("smart cut trim");
     let swapped = atomic_write_verify_swap(&replace_target, &trim_tmp).expect("atomic swap");
     assert!(swapped.duration_ms >= 1000 && swapped.duration_ms <= 2200);
@@ -463,7 +467,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
         true,
         None,
         false,
-    );
+    )
+    .unwrap();
     run_ffmpeg(&vo_plan.args).expect("video-only middle-cut export must succeed");
     let vo_out_info = probe_clip(&vo_out).expect("probe video-only export");
     assert_eq!(vo_out_info.tracks.len(), 0);
@@ -497,7 +502,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
         true,
         Some(&srt_path),
         false,
-    );
+    )
+    .unwrap();
     run_ffmpeg(&mc_plan.args).expect("middle-cut multi-track export with apostrophe SRT path");
     let mc_info = probe_clip(&mc_audio_out).expect("probe mc export");
     assert_eq!(mc_info.tracks.len(), 1);
@@ -535,7 +541,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
         true,
         None,
         false,
-    );
+    )
+    .unwrap();
     run_ffmpeg(&duck_plan.args).expect("ducking + loudnorm export");
     let duck_info = probe_clip(&duck_out).expect("probe ducked export");
     assert!(duck_info.duration_ms >= 2100);
@@ -556,7 +563,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
         true,
         None,
         true,
-    );
+    )
+    .unwrap();
     assert_ne!(mov_plan.selected_encoder, "libsvtav1");
     run_ffmpeg(&mov_plan.args).expect("MOV export falling back off AV1");
     assert!(fs::metadata(&mov_out).expect("mov meta").len() > 1000);
@@ -575,7 +583,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
         true,
         None,
         false,
-    );
+    )
+    .unwrap();
     assert_eq!(discord_plan.selected_encoder, "libx264");
     run_ffmpeg(&discord_plan.args).expect("Discord 10 MB H.264 export");
     let discord_info = probe_clip(&discord_out).expect("probe discord export");
@@ -606,7 +615,8 @@ fn real_ffmpeg_end_to_end_pipeline() {
         true,
         None,
         true,
-    );
+    )
+    .unwrap();
     run_ffmpeg(&silent_plan.args).expect("silent loudnorm AAC export must succeed");
     assert!(fs::metadata(&silent_mp4).expect("silent mp4").len() > 1000);
 
@@ -692,7 +702,8 @@ fn four_k_sixty_discord_preview_matches_export_audio() {
             true,
             None,
             preview,
-        );
+        )
+        .unwrap();
         // Bound CPU usage in this integration test while leaving the actual export options intact.
         plan.args.splice(
             plan.args.len() - 1..plan.args.len() - 1,
@@ -828,7 +839,8 @@ fn discord_presets_keep_only_selected_tracks_after_cuts_and_report_progress() {
             true,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(plan.args.join(" ").matches("tonemap=tonemap=").count(), 1);
         plan.args.splice(
             plan.args.len() - 1..plan.args.len() - 1,
@@ -989,7 +1001,8 @@ fn facecam_stays_inside_the_custom_crop_and_follows_source_time() {
             None,
             false,
             Some(&layer),
-        );
+        )
+        .unwrap();
         if !edit.facecam.unwrap().visible
             || matches!(
                 preset,
