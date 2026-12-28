@@ -2671,6 +2671,9 @@ fn clip_audio_stems_dir(data_dir: &Path, clip_id: &str) -> Option<PathBuf> {
 
 /// Removes the cached library stills and audio preview stems of a clip that is gone for good.
 pub fn remove_clip_thumbnails(data_dir: &Path, clip_id: &str) {
+    if let Some(dir) = clip_audio_stems_dir(data_dir, clip_id) {
+        truongclips_media::ffmpeg::discard_editor_input(&dir);
+    }
     for dir in [
         clip_thumb_dir(data_dir, clip_id),
         clip_audio_stems_dir(data_dir, clip_id),
@@ -3247,6 +3250,11 @@ async fn resolve_clip_audio_tracks_meta(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub fn cancel_audio_preview(state: State<'_, AppState>, request_id: String) -> bool {
+    state.audio_previews.cancel(&request_id)
+}
+
 /// Extracts separate audio tracks into lightweight cached `.m4a` stems so the editor preview can
 /// play back the live multi-track audio mix (volumes, mutes, sync offset, spot-mutes, ducking).
 #[tauri::command]
@@ -3255,9 +3263,20 @@ pub async fn prepare_audio_preview_tracks(
     state: State<'_, AppState>,
     clip_id: String,
     waveform: tauri::ipc::Channel<Vec<f32>>,
+    request_id: String,
+    mix_single: bool,
 ) -> Result<Vec<truongclips_media::AudioPreviewStem>, String> {
+    let request = state.audio_previews.register(request_id)?;
     let _bg_guard = state.try_lock_bg_op()?;
-    let cancel_flag = state.cancel_flag();
+    let cancel_flag = request.flag.clone();
+    let _permit = state
+        .stem_sem()
+        .acquire_owned()
+        .await
+        .map_err(|_| "Audio preview worker shut down.".to_string())?;
+    if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Canceled.".into());
+    }
     let prep_app = app.clone();
     let prep_id = clip_id.clone();
     let (clip, orig, stems_dir) = tokio::task::spawn_blocking(move || {
@@ -3284,25 +3303,22 @@ pub async fn prepare_audio_preview_tracks(
     let has_separate = all_tracks
         .iter()
         .any(|t| t.role != truongclips_core::AudioTrackRole::Mix);
-    let target_tracks: Vec<truongclips_core::ClipTrackMeta> = if all_tracks.len() == 1 {
-        Vec::new()
-    } else if has_separate {
-        all_tracks
-            .into_iter()
-            .filter(|t| t.role != truongclips_core::AudioTrackRole::Mix)
-            .collect()
-    } else {
-        all_tracks
-    };
+    let target_tracks: Vec<truongclips_core::ClipTrackMeta> =
+        if all_tracks.len() == 1 && !mix_single {
+            Vec::new()
+        } else if has_separate {
+            all_tracks
+                .into_iter()
+                .filter(|t| t.role != truongclips_core::AudioTrackRole::Mix)
+                .collect()
+        } else {
+            all_tracks
+        };
     let stems_root = canonical_cache_dir(&state)
         .join("previews")
         .join("audio_stems");
-    let _permit = state
-        .stem_sem()
-        .acquire_owned()
-        .await
-        .map_err(|_| "Audio preview worker shut down.".to_string())?;
     tokio::task::spawn_blocking(move || {
+        let before = fs::metadata(&stems_dir).and_then(|m| m.modified()).ok();
         let result = truongclips_media::prepare_editor_audio(
             &orig,
             &target_tracks,
@@ -3314,9 +3330,13 @@ pub async fn prepare_audio_preview_tracks(
             },
         )
         .map_err(|e| e.to_string());
-        if result.is_ok() {
-            // Keep audio_stems cache bounded at 512 MB across long 24/7 tray sessions.
-            prune_audio_stems_lru(&stems_root, &stems_dir, 512 * 1024 * 1024);
+        if result.is_ok() && before != fs::metadata(&stems_dir).and_then(|m| m.modified()).ok() {
+            // Avoid scanning every clip directory on a cache hit.
+            prune_audio_stems_lru(
+                &stems_root,
+                &stems_dir,
+                truongclips_media::ffmpeg::STEM_BUDGET,
+            );
         }
         result
     })
@@ -3500,6 +3520,7 @@ pub async fn replace_original_lossless_trim(
     tokio::task::spawn_blocking(move || {
         let st = app.state::<AppState>();
         if let Some(stems_dir) = clip_audio_stems_dir(&canonical_cache_dir(&st), &clip_id) {
+            truongclips_media::ffmpeg::discard_editor_input(&stems_dir);
             if fs::symlink_metadata(&stems_dir)
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
             {

@@ -818,6 +818,7 @@ pub fn run() {
             commands::delete_bookmark,
             commands::grab_frame,
             commands::prepare_audio_preview_tracks,
+            commands::cancel_audio_preview,
             commands::replace_original_lossless_trim,
             commands::list_export_jobs,
             commands::enqueue_and_run_export,

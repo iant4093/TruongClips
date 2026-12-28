@@ -204,7 +204,14 @@ export function useMultiTrackAudioPreview({
 
         if (ctx && node.gain) {
           if (Math.abs(finalGain - node.lastGain) > 1e-4) {
-            node.gain.gain.setTargetAtTime(finalGain, ctx.currentTime, 0.015);
+            // A new GainNode starts at unity. Silence a muted track before
+            // its first sample, including after a user seeks into a spot mute.
+            if (node.lastGain < 0 || muted) {
+              node.gain.gain.cancelScheduledValues(ctx.currentTime);
+              node.gain.gain.setValueAtTime(finalGain, ctx.currentTime);
+            } else {
+              node.gain.gain.setTargetAtTime(finalGain, ctx.currentTime, 0.015);
+            }
             node.lastGain = finalGain;
           }
         } else {
@@ -220,9 +227,17 @@ export function useMultiTrackAudioPreview({
 
     applyGainsRef.current = applyGains;
 
-    const syncAll = (forceSeek: boolean, shouldPlay: boolean) => {
-      if (disposed) return;
-      video.muted = true;
+    // HTMLMediaElement.paused stays false while the decoder is waiting.
+    // Follow the playback clock, including temporary gaps while seeking.
+    let running = false;
+    let blocked = false;
+    const playable = () =>
+      !video.paused &&
+      !video.ended &&
+      !video.seeking &&
+      video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
+    const syncAll = (forceSeek: boolean, only?: EventTarget | null) => {
+      if (disposed || blocked || !running || !playable()) return;
       const vTime = video.currentTime;
       const vDur = video.duration;
       const videoAtEnd = video.ended || (Number.isFinite(vDur) && vDur > 0 && vTime >= vDur - 0.02);
@@ -232,25 +247,8 @@ export function useMultiTrackAudioPreview({
       if (checkDrift) {
         lastDriftCheckMs = nowMs;
       }
-      if (shouldPlay && !videoAtEnd && ctx && ctx.state === 'suspended') {
-        void ctx
-          .resume()
-          .then(() => {
-            if (!disposed && ctx && ctx.state !== 'running') {
-              // WKWebView can refuse Web Audio resume outside a direct gesture; fall back to the
-              // video's baked track-0 mix so playback never goes silent.
-              video.muted = mixRef.current.masterMuted;
-              video.volume = mixRef.current.masterVolume;
-            }
-          })
-          .catch(() => {
-            if (!disposed) {
-              video.muted = mixRef.current.masterMuted;
-              video.volume = mixRef.current.masterVolume;
-            }
-          });
-      }
       for (const node of nodes) {
+        if (only && node.audio !== only) continue;
         const trk = getTrackSetting(node.trackIndex);
         const target = computeTargetTime(vTime, trk);
         const dur = node.audio.duration;
@@ -281,7 +279,7 @@ export function useMultiTrackAudioPreview({
           continue;
         }
         if (
-          (checkDrift || node.audio.ended || (shouldPlay && node.audio.paused)) &&
+          (checkDrift || node.audio.ended || node.audio.paused) &&
           node.audio.readyState >= 1 &&
           !node.audio.seeking
         ) {
@@ -295,9 +293,11 @@ export function useMultiTrackAudioPreview({
             }
           }
         }
-        if (shouldPlay && !node.audio.ended && node.audio.readyState >= 1) {
+        if (!node.audio.ended && node.audio.readyState >= 1) {
           if (node.audio.paused) {
-            void node.audio.play().catch(() => {});
+            void node.audio.play().catch((error) => {
+              if (error?.name !== 'AbortError' && running) onFailure();
+            });
           }
         } else if (!node.audio.paused) {
           node.audio.pause();
@@ -312,10 +312,11 @@ export function useMultiTrackAudioPreview({
         rafId = 0;
         pollTimerId = 0;
         if (disposed) return;
-        if (video.paused || video.ended) {
+        if (!playable()) {
+          pauseStems();
           return;
         }
-        syncAll(false, true);
+        syncAll(false);
         // Only drive frame-rate RAF when live sidechain ducking or spot-mutes need sub-50ms
         // precision; otherwise check drift smoothly every 160 ms without pegging 144-240 Hz displays.
         const needsHighRate =
@@ -341,54 +342,74 @@ export function useMultiTrackAudioPreview({
       }
     };
 
+    const pauseStems = () => {
+      running = false;
+      stopLoop();
+      for (const { audio } of nodes) {
+        if (!audio.paused) audio.pause();
+      }
+    };
+    const onFailure = () => {
+      if (disposed || blocked) return;
+      blocked = true;
+      pauseStems();
+      setActive(false);
+    };
+    const resumeContext = () => {
+      // Never substitute the unedited mix for a muted track.
+      if (ctx?.state === 'suspended') void ctx.resume().catch(onFailure);
+    };
     const onPlay = () => {
-      syncAll(true, true);
+      // Retry a rejected play once on the next gesture, never every frame.
+      if (blocked) {
+        blocked = false;
+        setActive(true);
+      }
+      resumeContext();
+    };
+    const onPlaying = () => {
+      if (blocked || !playable() || running) return;
+      running = true;
+      resumeContext();
+      syncAll(true);
       startLoop();
     };
-    const onPause = () => {
-      stopLoop();
-      syncAll(false, false);
+    const onRateChange = () => syncAll(false);
+    const onLoadedMeta = (event: Event) => syncAll(true, event.currentTarget);
+    const events = {
+      play: onPlay,
+      playing: onPlaying,
+      pause: pauseStems,
+      ended: pauseStems,
+      waiting: pauseStems,
+      seeking: pauseStems,
+      emptied: pauseStems,
+      error: pauseStems,
+      seeked: onPlaying,
+      ratechange: onRateChange,
     };
-    const onSeeked = () => {
-      syncAll(true, !video.paused && !video.ended);
-    };
-    const onRateChange = () => {
-      syncAll(false, !video.paused && !video.ended);
-    };
-    const onLoadedMeta = () => {
-      syncAll(true, !video.paused && !video.ended);
-    };
-
-    video.addEventListener('play', onPlay);
-    video.addEventListener('pause', onPause);
-    video.addEventListener('ended', onPause);
-    video.addEventListener('seeking', onSeeked);
-    video.addEventListener('seeked', onSeeked);
-    video.addEventListener('ratechange', onRateChange);
-
+    for (const [event, handler] of Object.entries(events)) {
+      video.addEventListener(event, handler);
+    }
     for (const node of nodes) {
       node.audio.addEventListener('loadedmetadata', onLoadedMeta);
+      node.audio.addEventListener('error', onFailure);
     }
 
     setActive(true);
     applyGains();
-    if (!video.paused && !video.ended) {
-      syncAll(true, true);
-      startLoop();
-    }
+    onPlaying();
 
     return () => {
       disposed = true;
       applyGainsRef.current = null;
       stopLoop();
-      video.removeEventListener('play', onPlay);
-      video.removeEventListener('pause', onPause);
-      video.removeEventListener('ended', onPause);
-      video.removeEventListener('seeking', onSeeked);
-      video.removeEventListener('seeked', onSeeked);
-      video.removeEventListener('ratechange', onRateChange);
+      for (const [event, handler] of Object.entries(events)) {
+        video.removeEventListener(event, handler);
+      }
       for (const node of nodes) {
         node.audio.removeEventListener('loadedmetadata', onLoadedMeta);
+        node.audio.removeEventListener('error', onFailure);
         node.audio.pause();
         node.audio.removeAttribute('src');
         node.audio.load();

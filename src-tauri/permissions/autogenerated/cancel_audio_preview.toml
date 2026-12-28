@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cancel-audio-preview"
+description = "Enables the cancel_audio_preview command without any pre-configured scope."
+commands.allow = ["cancel_audio_preview"]
+
+[[permission]]
+identifier = "deny-cancel-audio-preview"
+description = "Denies the cancel_audio_preview command without any pre-configured scope."
+commands.deny = ["cancel_audio_preview"]

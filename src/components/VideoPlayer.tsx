@@ -114,7 +114,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   stageStyle,
   pictureStyle,
   style,
-  poster,
   onLoadedMetadata,
   onLoadedData,
   onCanPlay,
@@ -148,13 +147,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
   const [idle, setIdle] = useState(false);
   const idleTimer = useRef(0);
-  const [frameReady, setFrameReady] = useState(false);
-
-  // Reset reveal gate and clear any previous clip's caption DOM text whenever `src` changes so
-  // the first playback frame can never flash a stale caption from a prior clip or seek position.
+  // Clear captions when the media changes, before the new frame is displayed.
   useEffect(() => {
-    const v = innerRef.current;
-    setFrameReady(Boolean(v && v.readyState >= 2));
     if (captionRef.current) {
       captionRef.current.textContent = '';
       captionRef.current.style.display = 'none';
@@ -488,15 +482,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         className={pictureStyle ? 'player-picture' : undefined}
         style={pictureStyle ?? { display: 'contents' }}
       >
-        {poster && !frameReady && (
-          <img
-            src={poster}
-            alt=""
-            aria-hidden="true"
-            className="player-poster"
-            style={pictureStyle ? style : undefined}
-          />
-        )}
         <video
           {...videoProps}
           ref={setRefs}
@@ -506,8 +491,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             height: '100%',
             objectFit: 'contain',
             display: 'block',
-            opacity: frameReady ? 1 : 0,
-            transition: 'opacity 120ms ease-out',
             ...style,
           }}
           onClick={togglePlay}
@@ -536,12 +519,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             onLoadedMetadata?.(e);
           }}
           onLoadedData={(e) => {
-            setFrameReady(true);
             drawProgress();
             onLoadedData?.(e);
           }}
           onCanPlay={(e) => {
-            setFrameReady(true);
             onCanPlay?.(e);
           }}
           onSeeked={(e) => {

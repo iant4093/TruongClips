@@ -487,7 +487,13 @@ mod tests {
                     None,
                 )
                 .unwrap();
-                remux_session(&session, &root.path().join("master.mp4"), None).unwrap();
+                remux_session(
+                    &session,
+                    &root.path().join("master.mp4"),
+                    None,
+                    &mut EditorInput::default(),
+                )
+                .unwrap();
                 let hashes = |input: &[&str]| {
                     let out = Command::new(&ff)
                         .current_dir(root.path())
@@ -684,7 +690,7 @@ mod native_tests {
         // Decode the content too. Monotonic timestamps alone cannot catch
         // audio shifted within packets or a primer counted twice.
         let published = root.path().join("recording.mp4");
-        remux_session(&path, &published, None).unwrap();
+        remux_session(&path, &published, None, &mut EditorInput::default()).unwrap();
         let replay = root.path().join("replay.mp4");
         let timing: String = durations
             .iter()

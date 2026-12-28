@@ -44,14 +44,13 @@ import {
   X,
 } from 'lucide-react';
 import * as api from '../lib/tauri';
-import { discordPreset, discordSize, hasExcludedSpeech } from '../lib/shareOptions';
+import { discordPreset, discordSize, hasExcludedSpeech, sourceAudio } from '../lib/shareOptions';
 import {
   copyPreparedFile,
   preparedFileChanged,
   type PreparedFile,
   useClipExport,
 } from '../lib/useClipExport';
-import { getCachedThumbnail, setCachedThumbnail, thumbCacheKey } from '../lib/thumbCache';
 import { useMultiTrackAudioPreview } from '../lib/audioPreview';
 import {
   CAPTION_FONTS,
@@ -234,6 +233,9 @@ function loadCollapsedSections(): Record<InspectorSectionKey, boolean> {
   }
 }
 
+const NO_STEMS: AudioPreviewStem[] = [];
+const NO_PEAKS: number[] = [];
+
 export const EditorView: React.FC = React.memo(function EditorView() {
   const {
     appInfo,
@@ -270,12 +272,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   const clipId = clip?.id ?? null;
   const clipDurationMs = clip?.duration_ms ?? 0;
   const clipTracksJson = clip?.tracks_json;
-  const clipCoverMs = clip?.cover_frame_ms ?? 0;
   const clipSizeBytes = clip?.file_size_bytes ?? 0;
-  const thumbKey = clipId ? thumbCacheKey(clipId, clipSizeBytes, clipCoverMs) : null;
-  const [clipThumb, setClipThumb] = useState<string | null>(() =>
-    thumbKey ? getCachedThumbnail(thumbKey) : null,
-  );
 
   const tracks = useMemo<ClipTrackMeta[]>(() => parseClipTracks(clipTracksJson), [clipTracksJson]);
 
@@ -289,11 +286,12 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   activeClipIdRef.current = clipId;
   const [currentMs, setCurrentMs] = useState(0);
   const [mediaDurationMs, setMediaDurationMs] = useState(0);
+  const [playbackRetry, setPlaybackRetry] = useState(0);
   const [mediaVersion, setMediaVersion] = useState(0);
   const [videoSuspended, setVideoSuspended] = useState(false);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const autoRetryCountRef = useRef(0);
-  const pendingResumeSecRef = useRef<number | null>(null);
+  const pendingResumeRef = useRef<{ clipId: string; seconds: number; play: boolean } | null>(null);
   const [abLoop, setAbLoop] = useState(false);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [edit, setEdit] = useState<ClipEditPayload>(() => defaultEdit(clipDurationMs, tracks));
@@ -343,8 +341,11 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     startedAt: number;
     elapsedSec: number;
   } | null>(null);
-  const [waveform, setWaveform] = useState<number[]>([]);
-  const [audioStems, setAudioStems] = useState<AudioPreviewStem[]>([]);
+  const [audioPreview, setAudioPreview] = useState<{
+    key: string;
+    peaks: number[];
+    stems: AudioPreviewStem[] | null;
+  } | null>(null);
   const [exportPreset, setExportPreset] = useState<ExportPreset>('original_quality');
   const [editingClipTitle, setEditingClipTitle] = useState(false);
   const [clipTitleDraft, setClipTitleDraft] = useState('');
@@ -491,6 +492,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   // Tracks which clipId has finished loading from SQLite and committed to React state,
   // so auto-save / unmount flush can never overwrite DB rows with pre-hydration empty defaults.
   const [hydratedClipId, setHydratedClipId] = useState<string | null>(null);
+  const [unreadableEdit, setUnreadableEdit] = useState<string | null>(null);
   const hydratedClipIdRef = useRef<string | null>(null);
   hydratedClipIdRef.current = hydratedClipId;
   const ready = hydratedClipId === clipId;
@@ -509,7 +511,8 @@ export const EditorView: React.FC = React.memo(function EditorView() {
   // Reset auto-retry budget when switching to a different clip
   useEffect(() => {
     autoRetryCountRef.current = 0;
-    pendingResumeSecRef.current = null;
+    pendingResumeRef.current = null;
+    setIsPlaying(false);
     setEditingClipTitle(false);
   }, [clipId]);
 
@@ -654,101 +657,99 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     return () => window.clearInterval(id);
   }, [busyAction]);
 
-  // Resolve cached poster thumbnail synchronously if already loaded in LibraryView, or fetch once
-  // so opening a clip paints an instant frame instead of flashing while <video> decodes.
+  // A retry replaces only the video element. It must not reload the user's
+  // draft, lose pending edits or start another scan of a large file.
+  const mediaKey = JSON.stringify([
+    clipId,
+    clip?.file_path,
+    clipSizeBytes,
+    clipDurationMs,
+    mediaVersion,
+  ]);
+  const videoMountKey = mediaKey + '-' + playbackRetry;
+  const single = tracks.length === 1 ? edit.tracks[0] : undefined;
+  // Plain single-track clips use the video clock. Only build their mixer
+  // input when native volume and mute cannot represent the requested edit.
+  const mixSingle =
+    !!single && (single.volume > 1 || !!single.sync_offset_ms || single.spot_mutes.length > 0);
+  const previewKey = mediaKey + (mixSingle ? '-single' : '');
+  const preview = audioPreview?.key === previewKey ? audioPreview : null;
+  const waitForEdit = tracks.length === 1 && !ready;
+  // A failed probe is recorded as zero duration and an empty track list.
+  // Give the backend another chance to resolve it while the player opens.
+  const unknownAudio =
+    !tracks.length && (!clipDurationMs || !/^\s*\[\s*\]\s*$/.test(clipTracksJson ?? ''));
   useEffect(() => {
-    if (!clipId || !thumbKey) {
-      setClipThumb(null);
+    if (
+      !clipId ||
+      waitForEdit ||
+      (!tracks.length && !unknownAudio) ||
+      !api.isTauriRuntime() ||
+      videoSuspended
+    )
       return;
-    }
-    const cached = getCachedThumbnail(thumbKey);
-    setClipThumb(cached);
-    if (cached || !api.isTauriRuntime()) return;
+    const requestId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     let cancelled = false;
-    void api
-      .clipThumbnail(clipId)
-      .then((path) => {
-        if (path) setCachedThumbnail(thumbKey, path);
-        if (!cancelled) setClipThumb(path);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [clipId, thumbKey]);
-
-  // Use one pass through the file for waveform bars and all audio stems.
-  useEffect(() => {
-    let cancelled = false;
-    setAudioStems([]);
-    setWaveform([]);
-    if (!clipId || !tracks.length || !api.isTauriRuntime()) return;
-    // Skip a superseded render (including StrictMode's first mount).
+    let pending = false;
     queueMicrotask(() => {
       if (cancelled) return;
+      pending = true;
       void api
-        .prepareAudioPreviewTracks(clipId, (peaks) => {
-          if (!cancelled) setWaveform(peaks);
-        })
+        .prepareAudioPreviewTracks(
+          clipId,
+          (peaks) => {
+            if (!cancelled) {
+              setAudioPreview((prev) => ({
+                key: previewKey,
+                peaks,
+                stems: prev?.key === previewKey ? prev.stems : null,
+              }));
+            }
+          },
+          requestId,
+          mixSingle,
+        )
+        .catch(() => [])
         .then((stems) => {
-          if (!cancelled) setAudioStems(stems);
-        })
-        .catch(() => {
-          if (!cancelled) setAudioStems([]);
+          pending = false;
+          if (!cancelled) {
+            setAudioPreview((prev) => ({
+              key: previewKey,
+              peaks: prev?.key === previewKey ? prev.peaks : [],
+              stems,
+            }));
+          }
         });
     });
     return () => {
       cancelled = true;
+      if (pending) void api.cancelAudioPreview(requestId).catch(() => {});
     };
-  }, [clipId, clipSizeBytes, clipDurationMs, mediaVersion, tracks.length]);
+  }, [clipId, previewKey, tracks.length, unknownAudio, videoSuspended, mixSingle, waitForEdit]);
 
-  const videoMountKey = `${clipId ?? 'none'}-${clipSizeBytes}-${clipDurationMs}-${mediaVersion}`;
-  const { active: multiTrackPreviewActive } = useMultiTrackAudioPreview({
+  const sound = sourceAudio(edit, tracks);
+  const needsMixer = ready && (tracks.length > 1 || mixSingle) && sound === null;
+  const { active: mixerReady } = useMultiTrackAudioPreview({
     videoRef,
-    stems: audioStems,
+    stems: preview?.stems ?? NO_STEMS,
     tracks: edit.tracks,
     ducking: edit.ducking,
     masterVolume: playerVolume,
     masterMuted: playerMuted,
     mountKey: videoMountKey,
-    suspended: videoSuspended,
+    suspended: !needsMixer || videoSuspended,
   });
 
-  // For single-track clips (or while multi-track stems load), sync track mute/volume/spot-mutes
-  // combined with master preview volume directly to the <video> element.
-  useEffect(() => {
-    const v = videoRef.current;
-    if (!v || multiTrackPreviewActive) return;
-    if (edit.tracks.length === 0) {
-      v.muted = playerMuted;
-      v.volume = Math.min(1, Math.max(0, playerVolume));
-      return;
-    }
-    const active = edit.tracks.filter((t) => !t.muted);
-    if (active.length === 0 || playerMuted) {
-      v.muted = true;
-    } else {
-      const inSpotMute = active.every((t) =>
-        t.spot_mutes.some((m) => currentMs >= m.start_ms && currentMs <= m.end_ms),
-      );
-      if (inSpotMute) {
-        v.muted = true;
-      } else {
-        v.muted = false;
-        const avgVol = active.reduce((acc, t) => acc + t.volume, 0) / active.length;
-        v.volume = Math.min(1, Math.max(0, avgVol * playerVolume));
-      }
-    }
-  }, [
-    edit.tracks,
-    playerMuted,
-    playerVolume,
-    currentMs,
-    multiTrackPreviewActive,
-    videoSuspended,
-    clipId,
-    mediaVersion,
-  ]);
+  // Never play an unedited microphone or voice chat while the saved mix is
+  // loading. The embedded mix has its own synchronized playback clock.
+  const silent = !ready || needsMixer || (sound === 'silent' && !unknownAudio) || playerMuted;
+  const gain = Math.min(1, Math.max(0, (single?.volume ?? 1) * playerVolume));
+  React.useLayoutEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = silent;
+    video.volume = gain;
+  }, [videoMountKey, videoSuspended, silent, gain]);
 
   // Load SQLite metadata keyed ONLY on clipId + mediaVersion (never wiped on unrelated library refresh)
   useEffect(() => {
@@ -761,6 +762,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     setAdjusting(false);
     setRatio(0);
     setHydratedClipId(null);
+    setUnreadableEdit(null);
     setSaveStatus('saved');
     setEdit(base);
     savedEditJsonRef.current = JSON.stringify(base);
@@ -787,26 +789,21 @@ export const EditorView: React.FC = React.memo(function EditorView() {
       api.getTranscript(clipId).catch(() => undefined),
     ]).then(([savedEdit, bms, tr]) => {
       if (cancelled) return;
-      // Never flash a saved hidden layer while loading, or expose it if
-      // reading the user's prior visibility preference fails.
-      let recovered = savedEdit !== undefined;
+      // A missing or malformed edit can hide mutes, cuts or the camera's
+      // visibility. Keep the draft unhydrated until it can be read safely.
+      if (savedEdit === undefined) {
+        setUnreadableEdit(clipId);
+        return;
+      }
       if (savedEdit) {
         try {
-          const loadedEdit = restoreEdit(savedEdit, parsedTracks, base);
+          const loadedEdit = restoreEdit(savedEdit, parsedTracks, base, true);
           savedEditJsonRef.current = JSON.stringify(loadedEdit);
           setEdit(loadedEdit);
         } catch {
-          recovered = false;
+          setUnreadableEdit(clipId);
+          return;
         }
-      }
-      if (!recovered && base.facecam) {
-        const clean = { ...base, facecam: { ...base.facecam, visible: false } };
-        savedEditJsonRef.current = JSON.stringify(clean);
-        setEdit(clean);
-        pushToast(
-          'info',
-          'Could not load the saved edit. Facecam will stay hidden until you turn it on.',
-        );
       }
       setBookmarks(Array.isArray(bms) ? bms : []);
       if (tr === undefined) setCaptionReadError(true);
@@ -1089,6 +1086,27 @@ export const EditorView: React.FC = React.memo(function EditorView() {
             onClick={() => setActiveView('library')}
           >
             Back to Clips
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (unreadableEdit === clip.id) {
+    return (
+      <div className="empty-state" role="alert">
+        <div className="empty-state-title">Couldn’t load your edits</div>
+        <div className="empty-state-description">Your saved changes are still in place.</div>
+        <div className="row" style={{ marginTop: 14, gap: 8 }}>
+          <button type="button" className="button" onClick={() => setActiveView('library')}>
+            Back to Clips
+          </button>
+          <button
+            type="button"
+            className="button button-primary"
+            onClick={() => setMediaVersion((v) => v + 1)}
+          >
+            Retry
           </button>
         </div>
       </div>
@@ -1541,9 +1559,13 @@ export const EditorView: React.FC = React.memo(function EditorView() {
             style={{ marginTop: 12 }}
             onClick={() => {
               autoRetryCountRef.current = 0;
-              pendingResumeSecRef.current = currentMs / 1000;
+              pendingResumeRef.current = {
+                clipId: clip.id,
+                seconds: currentMs / 1000,
+                play: false,
+              };
               setPlaybackError(null);
-              setMediaVersion((v) => v + 1);
+              setPlaybackRetry((v) => v + 1);
             }}
           >
             <RotateCcw size={13} /> Retry Playback
@@ -1599,10 +1621,6 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     setPlayerVolume(nextVol);
     savePreviewMuted(nextMuted);
     savePreviewVolume(nextVol);
-    if (!multiTrackPreviewActive && videoRef.current) {
-      videoRef.current.muted = nextMuted;
-      videoRef.current.volume = nextVol;
-    }
   };
 
   const handleMasterChangeVolume = (next: number) => {
@@ -1612,10 +1630,6 @@ export const EditorView: React.FC = React.memo(function EditorView() {
     setPlayerMuted(nextMuted);
     savePreviewVolume(clamped);
     savePreviewMuted(nextMuted);
-    if (!multiTrackPreviewActive && videoRef.current) {
-      videoRef.current.volume = clamped;
-      videoRef.current.muted = nextMuted;
-    }
   };
 
   const exportPresetSummary: Record<ExportPreset, string> = {
@@ -1873,8 +1887,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                   externalVolume={playerVolume}
                   onExternalToggleMute={handleMasterToggleMute}
                   onExternalChangeVolume={handleMasterChangeVolume}
-                  src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}`}
-                  poster={clipThumb ? api.toAssetUrl(clipThumb) : undefined}
+                  src={`${api.toAssetUrl(clip.file_path)}?v=${clip.file_size_bytes}-${clip.duration_ms}-${mediaVersion}-${playbackRetry}`}
                   preload="auto"
                   captions={captions}
                   captionFont={activeFontId}
@@ -1889,11 +1902,22 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                     if (Number.isFinite(dur) && dur > 0) {
                       setMediaDurationMs(Math.round(dur * 1000));
                     }
-                    if (pendingResumeSecRef.current !== null) {
-                      const resume = pendingResumeSecRef.current;
-                      pendingResumeSecRef.current = null;
-                      if (Number.isFinite(dur) && dur > 0 && resume > 0 && resume < dur) {
-                        e.currentTarget.currentTime = resume;
+                    const resume = pendingResumeRef.current;
+                    pendingResumeRef.current = null;
+                    if (resume?.clipId === clip.id) {
+                      if (
+                        Number.isFinite(dur) &&
+                        dur > 0 &&
+                        resume.seconds > 0 &&
+                        resume.seconds < dur
+                      ) {
+                        e.currentTarget.currentTime = resume.seconds;
+                      }
+                      if (resume.play) {
+                        const video = e.currentTarget;
+                        void video.play().catch(() => {
+                          if (videoRef.current === video) setIsPlaying(false);
+                        });
                       }
                     }
                   }}
@@ -1905,10 +1929,15 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                   onError={(e) => {
                     const code = e.currentTarget.error?.code;
                     if (code === 1) return;
+                    setIsPlaying(false);
                     if ((code === 2 || code === 3) && autoRetryCountRef.current < 1) {
                       autoRetryCountRef.current += 1;
-                      pendingResumeSecRef.current = e.currentTarget.currentTime || currentMs / 1000;
-                      setMediaVersion((v) => v + 1);
+                      pendingResumeRef.current = {
+                        clipId: clip.id,
+                        seconds: e.currentTarget.currentTime || currentMs / 1000,
+                        play: isPlaying || !e.currentTarget.paused,
+                      };
+                      setPlaybackRetry((v) => v + 1);
                       return;
                     }
                     setPlaybackError(
@@ -1946,7 +1975,7 @@ export const EditorView: React.FC = React.memo(function EditorView() {
                 trimEndUnbounded={trimEndUnbounded}
                 middleCuts={edit.middle_cuts}
                 bookmarks={bookmarks}
-                waveform={waveform}
+                waveform={preview?.peaks ?? NO_PEAKS}
                 abLoop={abLoop}
                 isPlaying={isPlaying}
                 muted={playerMuted}
@@ -2020,9 +2049,16 @@ export const EditorView: React.FC = React.memo(function EditorView() {
             </div>
             {!collapsedSections.audio && (
               <div id="inspector-section-audio" className="card-body stack-md">
+                {needsMixer && !mixerReady && (
+                  <div className="muted" role="status">
+                    {preview?.stems
+                      ? 'Audio tracks unavailable. Reopen the clip to retry.'
+                      : 'Preparing audio tracks…'}
+                  </div>
+                )}
                 {tracks.length === 0 && (
                   <div className="audio-track-card muted" style={{ fontSize: 12 }}>
-                    No sound in this clip.
+                    {unknownAudio ? 'Audio track details unavailable.' : 'No sound in this clip.'}
                   </div>
                 )}
 

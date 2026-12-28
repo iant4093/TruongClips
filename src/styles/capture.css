@@ -212,11 +212,35 @@
   .share-option .segmented-control { flex-wrap: wrap; }
 }
 
-.settings-view [id^='settings-'] {scroll-margin-top:54px}
+.content-viewport:has(> .settings-layout) {
+  overflow: hidden;
+  padding: 0;
+  scrollbar-gutter: auto;
+}
+.settings-layout {
+  display: grid;
+  height: 100%;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+}
+.settings-bar, .settings-scroll {
+  overflow: hidden;
+  padding: 0 28px;
+  scrollbar-gutter: stable;
+}
+.settings-bar .view-header {
+  display: block;
+  padding-top: 20px;
+  margin-bottom: 0;
+}
+.settings-scroll { overflow-y: auto; padding-bottom: 24px; scroll-padding-top: 12px; }
 .settings-sections {
   display:flex;gap:4px;align-items:center;flex-wrap:wrap;
-  position:sticky;top:0;z-index:19;background:var(--surface-main);padding:6px 0 9px;
+  padding:10px 0;
   border-bottom:1px solid var(--border);
+}
+@media (max-width: 1000px) {
+  .settings-bar, .settings-scroll { padding-inline: 16px; }
 }
 .settings-sections button {font:inherit;font-size:12px;padding:6px 12px;border-radius:6px;cursor:pointer;color:var(--text-muted);background:none;border:0}
 .settings-sections button:is(:hover,[aria-current]) {background:var(--n-2c,#2c2c2c);color:var(--text-primary)}

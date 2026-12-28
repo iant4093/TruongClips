@@ -3,6 +3,8 @@
 //! into crash-safe rolling `.mkv` segments with automatic encoder fallback and watchdog recovery.
 
 use crate::audio_feed::{AudioAnchor, AudioFeeds, MediaClock};
+mod editor_input;
+pub(crate) use editor_input::EditorInput;
 mod metrics;
 #[cfg(windows)]
 mod ring_cache;
@@ -1899,6 +1901,7 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         2.0,
         cancel,
         None,
+        &mut EditorInput::default(),
     )
 }
 
@@ -1906,7 +1909,7 @@ pub fn remux_staged_segments_to_mp4_with_codec(
 /// end right at the user's chosen cutoff (`phrase_ended_at + wake_word_post_secs`) instead of
 /// including 1–3 seconds of segment-boundary rollover past the phrase.
 #[allow(clippy::too_many_arguments)]
-pub fn remux_staged_segments_to_mp4_with_tail_trim(
+pub(crate) fn remux_staged_segments_to_mp4_with_tail_trim(
     stage_dir: &Path,
     segments: &[PathBuf],
     dest_mp4: &Path,
@@ -1916,6 +1919,7 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     percent: Option<Arc<AtomicU8>>,
+    editor_input: &mut EditorInput,
 ) -> Result<usize, String> {
     remux_staged_segments_internal(
         stage_dir,
@@ -1928,6 +1932,7 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
         fallback_segment_secs,
         cancel,
         percent,
+        editor_input,
     )
 }
 
@@ -1951,6 +1956,7 @@ pub fn remux_preview_segments_to_mp4(
         2.0,
         cancel,
         None,
+        &mut EditorInput::default(),
     )
 }
 
@@ -1984,6 +1990,7 @@ fn remux_staged_segments_internal(
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     percent: Option<Arc<AtomicU8>>,
+    editor_input: &mut EditorInput,
 ) -> Result<usize, String> {
     let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
     if segments.is_empty() {
@@ -2106,18 +2113,24 @@ fn remux_staged_segments_internal(
     let timeout = Duration::from_secs(30 * 60);
     // Short saves don't need a progress pipe. Longer saves publish only a
     // byte of measured progress and keep the same overall timeout.
-    if let Some(percent) = percent.filter(|_| length >= 120.0) {
-        let progress = Arc::new(move |ms: u64| {
-            percent.store(
-                ((ms as f64 / (10.0 * length)) as u8).min(99),
-                Ordering::Relaxed,
-            );
-        });
-        truongclips_media::ffmpeg::run_replay_with_progress(&args, timeout, cancel, progress)
-    } else {
-        truongclips_media::ffmpeg::run_ffmpeg_background(&args, timeout, cancel)
-    }
-    .map_err(|e| e.to_string())?;
+    editor_input
+        .run(&args, cancel, |output| {
+            if let Some(percent) = percent.as_ref().filter(|_| length >= 120.0) {
+                let percent = Arc::clone(percent);
+                let progress = Arc::new(move |ms: u64| {
+                    percent.store(
+                        ((ms as f64 / (10.0 * length)) as u8).min(99),
+                        Ordering::Relaxed,
+                    );
+                });
+                truongclips_media::ffmpeg::run_replay_with_progress(
+                    output, timeout, cancel, progress,
+                )
+            } else {
+                truongclips_media::ffmpeg::run_ffmpeg_background(output, timeout, cancel)
+            }
+        })
+        .map_err(|e| e.to_string())?;
     commit_temp_mp4(&tmp_mp4, dest_mp4)?;
     tmp_guard.disarm();
     Ok(segments.len())
@@ -2127,6 +2140,7 @@ fn remux_session(
     temp_mkv: &Path,
     tmp_mp4: &Path,
     cancel: Option<&AtomicBool>,
+    editor_input: &mut EditorInput,
 ) -> Result<(), String> {
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -2149,7 +2163,14 @@ fn remux_session(
         "+faststart".into(),
         tmp_mp4.to_string_lossy().into_owned(),
     ]);
-    truongclips_media::ffmpeg::run_ffmpeg_background(&args, Duration::from_secs(30 * 60), cancel)
+    editor_input
+        .run(&args, cancel, |output| {
+            truongclips_media::ffmpeg::run_ffmpeg_background(
+                output,
+                Duration::from_secs(30 * 60),
+                cancel,
+            )
+        })
         .map_err(|e| e.to_string())?;
 
     Ok(())
@@ -2187,7 +2208,7 @@ pub(crate) fn recover_interrupted_session(
         .tempfile_in(dest.parent().ok_or("Missing session folder")?)
         .map_err(|e| e.to_string())?
         .into_temp_path();
-    remux_session(source, &tmp, Some(cancel))?;
+    remux_session(source, &tmp, Some(cancel), &mut EditorInput::default())?;
     let out =
         truongclips_media::probe_clip_cancellable(&tmp, Some(cancel)).map_err(|e| e.to_string())?;
     let after = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
@@ -2208,11 +2229,12 @@ pub(crate) fn recover_interrupted_session(
     tmp.persist_noclobber(dest).map_err(|e| e.to_string())
 }
 
-pub fn salvage_session_mkv(
+fn salvage_session_mkv(
     temp_mkv: PathBuf,
     dest_mp4: PathBuf,
     game_name: String,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    editor_input: &mut EditorInput,
 ) -> Result<Option<(PathBuf, String)>, String> {
     if temp_mkv.is_file() && fs::metadata(&temp_mkv).is_ok_and(|m| m.len() > 1024) {
         if let Some(parent) = dest_mp4.parent() {
@@ -2220,7 +2242,7 @@ pub fn salvage_session_mkv(
         }
         let tmp_mp4 = make_sibling_temp_mp4(&dest_mp4);
         let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
-        remux_session(&temp_mkv, &tmp_mp4, cancel)?;
+        remux_session(&temp_mkv, &tmp_mp4, cancel, editor_input)?;
         commit_temp_mp4(&tmp_mp4, &dest_mp4)?;
         tmp_guard.disarm();
         let _ = fs::remove_file(&temp_mkv);
@@ -2231,11 +2253,19 @@ pub fn salvage_session_mkv(
 }
 
 pub fn finalize_session_recording(
+    session: (CaptureChild, PathBuf, PathBuf, String),
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    finalize_session_with_preview(session, cancel, &mut EditorInput::default())
+}
+
+pub(crate) fn finalize_session_with_preview(
     (mut child, temp_mkv, dest_mp4, game_name): (CaptureChild, PathBuf, PathBuf, String),
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    cancel: Option<&AtomicBool>,
+    editor_input: &mut EditorInput,
 ) -> Result<Option<(PathBuf, String)>, String> {
     graceful_stop_ffmpeg(&mut child);
-    salvage_session_mkv(temp_mkv, dest_mp4, game_name, cancel)
+    salvage_session_mkv(temp_mkv, dest_mp4, game_name, cancel, editor_input)
 }
 
 fn graceful_stop_ffmpeg(worker: &mut CaptureChild) {
@@ -3918,6 +3948,7 @@ mod tests {
             2.0,
             None,
             None,
+            &mut EditorInput::default(),
         )
         .unwrap();
         let probe = Command::new(locate_binary("ffprobe").expect("ffprobe"))
@@ -3951,6 +3982,7 @@ mod tests {
         );
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         let short = dir.join("short.mp4");
+        let mut editor_input = EditorInput::new(&dir);
         remux_staged_segments_to_mp4_with_tail_trim(
             &stage,
             &staged,
@@ -3961,8 +3993,36 @@ mod tests {
             2.0,
             None,
             None,
+            &mut editor_input,
         )
         .unwrap();
+        let summary = truongclips_media::probe_clip(&short).unwrap();
+        let stems = &summary.tracks[1..];
+        let target = dir.join("previews/audio_stems/mixer");
+        editor_input.publish_test(&short, &target, summary.duration_ms);
+        let preview = |target: &Path| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tracks = truongclips_media::prepare_editor_audio(
+                &short,
+                stems,
+                target,
+                summary.duration_ms,
+                None,
+                move |v| tx.send(v).unwrap(),
+            )
+            .unwrap();
+            let chunks = rx.into_iter().collect::<Vec<_>>();
+            let tracks = tracks
+                .into_iter()
+                .map(|t| fs::read(t.file_path).unwrap())
+                .collect::<Vec<_>>();
+            (chunks, tracks)
+        };
+        let (fast, audio) = preview(&target);
+        let (cold, original) = preview(&dir.join("direct"));
+        assert_eq!(fast.len(), 1);
+        assert_eq!(fast.last(), cold.last());
+        assert!(audio == original, "cached replay mix changed audio samples");
         let probe = Command::new(locate_binary("ffprobe").unwrap())
             .args([
                 "-v",

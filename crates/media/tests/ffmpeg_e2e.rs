@@ -83,6 +83,74 @@ fn waveform_first_paint_and_reopen() {
         assert!(bars.iter().any(|v| *v > 0.0));
         eprintln!("Cached {warm}, first bars {first:?}, all bars and mixer {elapsed:?}");
     }
+
+    // An interrupted or corrupt cache write must leave the original usable.
+    let root = dir.path().join("audio_stems");
+    fs::create_dir(&root).unwrap();
+    let stage = root.join("mux-failed.tmp");
+    let target = root.join("example");
+    fs::write(&stage, vec![0; 2048]).unwrap();
+    truongclips_media::ffmpeg::cache_editor_input(&stage, &target, &src, info.duration_ms);
+    assert!(!stage.exists());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stems = truongclips_media::prepare_editor_audio(
+        &src,
+        &info.tracks[1..],
+        &target,
+        info.duration_ms,
+        None,
+        move |bars| tx.send(bars).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stems.len(), 4);
+    assert_eq!(rx.into_iter().last().unwrap(), expected);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[test]
+fn audio_only_cache_requires_the_same_origin_as_the_primary_mp4() {
+    if locate_binary("ffmpeg").is_none() || locate_binary("ffprobe").is_none() {
+        return;
+    }
+    let tmp = tempdir().unwrap();
+    for (delay, aligned) in [("0", true), ("0.05", false), ("0.25", false)] {
+        let file = tmp.path().join(format!("{delay}.mp4"));
+        let args = [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x64:r=30:d=1",
+            "-itsoffset",
+            delay,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=0.75:r=48000",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+            "-avoid_negative_ts",
+            "make_zero",
+            file.to_str().unwrap(),
+        ];
+        run_ffmpeg(&args.map(str::to_owned)).unwrap();
+        assert_eq!(
+            probe_clip(&file).unwrap().audio_starts_at_origin,
+            aligned,
+            "delay {delay}"
+        );
+    }
 }
 
 #[test]

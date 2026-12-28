@@ -105,6 +105,7 @@ impl Drop for ExportRequest {
 pub struct AppState {
     pub exports: ExportRequests,
     pub captions: ExportRequests,
+    pub audio_previews: ExportRequests,
     data_dir: PathBuf,
     cache_dir: PathBuf,
     home_dir: PathBuf,
@@ -461,10 +462,12 @@ impl AppState {
             daemon_start_lock: tokio::sync::Mutex::new(()),
             exports: ExportRequests::default(),
             captions: ExportRequests::default(),
+            audio_previews: ExportRequests::default(),
             active_clip_ops: Arc::new(Mutex::new(HashSet::new())),
             active_model_downloads: Arc::new(Mutex::new(HashSet::new())),
             active_bg_ops: Arc::new(Mutex::new(0)),
-            stem_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            // Only one editor owns the disk reader, even during rapid clip switches.
+            stem_sem: Arc::new(tokio::sync::Semaphore::new(1)),
             update_lock: Arc::new(AtomicBool::new(false)),
             quiescing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -608,6 +611,7 @@ impl UpdaterAppState for AppState {
         );
         self.exports.cancel_all();
         self.captions.cancel_all();
+        self.audio_previews.cancel_all();
         guard
     }
 
@@ -616,6 +620,7 @@ impl UpdaterAppState for AppState {
         self.cancel_flag.store(true, Ordering::SeqCst);
         self.exports.cancel_all();
         self.captions.cancel_all();
+        self.audio_previews.cancel_all();
     }
 
     fn cancel_all_and_wait(&self, timeout: std::time::Duration) -> bool {

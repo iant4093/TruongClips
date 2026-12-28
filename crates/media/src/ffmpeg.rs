@@ -17,7 +17,7 @@ use truongclips_core::{
     ClipTrackMeta, CropPreset, EncoderBackend, ExportPreset, TimeRangeMs, VideoCodec,
     MIX_TRACK_NAME,
 };
-pub use waveform::prepare_editor_audio;
+pub use waveform::{cache_editor_input, discard_editor_input, prepare_editor_audio, STEM_BUDGET};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -370,6 +370,10 @@ pub struct ProbedClipInfo {
     pub is_hdr: bool,
     pub file_size_bytes: i64,
     pub tracks: Vec<ClipTrackMeta>,
+    /// An audio-only remux may use the same time origin only when an
+    /// audio stream begins with the original file.
+    #[serde(skip)]
+    pub audio_starts_at_origin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2235,7 +2239,20 @@ fn prepare_stems(
         let res = if let Some(wave) = waveform.filter(|w| !w.ready) {
             wave.extract(input_path, &args, cancel)
         } else {
-            run_ffmpeg_cancellable(&args, Duration::from_secs(60), cancel)
+            // An advanced mix can request a stem after the waveform is cached.
+            if input_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+                && large_preview_input(input_path)
+            {
+                args.extend(DISCARD_VIDEO_PACKETS.map(String::from));
+            }
+            run_ffmpeg_background(&args, Duration::from_secs(60), cancel)
+        };
+        let res = if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            Err(MediaError::Cancelled)
+        } else {
+            res
         };
         if let Err(err) = res {
             for (_, tmp_path, _) in &missing {
@@ -2269,7 +2286,7 @@ fn prepare_stems(
                     ]);
                 }
                 if let Err(fb_err) =
-                    run_ffmpeg_cancellable(&fb_args, Duration::from_secs(90), cancel)
+                    run_ffmpeg_background(&fb_args, Duration::from_secs(90), cancel)
                 {
                     for (_, tmp_path, _) in &missing {
                         let _ = fs::remove_file(tmp_path);
@@ -2606,6 +2623,15 @@ fn probe_clip_with_sig_cancellable(
     let mut audio_idx = 0u32;
 
     let mut max_stream_dur = 0.0f64;
+    let start_time = |entry: &serde_json::Value| {
+        entry["start_time"]
+            .as_str()?
+            .parse::<f64>()
+            .ok()
+            .filter(|t| t.is_finite())
+    };
+    let origin = start_time(&val["format"]);
+    let mut audio_starts_at_origin = false;
     if let Some(streams) = val["streams"].as_array() {
         for s in streams {
             let stream_dur = s["duration"]
@@ -2694,6 +2720,9 @@ fn probe_clip_with_sig_cancellable(
                             AudioTrackRole::SystemOther => "System Audio".into(),
                             AudioTrackRole::Mix => "All Audio".into(),
                         });
+                    audio_starts_at_origin |= origin
+                        .zip(start_time(s))
+                        .is_some_and(|(file, audio)| (audio - file).abs() < 0.000_001);
                     let raw_audio_codec = s["codec_name"].as_str().unwrap_or("").to_string();
                     let audio_codec = if raw_audio_codec == "opus" {
                         AudioCodec::Opus
@@ -2734,6 +2763,7 @@ fn probe_clip_with_sig_cancellable(
             is_hdr,
             file_size_bytes,
             tracks,
+            audio_starts_at_origin,
         },
         StitchStreamSig {
             coded_width,
@@ -3002,6 +3032,12 @@ pub fn extract_waveform_peaks_cancellable(
     waveform_pass(input_path, track_index, bucket_count, cancel, &[], None)
 }
 
+const DISCARD_VIDEO_PACKETS: [&str; 7] = ["-map", "0:v:0?", "-c:v", "copy", "-f", "null", "-"];
+
+fn large_preview_input(input: &Path) -> bool {
+    fs::metadata(input).is_ok_and(|f| f.len() > 32 * 1024 * 1024)
+}
+
 fn waveform_pass(
     input_path: &Path,
     track_index: u32,
@@ -3011,16 +3047,13 @@ fn waveform_pass(
     mut progress: Option<waveform::Progress>,
 ) -> Result<Vec<f32>, MediaError> {
     if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
-        return Err(MediaError::CommandFailed {
-            status: -1,
-            stderr: "Waveform extraction cancelled".into(),
-        });
+        return Err(MediaError::Cancelled);
     }
     let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
     let buckets = bucket_count.clamp(16, 1024);
 
-    let mut cmd = hidden_command(&ffmpeg);
-    // One audio-only demux for the timeline and mixer, even on the first
+    let mut cmd = build_background_command(&ffmpeg, &[]);
+    // One demux for the timeline and mixer, even on the first
     // open. Avoid creating a thread pool for each FFmpeg filter output.
     cmd.args(["-nostdin", "-filter_threads", "1", "-threads", "1"]);
     // Our MP4s describe the audio streams in their headers. Skip decoding
@@ -3034,6 +3067,14 @@ fn waveform_pass(
         cmd.args(["-v", "error", "-nostats", "-i"]).arg(input_path);
     } else {
         cmd.args(stem_args);
+    }
+    // On a cold, interleaved recording, seeking over every video packet
+    // starves the player of disk bandwidth. Read in file order so the OS
+    // can serve the player's next range from its read-ahead cache. The null
+    // muxer discards compressed packets without decoding or writing video.
+    // Keep the normal probe/retry path for unusual MP4s.
+    if retry.is_some() && large_preview_input(input_path) {
+        cmd.args(DISCARD_VIDEO_PACKETS);
     }
     cmd.args([
         "-map",
@@ -3184,10 +3225,7 @@ fn waveform_pass(
         .unwrap_or_default();
 
     if cancelled {
-        return Err(MediaError::CommandFailed {
-            status: -1,
-            stderr: "Waveform extraction cancelled".into(),
-        });
+        return Err(MediaError::Cancelled);
     }
     if timed_out {
         return Err(MediaError::TimedOut(timeout.as_secs()));

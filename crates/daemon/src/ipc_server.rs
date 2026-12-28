@@ -1,4 +1,3 @@
-use crate::capture_engine::CaptureChild;
 use crate::capture_engine::{
     finalize_session_recording, probe_capture_devices, recover_interrupted_session,
     remux_preview_segments_to_mp4, remux_staged_segments_to_mp4_with_tail_trim,
@@ -6,6 +5,7 @@ use crate::capture_engine::{
     stage_remux_segments_with_timing, stop_child_blocking, Delivery, DetachedRingChild,
     LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
+use crate::capture_engine::{finalize_session_with_preview, CaptureChild, EditorInput};
 use crate::facecam::{Facecam, Window as CameraWindow};
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
@@ -220,6 +220,7 @@ fn sweep_stale_daemon_temps(cache_dir: &std::path::Path) {
     for (sub, prefix, suffix) in [
         ("live_snapshots", "live_buffer_latest.tmp.", ".mp4"),
         ("voice_work", "wake_", ".wav"),
+        ("previews/audio_stems", "mux-", ".tmp"),
     ] {
         let dir = cache_dir.join(sub);
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1046,6 +1047,8 @@ fn index_with_options(
     Ok(row)
 }
 
+/// Return a preview cache target only for a newly indexed clip whose
+/// original and audio-only muxes can safely share the same timeline.
 #[allow(clippy::too_many_arguments)]
 fn index_saved_clip_detached(
     path: &std::path::Path,
@@ -1059,7 +1062,7 @@ fn index_saved_clip_detached(
     cancel: Option<&AtomicBool>,
     ticket: Option<&Ticket>,
     camera: Option<&CameraWindow>,
-) -> Result<(), String> {
+) -> Result<Option<truongclips_core::ClipRecord>, String> {
     let detector = platform_detector();
     let drive_uuid = detector
         .resolve_volume_for_path(path)
@@ -1155,7 +1158,9 @@ fn index_saved_clip_detached(
             if row.is_some() {
                 CLIPS_SAVED.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(())
+            // FFmpeg's make_zero can shift an audio-only output when
+            // video leads the earliest audio. Preserve the original gap.
+            Ok(row.filter(|_| probed.is_some_and(|p| p.audio_starts_at_origin)))
         }
         Err(err) => {
             warn!("Library update delayed for '{}': {err}", path.display());
@@ -2009,7 +2014,7 @@ async fn write_replay(
         }
     };
 
-    let (raw_dest, reserved, w, h, fps, bookmarks) = {
+    let (raw_dest, reserved, w, h, fps, bookmarks, cache) = {
         let mut guard = state.write().await;
         if guard.shutting_down || ticket.canceled() {
             drop(guard);
@@ -2046,6 +2051,7 @@ async fn write_replay(
             guard.config.recording.height,
             guard.config.recording.fps,
             bookmarks,
+            guard.cache_dir.clone(),
         )
     };
 
@@ -2069,6 +2075,7 @@ async fn write_replay(
     let res = tokio::task::spawn_blocking(move || {
         let dest_reservation = reserve_unique_dest_path(raw_dest, &reserved);
         let dest = dest_reservation.path.clone();
+        let mut editor_input = EditorInput::new(&cache);
         let count = remux_staged_segments_to_mp4_with_tail_trim(
             &stage_dir,
             &segments,
@@ -2079,6 +2086,7 @@ async fn write_replay(
             fallback_seg_secs,
             Some(&writer.cancel),
             Some(Arc::clone(&writer.percent)),
+            &mut editor_input,
         )?;
         writer.phase(SavePhase::Finishing);
         let indexed = index_saved_clip_detached(
@@ -2093,7 +2101,12 @@ async fn write_replay(
             Some(&cancel_remux),
             Some(&writer),
             camera.as_ref(),
-        );
+        )
+        .map(|clip| {
+            if let Some(row) = clip {
+                editor_input.publish(&dest, &row);
+            }
+        });
         Ok::<_, String>((dest, count, indexed))
     })
     .await;
@@ -3351,20 +3364,26 @@ async fn dispatch_request(
                 } => {
                     let saved_at = Instant::now();
                     let resp = if let Some(handle) = handle {
-                        let ticket =
-                            state
-                                .read()
-                                .await
-                                .saves
-                                .recording(handle.3.clone(), saved_at, false);
+                        let (ticket, cache) = {
+                            let st = state.read().await;
+                            (
+                                st.saves.recording(handle.3.clone(), saved_at, false),
+                                st.cache_dir.clone(),
+                            )
+                        };
                         let ticket = Arc::new(ticket);
                         let worker_ticket = ticket.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             let _keep_awake = sleep_guard;
                             let _dest_res = dest_res;
-                            let out = finalize_session_recording(handle, Some(&cancel_remux))?;
+                            let mut editor_input = EditorInput::new(&cache);
+                            let out = finalize_session_with_preview(
+                                handle,
+                                Some(&cancel_remux),
+                                &mut editor_input,
+                            )?;
                             if let Some((ref dest, ref game)) = out {
-                                index_saved_clip_detached(
+                                if let Some(row) = index_saved_clip_detached(
                                     dest,
                                     game,
                                     w,
@@ -3376,7 +3395,9 @@ async fn dispatch_request(
                                     Some(&cancel_remux),
                                     Some(&worker_ticket),
                                     _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
-                                )?;
+                                )? {
+                                    editor_input.publish(dest, &row);
+                                }
                             }
                             Ok::<Option<(PathBuf, String)>, String>(out)
                         })
