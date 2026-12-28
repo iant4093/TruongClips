@@ -103,13 +103,19 @@ impl Saves {
         &self.db_path
     }
 
-    // A retry may find an already indexed path. Without an exact receipt-to-row
-    // match we must never reapply actions, especially deletion, to that row.
+    pub fn conflict(&self, id: &str, detail: &str) {
+        self.finish_retry(id, Phase::Failed, detail);
+    }
+
     pub fn already_indexed(&self, id: &str) {
+        self.finish_retry(id, Phase::Ready, "This file is already in the library.");
+    }
+
+    fn finish_retry(&self, id: &str, phase: Phase, detail: &str) {
         self.change(id, |e| {
             if e.done.is_none() {
-                e.status.phase = Phase::Ready;
-                e.status.detail = Some("This file is already in the library.".into());
+                e.status.phase = phase;
+                e.status.detail = Some(detail.to_owned());
                 e.armed = false;
                 e.done = Some(Instant::now());
             }
@@ -265,6 +271,7 @@ impl Saves {
                 job_id: id,
                 favorite: command.is_some_and(|c| c.favorite),
                 collection_id: command.and_then(|c| c.collection_id.clone()),
+                ..Default::default()
             },
         })
     }
@@ -352,6 +359,16 @@ impl Saves {
             e.armed = false;
         }
     }
+    // Indexing owns a durable receipt. The video and the pending data
+    // survive a restart, including when a removable drive is offline.
+    pub fn writing(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| e.done.is_none() && e.status.phase != Phase::Indexing)
+    }
+
     pub fn interrupt(&self, all: bool) {
         for e in self
             .entries
@@ -454,6 +471,19 @@ impl Ticket {
         self.saves
             .change(&self.options.job_id, |e| e.status.phase = phase);
     }
+    /// Once the decision goes to disk, a later Undo must not be reported as
+    /// accepted. Don't hold the receipt lock over filesystem I/O, or mark a
+    /// save as safely restartable before the receipt has been published.
+    pub fn freeze_pending_undo(&self) -> bool {
+        let mut undone = false;
+        self.saves.change(&self.options.job_id, |e| {
+            e.protected = true;
+            e.armed = false;
+            undone = e.explicit_undo;
+        });
+        undone
+    }
+
     pub fn pending(&self, path: String, detail: String) {
         self.saves.change(&self.options.job_id, |e| {
             if e.done.is_none() {

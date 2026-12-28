@@ -166,6 +166,10 @@ pub fn stop_orphaned_copies(exe: &Path) -> usize {
 /// HDR status and Windows SDR content brightness (white level in nits) for a Windows display.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowsDisplayHdrInfo {
+    /// Adapter and output from the same enumeration as the color space.
+    pub dxgi: Option<(u32, u32)>,
+    pub rotation_deg: u32,
+    pub color_known: bool,
     pub is_hdr: bool,
     /// Windows "SDR content brightness" white level in nits (default 240.0 if unavailable).
     /// In Windows scRGB (16-bit float linear), `1.0 = 80 nits`, so SDR white is `sdr_white_nits / 80.0`.
@@ -175,6 +179,9 @@ pub struct WindowsDisplayHdrInfo {
 impl Default for WindowsDisplayHdrInfo {
     fn default() -> Self {
         Self {
+            dxgi: None,
+            rotation_deg: 0,
+            color_known: false,
             is_hdr: false,
             sdr_white_nits: 240.0,
         }
@@ -194,7 +201,10 @@ pub fn windows_display_hdr_info(device_name: &str) -> WindowsDisplayHdrInfo {
             DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
             DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
         };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_MODE_ROTATION_ROTATE180,
+            DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
+        };
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
 
         let mut info = WindowsDisplayHdrInfo::default();
@@ -211,9 +221,19 @@ pub fn windows_display_hdr_info(device_name: &str) -> WindowsDisplayHdrInfo {
                             .position(|&c| c == 0)
                             .unwrap_or(desc.DeviceName.len());
                         let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
-                        if name.eq_ignore_ascii_case(device_name) {
+                        if desc.AttachedToDesktop.as_bool()
+                            && name.eq_ignore_ascii_case(device_name)
+                        {
+                            info.dxgi = Some((adapter_idx, out_idx));
+                            info.rotation_deg = match desc.Rotation {
+                                DXGI_MODE_ROTATION_ROTATE90 => 90,
+                                DXGI_MODE_ROTATION_ROTATE180 => 180,
+                                DXGI_MODE_ROTATION_ROTATE270 => 270,
+                                _ => 0,
+                            };
                             if let Ok(out6) = output.cast::<IDXGIOutput6>() {
                                 if let Ok(desc1) = unsafe { out6.GetDesc1() } {
+                                    info.color_known = true;
                                     info.is_hdr = desc1.ColorSpace
                                         == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
                                 }
@@ -301,88 +321,6 @@ pub fn windows_display_hdr_info(device_name: &str) -> WindowsDisplayHdrInfo {
     {
         let _ = device_name;
         WindowsDisplayHdrInfo::default()
-    }
-}
-
-/// Resolves the exact `(adapter_idx, output_idx)` pair in DXGI for a Windows display device name
-/// (e.g. `\\.\DISPLAY2`), so FFmpeg `ddagrab` targets the right adapter and per-adapter output index
-/// on multi-GPU / Optimus systems or when detached outputs precede attached ones.
-pub fn dxgi_adapter_and_output_for_device(device_name: &str) -> Option<(u32, u32)> {
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
-        let mut adapter_idx = 0u32;
-        while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
-            let mut out_idx = 0u32;
-            while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
-                if let Ok(desc) = unsafe { output.GetDesc() } {
-                    let end = desc
-                        .DeviceName
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(desc.DeviceName.len());
-                    let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
-                    if name.eq_ignore_ascii_case(device_name) {
-                        return Some((adapter_idx, out_idx));
-                    }
-                }
-                out_idx += 1;
-            }
-            adapter_idx += 1;
-        }
-        None
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = device_name;
-        None
-    }
-}
-
-/// Returns the Windows DXGI display rotation in clockwise degrees (`0`, `90`, `180`, or `270`) for
-/// `device_name` (e.g. `\\.\DISPLAY2`). Vertical/portrait monitors rotated in Windows Display
-/// Settings report `90` or `270`; DXGI `ddagrab` captures the unrotated scanout buffer unless
-/// rotated back or captured via WGC (`gfxcapture`), which delivers already-rotated portrait frames.
-pub fn windows_display_rotation_deg(device_name: &str) -> u32 {
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
-        };
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-        if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
-            let mut adapter_idx = 0u32;
-            while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
-                let mut out_idx = 0u32;
-                while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
-                    if let Ok(desc) = unsafe { output.GetDesc() } {
-                        let end = desc
-                            .DeviceName
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(desc.DeviceName.len());
-                        let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
-                        if name.eq_ignore_ascii_case(device_name) {
-                            return match desc.Rotation {
-                                r if r == DXGI_MODE_ROTATION_ROTATE90 => 90,
-                                r if r == DXGI_MODE_ROTATION_ROTATE180 => 180,
-                                r if r == DXGI_MODE_ROTATION_ROTATE270 => 270,
-                                _ => 0,
-                            };
-                        }
-                    }
-                    out_idx += 1;
-                }
-                adapter_idx += 1;
-            }
-        }
-        0
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = device_name;
-        0
     }
 }
 

@@ -51,7 +51,17 @@ export function sourcePreview(
     edit.auto_normalize_lufs !== null
   )
     return null;
+  return sourceAudio(edit, tracks);
+}
+
+// The recorder writes its normal playback mix on track zero. Use that
+// single decoder until the user makes a change that needs separate tracks.
+export function sourceAudio(
+  edit: ClipEditPayload,
+  tracks: ClipTrackMeta[],
+): 'audio' | 'silent' | null {
   if (!tracks.length || edit.tracks.every((t) => t.muted || t.volume === 0)) return 'silent';
+  if (edit.ducking.enabled) return null;
   const first = tracks.find((t) => t.index === 0);
   if (!first || (tracks.length > 1 && first.role !== 'mix')) return null;
   const plain = (s: ClipEditPayload['tracks'][number]) =>

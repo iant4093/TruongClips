@@ -12,6 +12,18 @@ pub async fn send_request_with_timeout(
     request: &IpcRequest,
     timeout: Duration,
 ) -> Result<IpcResponse, String> {
+    send_if_running(endpoint, request, timeout)
+        .await?
+        .ok_or_else(|| "The recorder isn't running.".to_string())
+}
+
+/// A missing recorder is safe to skip during install. A running recorder
+/// that did not answer is not safe to restart.
+pub(crate) async fn send_if_running(
+    endpoint: &str,
+    request: &IpcRequest,
+    timeout: Duration,
+) -> Result<Option<IpcResponse>, String> {
     tokio::time::timeout(timeout, send_inner(endpoint, request))
         .await
         .map_err(|_| "The recorder didn't answer. Try again.".to_string())?
@@ -286,7 +298,7 @@ fn open_named_pipe_client(
     unsafe { NamedPipeClient::from_raw_handle(handle) }
 }
 
-async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse, String> {
+async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<Option<IpcResponse>, String> {
     #[cfg(target_os = "windows")]
     {
         // Retry transiently when ERROR_PIPE_BUSY (231) occurs while the server recycles pipe instances.
@@ -296,7 +308,8 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
                 Err(err) if err.raw_os_error() == Some(231) => {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
-                Err(err) => return Err(format!("The recorder isn't running ({err}).")),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(format!("Couldn't reach the recorder ({err}).")),
             }
         };
         verify_pipe_server_same_user(&client)?;
@@ -305,6 +318,7 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
             .map_err(|err| format!("IPC write failed: {err}"))?;
         read_frame(&mut client)
             .await
+            .map(Some)
             .map_err(|err| format!("IPC read failed: {err}"))
     }
 
@@ -316,9 +330,18 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
             fn geteuid() -> u32;
         }
 
-        let mut client = UnixStream::connect(endpoint)
-            .await
-            .map_err(|err| format!("The recorder isn't running ({err})."))?;
+        let mut client = match UnixStream::connect(endpoint).await {
+            Ok(c) => c,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(err) => return Err(format!("Couldn't reach the recorder ({err}).")),
+        };
         let expected_uid = unsafe { geteuid() };
         let peer_ok = client
             .peer_cred()
@@ -332,6 +355,7 @@ async fn send_inner(endpoint: &str, request: &IpcRequest) -> Result<IpcResponse,
             .map_err(|err| format!("IPC write failed: {err}"))?;
         read_frame(&mut client)
             .await
+            .map(Some)
             .map_err(|err| format!("IPC read failed: {err}"))
     }
 }

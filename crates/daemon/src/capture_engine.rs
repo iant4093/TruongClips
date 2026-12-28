@@ -3,6 +3,8 @@
 //! into crash-safe rolling `.mkv` segments with automatic encoder fallback and watchdog recovery.
 
 use crate::audio_feed::{AudioAnchor, AudioFeeds, MediaClock};
+mod editor_input;
+pub(crate) use editor_input::EditorInput;
 mod metrics;
 #[cfg(windows)]
 mod ring_cache;
@@ -24,6 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use truongclips_capture_traits::MonitorInfo;
+use truongclips_core::ipc::CaptureColor;
 use truongclips_core::{AppConfig, CaptureTarget, EncoderBackend, GpuCapabilities, VideoCodec};
 use truongclips_media::{encoder_quality_args, ffmpeg_video_encoder_name, locate_binary};
 
@@ -72,19 +75,27 @@ static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
 /// inside `spawn_blocking` before acquiring the daemon state write lock.
 #[derive(Debug, Clone, Default)]
 pub struct PreprobedCaptureDevices {
-    #[cfg(target_os = "macos")]
-    avfoundation: Option<(String, Option<String>)>,
+    #[cfg(windows)]
+    display: Option<(String, truongclips_platform_win::WindowsDisplayHdrInfo)>,
 }
 
 impl PreprobedCaptureDevices {
-    pub fn is_populated(&self) -> bool {
-        #[cfg(target_os = "macos")]
+    /// The Windows watcher can do the DXGI lookups off the capture lock.
+    pub(crate) fn with_display(self, target: &CaptureTarget, monitors: &[MonitorInfo]) -> Self {
+        #[cfg(windows)]
         {
-            self.avfoundation.is_some()
+            let display = resolve_monitor(monitors, target).map(|(_, m)| {
+                (
+                    m.id.clone(),
+                    truongclips_platform_win::windows_display_hdr_info(&m.id),
+                )
+            });
+            Self { display }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(windows))]
         {
-            true
+            let _ = (target, monitors);
+            self
         }
     }
 }
@@ -119,11 +130,27 @@ pub(crate) fn spawn_session_recording_off_lock(
     let Some(ffmpeg) = locate_binary("ffmpeg") else {
         return Err("FFmpeg binary not found for full-session recording.".into());
     };
-    let Some(profile) = source.profile.or_else(|| {
-        build_capture_profiles(config, gpu, monitors, preprobed)
-            .into_iter()
-            .next()
-    }) else {
+    if display_missing(&config.recording.capture_target, monitors)
+        || !layout_is_current(pinned_layout(&config.recording.capture_target, monitors).as_ref())
+    {
+        return Err("The selected display changed. Check the display in Recorder.".into());
+    }
+    // HDR can change between the watcher's last check and the user
+    // starting a recording. Reuse the running encoder only when its
+    // complete input and output settings are still valid.
+    let needs_check =
+        cfg!(windows) && (config.recording.hdr_enabled || config.recording.hdr_auto_tonemap);
+    let profiles = (needs_check || source.profile.is_none())
+        .then(|| build_capture_profiles(config, gpu, monitors, preprobed));
+    let preferred = source.profile.filter(|old| {
+        profiles.as_ref().is_none_or(|available| {
+            let sig = old.signature(config.audio.bitrate_kbps);
+            available
+                .iter()
+                .any(|p| p.signature(config.audio.bitrate_kbps) == sig)
+        })
+    });
+    let Some(profile) = preferred.or_else(|| profiles?.into_iter().next()) else {
         return Err("No screen capture method is available on this system.".into());
     };
     if let Some(parent) = dest_mp4.parent() {
@@ -131,6 +158,9 @@ pub(crate) fn spawn_session_recording_off_lock(
     }
 
     let temp_mkv = dest_mp4.with_extension("session.mkv");
+    // Reserve the exact recovery source before FFmpeg can open it with -y.
+    fs::File::create_new(&temp_mkv)
+        .map_err(|e| format!("Couldn’t reserve the recording file: {e}"))?;
     let start = |profile: &CaptureProfile| -> Result<_, String> {
         // A stalled recording volume must never hold up replay on a faster disk.
         let can_share = config.buffer.enabled
@@ -174,6 +204,9 @@ pub(crate) fn spawn_session_recording_off_lock(
             feeds.stop();
             format!("Couldn't start recording: {e}")
         })?;
+        if profile.input_args.iter().any(|s| s == "gdigrab") {
+            child.fixed_region = pinned_layout(&config.recording.capture_target, monitors);
+        }
         if !child.wait_for_video() {
             feeds.stop();
             return Err("Couldn’t start hardware HDR capture.".to_owned());
@@ -193,38 +226,24 @@ pub(crate) fn spawn_session_recording_off_lock(
     // does not. Confirm an encoded packet before declaring it live. If the
     // driver rejected the new path, retry the same hardware, codec and HDR
     // conversion once while the session is still being opened off-lock.
-    let (child, clock, shared) = match start(&profile) {
-        Err(e) if profile.native.is_some() => {
-            let Some(fallback) = build_capture_profiles(config, gpu, monitors, preprobed)
+    let (child, clock, shared) = start(&profile)
+        .or_else(|error| {
+            if profile.native.is_none() {
+                return Err(error);
+            }
+            let fallback = build_capture_profiles(config, gpu, monitors, preprobed)
                 .into_iter()
                 .find(|p| profile.can_retry_with(p))
-            else {
-                return Err(e);
-            };
-            warn!("{e} Trying {}", fallback.label);
-            start(&fallback)?
-        }
-        result => result?,
-    };
+                .ok_or_else(|| error.clone())?;
+            warn!("{error} Trying {}", fallback.label);
+            start(&fallback)
+        })
+        .inspect_err(|_| {
+            if fs::symlink_metadata(&temp_mkv).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                let _ = fs::remove_file(&temp_mkv);
+            }
+        })?;
     Ok(((child, temp_mkv, dest_mp4, game_name), clock, shared))
-}
-
-/// Probes platform capture device indices (AVFoundation on macOS; no-op elsewhere).
-pub fn probe_capture_devices(
-    target: &CaptureTarget,
-    cancel: Option<&AtomicBool>,
-) -> PreprobedCaptureDevices {
-    #[cfg(target_os = "macos")]
-    {
-        PreprobedCaptureDevices {
-            avfoundation: Some(probe_avfoundation_indices(target, cancel)),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (target, cancel);
-        PreprobedCaptureDevices::default()
-    }
 }
 
 /// One way to capture the screen: FFmpeg inputs and video encoding. Audio inputs and the
@@ -232,6 +251,7 @@ pub fn probe_capture_devices(
 #[derive(Debug, Clone)]
 pub struct CaptureProfile {
     pub(crate) native: Option<NativeInput>,
+    pub(crate) color: CaptureColor,
     pub label: String,
     /// Global options and video input(s), plus `-filter_complex` for filter-source capture.
     pub input_args: Vec<String>,
@@ -257,10 +277,8 @@ impl CaptureProfile {
             && candidate.native.is_none()
             && self.backend == candidate.backend
             && self.codec == candidate.codec
-            && candidate
-                .input_args
-                .iter()
-                .any(|s| s.contains("tonemapping=bt.2390"))
+            && self.color == CaptureColor::HdrToSdr
+            && candidate.color == self.color
     }
 
     fn is_dxgi(&self) -> bool {
@@ -414,6 +432,8 @@ pub struct LiveCaptureSupervisor {
     cached_ring_stats: RingStats,
     produced_finalized_segment: bool,
     profiles: Vec<CaptureProfile>,
+    target: CaptureTarget,
+    pinned_layout: Option<DisplayPlacement>,
     active_profile_idx: usize,
     failed_profiles: HashMap<String, Instant>,
     native_retry: NativeRetry,
@@ -438,7 +458,7 @@ impl LiveCaptureSupervisor {
     ) -> Self {
         let _ = fs::create_dir_all(&ring_dir);
         sweep_ring_dir(&ring_dir);
-        let preprobed = probe_capture_devices(&config.recording.capture_target, None);
+        let preprobed = PreprobedCaptureDevices::default();
         let profiles = build_capture_profiles(config, gpu, monitors, &preprobed);
         Self {
             ring_dir,
@@ -469,6 +489,8 @@ impl LiveCaptureSupervisor {
             },
             produced_finalized_segment: false,
             profiles,
+            target: config.recording.capture_target.clone(),
+            pinned_layout: pinned_layout(&config.recording.capture_target, monitors),
             active_profile_idx: 0,
             failed_profiles: HashMap::new(),
             native_retry: NativeRetry::default(),
@@ -500,6 +522,28 @@ impl LiveCaptureSupervisor {
 
     pub fn active_profile(&self) -> Option<&CaptureProfile> {
         self.profiles.get(self.active_profile_idx)
+    }
+
+    pub fn capture_color(&self) -> Option<CaptureColor> {
+        self.session_child
+            .as_ref()
+            .map(|(child, ..)| child)
+            .or(self.child.as_ref())
+            .map(|child| child.color)
+    }
+
+    pub fn session_region_changed(&self) -> bool {
+        self.session_child
+            .as_ref()
+            .and_then(|(child, ..)| child.fixed_region.as_ref())
+            .is_some_and(|old| !old.same_rectangle(self.pinned_layout.as_ref()))
+    }
+
+    pub fn capture_retrying(&self) -> bool {
+        !self.paused
+            && self.session_child.is_none()
+            && self.child.is_none()
+            && (self.next_retry_at.is_some() || self.profiles.is_empty())
     }
 
     pub fn native_capture_active(&self) -> Option<bool> {
@@ -615,7 +659,11 @@ impl LiveCaptureSupervisor {
         #[cfg(windows)]
         self.cache.set_budget(config.buffer.ram_cap_mb);
         let dir_changed = ring_dir != self.ring_dir;
+        let pinned = pinned_layout(&config.recording.capture_target, monitors);
+        let target_changed = self.target != config.recording.capture_target;
         let same_stream = !dir_changed
+            && !target_changed
+            && self.pinned_layout == pinned
             && segment_secs == self.segment_secs
             && profiles.len() == self.profiles.len()
             && profiles
@@ -628,6 +676,13 @@ impl LiveCaptureSupervisor {
             return None;
         }
         let prev = self.take_ring_child();
+        if target_changed {
+            self.target = config.recording.capture_target.clone();
+            self.kept_gens.clear();
+            self.last_spawn_sig = None;
+            self.generation = self.generation.saturating_add(1);
+            self.cached_ring_stats = RingStats::default();
+        }
         if dir_changed {
             let _ = fs::create_dir_all(&ring_dir);
             sweep_ring_dir(&ring_dir);
@@ -637,6 +692,7 @@ impl LiveCaptureSupervisor {
         }
         self.segment_secs = segment_secs;
         self.audio_kbps = audio_kbps;
+        self.pinned_layout = pinned;
         self.profiles = profiles;
         self.native_retry = NativeRetry::default();
         self.dxgi_recovery = DxgiRecovery::default();
@@ -847,10 +903,11 @@ impl LiveCaptureSupervisor {
                     // cooldown has expired so the daemon doesn't stay stuck on CPU forever.
                     // A healthy standard DXGI path already has hardware encoding.
                     // Don't restart it every ten minutes on unsupported drivers.
-                    let normal_dxgi = self
+                    let compatible = self
                         .profiles
                         .first()
-                        .is_some_and(|p| p.native.is_some() || p.separate_d3d_input())
+                        .is_some_and(|p| p.native.is_some() || p.separate_d3d_input());
+                    let normal_dxgi = compatible
                         && self
                             .active_profile()
                             .is_some_and(|p| p.native.is_none() && p.is_dxgi());
@@ -859,10 +916,9 @@ impl LiveCaptureSupervisor {
                         && !busy
                         && self.session_child.is_none()
                         && self.active_profile_idx > 0;
-                    let compatible = self.profiles.first().is_some_and(|p| p.native.is_some());
                     let retry = self.native_retry.ready(
                         Instant::now(),
-                        idle && compatible && normal_dxgi && self.produced_finalized_segment,
+                        idle && normal_dxgi && self.produced_finalized_segment,
                         self.max_duration_secs,
                     );
                     if idle && (!normal_dxgi || retry) {
@@ -967,7 +1023,9 @@ impl LiveCaptureSupervisor {
         let Some(ffmpeg) = locate_binary("ffmpeg") else {
             return;
         };
-        if self.profiles.is_empty() {
+        if self.profiles.is_empty() || !layout_is_current(self.pinned_layout.as_ref()) {
+            // Never reopen an old output number on a rearranged desktop.
+            // The watcher rebuilds the profiles for the current layout.
             return;
         }
         // Skip methods that recently failed to start (unless all of them did).
@@ -1843,33 +1901,46 @@ pub fn stop_child_blocking(mut child: CaptureChild) {
     graceful_stop_ffmpeg(&mut child);
 }
 
-struct AtomicTmpGuard(Option<PathBuf>);
-impl AtomicTmpGuard {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum RemuxMode {
+    Fixed,
+    Save,
+    Preview,
 }
-impl Drop for AtomicTmpGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
+
+fn make_sibling_temp_mp4(dest_mp4: &Path) -> Result<tempfile::TempPath, String> {
+    tempfile::Builder::new()
+        .prefix(".truongclips-")
+        .suffix(".tmp.mp4")
+        .tempfile_in(dest_mp4.parent().ok_or("Missing clip folder")?)
+        .map(|f| f.into_temp_path())
+        .map_err(|e| e.to_string())
+}
+
+/// A file may appear during a remux, even after the name was reserved.
+/// Keep the completed capture alongside that file and return its real name.
+fn commit_temp_mp4(
+    tmp: tempfile::TempPath,
+    dest: &Path,
+    mode: RemuxMode,
+) -> Result<PathBuf, String> {
+    match tmp.persist_noclobber(dest) {
+        Ok(()) => Ok(dest.to_owned()),
+        Err(e)
+            if mode == RemuxMode::Save
+                && (e.error.kind() == std::io::ErrorKind::AlreadyExists
+                    || fs::symlink_metadata(dest).is_ok()) =>
+        {
+            let stem = dest.file_stem().unwrap_or_default().to_string_lossy();
+            let other =
+                dest.with_file_name(format!("{stem}_{}.mp4", uuid::Uuid::new_v4().simple()));
+            e.path
+                .persist_noclobber(&other)
+                .map_err(|e| e.to_string())?;
+            Ok(other)
         }
+        Err(e) => Err(e.to_string()),
     }
-}
-
-fn make_sibling_temp_mp4(dest_mp4: &Path) -> PathBuf {
-    static REMUX_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = REMUX_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut os = dest_mp4.as_os_str().to_os_string();
-    os.push(format!(".{}.{}.tmp.mp4", std::process::id(), seq));
-    PathBuf::from(os)
-}
-
-fn commit_temp_mp4(tmp: &Path, dest: &Path) -> Result<(), String> {
-    fs::rename(tmp, dest).map_err(|e| e.to_string())
 }
 
 pub fn remux_staged_segments_to_mp4(
@@ -1893,20 +1964,22 @@ pub fn remux_staged_segments_to_mp4_with_codec(
         segments,
         dest_mp4,
         active_codec,
-        false,
+        RemuxMode::Fixed,
         None,
         None,
         2.0,
         cancel,
         None,
+        &mut EditorInput::default(),
     )
+    .map(|(count, _)| count)
 }
 
 /// Remuxes staged segments with an optional tail trim (`trim_tail_secs`) so voice-triggered clips
 /// end right at the user's chosen cutoff (`phrase_ended_at + wake_word_post_secs`) instead of
 /// including 1–3 seconds of segment-boundary rollover past the phrase.
 #[allow(clippy::too_many_arguments)]
-pub fn remux_staged_segments_to_mp4_with_tail_trim(
+pub(crate) fn remux_staged_segments_to_mp4_with_tail_trim(
     stage_dir: &Path,
     segments: &[PathBuf],
     dest_mp4: &Path,
@@ -1916,18 +1989,20 @@ pub fn remux_staged_segments_to_mp4_with_tail_trim(
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     percent: Option<Arc<AtomicU8>>,
-) -> Result<usize, String> {
+    editor_input: &mut EditorInput,
+) -> Result<(usize, PathBuf), String> {
     remux_staged_segments_internal(
         stage_dir,
         segments,
         dest_mp4,
         active_codec,
-        false,
+        RemuxMode::Save,
         trim_tail_secs,
         window_secs,
         fallback_segment_secs,
         cancel,
         percent,
+        editor_input,
     )
 }
 
@@ -1945,13 +2020,15 @@ pub fn remux_preview_segments_to_mp4(
         segments,
         dest_mp4,
         active_codec,
-        true,
+        RemuxMode::Preview,
         None,
         None,
         2.0,
         cancel,
         None,
+        &mut EditorInput::default(),
     )
+    .map(|(count, _)| count)
 }
 
 fn compute_tail_trimmed_duration(
@@ -1978,13 +2055,14 @@ fn remux_staged_segments_internal(
     segments: &[PathBuf],
     dest_mp4: &Path,
     active_codec: Option<VideoCodec>,
-    mix_audio_only: bool,
+    mode: RemuxMode,
     trim_tail_secs: Option<f64>,
     window_secs: Option<u32>,
     fallback_segment_secs: f64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     percent: Option<Arc<AtomicU8>>,
-) -> Result<usize, String> {
+    editor_input: &mut EditorInput,
+) -> Result<(usize, PathBuf), String> {
     let _stage_guard = StageDirGuard(stage_dir.to_path_buf());
     if segments.is_empty() {
         return Err("Nothing recorded yet. Try again in a few seconds.".into());
@@ -2043,8 +2121,7 @@ fn remux_staged_segments_internal(
     }
     fs::write(&manifest_path, content).map_err(|e| e.to_string())?;
 
-    let tmp_mp4 = make_sibling_temp_mp4(dest_mp4);
-    let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
+    let tmp_mp4 = make_sibling_temp_mp4(dest_mp4)?;
 
     // Serialize saves at background priority, but never throttle the demuxer by media
     // timestamps. With many short MKVs and five audio tracks that can stall for tens of
@@ -2066,7 +2143,7 @@ fn remux_staged_segments_internal(
         "-map".into(),
         "0:v?".into(),
         "-map".into(),
-        if mix_audio_only {
+        if mode == RemuxMode::Preview {
             "0:a:0?".into()
         } else {
             "0:a?".into()
@@ -2106,27 +2183,33 @@ fn remux_staged_segments_internal(
     let timeout = Duration::from_secs(30 * 60);
     // Short saves don't need a progress pipe. Longer saves publish only a
     // byte of measured progress and keep the same overall timeout.
-    if let Some(percent) = percent.filter(|_| length >= 120.0) {
-        let progress = Arc::new(move |ms: u64| {
-            percent.store(
-                ((ms as f64 / (10.0 * length)) as u8).min(99),
-                Ordering::Relaxed,
-            );
-        });
-        truongclips_media::ffmpeg::run_replay_with_progress(&args, timeout, cancel, progress)
-    } else {
-        truongclips_media::ffmpeg::run_ffmpeg_background(&args, timeout, cancel)
-    }
-    .map_err(|e| e.to_string())?;
-    commit_temp_mp4(&tmp_mp4, dest_mp4)?;
-    tmp_guard.disarm();
-    Ok(segments.len())
+    editor_input
+        .run(&args, cancel, |output| {
+            if let Some(percent) = percent.as_ref().filter(|_| length >= 120.0) {
+                let percent = Arc::clone(percent);
+                let progress = Arc::new(move |ms: u64| {
+                    percent.store(
+                        ((ms as f64 / (10.0 * length)) as u8).min(99),
+                        Ordering::Relaxed,
+                    );
+                });
+                truongclips_media::ffmpeg::run_replay_with_progress(
+                    output, timeout, cancel, progress,
+                )
+            } else {
+                truongclips_media::ffmpeg::run_ffmpeg_background(output, timeout, cancel)
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let output = commit_temp_mp4(tmp_mp4, dest_mp4, mode)?;
+    Ok((segments.len(), output))
 }
 
 fn remux_session(
     temp_mkv: &Path,
     tmp_mp4: &Path,
     cancel: Option<&AtomicBool>,
+    editor_input: &mut EditorInput,
 ) -> Result<(), String> {
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -2149,7 +2232,14 @@ fn remux_session(
         "+faststart".into(),
         tmp_mp4.to_string_lossy().into_owned(),
     ]);
-    truongclips_media::ffmpeg::run_ffmpeg_background(&args, Duration::from_secs(30 * 60), cancel)
+    editor_input
+        .run(&args, cancel, |output| {
+            truongclips_media::ffmpeg::run_ffmpeg_background(
+                output,
+                Duration::from_secs(30 * 60),
+                cancel,
+            )
+        })
         .map_err(|e| e.to_string())?;
 
     Ok(())
@@ -2161,7 +2251,8 @@ pub(crate) fn recover_interrupted_session(
     source: &Path,
     dest: &Path,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+    journal: Option<&truongclips_core::Database>,
+) -> Result<truongclips_media::ProbedClipInfo, String> {
     if fs::symlink_metadata(dest).is_ok() {
         return Err("Destination in use".into());
     }
@@ -2187,7 +2278,7 @@ pub(crate) fn recover_interrupted_session(
         .tempfile_in(dest.parent().ok_or("Missing session folder")?)
         .map_err(|e| e.to_string())?
         .into_temp_path();
-    remux_session(source, &tmp, Some(cancel))?;
+    remux_session(source, &tmp, Some(cancel), &mut EditorInput::default())?;
     let out =
         truongclips_media::probe_clip_cancellable(&tmp, Some(cancel)).map_err(|e| e.to_string())?;
     let after = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
@@ -2205,24 +2296,28 @@ pub(crate) fn recover_interrupted_session(
         return Err("Recording changed or recovery could not be verified".into());
     }
     // Publish without clobbering another save. The source remains as a backup.
-    tmp.persist_noclobber(dest).map_err(|e| e.to_string())
+    if let Some(db) = journal {
+        db.record_publication(source, &tmp)
+            .map_err(|e| e.to_string())?;
+    }
+    tmp.persist_noclobber(dest).map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
-pub fn salvage_session_mkv(
+fn salvage_session_mkv(
     temp_mkv: PathBuf,
     dest_mp4: PathBuf,
     game_name: String,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    editor_input: &mut EditorInput,
 ) -> Result<Option<(PathBuf, String)>, String> {
     if temp_mkv.is_file() && fs::metadata(&temp_mkv).is_ok_and(|m| m.len() > 1024) {
         if let Some(parent) = dest_mp4.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let tmp_mp4 = make_sibling_temp_mp4(&dest_mp4);
-        let mut tmp_guard = AtomicTmpGuard::new(tmp_mp4.clone());
-        remux_session(&temp_mkv, &tmp_mp4, cancel)?;
-        commit_temp_mp4(&tmp_mp4, &dest_mp4)?;
-        tmp_guard.disarm();
+        let tmp_mp4 = make_sibling_temp_mp4(&dest_mp4)?;
+        remux_session(&temp_mkv, &tmp_mp4, cancel, editor_input)?;
+        let dest_mp4 = commit_temp_mp4(tmp_mp4, &dest_mp4, RemuxMode::Save)?;
         let _ = fs::remove_file(&temp_mkv);
         return Ok(Some((dest_mp4, game_name)));
     }
@@ -2231,11 +2326,19 @@ pub fn salvage_session_mkv(
 }
 
 pub fn finalize_session_recording(
+    session: (CaptureChild, PathBuf, PathBuf, String),
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    finalize_session_with_preview(session, cancel, &mut EditorInput::default())
+}
+
+pub(crate) fn finalize_session_with_preview(
     (mut child, temp_mkv, dest_mp4, game_name): (CaptureChild, PathBuf, PathBuf, String),
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    cancel: Option<&AtomicBool>,
+    editor_input: &mut EditorInput,
 ) -> Result<Option<(PathBuf, String)>, String> {
     graceful_stop_ffmpeg(&mut child);
-    salvage_session_mkv(temp_mkv, dest_mp4, game_name, cancel)
+    salvage_session_mkv(temp_mkv, dest_mp4, game_name, cancel, editor_input)
 }
 
 fn graceful_stop_ffmpeg(worker: &mut CaptureChild) {
@@ -2291,15 +2394,57 @@ fn gdigrab_input_spec(target: &CaptureTarget) -> String {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn resolve_windows_monitor<'a>(
+pub(crate) fn display_missing(target: &CaptureTarget, monitors: &[MonitorInfo]) -> bool {
+    matches!(target, CaptureTarget::Monitor {id, ..} if !monitors.iter().any(|m| m.id == *id))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DisplayPlacement {
+    id: String,
+    index: usize,
+    rectangle: (i32, i32, u32, u32),
+}
+
+impl DisplayPlacement {
+    fn find(id: &str, monitors: &[MonitorInfo]) -> Option<Self> {
+        let (index, m) = monitors.iter().enumerate().find(|(_, m)| m.id == id)?;
+        Some(Self {
+            id: id.to_owned(),
+            index,
+            rectangle: (m.offset_x, m.offset_y, m.width, m.height),
+        })
+    }
+
+    fn same_rectangle(&self, other: Option<&Self>) -> bool {
+        other.is_some_and(|new| self.id == new.id && self.rectangle == new.rectangle)
+    }
+}
+
+fn pinned_layout(target: &CaptureTarget, monitors: &[MonitorInfo]) -> Option<DisplayPlacement> {
+    if let CaptureTarget::Monitor { id, .. } = target {
+        DisplayPlacement::find(id, monitors)
+    } else {
+        None
+    }
+}
+
+// Display indices may be reassigned before the next watcher tick.
+// Refresh rate and the names of other screens do not affect the input.
+fn layout_is_current(pinned: Option<&DisplayPlacement>) -> bool {
+    pinned.is_none_or(|expected| {
+        crate::ipc_server::platform_detector()
+            .list_monitors()
+            .is_ok_and(|now| DisplayPlacement::find(&expected.id, &now).as_ref() == Some(expected))
+    })
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn resolve_monitor<'a>(
     monitors: &'a [MonitorInfo],
     target: &CaptureTarget,
 ) -> Option<(usize, &'a MonitorInfo)> {
     if let CaptureTarget::Monitor { id, .. } = target {
-        if let Some(hit) = monitors.iter().enumerate().find(|(_, m)| m.id == *id) {
-            return Some(hit);
-        }
+        return monitors.iter().enumerate().find(|(_, m)| m.id == *id);
     }
     monitors
         .iter()
@@ -2308,95 +2453,15 @@ fn resolve_windows_monitor<'a>(
         .or_else(|| monitors.first().map(|m| (0, m)))
 }
 
-#[cfg(target_os = "macos")]
-fn probe_avfoundation_indices(
-    target: &CaptureTarget,
-    cancel: Option<&AtomicBool>,
-) -> (String, Option<String>) {
-    let desired_screen_num: usize = match target {
-        CaptureTarget::Monitor { id, .. } => id
-            .strip_prefix("screen-")
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(0),
-        _ => 0,
-    };
-    let target_label = format!("Capture screen {desired_screen_num}");
-
-    if !truongclips_platform_mac::has_screen_recording_permission() {
-        return (target_label, None);
+// AVFoundation names screen inputs separately. Numeric device indices
+// include cameras and can change when USB devices come and go.
+#[cfg(any(target_os = "macos", test))]
+fn avfoundation_screen(target: &CaptureTarget, monitors: &[MonitorInfo]) -> Option<String> {
+    if display_missing(target, monitors) {
+        return None;
     }
-
-    if let Some(ffmpeg) = locate_binary("ffmpeg") {
-        let probe_args: Vec<std::ffi::OsString> = [
-            "-hide_banner",
-            "-f",
-            "avfoundation",
-            "-list_devices",
-            "true",
-            "-i",
-            "",
-        ]
-        .into_iter()
-        .map(std::ffi::OsString::from)
-        .collect();
-        if let Ok((_, _, stderr_bytes)) = truongclips_media::run_binary_cancellable(
-            &ffmpeg,
-            &probe_args,
-            Duration::from_secs(10),
-            cancel,
-            64 * 1024,
-            128 * 1024,
-        ) {
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
-            let mut in_video = false;
-            let mut in_audio = false;
-            let mut first_screen: Option<String> = None;
-            let mut matched_screen: Option<String> = None;
-            let mut first_audio: Option<String> = None;
-            let target_prefix = format!("{target_label} ");
-
-            for line in stderr.lines() {
-                if line.contains("AVFoundation video devices:") {
-                    in_video = true;
-                    in_audio = false;
-                    continue;
-                }
-                if line.contains("AVFoundation audio devices:") {
-                    in_video = false;
-                    in_audio = true;
-                    continue;
-                }
-                // Parse `[N] Device Name` strictly after the `[AVFoundation ...]` log prefix so
-                // bracketed device names like `[0] USB Audio [Stereo]` are never skipped.
-                let after_prefix = line.find(']').map(|p| &line[p + 1..]).unwrap_or(line);
-                if let Some(idx_start) = after_prefix.find('[') {
-                    if let Some(idx_rel_end) = after_prefix[idx_start + 1..].find(']') {
-                        let idx_str =
-                            after_prefix[idx_start + 1..idx_start + 1 + idx_rel_end].trim();
-                        if idx_str.chars().all(|c| c.is_ascii_digit()) && !idx_str.is_empty() {
-                            let rest = after_prefix[idx_start + 1 + idx_rel_end + 1..].trim();
-                            if in_video && rest.starts_with("Capture screen") {
-                                if first_screen.is_none() {
-                                    first_screen = Some(idx_str.to_string());
-                                }
-                                if rest == target_label || rest.starts_with(&target_prefix) {
-                                    matched_screen = Some(idx_str.to_string());
-                                }
-                            } else if in_audio && first_audio.is_none() {
-                                first_audio = Some(idx_str.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(screen) = matched_screen.or(first_screen) {
-                return (screen, first_audio);
-            }
-        }
-    }
-    // Never fall back to device index `"0"` (which is typically the FaceTime webcam on Macs);
-    // fall back to AVFoundation's screen device name so the camera is never opened by mistake.
-    (target_label, None)
+    let index = resolve_monitor(monitors, target).map_or(0, |(index, _)| index);
+    Some(format!("Capture screen {index}"))
 }
 
 fn is_hardware_encoder_backend(backend: EncoderBackend) -> bool {
@@ -2448,6 +2513,7 @@ fn native_profile(input: NativeInput) -> Option<CaptureProfile> {
         .map(str::to_owned),
     );
     Some(CaptureProfile {
+        color: CaptureColor::HdrToSdr,
         label: format!(
             "Windows DXGI HDR->SDR D3D11 (monitor {}) + h264_nvenc",
             s.output
@@ -2822,12 +2888,15 @@ fn build_capture_profiles(
     monitors: &[MonitorInfo],
     preprobed: &PreprobedCaptureDevices,
 ) -> Vec<CaptureProfile> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(windows))]
     let _ = preprobed;
     let fps = config.recording.fps.clamp(15, 240);
     let cqp = config.recording.cqp.clamp(14, 38);
     let codec = pick_preferred_codec(config, gpu);
     let mut profiles = Vec::new();
+    if display_missing(&config.recording.capture_target, monitors) {
+        return profiles;
+    }
 
     if std::env::var("TRUONGCLIPS_SYNTHETIC_CAPTURE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -2849,6 +2918,7 @@ fn build_capture_profiles(
         if let Some(backend) = hw_backend {
             let enc = ffmpeg_video_encoder_name(backend, codec);
             profiles.push(CaptureProfile {
+                color: CaptureColor::Sdr,
                 label: format!("Synthetic 1080p + {enc}"),
                 input_args: input_args.clone(),
                 video_inputs: 1,
@@ -2866,6 +2936,7 @@ fn build_capture_profiles(
             });
         }
         profiles.push(CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "Synthetic 1080p + CPU x264".into(),
             input_args,
             video_inputs: 1,
@@ -2900,8 +2971,32 @@ fn build_capture_profiles(
             config.recording.capture_target,
             CaptureTarget::Window { .. }
         );
-        let selected_mon = resolve_windows_monitor(monitors, &config.recording.capture_target);
+        let selected_mon = resolve_monitor(monitors, &config.recording.capture_target);
         let selected_mon_info = selected_mon.map(|(_, m)| m);
+        let hdr_info = selected_mon_info
+            .filter(|_| !is_window_target)
+            .map(|m| {
+                preprobed
+                    .display
+                    .as_ref()
+                    .filter(|(id, _)| *id == m.id)
+                    .map(|(_, info)| *info)
+                    .unwrap_or_else(|| truongclips_platform_win::windows_display_hdr_info(&m.id))
+            })
+            .unwrap_or_default();
+        let protect_color = !is_window_target
+            && (config.recording.hdr_enabled || config.recording.hdr_auto_tonemap);
+        // An unsuccessful query during a mode switch is not evidence of SDR.
+        // Never reinterpret a pinned display's list index as an adapter output.
+        if (protect_color && !hdr_info.color_known)
+            || (matches!(
+                config.recording.capture_target,
+                CaptureTarget::Monitor { .. }
+            ) && hdr_info.dxgi.is_none())
+        {
+            return profiles;
+        }
+        let convert = protect_color && hdr_info.is_hdr;
         let (raw_target_w, raw_target_h) = recording_box(config);
         let (target_w, target_h) =
             orient_box_for_monitor(raw_target_w, raw_target_h, selected_mon_info);
@@ -2942,22 +3037,17 @@ fn build_capture_profiles(
             gdigrab_input_spec(&config.recording.capture_target),
         ]);
 
-        if let Some(backend) = hw_backend {
+        if let Some(backend) = hw_backend.or_else(|| convert.then_some(EncoderBackend::X264)) {
+            let software = backend == EncoderBackend::X264;
+            let codec = if software { VideoCodec::H264 } else { codec };
             let enc = ffmpeg_video_encoder_name(backend, codec);
             let hw_pix_fmt = capture_pixel_format(backend);
 
             if !is_window_target {
-                let (adapter_idx, output_idx) = selected_mon
-                    .and_then(|(_, m)| {
-                        truongclips_platform_win::dxgi_adapter_and_output_for_device(&m.id)
-                    })
+                let (adapter_idx, output_idx) = hdr_info
+                    .dxgi
                     .unwrap_or_else(|| (0, selected_mon.map_or(0, |(idx, _)| idx as u32)));
-                let hdr_info = selected_mon
-                    .map(|(_, m)| truongclips_platform_win::windows_display_hdr_info(&m.id))
-                    .unwrap_or_default();
-                let rotation_deg = selected_mon
-                    .map(|(_, m)| truongclips_platform_win::windows_display_rotation_deg(&m.id))
-                    .unwrap_or(0);
+                let rotation_deg = hdr_info.rotation_deg;
                 let unrotate_vf = dxgi_unrotate_filter(rotation_deg);
                 let mut dda_args = base_args();
                 if adapter_idx > 0 {
@@ -3002,6 +3092,7 @@ fn build_capture_profiles(
                             encoder_quality_args(backend, codec, cqp, true),
                         );
                         profiles.push(CaptureProfile {
+                            color: CaptureColor::Sdr,
                             label: format!("Windows {kind} direct (monitor {output_idx}) + {enc}"),
                             input_args,
                             video_inputs: 0,
@@ -3018,8 +3109,8 @@ fn build_capture_profiles(
                     fit_within(
                         m.width,
                         m.height,
-                        target_w.min(cpu_conv_w),
-                        target_h.min(cpu_conv_h),
+                        target_w.min(if software { cpu_max_w } else { cpu_conv_w }),
+                        target_h.min(if software { cpu_max_h } else { cpu_conv_h }),
                     )
                 });
                 let placebo_size = hdr_scaled_dims
@@ -3033,7 +3124,7 @@ fn build_capture_profiles(
                 if hdr_info.is_hdr {
                     let sources =
                         hdr_sources(wgc_mon_idx, output_idx, fps, hdr_scaled_dims, unrotate_vf);
-                    if config.recording.hdr_enabled {
+                    if config.recording.hdr_enabled && !software {
                         let hdr_codec = if gpu.supported_codecs.contains(&VideoCodec::Hevc) {
                             VideoCodec::Hevc
                         } else if gpu.supported_codecs.contains(&VideoCodec::Av1) {
@@ -3067,6 +3158,7 @@ fn build_capture_profiles(
                                 "tv".into(),
                             ]);
                             profiles.push(CaptureProfile {
+                                color: CaptureColor::Hdr,
                                 label: format!(
                                     "Windows {kind} HDR10 (monitor {output_idx}) + {hdr_enc}"
                                 ),
@@ -3137,6 +3229,7 @@ fn build_capture_profiles(
                             if backend == EncoderBackend::Nvenc && adapter_idx == 0 {
                                 if let Some(bridge) = nvenc_tonemap_input(&filter) {
                                     profiles.push(CaptureProfile {
+                                        color: CaptureColor::HdrToSdr,
                                         label: format!(
                                             "Windows DXGI HDR->SDR CUDA (monitor {output_idx}, {:.0} nits) + {enc}",
                                             hdr_info.sdr_white_nits
@@ -3153,6 +3246,7 @@ fn build_capture_profiles(
                                 }
                             }
                             profiles.push(CaptureProfile {
+                                color: CaptureColor::HdrToSdr,
                                 label: format!(
                                     "Windows {kind} HDR->SDR GPU (monitor {output_idx}, {:.0} nits) + {enc}",
                                     hdr_info.sdr_white_nits
@@ -3167,6 +3261,9 @@ fn build_capture_profiles(
                                 codec,
                             });
                         }
+                        // Keep every possible fallback in the requested color pipeline.
+                        // Exhaustion goes through the normal bounded restart backoff.
+                        return profiles;
                     }
                 }
 
@@ -3203,6 +3300,7 @@ fn build_capture_profiles(
                         "tv".into(),
                     ]);
                     profiles.push(CaptureProfile {
+                        color: CaptureColor::Sdr,
                         label: format!("Windows WGC Portrait GPU (monitor {wgc_mon_idx}) + {enc}"),
                         input_args: wgc_gpu_input,
                         video_inputs: 0,
@@ -3221,6 +3319,7 @@ fn build_capture_profiles(
                     let mut wgc_cpu_input = base_args();
                     wgc_cpu_input.extend(["-filter_complex".into(), wgc_cpu_filter]);
                     profiles.push(CaptureProfile {
+                        color: CaptureColor::Sdr,
                         label: format!("Windows WGC Portrait (monitor {wgc_mon_idx}) + {enc}"),
                         input_args: wgc_cpu_input,
                         video_inputs: 0,
@@ -3244,6 +3343,7 @@ fn build_capture_profiles(
                     let mut input_args = dda_args;
                     input_args.extend(["-filter_complex".into(), dda_rot_filter]);
                     profiles.push(CaptureProfile {
+                        color: CaptureColor::Sdr,
                         label: format!(
                             "Windows DXGI ddagrab rotated {rotation_deg}° (monitor {output_idx}) + {enc}"
                         ),
@@ -3282,6 +3382,7 @@ fn build_capture_profiles(
                         let mut input_args = dda_args.clone();
                         input_args.extend(["-filter_complex".into(), filter]);
                         profiles.push(CaptureProfile {
+                            color: CaptureColor::Sdr,
                             label: format!(
                                 "Windows DXGI ddagrab GPU (monitor {output_idx}) + {enc}"
                             ),
@@ -3308,6 +3409,7 @@ fn build_capture_profiles(
                     let mut input_args = dda_args;
                     input_args.extend(["-filter_complex".into(), filter]);
                     profiles.push(CaptureProfile {
+                        color: CaptureColor::Sdr,
                         label: format!("Windows DXGI ddagrab (monitor {output_idx}) + {enc}"),
                         input_args,
                         video_inputs: 0,
@@ -3327,6 +3429,7 @@ fn build_capture_profiles(
             }
 
             profiles.push(CaptureProfile {
+                color: CaptureColor::Sdr,
                 label: format!("Windows gdigrab + {enc}"),
                 input_args: gdi_input_args.clone(),
                 video_inputs: 1,
@@ -3345,6 +3448,7 @@ fn build_capture_profiles(
         }
 
         profiles.push(CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "Windows gdigrab + CPU x264 ultrafast".into(),
             input_args: gdi_input_args,
             video_inputs: 1,
@@ -3383,11 +3487,10 @@ fn build_capture_profiles(
         let scale_vf = shrink_to_fit_vf(target_w, target_h, "nv12");
         let x264_scale_vf =
             shrink_to_fit_vf(target_w.min(cpu_max_w), target_h.min(cpu_max_h), "yuv420p");
-        let screen_idx = preprobed
-            .avfoundation
-            .clone()
-            .unwrap_or_else(|| probe_avfoundation_indices(&config.recording.capture_target, None))
-            .0;
+        let Some(screen_idx) = avfoundation_screen(&config.recording.capture_target, monitors)
+        else {
+            return profiles;
+        };
         // Sound comes from the daemon's own feeds (FFmpeg's AVFoundation input cannot record
         // system audio), so the screen is opened video-only.
         let mut input_args = base_args();
@@ -3423,6 +3526,7 @@ fn build_capture_profiles(
         vt_video_args.extend(["-realtime".into(), "true".into()]);
         vt_video_args.extend(bt709_tags.iter().cloned());
         profiles.push(CaptureProfile {
+            color: CaptureColor::Sdr,
             label: format!("macOS AVFoundation + {vt_enc}"),
             input_args: input_args.clone(),
             video_inputs: 1,
@@ -3443,6 +3547,7 @@ fn build_capture_profiles(
             h264_vt_args.extend(["-realtime".into(), "true".into()]);
             h264_vt_args.extend(bt709_tags.iter().cloned());
             profiles.push(CaptureProfile {
+                color: CaptureColor::Sdr,
                 label: "macOS AVFoundation + h264_videotoolbox".into(),
                 input_args: input_args.clone(),
                 video_inputs: 1,
@@ -3458,6 +3563,7 @@ fn build_capture_profiles(
             video_encode_args(Some(x264_scale_vf), fps, "libx264", x264_quality(cqp));
         x264_args.extend(bt709_tags);
         profiles.push(CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "macOS AVFoundation + CPU x264".into(),
             input_args,
             video_inputs: 1,
@@ -3481,6 +3587,28 @@ fn build_capture_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_preserves_a_file_created_during_remux() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("save.mp4");
+        for mode in [RemuxMode::Save, RemuxMode::Fixed, RemuxMode::Preview] {
+            let temp = make_sibling_temp_mp4(&target).unwrap();
+            fs::write(&temp, b"new capture").unwrap();
+            fs::write(&target, b"other clip").unwrap();
+            let former = temp.to_path_buf();
+            let result = commit_temp_mp4(temp, &target, mode);
+            assert_eq!(fs::read(&target).unwrap(), b"other clip");
+            assert!(!former.exists());
+            if mode == RemuxMode::Save {
+                let actual = result.unwrap();
+                assert_ne!(actual, target);
+                assert_eq!(fs::read(actual).unwrap(), b"new capture");
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
 
     #[test]
     fn native_retry_waits_out_gameplay_and_does_not_cycle_on_unsupported_hardware() {
@@ -3511,6 +3639,7 @@ mod tests {
         let mut capture = LiveCaptureSupervisor::new(dir.clone(), &AppConfig::default(), &gpu, &[]);
         capture.profiles = ["ddagrab", "gfxcapture"]
             .map(|source| CaptureProfile {
+                color: CaptureColor::Sdr,
                 label: source.into(),
                 input_args: vec!["-filter_complex".into(), format!("{source}=test[v]")],
                 video_inputs: 0,
@@ -3566,6 +3695,150 @@ mod tests {
     }
 
     #[test]
+    fn display_selection_tracks_ids_and_coordinates_without_restarting_for_refresh_changes() {
+        let mut displays = [
+            MonitorInfo {
+                id: "A".into(),
+                name: "Panel".into(),
+                width: 1920,
+                height: 1080,
+                offset_x: 0,
+                offset_y: 0,
+                refresh_hz: 144,
+                is_primary: false,
+            },
+            MonitorInfo {
+                id: "B".into(),
+                name: "Desktop".into(),
+                width: 1920,
+                height: 1080,
+                offset_x: 1920,
+                offset_y: 0,
+                refresh_hz: 60,
+                is_primary: true,
+            },
+        ];
+        let pin = CaptureTarget::Monitor {
+            id: "A".into(),
+            name: "Panel".into(),
+        };
+        let old = pinned_layout(&pin, &displays).unwrap();
+        assert_eq!(
+            avfoundation_screen(&CaptureTarget::ActiveGameOrDisplay, &displays).as_deref(),
+            Some("Capture screen 1")
+        );
+        assert_eq!(
+            avfoundation_screen(&pin, &displays).as_deref(),
+            Some("Capture screen 0")
+        );
+        assert_eq!(avfoundation_screen(&pin, &displays[1..]), None);
+        displays[0].refresh_hz = 60;
+        displays[1].name = "Something else".into();
+        assert_eq!(old, pinned_layout(&pin, &displays).unwrap());
+        displays[0].offset_x = 1920;
+        displays[1].offset_x = 0;
+        assert!(!old.same_rectangle(pinned_layout(&pin, &displays).as_ref()));
+        displays.swap(0, 1);
+        assert_eq!(
+            avfoundation_screen(&pin, &displays).as_deref(),
+            Some("Capture screen 1")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn all_hdr_fallbacks_preserve_color_before_a_bounded_retry() {
+        use truongclips_platform_win::WindowsDisplayHdrInfo;
+        let monitor = MonitorInfo {
+            id: "test".into(),
+            name: "4K".into(),
+            width: 3840,
+            height: 2160,
+            offset_x: 0,
+            offset_y: 0,
+            refresh_hz: 144,
+            is_primary: true,
+        };
+        let monitors = [monitor];
+        let mut cfg = AppConfig::default();
+        cfg.recording.hdr_auto_tonemap = true;
+        cfg.recording.codec_preference = vec![VideoCodec::H264];
+        let mut gpu = GpuCapabilities {
+            adapter_name: "test".into(),
+            available_backends: vec![EncoderBackend::Nvenc],
+            supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+            software_fallback_only: false,
+        };
+        let info = WindowsDisplayHdrInfo {
+            dxgi: Some((0, 0)),
+            rotation_deg: 0,
+            color_known: true,
+            is_hdr: true,
+            sdr_white_nits: 192.0,
+        };
+        let display = |info| PreprobedCaptureDevices {
+            display: Some(("test".to_owned(), info)),
+        };
+        let devices = display(info);
+        let root = tempfile::tempdir().unwrap();
+        let mut capture = LiveCaptureSupervisor::new(root.path().to_owned(), &cfg, &gpu, &[]);
+        capture.reconfigure(root.path().to_owned(), &cfg, &gpu, &monitors, &devices);
+        let count = capture.profiles.len();
+        assert_eq!(count, 3);
+        assert!(capture.profiles[0].separate_d3d_input());
+        for i in 0..count {
+            assert_eq!(capture.active_profile_idx, i);
+            let p = capture.active_profile().unwrap();
+            assert_eq!(p.color, CaptureColor::HdrToSdr);
+            assert_eq!(
+                (p.backend, p.codec),
+                (EncoderBackend::Nvenc, VideoCodec::H264)
+            );
+            let source = p.input_args.join(" ");
+            assert!(source.contains("tonemapping=bt.2390") && source.contains("color_trc=bt709"));
+            assert!(source.contains("output_fmt=16bit") && !source.contains("gdigrab"));
+            capture.record_profile_failure("injected error");
+        }
+        assert!(capture.capture_retrying());
+        assert_eq!(capture.capture_color(), None);
+        assert_eq!(capture.active_profile_idx, 0);
+        assert!(capture.next_retry_at.unwrap() > Instant::now());
+        capture.reconfigure(root.path().to_owned(), &cfg, &gpu, &monitors, &devices);
+        assert!(capture.capture_retrying());
+        // Unconfirmed HDR during an output switch mustn't enable raw SDR.
+        let unknown = display(WindowsDisplayHdrInfo {
+            color_known: false,
+            is_hdr: false,
+            ..info
+        });
+        assert!(build_capture_profiles(&cfg, &gpu, &monitors, &unknown).is_empty());
+        let sdr = display(WindowsDisplayHdrInfo {
+            is_hdr: false,
+            ..info
+        });
+        capture.reconfigure(root.path().to_owned(), &cfg, &gpu, &monitors, &sdr);
+        assert!(!capture.capture_retrying());
+        assert_eq!(capture.active_profile().unwrap().color, CaptureColor::Sdr);
+        cfg.recording.hdr_enabled = true;
+        cfg.recording.hdr_auto_tonemap = false;
+        let hdr = build_capture_profiles(&cfg, &gpu, &monitors, &devices);
+        assert_eq!(hdr[0].color, CaptureColor::Hdr);
+        assert!(hdr.iter().all(|p| p.color != CaptureColor::Sdr));
+        cfg.recording.hdr_enabled = false;
+        cfg.recording.hdr_auto_tonemap = true;
+        gpu.available_backends.clear();
+        let software = build_capture_profiles(&cfg, &gpu, &monitors, &devices);
+        assert!(!software.is_empty());
+        assert!(software
+            .iter()
+            .all(|p| p.backend == EncoderBackend::X264 && p.color == CaptureColor::HdrToSdr));
+        cfg.recording.hdr_auto_tonemap = false;
+        assert!(build_capture_profiles(&cfg, &gpu, &monitors, &devices)
+            .iter()
+            .all(|p| p.color == CaptureColor::Sdr));
+    }
+
+    #[test]
     fn direct_nvenc_never_bypasses_hdr_conversion_on_an_hdr_screen() {
         let mut config = AppConfig::default();
         assert!(prefer_direct_nvenc(&config, true));
@@ -3618,6 +3891,7 @@ mod tests {
         let graph = format!("{source},{tone}[v]");
         assert!(nvenc_tonemap_input(&format!("{wgc},{tone}[v]")).is_none());
         let profile = CaptureProfile {
+            color: CaptureColor::HdrToSdr,
             label: "bridge".into(),
             input_args: nvenc_tonemap_input(&graph).unwrap(),
             video_inputs: 1,
@@ -3773,6 +4047,7 @@ mod tests {
     #[ignore]
     fn ffmpeg_first_frame_releases_all_four_audio_feeds() {
         let profile = CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "synthetic filter source".into(),
             input_args: vec![
                 "-loglevel".into(),
@@ -3821,6 +4096,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let profile = CaptureProfile {
+            color: CaptureColor::Sdr,
             label: "test".into(),
             input_args: vec![
                 "-hide_banner".into(),
@@ -3885,15 +4161,15 @@ mod tests {
         let bytes = fs::read(&source).unwrap();
         let dest = dir.join("Crash.mp4");
         let cancel = AtomicBool::new(true);
-        assert!(recover_interrupted_session(&source, &dest, &cancel).is_err());
+        assert!(recover_interrupted_session(&source, &dest, &cancel, None).is_err());
         assert!(!dest.exists());
         cancel.store(false, Ordering::Release);
-        recover_interrupted_session(&source, &dest, &cancel).unwrap();
+        recover_interrupted_session(&source, &dest, &cancel, None).unwrap();
         let recovered = truongclips_media::probe_clip(&dest).unwrap();
         assert_eq!(recovered.tracks.len(), 5);
         assert!(recovered.duration_ms >= 1900);
         assert_eq!(bytes, fs::read(&source).unwrap());
-        assert!(recover_interrupted_session(&source, &dest, &cancel).is_err());
+        assert!(recover_interrupted_session(&source, &dest, &cancel, None).is_err());
         let snap = RemuxSnapshot {
             ring_dir: dir.clone(),
             generations: vec![1, 2],
@@ -3918,6 +4194,7 @@ mod tests {
             2.0,
             None,
             None,
+            &mut EditorInput::default(),
         )
         .unwrap();
         let probe = Command::new(locate_binary("ffprobe").expect("ffprobe"))
@@ -3951,6 +4228,7 @@ mod tests {
         );
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         let short = dir.join("short.mp4");
+        let mut editor_input = EditorInput::new(&dir);
         remux_staged_segments_to_mp4_with_tail_trim(
             &stage,
             &staged,
@@ -3961,8 +4239,36 @@ mod tests {
             2.0,
             None,
             None,
+            &mut editor_input,
         )
         .unwrap();
+        let summary = truongclips_media::probe_clip(&short).unwrap();
+        let stems = &summary.tracks[1..];
+        let target = dir.join("previews/audio_stems/mixer");
+        editor_input.publish_test(&short, &target, summary.duration_ms);
+        let preview = |target: &Path| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tracks = truongclips_media::prepare_editor_audio(
+                &short,
+                stems,
+                target,
+                summary.duration_ms,
+                None,
+                move |v| tx.send(v).unwrap(),
+            )
+            .unwrap();
+            let chunks = rx.into_iter().collect::<Vec<_>>();
+            let tracks = tracks
+                .into_iter()
+                .map(|t| fs::read(t.file_path).unwrap())
+                .collect::<Vec<_>>();
+            (chunks, tracks)
+        };
+        let (fast, audio) = preview(&target);
+        let (cold, original) = preview(&dir.join("direct"));
+        assert_eq!(fast.len(), 1);
+        assert_eq!(fast.last(), cold.last());
+        assert!(audio == original, "cached replay mix changed audio samples");
         let probe = Command::new(locate_binary("ffprobe").unwrap())
             .args([
                 "-v",

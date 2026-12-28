@@ -18,9 +18,13 @@ TruongClips keeps the last few minutes of your screen and audio ready. Press you
 
 ## Using TruongClips 2.1
 
-**Recorder** has separate controls for Instant Replay and Screen Recording. Use **Save last** for a moment that already happened. Choose **Start recording** for a new session and **Stop & Save** to finish it. On Mac, replay pauses during a session and resumes afterward if it was on. The two modes share the same source, audio, quality and HDR settings. Under **Settings → Screen Recording**, you can give sessions a separate folder and file name.
+**Recorder** has separate controls for Instant Replay and Screen Recording. Use **Save last** for a moment that already happened. Choose **Start recording** for a new session and **Stop & Save** to finish it. On Mac, replay pauses during a session and resumes afterward if it was on. The two modes share the same source, audio, quality and HDR settings. Under **Settings → Storage → Screen Recording**, you can give sessions a separate folder and file name.
 
-**Settings → Facecam** is off by default. Choose **Find cameras**, select a camera, and optionally check **Test frame**. Enable **Instant Replay**, **Screen Recording**, or both, then select **Save Changes**. With replay facecam enabled, the camera runs while the replay buffer is active, including in the background. With only recording facecam enabled, it runs during a standalone recording. The Recorder shows the camera status and lets you turn both switches off. Muting the microphone only affects audio.
+**Recorder → Display** lets you choose a specific screen. If you unplug that display, TruongClips pauses replay and finishes any recording it can save. Reconnect it or choose another display to continue. On Mac, if you pinned a display in an older version, select it again once after updating. **Main screen** follows the system default.
+
+Facecam is off by default. In **Settings → Audio & camera**, choose **Find cameras**, select a camera, and optionally check **Test frame**. Enable **Instant Replay**, **Screen Recording**, or both, then select **Save Changes**. With replay facecam enabled, the camera runs while the replay buffer is active, including in the background. With only recording facecam enabled, it runs during a standalone recording. The Recorder shows the camera status and lets you turn both switches off. Muting the microphone only affects audio.
+
+**Editor** opens the original video and plays the combined audio until you change the mix. You can play or scrub while the waveform loads. Recent recordings keep a small, temporary copy of their audio to speed up the first open. Older clips may take a few seconds to fill in the waveform the first time.
 
 **Crop & Framing → Custom** lets you move the selection while the clip plays. Drag an edge or corner to resize, or drag outside the selection to draw a new one. Choose **Free** or lock an aspect ratio. For precise adjustments, enter the width, height, left and top in source pixels, or use the arrow keys on a handle. **Done cropping** previews one frame for the entire clip, including across cuts. **No Crop** restores the full picture.
 
@@ -53,7 +57,7 @@ Click the **Quick Share** icon beside the pencil under a clip. Choose the full c
 - Clip search, collections, tags, drive matching and Recently Deleted.
 - Trim, middle cuts, crop presets and custom framing, lossless Smart Cut, offline captions and montage stitching.
 
-On Windows x64, **Convert HDR to SDR** can run directly on an NVIDIA GPU for unscaled H.264 monitor capture up to 2560×1440 and 120 FPS. TruongClips checks the display and color conversion at startup. It uses the existing FFmpeg path if the new capture method is unavailable. This leaves your game’s FPS limit and recording settings alone.
+On Windows x64, **Convert HDR to SDR** can run directly on an NVIDIA GPU for unscaled H.264 monitor capture up to 2560×1440 and 120 FPS. TruongClips checks the display and color conversion at startup. If the native capture path is unavailable, TruongClips tries FFmpeg with the same color conversion. If conversion is unavailable on a detected HDR display, the recorder retries and shows the problem. Your game’s FPS limit and recording settings stay unchanged.
 
 ## Install
 
@@ -83,6 +87,8 @@ cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
 On a Windows NVIDIA system, run `cargo test -p truongclips-daemon --lib native_hdr::tests -- --ignored --test-threads=1` with the bundled FFmpeg to compare generated HDR patterns with the original converter. These tests use synthetic images. To troubleshoot a driver issue, launch the recorder with `TRUONGCLIPS_NATIVE_HDR=0` to use the previous capture path.
+
+For a local editor and export check, run `cargo test -p truongclips-media --test ffmpeg_e2e -- --include-ignored --test-threads=1 --nocapture` with FFmpeg and FFprobe available. The tests generate their own footage, time waveform loading, compare the 4K Discord preview with the export and check camera placement after cropping. The recorder test `cargo test -p truongclips-daemon --lib live_camera_saves_during_recording -- --ignored --nocapture` uses a generated camera feed.
 
 CI checks code changes on `main` and pull requests and builds both installers. Run **CI** on `main` with **publish** enabled to release the tested build to installed apps.
 

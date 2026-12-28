@@ -158,6 +158,10 @@ impl AutoUpdater {
         self.enabled.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn ui_busy_reason(&self) -> Option<String> {
+        self.ui_busy.lock().ok().and_then(|hint| hint.clone())
+    }
+
     /// Why now is not a good time to restart for an update, or `None` when it is.
     pub async fn blocker(&self, app: &AppHandle) -> Option<String> {
         if let Some(busy) = self.busy.get() {
@@ -165,9 +169,8 @@ impl AutoUpdater {
                 return Some(reason);
             }
         }
-        let hint = self.ui_busy.lock().ok().and_then(|hint| hint.clone());
-        if hint.is_some() {
-            return hint;
+        if let Some(reason) = self.ui_busy_reason() {
+            return Some(reason);
         }
         if system::fullscreen_app_running() {
             return Some("A full-screen game or video is running".into());

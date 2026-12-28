@@ -44,6 +44,15 @@ pub struct BufferStatus {
     pub disk_bytes: u64,
 }
 
+/// Color processing of the running encoder, independent of the user's preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureColor {
+    Sdr,
+    Hdr,
+    HdrToSdr,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HealthSnapshot {
     pub dropped_frames: u64,
@@ -62,6 +71,12 @@ pub struct HealthSnapshot {
     /// None when the native Windows capture path is not applicable.
     #[serde(default)]
     pub native_capture: Option<bool>,
+    #[serde(default)]
+    pub display_missing: bool,
+    #[serde(default)]
+    pub capture_color: Option<CaptureColor>,
+    #[serde(default)]
+    pub capture_retrying: bool,
     #[serde(default)]
     pub active_mic_id: Option<String>,
     #[serde(default)]

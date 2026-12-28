@@ -295,6 +295,39 @@ describe('TruongClips Studio Shell', () => {
       'value',
       '12.5',
     );
+
+    const status = useStudioStore.getState().daemonStatus!;
+    act(() =>
+      useStudioStore.setState({
+        daemonStatus: { ...status, health: { ...status.health, capture_color: 'hdr_to_sdr' } },
+      }),
+    );
+    expect(screen.getByText(/Counter-Strike 2/)).toHaveTextContent('HDR → SDR');
+    act(() =>
+      useStudioStore.setState({
+        daemonStatus: {
+          ...status,
+          health: { ...status.health, capture_color: null, capture_retrying: true },
+        },
+      }),
+    );
+    expect(screen.getByText(/Counter-Strike 2/)).not.toHaveTextContent('HDR → SDR');
+    expect(screen.getByText(/Capture unavailable/)).toBeInTheDocument();
+    expect(screen.getByText(/NVIDIA RTX 4080/)).toHaveTextContent('Idle');
+    act(() =>
+      useStudioStore.setState({
+        daemonStatus: {
+          ...status,
+          state: 'idle',
+          capture_target: { kind: 'monitor', id: 'screen-2', name: 'Screen 2' },
+          replay_pause: 'Waiting for the selected display',
+          health: { ...status.health, display_missing: true },
+        },
+      }),
+    );
+    expect(screen.getByText(/Reconnect the selected display/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start recording' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Main screen' })).toBeEnabled();
   });
 
   it('shows macOS Post-Update TCC re-grant modal when recommended', async () => {

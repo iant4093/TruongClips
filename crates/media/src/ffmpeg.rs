@@ -12,12 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 mod waveform;
+pub use truongclips_core::timeline::compute_kept_intervals_rel;
+use truongclips_core::timeline::{remap_captions, EditTimeline, OPEN_END};
 use truongclips_core::{
     AudioCodec, AudioTrackRole, CaptionSegment, CaptionStyle, CaptionWord, ClipEditPayload,
-    ClipTrackMeta, CropPreset, EncoderBackend, ExportPreset, TimeRangeMs, VideoCodec,
-    MIX_TRACK_NAME,
+    ClipTrackMeta, CropPreset, EncoderBackend, ExportPreset, VideoCodec, MIX_TRACK_NAME,
 };
-pub use waveform::prepare_editor_audio;
+pub use waveform::{cache_editor_input, discard_editor_input, prepare_editor_audio, STEM_BUDGET};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -370,6 +371,10 @@ pub struct ProbedClipInfo {
     pub is_hdr: bool,
     pub file_size_bytes: i64,
     pub tracks: Vec<ClipTrackMeta>,
+    /// An audio-only remux may use the same time origin only when an
+    /// audio stream begins with the original file.
+    #[serde(skip)]
+    pub audio_starts_at_origin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -909,60 +914,6 @@ pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
     out
 }
 
-/// Subtracts sorted, merged `middle_cuts` from `[trim_start_ms, trim_end_ms]` and returns the kept
-/// intervals relative to `trim_start_ms` (in milliseconds).
-pub fn compute_kept_intervals_rel(
-    trim_start_ms: i64,
-    trim_end_ms: i64,
-    middle_cuts: &[TimeRangeMs],
-) -> Vec<(i64, i64)> {
-    let start = trim_start_ms.max(0);
-    let end = trim_end_ms.max(start.saturating_add(200));
-    let mut cuts: Vec<(i64, i64)> = middle_cuts
-        .iter()
-        .filter_map(|c| {
-            let cs = c.start_ms.clamp(start, end);
-            let ce = c.end_ms.clamp(start, end);
-            if ce > cs {
-                Some((cs, ce))
-            } else {
-                None
-            }
-        })
-        .collect();
-    cuts.sort_unstable_by_key(|&(s, _)| s);
-
-    // Merge overlapping cuts
-    let mut merged: Vec<(i64, i64)> = Vec::new();
-    for (cs, ce) in cuts {
-        if let Some(last) = merged.last_mut() {
-            if cs <= last.1 {
-                last.1 = last.1.max(ce);
-                continue;
-            }
-        }
-        merged.push((cs, ce));
-    }
-
-    let mut kept = Vec::new();
-    let mut cursor = start;
-    for (cs, ce) in merged {
-        if cs > cursor {
-            kept.push((cursor - start, cs - start));
-        }
-        cursor = cursor.max(ce);
-    }
-    if end > cursor {
-        kept.push((cursor - start, end - start));
-    }
-
-    if kept.is_empty() {
-        vec![(0, end - start)]
-    } else {
-        kept
-    }
-}
-
 enum AudioGraphResult {
     Passthrough,
     MuteAll,
@@ -1129,7 +1080,7 @@ pub fn build_export_plan(
     strip_metadata: bool,
     captions_srt_path: Option<&Path>,
     preview_3s_only: bool,
-) -> ExportPlan {
+) -> Result<ExportPlan, MediaError> {
     build_export_plan_with_fonts(
         input_path,
         output_path,
@@ -1162,7 +1113,7 @@ pub fn build_export_plan_with_fonts(
     captions_srt_path: Option<&Path>,
     fonts_dir: Option<&Path>,
     preview_3s_only: bool,
-) -> ExportPlan {
+) -> Result<ExportPlan, MediaError> {
     build_export_plan_with_facecam(
         input_path,
         output_path,
@@ -1195,7 +1146,7 @@ pub fn build_export_plan_with_facecam(
     fonts_dir: Option<&Path>,
     preview_3s_only: bool,
     camera: Option<&CameraSource>,
-) -> ExportPlan {
+) -> Result<ExportPlan, MediaError> {
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-hide_banner".into(),
@@ -1204,22 +1155,13 @@ pub fn build_export_plan_with_facecam(
         "error".into(),
     ];
 
-    const UNBOUNDED_END_MS: i64 = i64::MAX / 4;
-
-    let trim_start_ms = edit.trim_start_ms.max(0);
-    let min_end_ms = trim_start_ms.saturating_add(200);
-    let unbounded_end = clip_duration_ms <= 0 && edit.trim_end_ms.is_none();
-    let raw_end_ms = match edit.trim_end_ms {
-        Some(end) if clip_duration_ms > 0 => {
-            end.min(clip_duration_ms.max(min_end_ms)).max(min_end_ms)
-        }
-        Some(end) => end.max(min_end_ms),
-        None if unbounded_end => UNBOUNDED_END_MS.max(min_end_ms),
-        None => clip_duration_ms.max(min_end_ms),
-    };
-
-    let bounded_cuts = &edit.middle_cuts[..edit.middle_cuts.len().min(64)];
-    let kept_rel = compute_kept_intervals_rel(trim_start_ms, raw_end_ms, bounded_cuts);
+    let EditTimeline {
+        start: trim_start_ms,
+        end: raw_end_ms,
+        unbounded: unbounded_end,
+        kept: kept_rel,
+    } = EditTimeline::new(edit, clip_duration_ms)
+        .map_err(|message| MediaError::InvalidInput(message.into()))?;
     let has_middle_cuts = kept_rel.len() >= 2;
     let open_tail_rel_ms = raw_end_ms.saturating_sub(trim_start_ms);
     let is_open_tail = |e_ms: i64| unbounded_end && e_ms >= open_tail_rel_ms;
@@ -1227,11 +1169,11 @@ pub fn build_export_plan_with_facecam(
         .iter()
         .map(|(s, e)| e.saturating_sub(*s).max(0))
         .fold(0i64, |acc, d| acc.saturating_add(d));
-    // Avoid using the synthetic `UNBOUNDED_END_MS` sentinel for bitrate budgeting or audio fade-out.
+    // Avoid using the synthetic open-end sentinel for bitrate budgeting or audio fade-out.
     let full_kept_duration_secs = if unbounded_end {
         30.0
     } else {
-        (total_kept_ms.max(200) as f64) / 1000.0
+        (total_kept_ms as f64) / 1000.0
     };
     let effective_duration_secs = if preview_3s_only {
         full_kept_duration_secs.min(3.0)
@@ -1248,11 +1190,11 @@ pub fn build_export_plan_with_facecam(
     let (seek_ms, span_secs) = if !has_middle_cuts {
         let (rel_s, rel_e) = kept_rel[0];
         let s_ms = trim_start_ms.saturating_add(rel_s);
-        let dur = (rel_e.saturating_sub(rel_s).max(200) as f64) / 1000.0;
+        let dur = (rel_e.saturating_sub(rel_s) as f64) / 1000.0;
         let dur = if preview_3s_only { dur.min(3.0) } else { dur };
         (s_ms, dur)
     } else {
-        let raw_span = (raw_end_ms.saturating_sub(trim_start_ms).max(200) as f64) / 1000.0;
+        let raw_span = (raw_end_ms.saturating_sub(trim_start_ms) as f64) / 1000.0;
         let dur = if preview_3s_only {
             raw_span.min(3.0)
         } else {
@@ -1406,28 +1348,29 @@ pub fn build_export_plan_with_facecam(
                     "192k".into(),
                     output_path.to_string_lossy().into_owned(),
                 ]);
-                return ExportPlan {
+                return Ok(ExportPlan {
                     args,
                     selected_encoder: "libmp3lame".into(),
                     target_video_kbps: None,
-                };
+                });
             } else {
                 args.extend([
                     "-c:a".into(),
                     "pcm_s16le".into(),
                     output_path.to_string_lossy().into_owned(),
                 ]);
-                return ExportPlan {
+                return Ok(ExportPlan {
                     args,
                     selected_encoder: "pcm_s16le".into(),
                     target_video_kbps: None,
-                };
+                });
             }
         }
         ExportPreset::LosslessKeyframeCopy => {
-            if has_middle_cuts && (!unbounded_end || preview_3s_only) {
-                // Stream-copy cannot run middle-cut filters; still bound to [trim_start, trim_end].
-                args.extend(["-t".into(), format!("{span_secs:.3}")]);
+            if has_middle_cuts || edit.tracks.iter().any(|t| !t.spot_mutes.is_empty()) {
+                return Err(MediaError::InvalidInput(
+                    "Use a rendered export to remove sections or mute audio.".into(),
+                ));
             }
             // Preserve all video and multi-track audio streams during lossless stream-copy trim.
             args.extend([
@@ -1442,11 +1385,11 @@ pub fn build_export_plan_with_facecam(
                 args.extend(["-movflags".into(), "+faststart".into()]);
             }
             args.push(output_path.to_string_lossy().into_owned());
-            return ExportPlan {
+            return Ok(ExportPlan {
                 args,
                 selected_encoder: "copy".into(),
                 target_video_kbps: None,
-            };
+            });
         }
         _ => {}
     }
@@ -1620,11 +1563,11 @@ pub fn build_export_plan_with_facecam(
             "0".into(),
             output_path.to_string_lossy().into_owned(),
         ]);
-        return ExportPlan {
+        return Ok(ExportPlan {
             args,
             selected_encoder: "gif".into(),
             target_video_kbps: None,
-        };
+        });
     }
 
     if preset == ExportPreset::AnimatedWebp {
@@ -1678,11 +1621,11 @@ pub fn build_export_plan_with_facecam(
             "-an".into(),
             output_path.to_string_lossy().into_owned(),
         ]);
-        return ExportPlan {
+        return Ok(ExportPlan {
             args,
             selected_encoder: "libwebp".into(),
             target_video_kbps: None,
-        };
+        });
     }
 
     // Guarantee even dimensions for 4:2:0 video codecs (H.264/HEVC/AV1) on odd-sized window captures.
@@ -1913,11 +1856,11 @@ pub fn build_export_plan_with_facecam(
     }
     args.push(output_path.to_string_lossy().into_owned());
 
-    ExportPlan {
+    Ok(ExportPlan {
         args,
         selected_encoder: encoder_name.into(),
         target_video_kbps,
-    }
+    })
 }
 
 /// Builds an FFmpeg argument vector for in-place original clip trimming (`Trim File`).
@@ -1935,7 +1878,7 @@ pub fn build_multitrack_trim_plan(
     smart_cut: bool,
     available_backends: &[EncoderBackend],
     supported_codecs: &[VideoCodec],
-) -> ExportPlan {
+) -> Result<ExportPlan, MediaError> {
     let mut args: Vec<String> = vec![
         "-y".into(),
         "-hide_banner".into(),
@@ -1944,22 +1887,13 @@ pub fn build_multitrack_trim_plan(
         "error".into(),
     ];
 
-    const UNBOUNDED_END_MS: i64 = i64::MAX / 4;
-
-    let trim_start_ms = edit.trim_start_ms.max(0);
-    let min_end_ms = trim_start_ms.saturating_add(200);
-    let unbounded_end = clip_duration_ms <= 0 && edit.trim_end_ms.is_none();
-    let raw_end_ms = match edit.trim_end_ms {
-        Some(end) if clip_duration_ms > 0 => {
-            end.min(clip_duration_ms.max(min_end_ms)).max(min_end_ms)
-        }
-        Some(end) => end.max(min_end_ms),
-        None if unbounded_end => UNBOUNDED_END_MS.max(min_end_ms),
-        None => clip_duration_ms.max(min_end_ms),
-    };
-
-    let bounded_cuts = &edit.middle_cuts[..edit.middle_cuts.len().min(64)];
-    let kept_rel = compute_kept_intervals_rel(trim_start_ms, raw_end_ms, bounded_cuts);
+    let EditTimeline {
+        start: trim_start_ms,
+        end: raw_end_ms,
+        unbounded: unbounded_end,
+        kept: kept_rel,
+    } = EditTimeline::new(edit, clip_duration_ms)
+        .map_err(|message| MediaError::InvalidInput(message.into()))?;
     let has_middle_cuts = kept_rel.len() >= 2;
     let open_tail_rel_ms = raw_end_ms.saturating_sub(trim_start_ms);
     let is_open_tail = |e_ms: i64| unbounded_end && e_ms >= open_tail_rel_ms;
@@ -1967,10 +1901,10 @@ pub fn build_multitrack_trim_plan(
     let (seek_ms, span_secs) = if !has_middle_cuts {
         let (rel_s, rel_e) = kept_rel[0];
         let s_ms = trim_start_ms.saturating_add(rel_s);
-        let dur = (rel_e.saturating_sub(rel_s).max(200) as f64) / 1000.0;
+        let dur = (rel_e.saturating_sub(rel_s) as f64) / 1000.0;
         (s_ms, dur)
     } else {
-        let raw_span = (raw_end_ms.saturating_sub(trim_start_ms).max(200) as f64) / 1000.0;
+        let raw_span = (raw_end_ms.saturating_sub(trim_start_ms) as f64) / 1000.0;
         (trim_start_ms, raw_span)
     };
 
@@ -2003,8 +1937,10 @@ pub fn build_multitrack_trim_plan(
 
     // Keyframe stream-copy mode: fastest, zero re-encode, preserves all video + audio streams.
     if !smart_cut {
-        if has_middle_cuts && !unbounded_end {
-            args.extend(["-t".into(), format!("{span_secs:.3}")]);
+        if has_middle_cuts {
+            return Err(MediaError::InvalidInput(
+                "Turn on Smart Cut to remove middle sections.".into(),
+            ));
         }
         args.extend([
             "-map".into(),
@@ -2019,11 +1955,11 @@ pub fn build_multitrack_trim_plan(
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
         args.push(output_path.to_string_lossy().into_owned());
-        return ExportPlan {
+        return Ok(ExportPlan {
             args,
             selected_encoder: "copy".into(),
             target_video_kbps: None,
-        };
+        });
     }
 
     // Frame-accurate Smart Cut mode: always encodes H.264 yuv420p so trimmed library clips play
@@ -2127,11 +2063,11 @@ pub fn build_multitrack_trim_plan(
     }
     args.push(output_path.to_string_lossy().into_owned());
 
-    ExportPlan {
+    Ok(ExportPlan {
         args,
         selected_encoder: encoder_name.into(),
         target_video_kbps: None,
-    }
+    })
 }
 
 /// Extracted single-track audio stem for real-time multi-track mixing in the editor preview.
@@ -2235,7 +2171,20 @@ fn prepare_stems(
         let res = if let Some(wave) = waveform.filter(|w| !w.ready) {
             wave.extract(input_path, &args, cancel)
         } else {
-            run_ffmpeg_cancellable(&args, Duration::from_secs(60), cancel)
+            // An advanced mix can request a stem after the waveform is cached.
+            if input_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+                && large_preview_input(input_path)
+            {
+                args.extend(DISCARD_VIDEO_PACKETS.map(String::from));
+            }
+            run_ffmpeg_background(&args, Duration::from_secs(60), cancel)
+        };
+        let res = if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            Err(MediaError::Cancelled)
+        } else {
+            res
         };
         if let Err(err) = res {
             for (_, tmp_path, _) in &missing {
@@ -2269,7 +2218,7 @@ fn prepare_stems(
                     ]);
                 }
                 if let Err(fb_err) =
-                    run_ffmpeg_cancellable(&fb_args, Duration::from_secs(90), cancel)
+                    run_ffmpeg_background(&fb_args, Duration::from_secs(90), cancel)
                 {
                     for (_, tmp_path, _) in &missing {
                         let _ = fs::remove_file(tmp_path);
@@ -2422,7 +2371,7 @@ fn build_audio_filtergraph(
         if (vol - 1.0).abs() > 0.01 {
             ops.push(format!("volume={vol:.3}"));
         }
-        for mute in trk.spot_mutes.iter().take(64) {
+        for mute in &trk.spot_mutes {
             let shifted_end = mute.end_ms.saturating_sub(trim_start_ms);
             if shifted_end <= 0 {
                 continue;
@@ -2606,6 +2555,15 @@ fn probe_clip_with_sig_cancellable(
     let mut audio_idx = 0u32;
 
     let mut max_stream_dur = 0.0f64;
+    let start_time = |entry: &serde_json::Value| {
+        entry["start_time"]
+            .as_str()?
+            .parse::<f64>()
+            .ok()
+            .filter(|t| t.is_finite())
+    };
+    let origin = start_time(&val["format"]);
+    let mut audio_starts_at_origin = false;
     if let Some(streams) = val["streams"].as_array() {
         for s in streams {
             let stream_dur = s["duration"]
@@ -2694,6 +2652,9 @@ fn probe_clip_with_sig_cancellable(
                             AudioTrackRole::SystemOther => "System Audio".into(),
                             AudioTrackRole::Mix => "All Audio".into(),
                         });
+                    audio_starts_at_origin |= origin
+                        .zip(start_time(s))
+                        .is_some_and(|(file, audio)| (audio - file).abs() < 0.000_001);
                     let raw_audio_codec = s["codec_name"].as_str().unwrap_or("").to_string();
                     let audio_codec = if raw_audio_codec == "opus" {
                         AudioCodec::Opus
@@ -2734,6 +2695,7 @@ fn probe_clip_with_sig_cancellable(
             is_hdr,
             file_size_bytes,
             tracks,
+            audio_starts_at_origin,
         },
         StitchStreamSig {
             coded_width,
@@ -3002,6 +2964,12 @@ pub fn extract_waveform_peaks_cancellable(
     waveform_pass(input_path, track_index, bucket_count, cancel, &[], None)
 }
 
+const DISCARD_VIDEO_PACKETS: [&str; 7] = ["-map", "0:v:0?", "-c:v", "copy", "-f", "null", "-"];
+
+fn large_preview_input(input: &Path) -> bool {
+    fs::metadata(input).is_ok_and(|f| f.len() > 32 * 1024 * 1024)
+}
+
 fn waveform_pass(
     input_path: &Path,
     track_index: u32,
@@ -3011,16 +2979,13 @@ fn waveform_pass(
     mut progress: Option<waveform::Progress>,
 ) -> Result<Vec<f32>, MediaError> {
     if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
-        return Err(MediaError::CommandFailed {
-            status: -1,
-            stderr: "Waveform extraction cancelled".into(),
-        });
+        return Err(MediaError::Cancelled);
     }
     let ffmpeg = locate_binary("ffmpeg").ok_or(MediaError::FfmpegNotFound)?;
     let buckets = bucket_count.clamp(16, 1024);
 
-    let mut cmd = hidden_command(&ffmpeg);
-    // One audio-only demux for the timeline and mixer, even on the first
+    let mut cmd = build_background_command(&ffmpeg, &[]);
+    // One demux for the timeline and mixer, even on the first
     // open. Avoid creating a thread pool for each FFmpeg filter output.
     cmd.args(["-nostdin", "-filter_threads", "1", "-threads", "1"]);
     // Our MP4s describe the audio streams in their headers. Skip decoding
@@ -3034,6 +2999,14 @@ fn waveform_pass(
         cmd.args(["-v", "error", "-nostats", "-i"]).arg(input_path);
     } else {
         cmd.args(stem_args);
+    }
+    // On a cold, interleaved recording, seeking over every video packet
+    // starves the player of disk bandwidth. Read in file order so the OS
+    // can serve the player's next range from its read-ahead cache. The null
+    // muxer discards compressed packets without decoding or writing video.
+    // Keep the normal probe/retry path for unusual MP4s.
+    if retry.is_some() && large_preview_input(input_path) {
+        cmd.args(DISCARD_VIDEO_PACKETS);
     }
     cmd.args([
         "-map",
@@ -3184,10 +3157,7 @@ fn waveform_pass(
         .unwrap_or_default();
 
     if cancelled {
-        return Err(MediaError::CommandFailed {
-            status: -1,
-            stderr: "Waveform extraction cancelled".into(),
-        });
+        return Err(MediaError::Cancelled);
     }
     if timed_out {
         return Err(MediaError::TimedOut(timeout.as_secs()));
@@ -3827,41 +3797,13 @@ pub fn render_srt_for_intervals(
     trim_start_ms: i64,
     kept_rel: &[(i64, i64)],
 ) -> String {
-    let trim_start = trim_start_ms.max(0);
-    let mut cues: Vec<(i64, i64, String)> = Vec::new();
-
-    for seg in segments {
-        let text = sanitize_srt_text(&seg.text);
-        if text.is_empty() {
-            continue;
-        }
-        let seg_start_rel = seg.start_ms.saturating_sub(trim_start);
-        let seg_end_rel = seg.end_ms.saturating_sub(trim_start);
-        if seg_end_rel <= 0 || seg_end_rel <= seg_start_rel {
-            continue;
-        }
-
-        let mut output_cursor_ms = 0i64;
-        for &(k_start, k_end) in kept_rel {
-            let k_dur = k_end.saturating_sub(k_start).max(0);
-            let ov_start = seg_start_rel.max(k_start);
-            let ov_end = seg_end_rel.min(k_end);
-            if ov_end > ov_start {
-                let mapped_start =
-                    output_cursor_ms.saturating_add(ov_start.saturating_sub(k_start));
-                let mapped_end = output_cursor_ms.saturating_add(ov_end.saturating_sub(k_start));
-                if mapped_end > mapped_start {
-                    cues.push((mapped_start, mapped_end, text.clone()));
-                }
-            }
-            output_cursor_ms = output_cursor_ms.saturating_add(k_dur);
-        }
-    }
-
-    cues.sort_by_key(|(start, end, _)| (*start, *end));
-
+    let mapped = remap_captions(segments, trim_start_ms, kept_rel, OPEN_END);
+    let cues = mapped.into_iter().filter_map(|s| {
+        let text = sanitize_srt_text(&s.text);
+        (!text.is_empty()).then_some((s.start_ms, s.end_ms, text))
+    });
     let mut out = String::new();
-    for (idx, (mapped_start, mapped_end, text)) in cues.into_iter().enumerate() {
+    for (idx, (mapped_start, mapped_end, text)) in cues.enumerate() {
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
             idx + 1,
@@ -3876,35 +3818,7 @@ pub fn render_srt_for_intervals(
 /// Generates an `.srt` subtitle file from editable caption segments for FFmpeg burn-in.
 /// Optionally shifts timestamps backward by `trim_start_ms` when trimming a clip before burn-in.
 pub fn render_srt_shifted(segments: &[CaptionSegment], trim_start_ms: i64) -> String {
-    let trim_start = trim_start_ms.max(0);
-    let mut cues: Vec<(i64, i64, String)> = Vec::new();
-    for seg in segments {
-        let text = sanitize_srt_text(&seg.text);
-        if text.is_empty() {
-            continue;
-        }
-        let end_ms = seg.end_ms.saturating_sub(trim_start);
-        if end_ms <= 0 {
-            continue;
-        }
-        let start_ms = seg.start_ms.saturating_sub(trim_start).max(0);
-        if end_ms <= start_ms {
-            continue;
-        }
-        cues.push((start_ms, end_ms, text));
-    }
-    cues.sort_by_key(|(start, end, _)| (*start, *end));
-    let mut out = String::new();
-    for (idx, (start_ms, end_ms, text)) in cues.into_iter().enumerate() {
-        out.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            idx + 1,
-            format_srt_ts(start_ms),
-            format_srt_ts(end_ms),
-            text
-        ));
-    }
-    out
+    render_srt_for_intervals(segments, trim_start_ms, &[(0, OPEN_END)])
 }
 
 /// Generates an `.srt` subtitle file from editable caption segments for FFmpeg burn-in.
@@ -4019,152 +3933,81 @@ pub fn render_ass_for_intervals(
 
     let mut events: Vec<(i64, i64, String)> = Vec::new();
 
-    for seg in segments {
-        if seg.end_ms <= seg.start_ms {
+    let slices = remap_captions(
+        segments,
+        trim_start,
+        kept_rel.unwrap_or(&[(0, OPEN_END)]),
+        OPEN_END,
+    );
+    for seg in &slices {
+        let slice_words = segment_words_with_fallback(seg);
+        if slice_words.is_empty() {
             continue;
         }
-        let words = segment_words_with_fallback(seg);
-        if words.is_empty() {
-            continue;
-        }
-        let seg_start_rel = seg.start_ms.saturating_sub(trim_start);
-        let seg_end_rel = seg.end_ms.saturating_sub(trim_start);
-        if seg_end_rel <= 0 || seg_end_rel <= seg_start_rel {
-            continue;
-        }
-
-        // Collect mapped (output_start_ms, output_end_ms, mapped_words) slices for this segment.
-        let mut mapped_slices: Vec<(i64, i64, Vec<CaptionWord>)> = Vec::new();
-        if let Some(intervals) = kept_rel {
-            let mut output_cursor_ms = 0i64;
-            for &(k_start, k_end) in intervals {
-                let k_dur = k_end.saturating_sub(k_start).max(0);
-                let ov_start = seg_start_rel.max(k_start);
-                let ov_end = seg_end_rel.min(k_end);
-                if ov_end > ov_start {
-                    let mapped_s =
-                        output_cursor_ms.saturating_add(ov_start.saturating_sub(k_start));
-                    let mapped_e = output_cursor_ms.saturating_add(ov_end.saturating_sub(k_start));
-                    if mapped_e > mapped_s {
-                        let slice_words: Vec<CaptionWord> = words
-                            .iter()
-                            .filter_map(|w| {
-                                let ws_rel = w.start_ms.saturating_sub(trim_start).max(ov_start);
-                                let we_rel = w.end_ms.saturating_sub(trim_start).min(ov_end);
-                                if we_rel <= ws_rel {
-                                    return None;
-                                }
-                                let ms_s =
-                                    output_cursor_ms.saturating_add(ws_rel.saturating_sub(k_start));
-                                let ms_e =
-                                    output_cursor_ms.saturating_add(we_rel.saturating_sub(k_start));
-                                if ms_e > ms_s {
-                                    Some(CaptionWord {
-                                        text: w.text.clone(),
-                                        start_ms: ms_s,
-                                        end_ms: ms_e,
-                                    })
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        if !slice_words.is_empty() {
-                            mapped_slices.push((mapped_s, mapped_e, slice_words));
-                        }
-                    }
-                }
-                output_cursor_ms = output_cursor_ms.saturating_add(k_dur);
-            }
-        } else {
-            let mapped_s = seg_start_rel.max(0);
-            let mapped_e = seg_end_rel;
-            let slice_words: Vec<CaptionWord> = words
+        let (slice_start, slice_end) = (seg.start_ms, seg.end_ms);
+        if style == CaptionStyle::Classic {
+            let line = slice_words
                 .iter()
-                .filter_map(|w| {
-                    let ms_s = w.start_ms.saturating_sub(trim_start).max(mapped_s);
-                    let ms_e = w.end_ms.saturating_sub(trim_start).min(mapped_e);
-                    if ms_e > ms_s {
-                        Some(CaptionWord {
-                            text: w.text.clone(),
-                            start_ms: ms_s,
-                            end_ms: ms_e,
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if !slice_words.is_empty() {
-                mapped_slices.push((mapped_s, mapped_e, slice_words));
-            }
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            events.push((slice_start, slice_end, line));
+            continue;
         }
-
-        for (slice_start, slice_end, slice_words) in mapped_slices {
-            if style == CaptionStyle::Classic {
-                let line = slice_words
-                    .iter()
-                    .map(|w| w.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                events.push((slice_start, slice_end, line));
+        for idx in 0..slice_words.len() {
+            let ev_start = if idx == 0 {
+                slice_start
+            } else {
+                slice_words[idx].start_ms.max(slice_start)
+            };
+            let ev_end = if idx + 1 < slice_words.len() {
+                slice_words[idx + 1]
+                    .start_ms
+                    .max(slice_words[idx].end_ms)
+                    .min(slice_end)
+            } else {
+                slice_end
+            };
+            if ev_end <= ev_start {
                 continue;
             }
-            for idx in 0..slice_words.len() {
-                let ev_start = if idx == 0 {
-                    slice_start
-                } else {
-                    slice_words[idx].start_ms.max(slice_start)
-                };
-                let ev_end = if idx + 1 < slice_words.len() {
-                    slice_words[idx + 1]
-                        .start_ms
-                        .max(slice_words[idx].end_ms)
-                        .min(slice_end)
-                } else {
-                    slice_end
-                };
-                if ev_end <= ev_start {
-                    continue;
+            let mut line = String::new();
+            for (w_idx, w) in slice_words.iter().enumerate() {
+                if w_idx > 0 {
+                    line.push(' ');
                 }
-                let mut line = String::new();
-                for (w_idx, w) in slice_words.iter().enumerate() {
-                    if w_idx > 0 {
-                        line.push(' ');
-                    }
-                    if w_idx == idx {
-                        match style {
-                            CaptionStyle::Highlight => {
-                                line.push_str(r"{\c&H004DE1FF&\b1}");
-                                line.push_str(&w.text);
-                                line.push_str(r"{\r}");
-                            }
-                            CaptionStyle::Pop => {
-                                line.push_str(r"{\c&H004DE1FF&\fscx114\fscy114\b1}");
-                                line.push_str(&w.text);
-                                line.push_str(r"{\r}");
-                            }
-                            CaptionStyle::Pill => {
-                                line.push_str(
-                                    r"{\c&H00121212&\3c&H004DE1FF&\4c&H004DE1FF&\bord7\shad0\b1}",
-                                );
-                                line.push_str(&w.text);
-                                line.push_str(r"{\r}");
-                            }
-                            CaptionStyle::Classic => {
-                                line.push_str(&w.text);
-                            }
+                if w_idx == idx {
+                    match style {
+                        CaptionStyle::Highlight => {
+                            line.push_str(r"{\c&H004DE1FF&\b1}");
+                            line.push_str(&w.text);
+                            line.push_str(r"{\r}");
                         }
-                    } else if w_idx < idx {
-                        line.push_str(r"{\c&H00DCDCDC&}");
-                        line.push_str(&w.text);
-                        line.push_str(r"{\r}");
-                    } else {
-                        line.push_str(&w.text);
+                        CaptionStyle::Pop => {
+                            line.push_str(r"{\c&H004DE1FF&\fscx114\fscy114\b1}");
+                            line.push_str(&w.text);
+                            line.push_str(r"{\r}");
+                        }
+                        CaptionStyle::Pill => {
+                            line.push_str(
+                                r"{\c&H00121212&\3c&H004DE1FF&\4c&H004DE1FF&\bord7\shad0\b1}",
+                            );
+                            line.push_str(&w.text);
+                            line.push_str(r"{\r}");
+                        }
+                        CaptionStyle::Classic => {
+                            line.push_str(&w.text);
+                        }
                     }
+                } else if w_idx < idx {
+                    line.push_str(r"{\c&H00DCDCDC&}");
+                    line.push_str(&w.text);
+                    line.push_str(r"{\r}");
+                } else {
+                    line.push_str(&w.text);
                 }
-                events.push((ev_start, ev_end, line));
             }
+            events.push((ev_start, ev_end, line));
         }
     }
 
@@ -4205,6 +4048,7 @@ fn parse_fraction(s: &str) -> Option<f64> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use truongclips_core::TimeRangeMs;
     use truongclips_core::TrackEditSettings;
 
     #[test]
@@ -4372,7 +4216,8 @@ mod tests {
                 true,
                 None,
                 false,
-            );
+            )
+            .unwrap();
             assert_eq!(plan.args.join(" ").contains("tonemap="), hdr);
             run_export_background(&plan.args, timeout, None).unwrap();
             let result = probe_clip(&output).unwrap();
@@ -4425,7 +4270,8 @@ mod tests {
                 None,
                 false,
                 Some(&layer),
-            );
+            )
+            .unwrap();
             let command = plan.args.join(" ");
             assert_eq!(command.matches(HDR_SDR_FILTER).count(), usize::from(hdr));
             if hdr {
@@ -4494,7 +4340,8 @@ mod tests {
             true,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(plan.selected_encoder, "h264_nvenc");
         let target = format!("{}k", plan.target_video_kbps.unwrap());
         for opt in ["-b:v", "-maxrate", "-bufsize"] {
@@ -4524,7 +4371,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(plan.selected_encoder, "hevc_nvenc");
         assert!(plan.args.iter().any(|a| a == "-cq"));
         assert!(!plan.args.iter().any(|a| a == "-crf"));
@@ -4552,7 +4400,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert!(plan.args.iter().any(|a| a == "-an"));
     }
 
@@ -4579,7 +4428,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert!(plan.args.iter().any(|a| a.contains("concat=n=2:v=1:a=1")));
     }
 
@@ -4612,14 +4462,15 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert!(plan.args.iter().any(|a| a == "-an"));
         assert!(plan.args.iter().any(|a| a.contains("concat=n=2:v=1:a=0")));
         assert!(!plan.args.iter().any(|a| a.contains("[0:a:")));
     }
 
     #[test]
-    fn audio_exports_and_keyframe_copy_bound_duration_when_middle_cuts_present() {
+    fn audio_exports_apply_middle_cuts_and_stream_copy_rejects_them() {
         let edit = ClipEditPayload {
             trim_start_ms: 1_000,
             trim_end_ms: Some(9_000),
@@ -4641,7 +4492,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert!(mp3_plan
             .args
             .iter()
@@ -4660,8 +4512,99 @@ mod tests {
             None,
             false,
         );
-        assert!(copy_plan.args.iter().any(|a| a == "-t"));
-        assert!(!copy_plan.args.iter().any(|a| a == "-movflags"));
+        assert!(matches!(copy_plan, Err(MediaError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn removed_words_are_excluded_from_classic_and_animated_captions() {
+        let captions = [CaptionSegment {
+            id: 1,
+            start_ms: 1000,
+            end_ms: 4000,
+            text: "left SECRET right".into(),
+            words: ["left", "SECRET", "right"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let start_ms = (i as i64 + 1) * 1000;
+                    CaptionWord {
+                        text: w.into(),
+                        start_ms,
+                        end_ms: start_ms + 900,
+                    }
+                })
+                .collect(),
+        }];
+        let kept = [(0, 1000), (2000, 3000)];
+        for text in [
+            render_srt_for_intervals(&captions, 1000, &kept),
+            render_ass_for_intervals(
+                &captions,
+                1000,
+                Some(&kept),
+                CaptionStyle::Highlight,
+                "Arial",
+                false,
+                20,
+            ),
+        ] {
+            assert!(!text.contains("SECRET"), "{text}");
+            assert!(text.contains("left") && text.contains("right"), "{text}");
+        }
+    }
+
+    #[test]
+    fn reject_invalid_selections_before_building_any_output() {
+        let range = |start_ms, end_ms| TimeRangeMs { start_ms, end_ms };
+        for edit in [
+            ClipEditPayload {
+                middle_cuts: vec![range(0, 2500)],
+                ..Default::default()
+            },
+            ClipEditPayload {
+                middle_cuts: vec![range(50, 2000)],
+                ..Default::default()
+            },
+            ClipEditPayload {
+                middle_cuts: vec![range(500, 1600); 65],
+                ..Default::default()
+            },
+            ClipEditPayload {
+                tracks: vec![truongclips_core::TrackEditSettings {
+                    spot_mutes: vec![range(0, 500); 65],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ] {
+            for preview in [false, true] {
+                assert!(build_export_plan(
+                    Path::new("in.mp4"),
+                    Path::new("out.mp4"),
+                    2000,
+                    1,
+                    &edit,
+                    ExportPreset::Discord10Mb,
+                    &[EncoderBackend::X264],
+                    &[VideoCodec::H264],
+                    true,
+                    None,
+                    preview
+                )
+                .is_err());
+                assert!(build_multitrack_trim_plan(
+                    Path::new("in.mp4"),
+                    Path::new("out.mp4"),
+                    2000,
+                    &[],
+                    &edit,
+                    preview,
+                    &[EncoderBackend::X264],
+                    &[VideoCodec::H264]
+                )
+                .is_err());
+            }
+        }
     }
 
     #[test]
@@ -4711,7 +4654,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         let fc = plan
             .args
             .iter()
@@ -4765,7 +4709,23 @@ mod tests {
                 start_ms: 1_000,
                 end_ms: 8_000,
                 text: "{\\fs200}<b>Span</b> --> cue\0".into(),
-                words: Vec::new(),
+                words: vec![
+                    CaptionWord {
+                        text: "{\\fs200}<b>Span</b>".into(),
+                        start_ms: 1000,
+                        end_ms: 3900,
+                    },
+                    CaptionWord {
+                        text: "-->".into(),
+                        start_ms: 4200,
+                        end_ms: 5700,
+                    },
+                    CaptionWord {
+                        text: "cue\0".into(),
+                        start_ms: 6100,
+                        end_ms: 8000,
+                    },
+                ],
             },
             CaptionSegment {
                 id: 2,
@@ -4815,7 +4775,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         let preview_plan = build_export_plan(
             Path::new("in.mp4"),
             Path::new("preview.mp4"),
@@ -4828,7 +4789,8 @@ mod tests {
             false,
             None,
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(preview_plan.selected_encoder, "h264_videotoolbox");
         assert!(preview_plan.args.windows(2).any(|w| w == ["-t", "3.000"]));
         assert_eq!(preview_plan.target_video_kbps, full_plan.target_video_kbps);
@@ -4854,7 +4816,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert!(
             plan.args.windows(2).any(|w| w == ["-t", "14.000"]),
             "explicit trim_end_ms must not be truncated to 200ms when clip_duration_ms == 0: {:?}",
@@ -4873,7 +4836,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         let preview_plan = build_export_plan(
             Path::new("in.mkv"),
             Path::new("preview.mp4"),
@@ -4886,7 +4850,8 @@ mod tests {
             false,
             None,
             true,
-        );
+        )
+        .unwrap();
         assert!(
             preview_plan.args.windows(2).any(|w| w == ["-t", "3.000"]),
             "3s preview on unknown-duration clip must emit -t 3.000, not 0.200: {:?}",
@@ -4920,7 +4885,8 @@ mod tests {
             false,
             None,
             true,
-        );
+        )
+        .unwrap();
         assert!(leading_preview_plan
             .args
             .windows(2)
@@ -4959,7 +4925,8 @@ mod tests {
             false,
             None,
             true,
-        );
+        )
+        .unwrap();
         let pfc = interior_preview_plan
             .args
             .iter()
@@ -5007,7 +4974,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         let fc = mc_unbounded
             .args
             .iter()
@@ -5043,7 +5011,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert!(leading_plan.args.windows(2).any(|w| w == ["-ss", "2.000"]));
         assert!(!leading_plan.args.iter().any(|a| a == "-t"));
     }
@@ -5069,7 +5038,8 @@ mod tests {
             false,
             None,
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(mov_plan.selected_encoder, "libx264");
         assert!(mov_plan
             .args
@@ -5104,7 +5074,8 @@ mod tests {
                 false,
                 None,
                 false,
-            );
+            )
+            .unwrap();
             assert!(
                 plan.args.iter().any(|a| a.contains("sidechaincompress=")),
                 "sidechain ducking must apply even when edit.tracks is empty for {preset:?}: {:?}",
@@ -5155,7 +5126,8 @@ mod tests {
             true,
             &[EncoderBackend::Nvenc, EncoderBackend::X264],
             &[VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
-        );
+        )
+        .unwrap();
         // Must pick H.264 (never HEVC) so trimmed library clips never black-screen in WebView2.
         assert_eq!(plan.selected_encoder, "h264_nvenc");
         assert!(plan.args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
@@ -5189,7 +5161,8 @@ mod tests {
             true,
             &[EncoderBackend::X264],
             &[VideoCodec::H264],
-        );
+        )
+        .unwrap();
         assert!(cut_plan.args.windows(2).any(|w| w == ["-map", "[aout_0]"]));
         assert!(cut_plan.args.windows(2).any(|w| w == ["-map", "[aout_1]"]));
         assert!(cut_plan.args.windows(2).any(|w| w == ["-map", "[aout_2]"]));
@@ -5215,7 +5188,8 @@ mod tests {
             false,
             Some(Path::new("captions.srt")),
             false,
-        );
+        )
+        .unwrap();
         assert!(
             plan.args
                 .iter()

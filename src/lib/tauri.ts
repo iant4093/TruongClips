@@ -248,11 +248,23 @@ export const addBookmark = (clipId: string, timestampMs: number, note: string) =
 export const deleteBookmark = (bookmarkId: string) =>
   invoke<boolean>('delete_bookmark', { bookmarkId });
 
-export const prepareAudioPreviewTracks = (clipId: string, onPeaks: (peaks: number[]) => void) => {
+export const prepareAudioPreviewTracks = (
+  clipId: string,
+  onPeaks: (peaks: number[]) => void,
+  requestId: string,
+  mixSingle: boolean,
+) => {
   const waveform = new Channel<number[]>();
   waveform.onmessage = onPeaks;
-  return invoke<AudioPreviewStem[]>('prepare_audio_preview_tracks', { clipId, waveform });
+  return invoke<AudioPreviewStem[]>('prepare_audio_preview_tracks', {
+    clipId,
+    waveform,
+    requestId,
+    mixSingle,
+  });
 };
+export const cancelAudioPreview = (requestId: string) =>
+  invoke<boolean>('cancel_audio_preview', { requestId });
 export const grabFrame = (filePath: string, timestampMs: number, outputPath: string) =>
   invoke<string>('grab_frame', { filePath, timestampMs, outputPath });
 export const replaceOriginalLosslessTrim = (

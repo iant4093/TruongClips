@@ -1,11 +1,11 @@
-use crate::capture_engine::CaptureChild;
 use crate::capture_engine::{
-    finalize_session_recording, probe_capture_devices, recover_interrupted_session,
+    display_missing, finalize_session_recording, recover_interrupted_session,
     remux_preview_segments_to_mp4, remux_staged_segments_to_mp4_with_tail_trim,
     spawn_session_recording_off_lock, stage_remux_segments_off_lock_limited,
     stage_remux_segments_with_timing, stop_child_blocking, Delivery, DetachedRingChild,
     LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
+use crate::capture_engine::{finalize_session_with_preview, CaptureChild, EditorInput};
 use crate::facecam::{Facecam, Window as CameraWindow};
 use crate::hotkeys::{spawn_global_hotkeys, HotkeyAction, HotkeyController};
 use crate::power::{is_on_battery, SleepGuard};
@@ -57,7 +57,8 @@ struct WatcherProbeResult {
     volume: Option<VolumeInfo>,
     /// The drive that holds the replay cache, when it is not the one clips are saved to.
     cache_volume: Option<VolumeInfo>,
-    slow_poll: Option<(bool, Vec<CompetingRecorderSummary>, Vec<MonitorInfo>)>,
+    slow_poll: Option<(bool, Vec<CompetingRecorderSummary>)>,
+    monitors: Option<(Vec<MonitorInfo>, PreprobedCaptureDevices)>,
 }
 
 struct JobGuard(Arc<AtomicUsize>);
@@ -126,6 +127,9 @@ pub struct DaemonState {
     chimes: std::sync::Mutex<Vec<ChimeKind>>,
     started_at: Instant,
     session_started: Option<Instant>,
+    // Recognition can finish after a manual stop, restart, or interruption.
+    // Only recording controls are fenced by this timestamp.
+    session_boundary: Instant,
     recording_interrupted: bool,
     voice_since: Instant,
     replay_boundary: Option<Instant>,
@@ -144,7 +148,7 @@ pub struct DaemonState {
     in_flight_jobs: Arc<AtomicUsize>,
     cancel_snapshots: Arc<AtomicBool>,
     cancel_remux: Arc<AtomicBool>,
-    reserved_dest_paths: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    reserved_dest_paths: ReservedDestinations,
     session_dest_reservation: Option<DestReservation>,
     on_battery_cached: bool,
     last_slow_poll: Option<Instant>,
@@ -220,6 +224,7 @@ fn sweep_stale_daemon_temps(cache_dir: &std::path::Path) {
     for (sub, prefix, suffix) in [
         ("live_snapshots", "live_buffer_latest.tmp.", ".mp4"),
         ("voice_work", "wake_", ".wav"),
+        ("previews/audio_stems", "mux-", ".tmp"),
     ] {
         let dir = cache_dir.join(sub);
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -291,7 +296,7 @@ impl DaemonState {
         let capture_target = config.recording.capture_target.clone();
         let ring_dir = effective_ring_dir(&cache_dir, &config);
         let mut capture = LiveCaptureSupervisor::new(ring_dir, &config, &gpu, &monitors_cached);
-        if !replay_enabled {
+        if !replay_enabled || display_missing(&capture_target, &monitors_cached) {
             let _ = capture.set_paused(true);
         }
 
@@ -300,6 +305,7 @@ impl DaemonState {
             chimes: std::sync::Mutex::default(),
             started_at: Instant::now(),
             session_started: None,
+            session_boundary: Instant::now(),
             recording_interrupted: false,
             voice_since: Instant::now(),
             replay_boundary: None,
@@ -521,30 +527,44 @@ impl DaemonState {
         }
 
         // 3. Slow-poll updates (battery + competing recorders + display geometry/HDR/rotation)
-        let mut should_reconfigure = false;
-        if let Some((on_batt, recorders, monitors)) = probe.slow_poll {
+        let mut reconfigure = None;
+        let slow = probe.slow_poll.is_some();
+        if let Some((on_batt, recorders)) = probe.slow_poll {
             self.last_slow_poll = Some(Instant::now());
             self.on_battery_cached = on_batt;
             self.competing_recorders = recorders;
-            if !monitors.is_empty() {
+        }
+        if let Some((monitors, devices)) = probe.monitors {
+            if !monitors.is_empty() || matches!(self.capture_target, CaptureTarget::Monitor { .. })
+            {
                 let monitors_changed = monitors != self.monitors_cached;
                 if monitors_changed {
+                    let was_missing = self.display_missing();
                     self.monitors_cached = monitors;
+                    if was_missing != self.display_missing() {
+                        self.replay_boundary = Some(Instant::now());
+                        self.saves.interrupt(false);
+                        if !was_missing {
+                            self.play_chime(ChimeKind::Warning);
+                        }
+                    }
                 }
                 // On Windows, HDR state or display rotation can change without altering monitor
                 // rectangles; on macOS, only reconfigure when display geometry actually changed
                 // so we never spawn `ffmpeg -f avfoundation -list_devices` every 10s on-lock.
-                should_reconfigure = cfg!(target_os = "windows") || monitors_changed;
+                if (cfg!(target_os = "windows") && slow) || monitors_changed {
+                    reconfigure = Some(devices);
+                }
             }
         }
-        if should_reconfigure {
+        if let Some(devices) = reconfigure {
             let ring_dir = effective_ring_dir(&self.cache_dir, &self.config);
             if let Some(prev) = self.capture.reconfigure(
                 ring_dir,
                 &self.config,
                 &self.gpu,
                 &self.monitors_cached,
-                &PreprobedCaptureDevices::default(),
+                &devices,
             ) {
                 effects.ring_children_to_stop.push(prev);
             }
@@ -554,6 +574,7 @@ impl DaemonState {
         if self.recorder_state == RecorderState::RecordingSession {
             if let Some(salvage) = self.capture.poll_session_exited() {
                 warn!("Full-session recording worker exited unexpectedly; recovering state.");
+                self.session_boundary = Instant::now();
                 self.recording_interrupted = true;
                 effects.meta.3.interrupted = true;
                 self.recorder_state = if self.replay_enabled {
@@ -577,8 +598,16 @@ impl DaemonState {
             effects.ring_children_to_stop.push(prev);
         }
 
-        if self.low_disk_paused || self.sensitive_paused {
+        // GDI records a desktop rectangle. Its coordinates can belong to a
+        // different display even though the selected screen is still connected.
+        let moved = self.capture.session_region_changed();
+        if self.low_disk_paused || self.sensitive_paused || self.display_missing() || moved {
             if self.recorder_state == RecorderState::RecordingSession {
+                self.session_boundary = Instant::now();
+                if moved || self.display_missing() {
+                    self.recording_interrupted = true;
+                    effects.meta.3.interrupted = true;
+                }
                 effects.session_to_finalize = self.capture.take_session_recording();
                 if effects.session_to_finalize.is_some() {
                     effects.bookmarks = std::mem::take(&mut self.session_bookmarks);
@@ -591,8 +620,12 @@ impl DaemonState {
             }
             self.recorder_state = if self.low_disk_paused {
                 RecorderState::PausedLowDisk
-            } else {
+            } else if self.sensitive_paused {
                 RecorderState::PausedSensitiveWindow
+            } else if self.replay_enabled && !self.display_missing() {
+                RecorderState::Buffering
+            } else {
+                RecorderState::Idle
             };
         } else if !self.replay_enabled {
             if self.recorder_state != RecorderState::RecordingSession {
@@ -656,7 +689,10 @@ impl DaemonState {
 
     fn sync_facecam(&mut self) {
         let cam = &self.config.facecam;
-        let allowed = !self.shutting_down && !self.sensitive_paused && !self.low_disk_paused;
+        let allowed = !self.shutting_down
+            && !self.sensitive_paused
+            && !self.low_disk_paused
+            && !self.display_missing();
         let replay = allowed && self.replay_enabled && self.capture.ring_running();
         let recording = allowed
             && self.recorder_state == RecorderState::RecordingSession
@@ -681,8 +717,37 @@ impl DaemonState {
         }
     }
 
+    fn update_blocker(&self) -> Option<&'static str> {
+        if self.shutting_down {
+            Some("The recorder is already stopping.")
+        } else if self.recorder_state == RecorderState::RecordingSession
+            || self.session_finalizing.load(Ordering::Acquire) != 0
+        {
+            Some("Finish the recording before updating.")
+        } else if self.saves.writing() {
+            Some("Wait for the clip to finish saving before updating.")
+        } else {
+            None
+        }
+    }
+
+    fn valid_session_trigger(&self, at: Instant, voice: bool) -> bool {
+        at >= self.session_boundary
+            && !(voice
+                && (at < self.voice_since
+                    || self.privacy_mode
+                    || self.sensitive_paused
+                    || (!self.replay_enabled
+                        && self.recorder_state != RecorderState::RecordingSession)))
+    }
+
+    fn display_missing(&self) -> bool {
+        display_missing(&self.capture_target, &self.monitors_cached)
+    }
+
     fn should_pause_ring(&self) -> bool {
         !self.replay_enabled
+            || self.display_missing()
             || self.sensitive_paused
             || self.low_disk_paused
             || (cfg!(target_os = "macos")
@@ -735,7 +800,11 @@ impl DaemonState {
             pid: std::process::id(),
             platform: PlatformKind::current(),
             uptime_secs: self.started_at.elapsed().as_secs(),
-            state: self.recorder_state,
+            state: if self.display_missing() && self.recorder_state == RecorderState::Buffering {
+                RecorderState::Idle
+            } else {
+                self.recorder_state
+            },
             active_game: self.active_game.clone(),
             game_in_foreground: self.game_in_foreground,
             capture_target: self.capture_target.clone(),
@@ -757,6 +826,9 @@ impl DaemonState {
                 recording_reconnecting: recording.recovering,
                 recording_interrupted: self.recording_interrupted,
                 native_capture: self.capture.native_capture_active(),
+                display_missing: self.display_missing(),
+                capture_color: self.capture.capture_color(),
+                capture_retrying: self.capture.capture_retrying(),
                 active_mic_id: crate::audio_feed::active_mic_id(),
                 capture_stalled: delivery.stalled,
                 fps_measured: delivery.fps.is_some(),
@@ -820,6 +892,8 @@ impl DaemonState {
                 Some("Private window".into())
             } else if self.low_disk_paused {
                 Some("Low disk space".into())
+            } else if self.display_missing() {
+                Some("Waiting for the selected display".into())
             } else if self.replay_enabled && self.should_pause_ring() {
                 Some("Recording in progress".into())
             } else {
@@ -877,11 +951,14 @@ fn path_occupied(path: &std::path::Path) -> bool {
         || std::fs::symlink_metadata(path.with_extension("session.mkv")).is_ok()
 }
 
+type ReservedDestinations = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
 struct DestReservation {
+    key: String,
     path: PathBuf,
     clock: Option<crate::audio_feed::MediaClock>,
     camera: Option<CameraWindow>,
-    reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    reserved: ReservedDestinations,
 }
 
 fn low_space(output: Option<u64>, cache: Option<u64>, floor: u64, game: u64, camera: u64) -> bool {
@@ -893,49 +970,76 @@ fn low_space(output: Option<u64>, cache: Option<u64>, floor: u64, game: u64, cam
 impl Drop for DestReservation {
     fn drop(&mut self) {
         if let Ok(mut set) = self.reserved.lock() {
-            set.remove(&self.path);
+            set.remove(&self.key);
         }
     }
 }
 
+// Check both forms for pre-existing library rows that kept the path
+// exactly as entered. New captures are indexed by the normalized name.
+fn library_owns_path(
+    db: &Database,
+    path: &std::path::Path,
+    normalized: &str,
+) -> Result<bool, truongclips_core::DbError> {
+    let raw = path.to_string_lossy();
+    Ok(db.find_clip_id_by_path(normalized)?.is_some()
+        || (raw != normalized && db.find_clip_id_by_path(&raw)?.is_some()))
+}
+
 fn reserve_unique_dest_path(
-    mut path: PathBuf,
-    reserved: &Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    path: PathBuf,
+    reserved: &ReservedDestinations,
+    db_path: &std::path::Path,
 ) -> DestReservation {
+    use truongclips_core::db::clip_path_key;
+    let db = Database::open_for_capture(db_path).ok();
+    let parent = path
+        .parent()
+        .map(|p| PathBuf::from(normalize_clip_path(p)))
+        .unwrap_or_default();
+    let normalized = |p: &std::path::Path| {
+        parent
+            .join(p.file_name().unwrap_or_default())
+            .to_string_lossy()
+            .into_owned()
+    };
     let mut set = reserved.lock().unwrap_or_else(|e| e.into_inner());
-    let chosen = if !set.contains(&path) && !path_occupied(&path) {
-        path
-    } else {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("clip")
-            .to_string();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4")
-            .to_string();
-        let mut picked = None;
-        for idx in 1..=999 {
-            path.set_file_name(format!("{stem}_{idx}.{ext}"));
-            if !set.contains(&path) && !path_occupied(&path) {
-                picked = Some(path.clone());
-                break;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let mut picked = None;
+    if let Some(db) = db {
+        for idx in 0..=999 {
+            let name = if idx == 0 {
+                path.clone()
+            } else {
+                path.with_file_name(format!("{stem}_{idx}.{ext}"))
+            };
+            let full = normalized(&name);
+            if set.contains(&clip_path_key(&full)) || path_occupied(&name) {
+                continue;
+            }
+            // The library can still own a path whose video was moved,
+            // including an entry in Recently Deleted.
+            match library_owns_path(&db, &name, &full) {
+                Ok(false) => {
+                    picked = Some(name);
+                    break;
+                }
+                Ok(true) => {}
+                Err(_) => break,
             }
         }
-        picked.unwrap_or_else(|| {
-            let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            path.set_file_name(format!("{stem}_{}_{}.{ext}", nanos, seq));
-            path
-        })
-    };
-    set.insert(chosen.clone());
+    }
+    // A locked database must not cost the user the capture. Use a unique
+    // name and let the existing durable indexing queue handle the retry.
+    let chosen = picked.unwrap_or_else(|| {
+        path.with_file_name(format!("{stem}_{}.{ext}", uuid::Uuid::new_v4().simple()))
+    });
+    let key = clip_path_key(&normalized(&chosen));
+    set.insert(key.clone());
     DestReservation {
+        key,
         path: chosen,
         clock: None,
         camera: None,
@@ -961,6 +1065,32 @@ fn persist_pending(
     let tmp = dir.join(format!("{id}.part"));
     std::fs::write(&tmp, serde_json::to_vec(&(clip, rows, options))?)?;
     std::fs::rename(tmp, dir.join(format!("{id}.json")))
+}
+
+fn defer_index(
+    dir: &std::path::Path,
+    clip: &NewClip,
+    rows: &BookmarkRows,
+    mut options: SaveOptions,
+    ticket: Option<&Ticket>,
+) -> std::io::Result<()> {
+    if ticket.is_some_and(Ticket::freeze_pending_undo) {
+        options.undone_at = Some(Local::now().timestamp());
+    }
+    let result = persist_pending(dir, clip, rows, &options);
+    if let Some(ticket) = ticket {
+        if result.is_ok() {
+            ticket.pending(
+                clip.file_path.clone(),
+                "The library will retry automatically.".into(),
+            );
+        } else {
+            ticket
+                .saves()
+                .conflict(&options.job_id, "File saved. Import it from its folder.");
+        }
+    }
+    result
 }
 
 // Idempotent even if the daemon exited between committing the row and deleting the receipt.
@@ -994,20 +1124,44 @@ fn retry_pending(
             continue;
         };
         let path = std::path::Path::new(&clip.file_path);
-        if !std::fs::symlink_metadata(path)
-            .is_ok_and(|m| m.is_file() && m.len() as i64 == clip.file_size_bytes)
+        // Unplugged drives are retryable. A different file at the same
+        // name must not inherit the original's edits, camera or Undo.
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        let key = truongclips_core::db::clip_path_key(&clip.file_path);
+        if !meta.is_file()
+            || meta.len() as i64 != clip.file_size_bytes
+            || options.file_identity.as_ref().is_some_and(|id| {
+                truongclips_core::db::file_identity(&meta).is_ok_and(|current| &current != id)
+            })
         {
+            saves.conflict(
+                &options.job_id,
+                &truongclips_core::DbError::CaptureConflict.to_string(),
+            );
+            let _ = std::fs::remove_file(entry.path());
             continue;
         }
-        pending.insert(truongclips_core::db::clip_path_key(&clip.file_path));
+        pending.insert(key.clone());
         if busy || added >= 8 {
             continue;
         }
-        let Ok(row) = Database::open_for_capture(db_path)
+        let row = match Database::open_for_capture(db_path)
             .and_then(|db| index_with_options(&db, &clip, &rows, &options, Some(saves)))
-        else {
-            busy = true;
-            continue;
+        {
+            Ok(row) => row,
+            Err(e @ truongclips_core::DbError::CaptureConflict) => {
+                saves.conflict(&options.job_id, &e.to_string());
+                pending.remove(&key);
+                warn!("{e}");
+                None
+            }
+            Err(truongclips_core::DbError::Io(_)) => continue,
+            Err(_) => {
+                busy = true;
+                continue;
+            }
         };
         let _ = std::fs::remove_file(entry.path());
         if row.is_some() {
@@ -1025,6 +1179,12 @@ fn index_with_options(
     saves: Option<&Saves>,
 ) -> Result<Option<truongclips_core::ClipRecord>, truongclips_core::db::DbError> {
     let row = db.insert_capture(clip, rows, options)?;
+    if options.undone_at.is_some() {
+        if let Some(saves) = saves {
+            saves.trashed(&options.job_id, true);
+        }
+        return Ok(None);
+    }
     if let (Some(saves), Some(record)) = (saves, row.as_ref()) {
         let missing = options.collection_id.as_ref().is_some_and(|id| {
             db.list_clip_collection_ids(&record.id)
@@ -1046,6 +1206,8 @@ fn index_with_options(
     Ok(row)
 }
 
+/// Return a preview cache target only for a newly indexed clip whose
+/// original and audio-only muxes can safely share the same timeline.
 #[allow(clippy::too_many_arguments)]
 fn index_saved_clip_detached(
     path: &std::path::Path,
@@ -1059,7 +1221,11 @@ fn index_saved_clip_detached(
     cancel: Option<&AtomicBool>,
     ticket: Option<&Ticket>,
     camera: Option<&CameraWindow>,
-) -> Result<(), String> {
+) -> Result<Option<truongclips_core::ClipRecord>, String> {
+    let metadata = std::fs::symlink_metadata(path).ok();
+    let identity = metadata
+        .as_ref()
+        .and_then(|m| truongclips_core::db::file_identity(m).ok());
     let detector = platform_detector();
     let drive_uuid = detector
         .resolve_volume_for_path(path)
@@ -1068,7 +1234,10 @@ fn index_saved_clip_detached(
         .map(|v| v.drive_uuid);
 
     let probed = truongclips_media::probe_clip_cancellable(path, cancel).ok();
-    let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+    let size = metadata
+        .map(|m| m.len() as i64)
+        .or_else(|| probed.as_ref().map(|p| p.file_size_bytes))
+        .unwrap_or(0);
     let duration_ms = probed.as_ref().map_or(0, |p| p.duration_ms);
     let mut health = serde_json::json!({
         "dropped_frames": delivery.dropped,
@@ -1100,6 +1269,9 @@ fn index_saved_clip_detached(
                 health["facecam_missing"] = serde_json::json!(true);
             }
         }
+    }
+    if let Some(ticket) = ticket {
+        health["capture_id"] = serde_json::json!(&ticket.options.job_id);
     }
     let now_ts = ticket.map_or_else(|| Local::now().timestamp(), |t| t.created_ms / 1000);
     let new_clip = NewClip {
@@ -1145,25 +1317,40 @@ fn index_saved_clip_detached(
         bm_rows.push((ts_ms, bm.note, safe_source, now_ts));
     }
 
-    let empty = SaveOptions::default();
-    let options = ticket.map_or(&empty, |t| &t.options);
+    let mut options = ticket.map(|t| t.options.clone()).unwrap_or_default();
+    options.file_identity = identity;
     let db_path = ticket.map_or_else(default_db_path, |t| t.saves().db_path().to_owned());
     match Database::open_for_capture(&db_path).and_then(|db| {
-        index_with_options(&db, &new_clip, &bm_rows, options, ticket.map(Ticket::saves))
+        index_with_options(
+            &db,
+            &new_clip,
+            &bm_rows,
+            &options,
+            ticket.map(Ticket::saves),
+        )
     }) {
         Ok(row) => {
             if row.is_some() {
                 CLIPS_SAVED.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(())
+            // FFmpeg's make_zero can shift an audio-only output when
+            // video leads the earliest audio. Preserve the original gap.
+            Ok(row.filter(|_| probed.is_some_and(|p| p.audio_starts_at_origin)))
+        }
+        Err(err @ truongclips_core::DbError::CaptureConflict) => {
+            if let Some(ticket) = ticket {
+                ticket.fail(&err.to_string());
+            }
+            Err(err.to_string())
         }
         Err(err) => {
             warn!("Library update delayed for '{}': {err}", path.display());
-            let detail = match persist_pending(
+            let detail = match defer_index(
                 &db_path.with_file_name("pending-clips"),
                 &new_clip,
                 &bm_rows,
                 options,
+                ticket,
             ) {
                 Ok(()) => "The library will retry automatically.",
                 Err(e) => {
@@ -1171,9 +1358,6 @@ fn index_saved_clip_detached(
                     "Import the file from its folder."
                 }
             };
-            if let Some(t) = ticket {
-                t.pending(new_clip.file_path.clone(), detail.to_string());
-            }
             Err(format!("File saved to {}. {detail}", path.display()))
         }
     }
@@ -1201,7 +1385,6 @@ struct RecoveryScan {
     started: std::time::SystemTime,
     root: Option<PathBuf>,
     work: Vec<PathBuf>,
-    published: std::collections::HashSet<PathBuf>,
 }
 impl RecoveryScan {
     fn new() -> Self {
@@ -1209,7 +1392,6 @@ impl RecoveryScan {
             started: std::time::SystemTime::now(),
             root: None,
             work: Vec::new(),
-            published: Default::default(),
         }
     }
 
@@ -1236,6 +1418,7 @@ impl RecoveryScan {
                 }
                 continue;
             };
+            let normalized_dir = PathBuf::from(normalize_clip_path(&dir));
             for entry in entries.flatten() {
                 if cancel.load(Ordering::Acquire) {
                     return;
@@ -1258,7 +1441,12 @@ impl RecoveryScan {
                     continue;
                 }
                 let key = clip_path_key(&path.to_string_lossy());
-                if known.contains(&key) || pending.contains(&key) {
+                let full = clip_path_key(&normalized_dir.join(name).to_string_lossy());
+                if known.contains(&key)
+                    || pending.contains(&key)
+                    || known.contains(&full)
+                    || pending.contains(&full)
+                {
                     continue;
                 }
                 if entry
@@ -1271,6 +1459,9 @@ impl RecoveryScan {
             }
         }
         self.root = Some(root.to_owned());
+        // pop() sessions first so an already published DVR is paired with
+        // its verified backup before a normal MP4 scan can claim it.
+        work.sort_unstable_by_key(|p| p.extension().is_some_and(|e| e == "mkv"));
         self.work = work;
     }
 
@@ -1308,38 +1499,77 @@ impl RecoveryScan {
             let Ok(meta) = std::fs::symlink_metadata(&source) else {
                 continue;
             };
-            if !meta.is_file()
-                || (!self.published.contains(&source)
-                    && !meta.modified().is_ok_and(|t| t < self.started))
-            {
+            if !meta.is_file() || !meta.modified().is_ok_and(|t| t < self.started) {
                 continue;
+            }
+            match db.recovery_excluded(&source) {
+                Ok(true) => continue,
+                Err(_) => {
+                    self.work.push(source);
+                    break;
+                }
+                Ok(false) => {}
             }
             let path = match name.strip_suffix(".session.mkv") {
                 Some(stem) => source.with_file_name(format!("{stem}.mp4")),
                 None => source.clone(),
             };
             let key = truongclips_core::db::clip_path_key(&path.to_string_lossy());
-            if pending.contains(&key) {
+            let normalized = normalize_clip_path(&path);
+            if pending.contains(&key)
+                || pending.contains(&truongclips_core::db::clip_path_key(&normalized))
+            {
                 continue;
             }
-            if path != source {
-                if std::fs::symlink_metadata(&path).is_ok()
-                    || !matches!(db.find_clip_id_by_path(&path.to_string_lossy()), Ok(None))
-                {
-                    continue;
+            let backup = (path != source).then_some(source.as_path());
+            let probe = || {
+                truongclips_media::probe_clip_cancellable(&path, Some(cancel))
+                    .map_err(|e| e.to_string())
+            };
+            let result = if backup.is_some() {
+                match library_owns_path(&db, &path, &normalized) {
+                    Ok(true) => continue,
+                    Err(_) => {
+                        self.work.push(source);
+                        break;
+                    }
+                    Ok(false) => {}
                 }
-                if let Err(e) =
-                    crate::capture_engine::recover_interrupted_session(&source, &path, cancel)
-                {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(m) if m.is_file() => match db.published_by_recovery(&source, &path) {
+                        Ok(true) => probe(),
+                        Ok(false) => continue,
+                        Err(_) => {
+                            self.work.push(source);
+                            break;
+                        }
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        crate::capture_engine::recover_interrupted_session(
+                            &source,
+                            &path,
+                            cancel,
+                            Some(&db),
+                        )
+                    }
+                    _ => continue,
+                }
+            } else {
+                probe()
+            };
+            let p = match result {
+                Ok(p) => p,
+                Err(e) => {
                     if cancel.load(Ordering::Acquire) {
                         self.work.push(source);
                         break;
                     }
-                    warn!("Session recovery left the original in place: {e}");
+                    if backup.is_some() {
+                        warn!("Session recovery left the original in place: {e}");
+                    }
                     continue;
                 }
-                self.published.insert(path.clone());
-            }
+            };
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -1352,13 +1582,6 @@ impl RecoveryScan {
                     .unwrap_or("Desktop");
                 (game, time.naive_local())
             });
-            let Ok(p) = truongclips_media::probe_clip_cancellable(&path, Some(cancel)) else {
-                if cancel.load(Ordering::Acquire) {
-                    self.work.push(path);
-                    break;
-                }
-                continue;
-            };
             if p.width <= 0 || p.duration_ms <= 0 {
                 continue;
             }
@@ -1380,18 +1603,18 @@ impl RecoveryScan {
                 is_hdr: p.is_hdr,
                 file_size_bytes: p.file_size_bytes,
                 tracks_json: serde_json::to_string(&p.tracks).unwrap_or_default(),
-                health_json: if path != source {
+                health_json: if backup.is_some() {
                     r#"{"recording_interrupted":true}"#.into()
                 } else {
                     "{}".into()
                 },
             };
 
-            match db.insert_clip_ignore_duplicate(&clip) {
+            match db.insert_recovered_clip(&clip, backup) {
                 Ok(Some(_)) => added += 1,
                 Ok(None) => {}
                 Err(_) => {
-                    self.work.push(path);
+                    self.work.push(source);
                     break;
                 }
             }
@@ -1401,7 +1624,7 @@ impl RecoveryScan {
 }
 
 async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
-    let (output_dir, ring_dir, do_slow_poll) = {
+    let (output_dir, ring_dir, do_slow_poll, probe_displays, target) = {
         let guard = state.read().await;
         if guard.shutting_down {
             return;
@@ -1414,6 +1637,8 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
             guard.config.output_dir.clone(),
             guard.capture.ring_dir().to_path_buf(),
             slow,
+            slow || (!focus_only && matches!(guard.capture_target, CaptureTarget::Monitor { .. })),
+            guard.capture_target.clone(),
         )
     };
 
@@ -1443,8 +1668,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
                     pid: r.pid,
                 })
                 .collect();
-            let monitors = detector.list_monitors().unwrap_or_default();
-            (vol, cache_vol, Some((on_batt, recorders, monitors)))
+            (vol, cache_vol, Some((on_batt, recorders)))
         } else {
             (None, None, None)
         };
@@ -1453,6 +1677,16 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
             volume,
             cache_volume,
             slow_poll,
+            monitors: probe_displays.then(|| {
+                let list = detector.list_monitors().unwrap_or_default();
+                let devices = PreprobedCaptureDevices::default();
+                let devices = if do_slow_poll {
+                    devices.with_display(&target, &list)
+                } else {
+                    devices
+                };
+                (list, devices)
+            }),
         }
     });
     // A slow volume (including a disconnected output drive) must not queue
@@ -1471,7 +1705,7 @@ async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
             _=crate::hotkeys::FOCUS_CHANGED.notified(), if do_slow_poll=>{
                 interrupted=true;
                 let fg=tokio::task::spawn_blocking(||platform_detector().foreground_app().ok().flatten()).await.ok().flatten();
-                apply_watcher_result(state,WatcherProbeResult{fg,volume:None,cache_volume:None,slow_poll:None}).await;
+                apply_watcher_result(state,WatcherProbeResult{fg,volume:None,cache_volume:None,slow_poll:None,monitors:None}).await;
             }
         }
     }
@@ -1549,7 +1783,11 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
         let mut session_res_opt = effects.session_dest_reservation;
         let saved_at = effects.saved_at;
         if let Some(session_handle) = effects.session_to_finalize {
-            let ticket = saves.recording(session_handle.3.clone(), saved_at, false);
+            let ticket = saves.recording(
+                session_handle.3.clone(),
+                saved_at,
+                effects.meta.3.interrupted,
+            );
             let (w, h, fps, delivery) = effects.meta;
             let bms = bookmarks_opt.take().unwrap_or_default();
             let res_guard = session_res_opt.take();
@@ -1586,14 +1824,25 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
                 if let Some(child) = fatal_child {
                     stop_child_blocking(child);
                 }
-                if std::fs::metadata(&temp_mkv).is_ok_and(|f| f.len() <= 1024) {
-                    ticket.fail("Recording stopped before any video was saved.");
-                    return;
+                if let Ok(meta) = std::fs::symlink_metadata(&temp_mkv) {
+                    if meta.is_file() && meta.len() == 0 {
+                        let _ = std::fs::remove_file(&temp_mkv);
+                    }
+                    if meta.len() <= 1024 {
+                        ticket.fail("Recording stopped before any video was saved.");
+                        return;
+                    }
                 }
                 // A stopped writer can leave a readable header but a truncated
                 // tail. Verify duration, audio tracks and color before retiring
                 // the live temporary file. Leave it intact on any failure.
-                if let Err(e) = recover_interrupted_session(&temp_mkv, &dest_mp4, &cancel_flag) {
+                let journal = Database::open_for_capture(ticket.saves().db_path()).ok();
+                if let Err(e) = recover_interrupted_session(
+                    &temp_mkv,
+                    &dest_mp4,
+                    &cancel_flag,
+                    journal.as_ref(),
+                ) {
                     warn!("Could not finish the interrupted recording: {e}");
                     ticket.fail(
                         "Recording interrupted. Check the recording folder for the original video.",
@@ -1614,8 +1863,11 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
                     _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
                 )
                 .is_ok()
+                    && std::fs::remove_file(&temp_mkv).is_ok()
                 {
-                    let _ = std::fs::remove_file(temp_mkv);
+                    if let Some(db) = journal {
+                        let _ = db.forget_publication(&temp_mkv);
+                    }
                 }
             })
             .await;
@@ -2009,7 +2261,7 @@ async fn write_replay(
         }
     };
 
-    let (raw_dest, reserved, w, h, fps, bookmarks) = {
+    let (raw_dest, reserved, w, h, fps, bookmarks, cache) = {
         let mut guard = state.write().await;
         if guard.shutting_down || ticket.canceled() {
             drop(guard);
@@ -2046,6 +2298,7 @@ async fn write_replay(
             guard.config.recording.height,
             guard.config.recording.fps,
             bookmarks,
+            guard.cache_dir.clone(),
         )
     };
 
@@ -2067,9 +2320,11 @@ async fn write_replay(
     ticket.phase(SavePhase::Saving);
     let writer = Arc::clone(ticket);
     let res = tokio::task::spawn_blocking(move || {
-        let dest_reservation = reserve_unique_dest_path(raw_dest, &reserved);
+        let dest_reservation =
+            reserve_unique_dest_path(raw_dest, &reserved, writer.saves().db_path());
         let dest = dest_reservation.path.clone();
-        let count = remux_staged_segments_to_mp4_with_tail_trim(
+        let mut editor_input = EditorInput::new(&cache);
+        let (count, dest) = remux_staged_segments_to_mp4_with_tail_trim(
             &stage_dir,
             &segments,
             &dest,
@@ -2079,6 +2334,7 @@ async fn write_replay(
             fallback_seg_secs,
             Some(&writer.cancel),
             Some(Arc::clone(&writer.percent)),
+            &mut editor_input,
         )?;
         writer.phase(SavePhase::Finishing);
         let indexed = index_saved_clip_detached(
@@ -2093,7 +2349,12 @@ async fn write_replay(
             Some(&cancel_remux),
             Some(&writer),
             camera.as_ref(),
-        );
+        )
+        .map(|clip| {
+            if let Some(row) = clip {
+                editor_input.publish(&dest, &row);
+            }
+        });
         Ok::<_, String>((dest, count, indexed))
     })
     .await;
@@ -2233,6 +2494,15 @@ async fn dispatch_request(
     state: &Arc<RwLock<DaemonState>>,
     request: IpcRequest,
 ) -> (IpcResponse, bool) {
+    dispatch_at(state, request, Instant::now(), false).await
+}
+
+async fn dispatch_at(
+    state: &Arc<RwLock<DaemonState>>,
+    request: IpcRequest,
+    triggered: Instant,
+    voice: bool,
+) -> (IpcResponse, bool) {
     match request {
         IpcRequest::Ping { .. } => (
             IpcResponse::Pong {
@@ -2282,30 +2552,24 @@ async fn dispatch_request(
         IpcRequest::ListMonitors => {
             let res = tokio::task::spawn_blocking(|| platform_detector().list_monitors()).await;
             match res {
-                Ok(Ok(list)) => {
-                    {
-                        let mut guard = state.write().await;
-                        guard.monitors_cached = list.clone();
-                    }
-                    (
-                        IpcResponse::Monitors {
-                            items: list
-                                .into_iter()
-                                .map(|m| MonitorSummary {
-                                    id: m.id,
-                                    name: m.name,
-                                    width: m.width,
-                                    height: m.height,
-                                    offset_x: m.offset_x,
-                                    offset_y: m.offset_y,
-                                    refresh_hz: m.refresh_hz,
-                                    is_primary: m.is_primary,
-                                })
-                                .collect(),
-                        },
-                        false,
-                    )
-                }
+                Ok(Ok(list)) => (
+                    IpcResponse::Monitors {
+                        items: list
+                            .into_iter()
+                            .map(|m| MonitorSummary {
+                                id: m.id,
+                                name: m.name,
+                                width: m.width,
+                                height: m.height,
+                                offset_x: m.offset_x,
+                                offset_y: m.offset_y,
+                                refresh_hz: m.refresh_hz,
+                                is_primary: m.is_primary,
+                            })
+                            .collect(),
+                    },
+                    false,
+                ),
                 Ok(Err(e)) => (
                     IpcResponse::Error {
                         code: "list_monitors_failed".into(),
@@ -2480,7 +2744,7 @@ async fn dispatch_request(
             )
         }
         IpcRequest::ReloadConfig => {
-            let (cfg_path, _probe_job, cancel_probe, stop_generation) = {
+            let (cfg_path, _probe_job, stop_generation) = {
                 let guard = state.read().await;
                 if guard.shutting_down {
                     return (
@@ -2494,7 +2758,6 @@ async fn dispatch_request(
                 (
                     guard.config_path.clone(),
                     JobGuard::acquire(&guard.in_flight_jobs),
-                    Arc::clone(&guard.cancel_snapshots),
                     guard.camera_stop_generation,
                 )
             };
@@ -2504,7 +2767,8 @@ async fn dispatch_request(
                 let preprobed = cfg
                     .as_ref()
                     .map(|c| {
-                        probe_capture_devices(&c.recording.capture_target, Some(&cancel_probe))
+                        PreprobedCaptureDevices::default()
+                            .with_display(&c.recording.capture_target, &mons)
                     })
                     .unwrap_or_default();
                 (cfg, mons, preprobed)
@@ -2560,6 +2824,16 @@ async fn dispatch_request(
                 crate::audio_feed::set_mic_muted(guard.privacy_mode);
                 crate::audio_feed::set_mic_device_id(cfg.audio.mic_device_id.clone());
                 crate::audio_feed::set_voice_apps(cfg.audio.voice_apps.clone());
+                if guard.capture_target != cfg.recording.capture_target {
+                    if guard.recorder_state == RecorderState::RecordingSession
+                        || guard.session_finalizing.load(Ordering::Acquire) != 0
+                    {
+                        cfg.recording.capture_target = guard.capture_target.clone();
+                    } else {
+                        guard.replay_boundary = Some(Instant::now());
+                        guard.saves.interrupt(false);
+                    }
+                }
                 guard.capture_target = cfg.recording.capture_target.clone();
                 guard.monitors_cached = mons;
                 if guard.config.hotkeys != cfg.hotkeys {
@@ -2734,7 +3008,7 @@ async fn dispatch_request(
                     false,
                 );
             }
-            let (_probe_job, cancel_probe) = {
+            let _probe_job = {
                 let guard = state.read().await;
                 if guard.shutting_down {
                     return (
@@ -2745,15 +3019,13 @@ async fn dispatch_request(
                         false,
                     );
                 }
-                (
-                    JobGuard::acquire(&guard.in_flight_jobs),
-                    Arc::clone(&guard.cancel_snapshots),
-                )
+                JobGuard::acquire(&guard.in_flight_jobs)
             };
             let probe_target = target.clone();
             let (mons, preprobed) = tokio::task::spawn_blocking(move || {
                 let mons = platform_detector().list_monitors().unwrap_or_default();
-                let preprobed = probe_capture_devices(&probe_target, Some(&cancel_probe));
+                let preprobed =
+                    PreprobedCaptureDevices::default().with_display(&probe_target, &mons);
                 (mons, preprobed)
             })
             .await
@@ -2769,6 +3041,30 @@ async fn dispatch_request(
                         false,
                     );
                 }
+                if guard.recorder_state == RecorderState::RecordingSession
+                    || guard.session_finalizing.load(Ordering::Acquire) != 0
+                {
+                    return (
+                        IpcResponse::Error {
+                            code: "session_busy".into(),
+                            message: "Finish the recording before switching displays.".into(),
+                        },
+                        false,
+                    );
+                }
+                if display_missing(&target, &mons) {
+                    return (
+                        IpcResponse::Error {
+                            code: "display_missing".into(),
+                            message: "That display is no longer connected.".into(),
+                        },
+                        false,
+                    );
+                }
+                if guard.capture_target != target {
+                    guard.replay_boundary = Some(Instant::now());
+                    guard.saves.interrupt(false);
+                }
                 guard.capture_target = target.clone();
                 guard.config.recording.capture_target = target.clone();
                 guard.monitors_cached = mons;
@@ -2779,6 +3075,9 @@ async fn dispatch_request(
                 let prev = guard
                     .capture
                     .reconfigure(ring_dir, &cfg, &gpu, &cached, &preprobed);
+                let paused = guard.should_pause_ring();
+                let paused_child = guard.capture.set_paused(paused);
+                let prev = prev.or(paused_child);
                 let job = prev
                     .as_ref()
                     .map(|_| JobGuard::acquire(&guard.in_flight_jobs));
@@ -2800,7 +3099,7 @@ async fn dispatch_request(
             }
             (
                 IpcResponse::Ack {
-                    message: "Recording the screen you picked.".into(),
+                    message: "Display selected.".into(),
                 },
                 false,
             )
@@ -2949,42 +3248,15 @@ async fn dispatch_request(
             } else {
                 None
             };
-            let (already_recording, target, _probe_job, cancel_probe) = {
-                let guard = state.read().await;
-                if guard.shutting_down {
-                    return (
-                        IpcResponse::Error {
-                            code: "shutting_down".into(),
-                            message: "The recorder is restarting. Try again in a moment.".into(),
-                        },
-                        false,
-                    );
-                }
-                if desired == Some(guard.recorder_state == RecorderState::RecordingSession) {
-                    return (
-                        IpcResponse::Ack {
-                            message: "Recording state already set.".into(),
-                        },
-                        false,
-                    );
-                }
+            let stale = || {
                 (
-                    guard.recorder_state == RecorderState::RecordingSession,
-                    guard.capture_target.clone(),
-                    JobGuard::acquire(&guard.in_flight_jobs),
-                    Arc::clone(&guard.cancel_snapshots),
+                    IpcResponse::Error {
+                        code: "stale_recording_command".into(),
+                        message: "The recording changed before the command arrived.".into(),
+                    },
+                    false,
                 )
             };
-            let mut preprobed = if !already_recording {
-                let c = Arc::clone(&cancel_probe);
-                let t = target.clone();
-                tokio::task::spawn_blocking(move || probe_capture_devices(&t, Some(&c)))
-                    .await
-                    .unwrap_or_default()
-            } else {
-                PreprobedCaptureDevices::default()
-            };
-
             enum TogglePlan {
                 Stop {
                     _job: JobGuard,
@@ -3004,147 +3276,146 @@ async fn dispatch_request(
                     _start_guard: AtomicFlagGuard,
                     ring_child_to_stop: Option<DetachedRingChild>,
                     raw_dest: PathBuf,
-                    reserved: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+                    db_path: PathBuf,
+                    reserved: ReservedDestinations,
                     game: String,
                     profile: crate::capture_engine::SessionSource,
                     config: Box<AppConfig>,
                     gpu: GpuCapabilities,
                     monitors: Vec<MonitorInfo>,
-                    preprobed: PreprobedCaptureDevices,
                 },
             }
 
-            let plan = loop {
-                let reprobe_target = {
-                    let mut guard = state.write().await;
-                    if guard.shutting_down {
+            let plan = {
+                let mut guard = state.write().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
+                        },
+                        false,
+                    );
+                }
+                if !guard.valid_session_trigger(triggered, voice) {
+                    return stale();
+                }
+                if desired == Some(guard.recorder_state == RecorderState::RecordingSession) {
+                    return (
+                        IpcResponse::Ack {
+                            message: "Recording state already set.".into(),
+                        },
+                        false,
+                    );
+                }
+                if guard.recorder_state == RecorderState::RecordingSession {
+                    guard.session_boundary = Instant::now();
+                    guard.recorder_state = if guard.replay_enabled {
+                        RecorderState::Buffering
+                    } else {
+                        RecorderState::Idle
+                    };
+                    let job_guard = JobGuard::acquire(&guard.in_flight_jobs);
+                    let fin_guard = AtomicFlagGuard::acquire(&guard.session_finalizing);
+                    let handle = guard.capture.take_session_recording();
+                    let dest_res = guard.session_dest_reservation.take();
+                    guard.sync_facecam();
+                    let sleep_guard = guard.sleep_guard.take();
+                    let bookmarks: Vec<PendingBookmark> =
+                        std::mem::take(&mut guard.session_bookmarks);
+                    let cancel_remux = Arc::clone(&guard.cancel_remux);
+                    TogglePlan::Stop {
+                        _job: job_guard,
+                        _fin_guard: fin_guard,
+                        handle,
+                        dest_res,
+                        sleep_guard,
+                        w: guard.config.recording.width,
+                        h: guard.config.recording.height,
+                        fps: guard.config.recording.fps,
+                        delivery: guard.capture.session_health(),
+                        bookmarks,
+                        cancel_remux,
+                    }
+                } else {
+                    let Some(start_guard) = AtomicFlagGuard::try_acquire(&guard.session_finalizing)
+                    else {
                         return (
                             IpcResponse::Error {
-                                code: "shutting_down".into(),
-                                message: "The recorder is restarting. Try again in a moment."
+                                code: "session_busy".into(),
+                                message:
+                                    "The last recording is still finishing. Try again in a moment."
+                                        .into(),
+                            },
+                            false,
+                        );
+                    };
+                    if guard.display_missing() {
+                        return (
+                            IpcResponse::Error {
+                                code: "display_missing".into(),
+                                message: "Check the selected display in Recorder before starting."
                                     .into(),
                             },
                             false,
                         );
                     }
-                    if desired == Some(guard.recorder_state == RecorderState::RecordingSession) {
+                    if guard.sensitive_paused {
                         return (
-                            IpcResponse::Ack {
-                                message: "Recording state already set.".into(),
+                            IpcResponse::Error {
+                                code: "private_window".into(),
+                                message: "Close the private window before recording.".into(),
                             },
                             false,
                         );
                     }
-                    if guard.recorder_state == RecorderState::RecordingSession {
-                        guard.recorder_state = if guard.replay_enabled {
-                            RecorderState::Buffering
-                        } else {
-                            RecorderState::Idle
-                        };
-                        let job_guard = JobGuard::acquire(&guard.in_flight_jobs);
-                        let fin_guard = AtomicFlagGuard::acquire(&guard.session_finalizing);
-                        let handle = guard.capture.take_session_recording();
-                        let dest_res = guard.session_dest_reservation.take();
-                        guard.sync_facecam();
-                        let sleep_guard = guard.sleep_guard.take();
-                        let bookmarks: Vec<PendingBookmark> =
-                            std::mem::take(&mut guard.session_bookmarks);
-                        let cancel_remux = Arc::clone(&guard.cancel_remux);
-                        break TogglePlan::Stop {
-                            _job: job_guard,
-                            _fin_guard: fin_guard,
-                            handle,
-                            dest_res,
-                            sleep_guard,
-                            w: guard.config.recording.width,
-                            h: guard.config.recording.height,
-                            fps: guard.config.recording.fps,
-                            delivery: guard.capture.session_health(),
-                            bookmarks,
-                            cancel_remux,
-                        };
-                    } else if !preprobed.is_populated() {
-                        // Session exited between the read and write lock; probe off-lock so we
-                        // never run `ffmpeg -list_devices` while holding `state.write().await`.
-                        guard.capture_target.clone()
-                    } else {
-                        let Some(start_guard) =
-                            AtomicFlagGuard::try_acquire(&guard.session_finalizing)
-                        else {
-                            return (
-                                IpcResponse::Error {
-                                    code: "session_busy".into(),
-                                    message: "The last recording is still finishing. Try again in a moment."
-                                        .into(),
-                                },
-                                false,
-                            );
-                        };
-                        if guard.sensitive_paused {
-                            return (
-                                IpcResponse::Error {
-                                    code: "private_window".into(),
-                                    message: "Close the private window before recording.".into(),
-                                },
-                                false,
-                            );
-                        }
-                        if guard.low_disk_paused {
-                            guard.play_chime(ChimeKind::Warning);
-                            return (
-                                IpcResponse::Error {
-                                    code: "low_disk".into(),
-                                    message: "The disk is almost full. Free up space to record."
-                                        .into(),
-                                },
-                                false,
-                            );
-                        }
-                        let game = guard
-                            .active_game
-                            .clone()
-                            .unwrap_or_else(|| "Desktop".to_string());
-                        let raw_dest = session_destination(&guard.config, &game);
-                        // On macOS, ScreenCaptureKit (`SLSDisplayStreamCreateProxying`) stalls when
-                        // two AVFoundation screen captures from the same app bundle run at once;
-                        // pause and release the ring capture before spawning the session recorder.
-                        let profile = crate::capture_engine::SessionSource {
-                            profile: guard.capture.active_profile().cloned(),
-                            replay_dir: guard
-                                .capture
-                                .ring_running()
-                                .then(|| guard.capture.ring_dir().to_path_buf()),
-                        };
-                        let ring_child_to_stop = if cfg!(target_os = "macos") {
-                            guard.saves.interrupt(false);
-                            guard.replay_boundary = Some(Instant::now());
-                            guard.capture.set_paused(true)
-                        } else {
-                            None
-                        };
-                        break TogglePlan::Start {
-                            _job: JobGuard::acquire(&guard.in_flight_jobs),
-                            _start_guard: start_guard,
-                            ring_child_to_stop,
-                            raw_dest,
-                            reserved: Arc::clone(&guard.reserved_dest_paths),
-                            game,
-                            profile,
-                            config: Box::new(guard.config.clone()),
-                            gpu: guard.gpu.clone(),
-                            monitors: guard.monitors_cached.clone(),
-                            preprobed,
-                        };
+                    if guard.low_disk_paused {
+                        guard.play_chime(ChimeKind::Warning);
+                        return (
+                            IpcResponse::Error {
+                                code: "low_disk".into(),
+                                message: "The disk is almost full. Free up space to record.".into(),
+                            },
+                            false,
+                        );
                     }
-                };
-                let c = Arc::clone(&cancel_probe);
-                preprobed = tokio::task::spawn_blocking(move || {
-                    probe_capture_devices(&reprobe_target, Some(&c))
-                })
-                .await
-                .unwrap_or_default();
+                    let game = guard
+                        .active_game
+                        .clone()
+                        .unwrap_or_else(|| "Desktop".to_string());
+                    let raw_dest = session_destination(&guard.config, &game);
+                    // On macOS, ScreenCaptureKit (`SLSDisplayStreamCreateProxying`) stalls when
+                    // two AVFoundation screen captures from the same app bundle run at once;
+                    // pause and release the ring capture before spawning the session recorder.
+                    let profile = crate::capture_engine::SessionSource {
+                        profile: guard.capture.active_profile().cloned(),
+                        replay_dir: guard
+                            .capture
+                            .ring_running()
+                            .then(|| guard.capture.ring_dir().to_path_buf()),
+                    };
+                    let ring_child_to_stop = if cfg!(target_os = "macos") {
+                        guard.saves.interrupt(false);
+                        guard.replay_boundary = Some(Instant::now());
+                        guard.capture.set_paused(true)
+                    } else {
+                        None
+                    };
+                    TogglePlan::Start {
+                        _job: JobGuard::acquire(&guard.in_flight_jobs),
+                        _start_guard: start_guard,
+                        ring_child_to_stop,
+                        raw_dest,
+                        db_path: guard.saves.db_path().to_owned(),
+                        reserved: Arc::clone(&guard.reserved_dest_paths),
+                        game,
+                        profile,
+                        config: Box::new(guard.config.clone()),
+                        gpu: guard.gpu.clone(),
+                        monitors: guard.monitors_cached.clone(),
+                    }
+                }
             };
-            drop(_probe_job);
 
             match plan {
                 TogglePlan::Start {
@@ -3152,14 +3423,15 @@ async fn dispatch_request(
                     _start_guard,
                     ring_child_to_stop,
                     raw_dest,
+                    db_path,
                     reserved,
                     game,
                     profile,
                     config,
                     gpu,
                     monitors,
-                    preprobed,
                 } => {
+                    let target = config.recording.capture_target.clone();
                     let mut start_guard = Some(_start_guard);
                     // Reserve unique path + stop conflicting macOS ring stream + spawn FFmpeg +
                     // acquire SleepGuard completely off-lock.
@@ -3168,7 +3440,7 @@ async fn dispatch_request(
                         if let Some(prev_ring) = ring_child_to_stop {
                             prev_ring.stop_blocking();
                         }
-                        let mut dest_res = reserve_unique_dest_path(raw_dest, &reserved);
+                        let mut dest_res = reserve_unique_dest_path(raw_dest, &reserved, &db_path);
                         let handle = if cfg!(test) {
                             None
                         } else {
@@ -3191,7 +3463,7 @@ async fn dispatch_request(
                                 &config,
                                 &gpu,
                                 &monitors,
-                                &preprobed,
+                                &PreprobedCaptureDevices::default(),
                             )?;
                             dest_res.clock = Some(clock.clone());
                             Some((handle, shared.map(|sig| (sig, clock))))
@@ -3240,7 +3512,13 @@ async fn dispatch_request(
 
                     let abort_payload = {
                         let mut guard = state.write().await;
-                        if guard.shutting_down || guard.low_disk_paused || guard.sensitive_paused {
+                        if guard.shutting_down
+                            || guard.low_disk_paused
+                            || guard.sensitive_paused
+                            || guard.display_missing()
+                            || guard.capture_target != target
+                            || !guard.valid_session_trigger(triggered, voice)
+                        {
                             Some((
                                 handle,
                                 sleep_guard,
@@ -3252,6 +3530,17 @@ async fn dispatch_request(
                                     )
                                 } else if guard.sensitive_paused {
                                     ("private_window", "Recording stopped for a private window.")
+                                } else if !guard.valid_session_trigger(triggered, voice) {
+                                    (
+                                        "stale_recording_command",
+                                        "Recording canceled because the controls changed.",
+                                    )
+                                } else if guard.display_missing() || guard.capture_target != target
+                                {
+                                    (
+                                        "display_missing",
+                                        "Recording stopped because the selected display changed.",
+                                    )
                                 } else {
                                     (
                                         "low_disk",
@@ -3278,7 +3567,8 @@ async fn dispatch_request(
                                             old.stop_blocking();
                                         });
                                     }
-                                    guard.session_started = Some(Instant::now());
+                                    guard.session_boundary = Instant::now();
+                                    guard.session_started = Some(guard.session_boundary);
                                     guard.recording_interrupted = false;
                                     guard.saves.disarm();
                                     guard.recorder_state = RecorderState::RecordingSession;
@@ -3291,7 +3581,8 @@ async fn dispatch_request(
                                 }
                             }
                         } else {
-                            guard.session_started = Some(Instant::now());
+                            guard.session_boundary = Instant::now();
+                            guard.session_started = Some(guard.session_boundary);
                             guard.recording_interrupted = false;
                             guard.saves.disarm();
                             guard.recorder_state = RecorderState::RecordingSession;
@@ -3351,20 +3642,26 @@ async fn dispatch_request(
                 } => {
                     let saved_at = Instant::now();
                     let resp = if let Some(handle) = handle {
-                        let ticket =
-                            state
-                                .read()
-                                .await
-                                .saves
-                                .recording(handle.3.clone(), saved_at, false);
+                        let (ticket, cache) = {
+                            let st = state.read().await;
+                            (
+                                st.saves.recording(handle.3.clone(), saved_at, false),
+                                st.cache_dir.clone(),
+                            )
+                        };
                         let ticket = Arc::new(ticket);
                         let worker_ticket = ticket.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             let _keep_awake = sleep_guard;
                             let _dest_res = dest_res;
-                            let out = finalize_session_recording(handle, Some(&cancel_remux))?;
+                            let mut editor_input = EditorInput::new(&cache);
+                            let out = finalize_session_with_preview(
+                                handle,
+                                Some(&cancel_remux),
+                                &mut editor_input,
+                            )?;
                             if let Some((ref dest, ref game)) = out {
-                                index_saved_clip_detached(
+                                if let Some(row) = index_saved_clip_detached(
                                     dest,
                                     game,
                                     w,
@@ -3376,7 +3673,9 @@ async fn dispatch_request(
                                     Some(&cancel_remux),
                                     Some(&worker_ticket),
                                     _dest_res.as_ref().and_then(|r| r.camera.as_ref()),
-                                )?;
+                                )? {
+                                    editor_input.publish(dest, &row);
+                                }
                             }
                             Ok::<Option<(PathBuf, String)>, String>(out)
                         })
@@ -3444,6 +3743,19 @@ async fn dispatch_request(
                 cleanup_job,
             ) = {
                 let mut guard = state.write().await;
+                // Serialize the last check with replay acceptance and session
+                // transitions. A refusal must leave the recorder untouched.
+                if is_update {
+                    if let Some(message) = guard.update_blocker() {
+                        return (
+                            IpcResponse::Error {
+                                code: "update_busy".into(),
+                                message: message.into(),
+                            },
+                            false,
+                        );
+                    }
+                }
                 guard.shutting_down = true;
                 guard.pause_recovery.store(true, Ordering::Release);
                 guard.wake_listener = None;
@@ -3603,7 +3915,7 @@ fn probe_platform_gpu() -> GpuCapabilities {
     }
 }
 
-fn platform_detector() -> Box<dyn AppDetector> {
+pub(crate) fn platform_detector() -> Box<dyn AppDetector> {
     #[cfg(target_os = "windows")]
     {
         Box::new(truongclips_platform_win::WinAppDetector::new())
@@ -3801,7 +4113,7 @@ async fn handle_hotkey(
         let state = Arc::clone(state);
         tokio::spawn(async move {
             let _slot = slot;
-            let (resp, _) = dispatch_request(&state, req).await;
+            let (resp, _) = dispatch_at(&state, req, at, voice).await;
             info!("Recording control handled -> {resp:?}");
         });
     } else {
@@ -4645,6 +4957,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_update_cannot_interrupt_an_accepted_save_or_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut config = AppConfig::default();
+        config.buffer.cache_dir = Some(dir.path().join("ring"));
+        config.save_atomic(&path).unwrap();
+        let state = Arc::new(RwLock::new(DaemonState::new(path)));
+        let saves = state.read().await.saves.clone();
+        let now = Instant::now();
+        let ticket = saves
+            .begin(
+                "Game".into(),
+                30,
+                now,
+                now + Duration::from_secs(10),
+                Some(12),
+                None,
+            )
+            .unwrap();
+        let refuse = || async {
+            let (response, exit) = dispatch_request(&state, IpcRequest::QuiesceForUpdate).await;
+            assert!(matches!(response,IpcResponse::Error {code,..} if code=="update_busy"));
+            assert!(!exit);
+            let guard = state.read().await;
+            assert!(!guard.shutting_down && !guard.cancel_remux.load(Ordering::Acquire));
+            assert!(!guard.cancel_snapshots.load(Ordering::Acquire));
+        };
+        for phase in [
+            SavePhase::Collecting,
+            SavePhase::Saving,
+            SavePhase::FinishingFacecam,
+        ] {
+            ticket.phase(phase);
+            refuse().await;
+            assert!(!ticket.canceled());
+            assert_eq!(saves.snapshot()[0].phase, phase);
+        }
+        drop(ticket);
+        {
+            let transition = AtomicFlagGuard::acquire(&state.read().await.session_finalizing);
+            refuse().await;
+            drop(transition);
+        }
+        state.write().await.recorder_state = RecorderState::RecordingSession;
+        refuse().await;
+        assert_eq!(
+            state.read().await.recorder_state,
+            RecorderState::RecordingSession
+        );
+        state.write().await.recorder_state = RecorderState::Idle;
+        let (ok, exit) = dispatch_request(&state, IpcRequest::QuiesceForUpdate).await;
+        assert!(exit && matches!(ok, IpcResponse::Ack { .. }));
+        assert!(state.read().await.shutting_down);
+    }
+
+    #[tokio::test]
+    async fn delayed_spoken_stop_cannot_stop_a_new_session_or_restart_one_after_manual_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let mut cfg = AppConfig::default();
+        cfg.buffer.enabled = true;
+        cfg.buffer.cache_dir = Some(root.path().join("ring"));
+        let rule = Command {
+            name: "Stop".into(),
+            phrases: vec!["Stop recording".into()],
+            action: Action::Stop,
+            ..Default::default()
+        };
+        cfg.hotkeys.commands.push(rule.clone());
+        cfg.save_atomic(&path).unwrap();
+        let state = Arc::new(RwLock::new(DaemonState::new(path)));
+        let slot = Arc::new(Semaphore::new(1));
+        let before = Instant::now();
+        let start = || IpcRequest::SetRecording { enabled: true };
+        let stop = || IpcRequest::SetRecording { enabled: false };
+        dispatch_request(&state, start()).await;
+        let first = state.read().await.session_boundary;
+        let old_stop = Instant::now();
+        dispatch_request(&state, stop()).await;
+        let (resp, _) = dispatch_at(&state, start(), before, true).await;
+        assert!(matches!(resp,IpcResponse::Error{code,..} if code=="stale_recording_command"));
+        assert_ne!(
+            state.read().await.recorder_state,
+            RecorderState::RecordingSession
+        );
+        dispatch_request(&state, start()).await;
+        let second = state.read().await.session_boundary;
+        assert!(second > first);
+        let send = |when| HotkeyAction::Command {
+            index: 0,
+            binding_id: rule.binding_id(),
+            pressed_at: None,
+            seconds: None,
+            offset: false,
+            voice_at: Some(when),
+        };
+        handle_hotkey(&state, send(old_stop), &slot).await;
+        drop(slot.acquire().await.unwrap());
+        assert_eq!(
+            state.read().await.recorder_state,
+            RecorderState::RecordingSession
+        );
+        assert_eq!(state.read().await.session_boundary, second);
+        handle_hotkey(&state, send(Instant::now()), &slot).await;
+        drop(slot.acquire().await.unwrap());
+        assert_ne!(
+            state.read().await.recorder_state,
+            RecorderState::RecordingSession
+        );
+    }
+
+    #[tokio::test]
     async fn stale_commands_cannot_cross_settings_privacy_or_session_boundaries() {
         let root = std::env::temp_dir().join(format!("tc-controls-{}", uuid::Uuid::new_v4()));
         let config_path = root.join("settings.json");
@@ -4958,6 +5382,62 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
+    #[tokio::test]
+    async fn a_missing_pinned_display_never_switches_to_the_primary_or_starts_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut cfg = AppConfig::default();
+        cfg.buffer.cache_dir = Some(dir.path().join("ring"));
+        cfg.buffer.enabled = true;
+        cfg.recording.capture_target = CaptureTarget::Monitor {
+            id: "pinned".into(),
+            name: "Screen 2".into(),
+        };
+        cfg.save_atomic(&path).unwrap();
+        let mut state = DaemonState::new(path);
+        let monitor = |id: &str| MonitorInfo {
+            id: id.into(),
+            name: id.into(),
+            width: 1920,
+            height: 1080,
+            offset_x: 0,
+            offset_y: 0,
+            refresh_hz: 60,
+            is_primary: id == "primary",
+        };
+        let poll = |monitors| WatcherProbeResult {
+            fg: None,
+            volume: None,
+            cache_volume: None,
+            slow_poll: None,
+            monitors: Some((monitors, PreprobedCaptureDevices::default())),
+        };
+        assert!(state.capture.is_paused());
+        state.apply_watcher_probe(poll(vec![monitor("primary"), monitor("pinned")]));
+        assert!(!state.capture.is_paused());
+        assert!(state.snapshot().replay_pause.is_none());
+        state.recorder_state = RecorderState::RecordingSession;
+        for screens in [vec![monitor("primary")], vec![], vec![monitor("other")]] {
+            state.apply_watcher_probe(poll(screens));
+            let snapshot = state.snapshot();
+            assert_eq!(snapshot.capture_target, cfg.recording.capture_target);
+            assert!(snapshot.health.display_missing && snapshot.health.recording_interrupted);
+            assert!(snapshot.replay_pause.is_some());
+            assert_eq!(snapshot.state, RecorderState::Idle);
+            assert!(state.should_pause_ring());
+            assert!(state.capture.is_paused());
+            assert!(state.capture.active_profile().is_none());
+        }
+        let state = Arc::new(RwLock::new(state));
+        let (res, _) = dispatch_request(&state, IpcRequest::SetRecording { enabled: true }).await;
+        assert!(matches!(res,IpcResponse::Error{code,..} if code=="display_missing"));
+        let mut state = state.write().await;
+        state.apply_watcher_probe(poll(vec![monitor("pinned"), monitor("primary")]));
+        assert_eq!(state.snapshot().state, RecorderState::Buffering);
+        assert!(!state.snapshot().health.display_missing);
+        assert!(!state.should_pause_ring() && !state.capture.is_paused());
+    }
+
     #[test]
     fn private_window_ends_session_and_prevents_replay_even_when_buffer_was_off() {
         let root = std::env::temp_dir().join(format!("tc-private-{}", std::process::id()));
@@ -4984,6 +5464,7 @@ mod tests {
                 volume: None,
                 cache_volume: None,
                 slow_poll: None,
+                monitors: None,
             };
             let _ = state.apply_watcher_probe(probe);
             assert!(state.should_pause_ring());
@@ -4999,6 +5480,7 @@ mod tests {
                 volume: None,
                 cache_volume: None,
                 slow_poll: None,
+                monitors: None,
             });
             assert_ne!(state.recorder_state, RecorderState::RecordingSession);
             assert!(state.sensitive_paused);
@@ -5014,6 +5496,7 @@ mod tests {
                 volume: None,
                 cache_volume: None,
                 slow_poll: None,
+                monitors: None,
             });
             assert_eq!(state.should_pause_ring(), !enabled);
         }
@@ -5070,6 +5553,303 @@ mod tests {
             19
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reserved_names_include_missing_active_files_trash_and_outstanding_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let db_path = root.join("db.sqlite");
+        let db = Database::open(&db_path).unwrap();
+        let path = root.join("game.mp4");
+        let saves = Saves::new(db_path.clone());
+        let now = Instant::now();
+        let replay = || {
+            saves
+                .begin("Game".into(), 30, now, now, Some(15), None)
+                .unwrap()
+        };
+        let ticket = replay();
+        std::fs::write(&path, b"vid").unwrap();
+        let clip = NewClip {
+            file_path: normalize_clip_path(&path),
+            drive_uuid: None,
+            game_name: "Game".into(),
+            session_id: None,
+            created_at: 1,
+            duration_ms: 30000,
+            width: 1280,
+            height: 720,
+            fps: 60.0,
+            codec: "h264".into(),
+            is_hdr: false,
+            file_size_bytes: 3,
+            tracks_json: "[]".into(),
+            health_json: serde_json::json!({"capture_id":ticket.options.job_id}).to_string(),
+        };
+        let first = db.insert_clip(&clip).unwrap();
+        let rows = vec![];
+        // Only the retry for the exact receipt can report success.
+        let retry = |t: &Ticket| index_with_options(&db, &clip, &rows, &t.options, Some(&saves));
+        assert!(retry(&ticket).unwrap().is_none());
+        assert_eq!(saves.snapshot()[0].phase, SavePhase::Ready);
+        let other = replay();
+        assert!(matches!(
+            retry(&other),
+            Err(truongclips_core::DbError::CaptureConflict)
+        ));
+        assert!(db.soft_delete_clip(&first.id, 5).unwrap());
+        assert!(matches!(
+            retry(&ticket),
+            Err(truongclips_core::DbError::CaptureConflict)
+        ));
+        let pending = root.join("pending");
+        persist_pending(&pending, &clip, &rows, &other.options).unwrap();
+        assert_eq!(
+            retry_pending(&pending, &db_path, &mut Default::default(), &saves),
+            0
+        );
+        assert_eq!(std::fs::read_dir(pending).unwrap().count(), 0);
+        assert!(saves
+            .snapshot()
+            .iter()
+            .any(|s| s.id == other.options.job_id && s.phase == SavePhase::Failed));
+        assert!(db
+            .get_clip(&first.id)
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_some());
+
+        std::fs::remove_file(&path).unwrap();
+        db.insert_clip(&NewClip {
+            file_path: root.join("game_1.mp4").to_string_lossy().into(),
+            ..clip
+        })
+        .unwrap();
+        std::fs::write(root.join("game_2.session.mkv"), b"backup").unwrap();
+        let reserved = Default::default();
+        let next = || reserve_unique_dest_path(path.clone(), &reserved, &db_path);
+        let one = next();
+        assert_eq!(one.path, root.join("game_3.mp4"));
+        let sibling = root.join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        let alias = sibling.join("..").join("game_3.mp4");
+        // A second request may use a different spelling of the same folder.
+        let alt = reserve_unique_dest_path(alias, &reserved, &db_path);
+        assert_eq!(alt.path.file_name().unwrap(), "game_3_1.mp4");
+        let two = next();
+        assert_eq!(two.path, root.join("game_4.mp4"));
+        drop(one);
+        assert_eq!(next().path, root.join("game_3.mp4"));
+    }
+
+    #[test]
+    fn deferred_undo_survives_restart_and_receipts_never_follow_replaced_files() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("library.sqlite");
+        let dir = root.path().join("pending");
+        let path = root.path().join("game.mp4");
+        let offline = root.path().join("offline.mp4");
+        let db = Database::open(&db_path).unwrap();
+        let rows = vec![(10, "bookmark".into(), "manual".into(), 1)];
+        for replacement in [true, false] {
+            let saves = Saves::new(db_path.clone());
+            let now = Instant::now();
+            let ticket = saves
+                .begin("Game".into(), 30, now, now, Some(15), None)
+                .unwrap();
+            let id = &ticket.options.job_id;
+            std::fs::write(&path, b"old").unwrap();
+            let clip = NewClip {
+                file_path: normalize_clip_path(&path),
+                drive_uuid: None,
+                game_name: "Game".into(),
+                session_id: None,
+                created_at: 1,
+                duration_ms: 1000,
+                width: 640,
+                height: 480,
+                fps: 60.0,
+                codec: "h264".into(),
+                is_hdr: false,
+                file_size_bytes: 3,
+                tracks_json: "[]".into(),
+                health_json: serde_json::json!({"capture_id":id,"facecam":"old"}).to_string(),
+            };
+            let mut options = ticket.options.clone();
+            options.file_identity = Some(
+                truongclips_core::db::file_identity(&std::fs::metadata(&path).unwrap()).unwrap(),
+            );
+            ticket.phase(SavePhase::FinishingFacecam);
+            assert!(saves.undo(Some(id), Instant::now()).unwrap().is_none());
+            defer_index(&dir, &clip, &rows, options, Some(&ticket)).unwrap();
+            assert!(!saves.writing());
+            assert!(saves.undo(Some(id), Instant::now()).is_err());
+            drop(ticket);
+            drop(saves);
+            std::fs::rename(&path, &offline).unwrap();
+            let restarted = Saves::new(db_path.clone());
+            let mut pending = std::collections::HashSet::new();
+            assert_eq!(retry_pending(&dir, &db_path, &mut pending, &restarted), 0);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            if replacement {
+                std::fs::write(&path, b"new").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(12345))
+                    .unwrap();
+                std::fs::remove_file(&offline).unwrap();
+            } else {
+                std::fs::rename(&offline, &path).unwrap();
+            }
+            assert_eq!(retry_pending(&dir, &db_path, &mut pending, &restarted), 0);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            assert!(db.list_clips(false).unwrap().is_empty());
+            if replacement {
+                assert!(pending.is_empty());
+                assert!(db.list_clips(true).unwrap().is_empty());
+            } else {
+                let trash = db.list_clips(true).unwrap();
+                assert_eq!(trash.len(), 1);
+                assert!(trash[0].deleted_at.is_some());
+                assert_eq!(db.list_bookmarks(&trash[0].id).unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn deleted_original_and_session_backup_stay_out_of_a_new_scan() {
+        if truongclips_media::locate_binary("ffmpeg").is_none()
+            || truongclips_media::locate_binary("ffprobe").is_none()
+        {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let db_path = root.join("db.sqlite");
+        let kept = root.join("Test Game 2026.12.21 - 13.14.15.11.DVR.mp4");
+        let backup = root.join("Crash.session.mkv");
+        let recovered = root.join("Crash.mp4");
+        let mut args = [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x64:r=5:d=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=0.5:r=48000",
+            "-map",
+            "0:v",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+        ]
+        .map(String::from)
+        .to_vec();
+        for (i, name) in [
+            "All Audio",
+            "Game Audio",
+            "Voice Chat",
+            "System Audio",
+            "Microphone",
+        ]
+        .iter()
+        .enumerate()
+        {
+            args.extend([
+                "-map".into(),
+                "1:a".into(),
+                format!("-metadata:s:a:{i}"),
+                format!("title={name}"),
+            ]);
+        }
+        args.push(backup.to_string_lossy().into_owned());
+        truongclips_media::run_ffmpeg(&args).unwrap();
+        let original = std::fs::read(&backup).unwrap();
+        let make_kept = |duration: &str| {
+            truongclips_media::run_ffmpeg(
+                &[
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    duration,
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "1",
+                    kept.to_str().unwrap(),
+                ]
+                .map(String::from),
+            )
+            .unwrap()
+        };
+        make_kept("color=s=64x64:d=0.8");
+        let rescan = || {
+            let mut scan = RecoveryScan::new();
+            scan.started += Duration::from_secs(1);
+            scan.batch(root, &db_path, &Default::default(), &AtomicBool::new(false))
+        };
+        // Crash after the verified no-clobber rename and before inserting
+        // the library row. A different video's file must never be adopted.
+        let db = Database::open(&db_path).unwrap();
+        crate::capture_engine::recover_interrupted_session(
+            &backup,
+            &recovered,
+            &AtomicBool::new(false),
+            Some(&db),
+        )
+        .unwrap();
+        assert!(db.published_by_recovery(&backup, &recovered).unwrap());
+        let unrelated = root.join("other.mp4");
+        std::fs::rename(&recovered, &unrelated).unwrap();
+        std::fs::copy(&kept, &recovered).unwrap();
+        assert!(!db.published_by_recovery(&backup, &recovered).unwrap());
+        drop(db);
+        assert_eq!(rescan(), 1);
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            std::fs::read(&recovered).unwrap()
+        );
+        std::fs::remove_file(&recovered).unwrap();
+        std::fs::rename(&unrelated, &recovered).unwrap();
+        assert_eq!(rescan(), 1);
+        let db = Database::open(&db_path).unwrap();
+        assert!(!db.published_by_recovery(&backup, &recovered).unwrap());
+        let stale = db.list_clips(false).unwrap();
+        assert_eq!(stale.len(), 2);
+        for row in &stale {
+            assert!(db.soft_delete_clip(&row.id, 100).unwrap());
+            assert!(db
+                .permanently_delete_trashed_clip(&row.id, |clip, _| {
+                    if clip.file_path == normalize_clip_path(&recovered) {
+                        std::fs::remove_file(&recovered).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap());
+        }
+        drop(db);
+        assert!(kept.exists() && !recovered.exists());
+        assert_eq!(rescan(), 0);
+        assert!(!recovered.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        make_kept("color=red:s=80x80:d=1.2");
+        assert_eq!(rescan(), 1);
+        let rows = Database::open(&db_path).unwrap().list_clips(false).unwrap();
+        assert_eq!(rows[0].width, 80);
+        assert_eq!(rescan(), 0);
     }
 
     #[test]

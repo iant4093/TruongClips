@@ -106,6 +106,7 @@ function editor(generate: (payload: Record<string, unknown>) => unknown, read?: 
       return null;
     },
     save_clip_edit: () => null,
+    set_auto_update_busy: () => null,
     set_caption_model: () => null,
     cancel_captions: () => true,
   });
@@ -113,10 +114,24 @@ function editor(generate: (payload: Record<string, unknown>) => unknown, read?: 
   return { calls, view, transcript: () => saved };
 }
 
+it('blocks export and Discord copy when the quick cut removes the whole clip', async () => {
+  useStudioStore.setState({ clips: [{ ...clip, duration_ms: 2000 }] });
+  vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+  editor(() => []);
+  await screen.findByDisplayValue('Corrected');
+  const out = button('Export Clip');
+  expect(out).toBeEnabled();
+  fireEvent.click(button('Cut 2.5s'));
+  expect(await screen.findByText(/Leave at least 0.2 seconds/)).toBeInTheDocument();
+  expect(out).toBeDisabled();
+  expect(button('Copy for Discord')).toBeDisabled();
+});
+
 it('shows the first bars before the mixer finishes and ignores a previous clip arriving late', async () => {
   const paint = vi
     .spyOn(timeline, 'TimelineEditor')
     .mockImplementation(({ waveform }) => <output data-testid="bars">{waveform.join(',')}</output>);
+  const cancel = vi.spyOn(api, 'cancelAudioPreview').mockResolvedValue(true);
   const streams = new Map<string, (peaks: number[]) => void>();
   const pending: Array<() => void> = [];
   const prepare = vi.spyOn(api, 'prepareAudioPreviewTracks').mockImplementation(
@@ -144,7 +159,178 @@ it('shows the first bars before the mixer finishes and ignores a previous clip a
   });
   expect(screen.getByTestId('bars')).toHaveTextContent('0.25,1');
   expect(prepare).toHaveBeenCalledTimes(2);
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(prepare.mock.calls[0][2]);
+  expect(prepare.mock.calls[0][2]).not.toEqual(prepare.mock.calls[1][2]);
   paint.mockRestore();
+});
+
+it.each([false, true])(
+  'retries an unknown track list and respects a prior edit (%s)',
+  async (hasEdit) => {
+    useStudioStore.setState({ clips: [{ ...clip, duration_ms: 0, tracks_json: '[]' }] });
+    const prepare = vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+    if (hasEdit) {
+      vi.spyOn(api, 'getClipEdit').mockResolvedValue({
+        track_settings_json: JSON.stringify({ tracks: [{ track_index: 0, muted: true }] }),
+        middle_cuts_json: '[]',
+        crop_json: '{}',
+        trim_start_ms: 0,
+        trim_end_ms: null,
+        clip_id: clip.id,
+      } as NonNullable<Awaited<ReturnType<typeof api.getClipEdit>>>);
+    }
+    const { view } = editor(() => []);
+    if (hasEdit) {
+      await screen.findByText('Couldn’t load your edits');
+      expect(view.container.querySelector('video')).toBeNull();
+    } else {
+      await screen.findByDisplayValue('Corrected');
+      expect(view.container.querySelector('video')!.muted).toBe(false);
+    }
+    expect(prepare).toHaveBeenCalledOnce();
+  },
+);
+
+it('blocks playback and saves on a failed edit read and lets the user retry', async () => {
+  const read = vi
+    .spyOn(api, 'getClipEdit')
+    .mockRejectedValueOnce(new Error('locked'))
+    .mockResolvedValue(null);
+  vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+  const { view, calls } = editor(() => []);
+  await screen.findByText('Couldn’t load your edits');
+  expect(view.container.querySelector('video')).toBeNull();
+  expect(calls.some(([method]) => method === 'save_clip_edit')).toBe(false);
+  fireEvent.click(button('Retry'));
+  await screen.findByDisplayValue('Corrected');
+  expect(view.container.querySelector('video')!.muted).toBe(false);
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it.each([0, 160])(
+  'only requests a single-track mixer for advanced audio changes (%i ms)',
+  async (sync_offset_ms) => {
+    useStudioStore.setState({ clips: [{ ...clip, tracks_json: JSON.stringify([tracks[0]]) }] });
+    const prepare = vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+    vi.spyOn(api, 'getClipEdit').mockResolvedValue({
+      track_settings_json: JSON.stringify({
+        tracks: [{ track_index: 0, muted: false, sync_offset_ms }],
+      }),
+      middle_cuts_json: '[]',
+      crop_json: '{}',
+      trim_start_ms: 0,
+      trim_end_ms: null,
+      clip_id: clip.id,
+    } as NonNullable<Awaited<ReturnType<typeof api.getClipEdit>>>);
+    const { view } = editor(() => []);
+    await screen.findByDisplayValue('Corrected');
+    await waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+    expect(prepare.mock.calls[0][3]).toBe(!!sync_offset_ms);
+    expect(view.container.querySelector('video')!.muted).toBe(!!sync_offset_ms);
+  },
+);
+
+it.each([true, false])(
+  'preserves play intent across the one automatic decode retry (%s)',
+  async (playing) => {
+    vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+    const { view } = editor(() => []);
+    await screen.findByDisplayValue('Corrected');
+    const first = view.container.querySelector('video')!;
+    first.currentTime = 3.25;
+    if (playing) fireEvent.play(first);
+    Object.defineProperty(first, 'error', { value: { code: 3 } });
+    fireEvent.error(first);
+    const retry = view.container.querySelector('video')!;
+    Object.defineProperty(retry, 'duration', { value: 12 });
+    fireEvent.loadedMetadata(retry);
+    expect(retry.currentTime).toBe(3.25);
+    expect(play).toHaveBeenCalledTimes(playing ? 1 : 0);
+  },
+);
+
+it('keeps the updater paused through an editor write failure and clears it on retry or undo', async () => {
+  vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+  vi.spyOn(api, 'saveTranscript').mockRejectedValueOnce(new Error('busy'));
+  const { calls, transcript } = editor(() => []);
+  const field = await screen.findByDisplayValue('Corrected');
+  const hint = () => calls.filter(([cmd]) => cmd === 'set_auto_update_busy').at(-1)?.[1];
+  const change = (value: string) => fireEvent.change(field, { target: { value } });
+  change('Reversible');
+  await waitFor(() => expect(hint()).toEqual({ reason: 'Edits are being saved' }));
+  change('Corrected');
+  await waitFor(() => expect(hint()).toEqual({ reason: null }));
+  change('Retry me');
+  await waitFor(() => expect(hint()).toEqual({ reason: 'The editor has unsaved changes' }), {
+    timeout: 3000,
+  });
+  fireEvent.click(button('Retry Save'));
+  await waitFor(() => expect(transcript()[0].text).toBe('Retry me'));
+  await waitFor(() => expect(hint()).toEqual({ reason: null }));
+});
+
+it('prevents manual installation while settings are dirty and clears its hint when leaving', async () => {
+  const calls = mockCommands({
+    check_update_feed: () => ({ available: true, version: '2.1.1000', notes: null }),
+    set_auto_update_busy: () => null,
+    install_native_update: () => null,
+  });
+  const view = render(<SettingsView />);
+  const hint = () => calls.filter(([cmd]) => cmd === 'set_auto_update_busy').at(-1)?.[1];
+  const edit = () => {
+    fireEvent.click(button('Audio & camera'));
+    fireEvent.change(screen.getByLabelText('Voice chat apps (separate track)'), {
+      target: { value: 'Discord, TeamSpeak' },
+    });
+  };
+  edit();
+  await waitFor(() => expect(hint()).toEqual({ reason: 'You have unsaved settings' }));
+  fireEvent.click(button('App'));
+  fireEvent.click(button('Check for Updates'));
+  const install = await screen.findByRole('button', { name: 'Download & Install Update' });
+  expect(install).toBeDisabled();
+  fireEvent.click(install);
+  expect(calls.some(([cmd]) => cmd === 'install_native_update')).toBe(false);
+  fireEvent.click(button('Revert'));
+  await waitFor(() => expect(hint()).toEqual({ reason: null }));
+  expect(install).toBeEnabled();
+  edit();
+  await waitFor(() => expect(hint()).toEqual({ reason: 'You have unsaved settings' }));
+  view.unmount();
+  await waitFor(() => expect(hint()).toEqual({ reason: null }));
+});
+
+it('uses the original mix without extra decoders, posters or losing edits on playback retry', async () => {
+  const newAudio = vi.spyOn(window, 'Audio');
+  const prepare = vi
+    .spyOn(api, 'prepareAudioPreviewTracks')
+    .mockResolvedValue(
+      tracks.slice(1).map(({ index }) => ({ track_index: index, file_path: index + '.m4a' })),
+    );
+  const { calls, view, transcript } = editor(() => []);
+  const text = await screen.findByDisplayValue('Corrected');
+  const video = () => view.container.querySelector('video')!;
+  const first = video();
+  expect(first).not.toHaveAttribute('poster');
+  expect(first.style.opacity).toBe('');
+  expect(first.muted).toBe(false);
+  expect(newAudio).not.toHaveBeenCalled();
+  expect(calls.some(([name]) => name === 'clip_thumbnail')).toBe(false);
+  fireEvent.change(text, { target: { value: 'Unflushed edit' } });
+  const fail = () => {
+    Object.defineProperty(video(), 'error', { value: { code: 3 } });
+    fireEvent.error(video());
+  };
+  fail();
+  expect(video()).not.toBe(first);
+  fail();
+  fireEvent.click(button('Retry Playback'));
+  expect(screen.getByDisplayValue('Unflushed edit')).toBeInTheDocument();
+  await waitFor(() => expect(transcript()[0].text).toBe('Unflushed edit'), { timeout: 3000 });
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(calls.filter(([name]) => name === 'get_clip_edit')).toHaveLength(1);
+  expect(newAudio).not.toHaveBeenCalled();
 });
 
 it('keeps corrections on silence, failure and rejection, then saves an undo across reopening', async () => {

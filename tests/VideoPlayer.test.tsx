@@ -68,14 +68,15 @@ describe('VideoPlayer', () => {
     window.localStorage.clear();
   });
 
-  it('shows poster underneath and fades in video on loadeddata to prevent open flash', () => {
+  it('lets the player reveal a decoded frame without fading through black', () => {
     const { container } = render(<VideoPlayer src="clip.mp4" poster="thumb.jpg" />);
-    const video = container.querySelector('video') as HTMLVideoElement;
-    expect(container.querySelector('img.player-poster')).not.toBeNull();
-    expect(video.style.opacity).toBe('0');
-
-    fireEvent.loadedData(video);
-    expect(container.querySelector('img.player-poster')).toBeNull();
-    expect(video.style.opacity).toBe('1');
+    const video = container.querySelector('video')!;
+    expect(video).toHaveAttribute('poster', 'thumb.jpg');
+    expect(container.querySelector('img')).toBeNull();
+    for (const event of [fireEvent.loadedData, fireEvent.canPlay]) {
+      event(video);
+      expect(video.style.opacity).toBe('');
+      expect(video.style.transition).toBe('');
+    }
   });
 });

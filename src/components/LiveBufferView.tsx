@@ -152,6 +152,23 @@ export const LiveBufferView: React.FC = () => {
   const length = daemonStatus?.buffer.target_secs ?? config?.buffer.duration_secs ?? 120;
   const blocked = !daemonConnected || screenPermissionMissing;
   const pause = daemonStatus?.replay_pause;
+  const color = daemonStatus?.health?.capture_color;
+  const encoderActive =
+    recording || (replayEnabled && !pause && !daemonStatus?.health?.capture_retrying);
+  const missingDisplay = !!daemonStatus?.health?.display_missing;
+  React.useEffect(() => {
+    if (!daemonConnected) return;
+    let active = true;
+    void api
+      .listMonitors()
+      .then((items) => {
+        if (active) useStudioStore.setState({ monitors: items });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [daemonConnected, missingDisplay]);
   const busy = recordingBusy || daemonStatus?.recording_transition;
   const mac = appInfo?.platform === 'mac_os';
   const settings = (settingsTarget: string) => {
@@ -241,12 +258,7 @@ export const LiveBufferView: React.FC = () => {
           <h2>Recorder</h2>
           <div className="view-subtitle">
             {daemonStatus?.active_game ?? 'Desktop'} · {quality} · {config?.recording.fps ?? 60} fps
-            ·{' '}
-            {config?.recording.hdr_enabled
-              ? 'HDR'
-              : config?.recording.hdr_auto_tonemap
-                ? 'HDR → SDR'
-                : 'SDR'}
+            {color && ' · ' + (color === 'hdr_to_sdr' ? 'HDR → SDR' : color.toUpperCase())}
           </div>
         </div>
         <div className="view-actions">
@@ -303,6 +315,18 @@ export const LiveBufferView: React.FC = () => {
           >
             Fix Permissions
           </button>
+        </div>
+      )}
+
+      {daemonStatus?.health?.capture_retrying && !blocked && !pause && (
+        <div className="warn-banner" role="alert" style={{ marginBottom: 16 }}>
+          Capture unavailable. Retrying with your color settings.
+        </div>
+      )}
+
+      {missingDisplay && (
+        <div className="warn-banner" role="alert" style={{ marginBottom: 16 }}>
+          Reconnect the selected display or choose another one below.
         </div>
       )}
 
@@ -453,7 +477,7 @@ export const LiveBufferView: React.FC = () => {
       <div className="capture-strip">
         <span>
           {daemonStatus?.gpu.adapter_name ?? 'No active encoder'} ·{' '}
-          {daemonStatus?.health?.active_encoder?.toUpperCase() ?? 'Idle'}
+          {(encoderActive && daemonStatus?.health?.active_encoder?.toUpperCase()) || 'Idle'}
           {daemonStatus?.health?.native_capture === true && ' · D3D11'}
           {daemonStatus?.health?.native_capture === false && (
             <span title="The native capture worker was unavailable. The recorder is using the backup capture method.">
@@ -554,7 +578,7 @@ export const LiveBufferView: React.FC = () => {
                   <button
                     type="button"
                     className={`button ${daemonStatus?.capture_target.kind === 'active_game_or_display' ? 'button-primary' : ''}`}
-                    disabled={!daemonConnected}
+                    disabled={!daemonConnected || recording || busy}
                     onClick={() => void handlePinMonitor({ kind: 'active_game_or_display' })}
                   >
                     Main screen
@@ -569,7 +593,7 @@ export const LiveBufferView: React.FC = () => {
                         type="button"
                         className={`button ${isPinned ? 'button-primary' : ''}`}
                         aria-pressed={isPinned}
-                        disabled={!daemonConnected}
+                        disabled={!daemonConnected || recording || busy}
                         onClick={() =>
                           void handlePinMonitor({ kind: 'monitor', id: m.id, name: m.name })
                         }

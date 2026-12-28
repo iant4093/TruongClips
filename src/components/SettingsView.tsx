@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { displayHotkey, formatBytes } from '../lib/format';
 import * as api from '../lib/tauri';
+import { useAutoUpdateBusy } from '../lib/autoUpdate';
 import { useStudioStore } from '../store/useStudioStore';
 import type { AppConfig } from '../types/ipc';
 import { UpdateSettingsCard } from './UpdateSettingsCard';
@@ -252,11 +253,14 @@ export const SettingsView: React.FC = () => {
     () => targetSections[useStudioStore.getState().settingsTarget ?? ''] ?? 'Capture',
   );
   const [jump, setJump] = useState(useStudioStore.getState().settingsTarget);
-  const header = useRef<HTMLDivElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
   React.useLayoutEffect(() => {
     if (!jump) return;
-    if (jump === 'top') header.current?.scrollIntoView?.({ block: 'start' });
-    else document.getElementById('settings-' + jump)?.scrollIntoView?.({ block: 'start' });
+    if (jump === 'top') {
+      if (scroll.current) scroll.current.scrollTop = 0;
+    } else {
+      document.getElementById('settings-' + jump)?.scrollIntoView?.({ block: 'start' });
+    }
     if (useStudioStore.getState().settingsTarget)
       useStudioStore.setState({ settingsTarget: undefined });
     setJump(undefined);
@@ -495,6 +499,12 @@ export const SettingsView: React.FC = () => {
     (JSON.stringify(draft) !== JSON.stringify(config) ||
       numDrafts.duration_secs !== String(config.buffer.duration_secs) ||
       numDrafts.low_disk_threshold_gb !== String(config.buffer.low_disk_threshold_gb));
+  const updateBlocker = saving
+    ? 'Settings are being saved'
+    : unsaved
+      ? 'You have unsaved settings'
+      : null;
+  useAutoUpdateBusy(updateBlocker);
   const resId = draft ? resolutionId(draft) : 'native';
   const hdrMode = draft ? hdrModeOf(draft) : 'off';
   const fpsOptions = Array.from(new Set([30, 60, 120, 144, draft?.recording.fps ?? 60])).sort(
@@ -522,23 +532,8 @@ export const SettingsView: React.FC = () => {
 
   const shortcutsChanged = JSON.stringify(draft?.hotkeys) !== JSON.stringify(config?.hotkeys);
   const cameraChanged = JSON.stringify(draft?.facecam) !== JSON.stringify(config?.facecam);
-  return (
-    <div className="settings-view" ref={header}>
-      <div className="view-header">
-        <h2>Settings</h2>
-      </div>
-      <nav className="settings-sections" aria-label="Settings sections">
-        {SECTIONS.map((name) => (
-          <button
-            type="button"
-            key={name}
-            aria-current={section === name ? 'page' : undefined}
-            onClick={() => navigate(name)}
-          >
-            {name}
-          </button>
-        ))}
-      </nav>
+  const content = (
+    <div className="settings-view">
       {/* Only shown when a bundled tool is missing */}
       {appInfo && (!appInfo.ffmpeg_available || !appInfo.ffprobe_available) && (
         <div className="card" style={{ marginBottom: 14 }}>
@@ -1444,6 +1439,7 @@ export const SettingsView: React.FC = () => {
           <div className="section-title">Updates</div>
           <div style={{ marginBottom: 10 }}>
             <UpdateSettingsCard
+              installBlocked={updateBlocker}
               appName={appInfo?.name ?? 'TruongClips'}
               currentVersion={appInfo?.version ?? '0.1.0'}
               releasesUrl={
@@ -1466,27 +1462,53 @@ export const SettingsView: React.FC = () => {
           </div>
         </>
       )}
+    </div>
+  );
+  return (
+    <div className="settings-layout">
+      <div className="settings-bar">
+        <div className="settings-view view-header">
+          <h2>Settings</h2>
+          <nav className="settings-sections" aria-label="Settings sections">
+            {SECTIONS.map((name) => (
+              <button
+                type="button"
+                key={name}
+                aria-current={section === name ? 'page' : undefined}
+                onClick={() => navigate(name)}
+              >
+                {name}
+              </button>
+            ))}
+          </nav>
+        </div>
+      </div>
+      <div className="settings-scroll" ref={scroll}>
+        {content}
+      </div>
       {unsaved && draft && (
-        <div className="settings-sticky-save" role="region" aria-label="Unsaved settings">
-          <span>Unsaved changes</span>
+        <div className="settings-bar">
+          <div className="settings-view settings-save" role="region" aria-label="Unsaved settings">
+            <span>Unsaved changes</span>
 
-          <div className="row" style={{ gap: 6 }}>
-            <button
-              type="button"
-              className="button button-quiet"
-              disabled={saving}
-              onClick={revert}
-            >
-              Revert
-            </button>
-            <button
-              type="button"
-              className="button button-primary"
-              disabled={saving || duplicateHotkeys || !!testing}
-              onClick={() => void handleSave()}
-            >
-              <Save size={14} /> {saving ? 'Saving…' : 'Save Changes'}
-            </button>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="button button-quiet"
+                disabled={saving}
+                onClick={revert}
+              >
+                Revert
+              </button>
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={saving || duplicateHotkeys || !!testing}
+                onClick={() => void handleSave()}
+              >
+                <Save size={14} /> {saving ? 'Saving…' : 'Save Changes'}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -109,7 +109,22 @@ impl NamingContext {
 /// Strips Windows local extended-length (`\\?\X:\`) verbatim prefixes (preserving `\\?\UNC\` as `\\`)
 /// and canonicalizes existing paths so SQLite `file_path` records stay consistent across writers.
 pub fn normalize_clip_path(path: &Path) -> String {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // A pending destination or a recording moved off disk still belongs
+    // to the same library path. Expand Windows short names and directory
+    // aliases in the existing part, even before a game folder is created.
+    let resolved = path
+        .ancestors()
+        .find_map(|base| {
+            if base.as_os_str().is_empty() {
+                return None;
+            }
+            let mut full = std::fs::canonicalize(base).ok()?;
+            if base != path {
+                full.push(path.strip_prefix(base).ok()?);
+            }
+            Some(full)
+        })
+        .unwrap_or_else(|| path.to_owned());
     let raw = resolved.to_string_lossy();
     #[cfg(target_os = "windows")]
     {
@@ -262,6 +277,21 @@ mod tests {
                 .join("Counter-Strike 2")
                 .join("Counter-Strike 2 2026.11.27 - 14.05.09.00.DVR.mp4")
         );
+    }
+
+    #[test]
+    fn normalize_destinations_before_and_after_the_recording_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("existing");
+        std::fs::create_dir(&child).unwrap();
+        let path = child.join("..").join("New Game").join("clip.mp4");
+        let before = normalize_clip_path(&path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"test").unwrap();
+        let saved = normalize_clip_path(&path);
+        assert_eq!(saved, before);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(normalize_clip_path(&path), saved);
     }
 
     #[test]

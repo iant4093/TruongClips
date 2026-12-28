@@ -818,6 +818,7 @@ pub fn run() {
             commands::delete_bookmark,
             commands::grab_frame,
             commands::prepare_audio_preview_tracks,
+            commands::cancel_audio_preview,
             commands::replace_original_lossless_trim,
             commands::list_export_jobs,
             commands::enqueue_and_run_export,
@@ -861,18 +862,30 @@ pub fn run() {
 /// What an automatic update must not cut short: an export, edit, import or download in this
 /// window, a recording, or a replay buffer that is recording a game.
 async fn clips_busy_reason(app: tauri::AppHandle) -> Option<String> {
+    clips_work_reason(&app, true).await
+}
+
+fn window_work_reason(app: &tauri::AppHandle) -> Option<String> {
+    app.try_state::<std::sync::Arc<auto_update::AutoUpdater>>()?
+        .ui_busy_reason()
+}
+
+async fn clips_work_reason(app: &tauri::AppHandle, include_game: bool) -> Option<String> {
+    if let Some(reason) = window_work_reason(app) {
+        return Some(reason);
+    }
     let st = app.try_state::<AppState>()?;
     if let Some(reason) = st.busy_reason() {
         return Some(reason);
     }
-    let status = ipc_client::send_request_with_timeout(
+    let status = ipc_client::send_if_running(
         st.ipc_endpoint(),
         &truongclips_core::IpcRequest::GetStatus,
         std::time::Duration::from_secs(3),
     )
     .await;
     match status {
-        Ok(truongclips_core::IpcResponse::Status(status)) => {
+        Ok(Some(truongclips_core::IpcResponse::Status(status))) => {
             if status.recording_transition {
                 return Some("A recording is starting or finishing".into());
             }
@@ -883,14 +896,16 @@ async fn clips_busy_reason(app: tauri::AppHandle) -> Option<String> {
                 truongclips_core::RecorderState::RecordingSession => {
                     Some("A recording is in progress".into())
                 }
-                truongclips_core::RecorderState::Buffering if status.active_game.is_some() => {
+                truongclips_core::RecorderState::Buffering
+                    if include_game && status.active_game.is_some() =>
+                {
                     Some("A game is being recorded".into())
                 }
                 _ => None,
             }
         }
-        // The recorder isn't running, so there is nothing to interrupt.
-        _ => None,
+        Ok(None) => None,
+        _ => Some("The recorder isn't responding".into()),
     }
 }
 

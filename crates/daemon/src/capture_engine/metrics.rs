@@ -93,10 +93,11 @@ impl History {
     }
 
     fn push(&mut self, now: Instant, c: Counters) {
-        if self
-            .samples
-            .back()
-            .is_none_or(|(_, old)| c.frames > old.frames)
+        if c.frames > 0
+            && self
+                .samples
+                .back()
+                .is_none_or(|(_, old)| c.frames > old.frames)
         {
             self.last_advance = Some(now);
         }
@@ -231,15 +232,15 @@ impl Meter {
         child: &mut CaptureChild,
         shared: Option<(super::MediaClock, std::path::PathBuf)>,
     ) {
-        let Some(pipe) = child.mux.stderr.take() else {
-            return;
-        };
         let native = child.native_meter.is_some();
         *self = child.native_meter.clone().unwrap_or_default();
         let history = Arc::clone(&self.0);
         if let Ok(mut h) = history.lock() {
             h.last_advance = Some(Instant::now());
         }
+        let Some(pipe) = child.mux.stderr.take() else {
+            return;
+        };
         // A slow directory lookup must never block the clock or progress
         // pipe. Coalesce requests and stop as soon as this reader ends.
         let size_updates = shared.as_ref().and_then(|(_, path)| {
@@ -330,13 +331,19 @@ impl Meter {
             .unwrap_or_default()
     }
 
-    /// Check the muxed file too. A working encoder can feed a blocked
-    /// output queue for several seconds. Only act on observed progress,
-    /// never on the absence of optional FFmpeg size telemetry.
+    /// Every capture worker reports video progress, even when a tee
+    /// muxer cannot report file size. A header or audio-only write is
+    /// not proof of a first video frame.
     pub(super) fn recording_stalled_for(&self, limit: Duration) -> bool {
         let Ok(h) = self.0.lock() else { return false };
+        let first_frame = h.encoded || h.samples.back().is_some_and(|(_, c)| c.frames > 0);
+        let video_limit = if first_frame {
+            limit
+        } else {
+            limit.min(Duration::from_secs(12))
+        };
         h.last_write.is_some_and(|t| t.elapsed() >= limit)
-            || (h.encoded && h.last_advance.is_some_and(|t| t.elapsed() >= limit))
+            || h.last_advance.is_some_and(|t| t.elapsed() >= video_limit)
     }
 }
 
@@ -373,6 +380,36 @@ fn display_recovery_and_repeats_are_counted_once() {
     assert_eq!(m.source_repeats, Some(45));
     assert!(!Counters::from_worker("120 75 20").unwrap().recovering);
     assert!(Counters::from_worker("120 bad").is_none());
+}
+
+#[test]
+fn recording_timeout_covers_no_telemetry_zero_frames_and_late_video() {
+    let meter = Meter::default();
+    let limit = Duration::from_secs(30);
+    let now = Instant::now();
+    let started = now - Duration::from_secs(13);
+    meter.0.lock().unwrap().last_advance = Some(started);
+    assert!(meter.recording_stalled_for(limit));
+    {
+        let mut h = meter.0.lock().unwrap();
+        h.push(now, Counters::default());
+        h.size(512, now);
+    }
+    assert!(meter.recording_stalled_for(limit));
+    meter.0.lock().unwrap().push(
+        now,
+        Counters {
+            frames: 1,
+            ..Counters::default()
+        },
+    );
+    assert!(!meter.recording_stalled_for(limit));
+    // An advancing tee without total_size remains healthy. A full
+    // 30-second video stall after startup still trips the watchdog.
+    meter.0.lock().unwrap().last_advance = Some(started);
+    assert!(!meter.recording_stalled_for(limit));
+    meter.0.lock().unwrap().last_advance = Some(now - Duration::from_secs(31));
+    assert!(meter.recording_stalled_for(limit));
 }
 
 #[test]

@@ -53,6 +53,9 @@ export interface HealthSnapshot {
   recording_reconnecting?: boolean;
   recording_interrupted?: boolean;
   native_capture?: boolean | null;
+  display_missing?: boolean;
+  capture_color?: 'sdr' | 'hdr' | 'hdr_to_sdr' | null;
+  capture_retrying?: boolean;
   active_mic_id?: string | null;
   fps_measured?: boolean;
   recording_fps?: number | null;
