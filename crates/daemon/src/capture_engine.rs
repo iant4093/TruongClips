@@ -77,8 +77,6 @@ static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct PreprobedCaptureDevices {
     #[cfg(windows)]
     display: Option<(String, truongclips_platform_win::WindowsDisplayHdrInfo)>,
-    #[cfg(target_os = "macos")]
-    avfoundation: Option<(String, Option<String>)>,
 }
 
 impl PreprobedCaptureDevices {
@@ -86,7 +84,7 @@ impl PreprobedCaptureDevices {
     pub(crate) fn with_display(self, target: &CaptureTarget, monitors: &[MonitorInfo]) -> Self {
         #[cfg(windows)]
         {
-            let display = resolve_windows_monitor(monitors, target).map(|(_, m)| {
+            let display = resolve_monitor(monitors, target).map(|(_, m)| {
                 (
                     m.id.clone(),
                     truongclips_platform_win::windows_display_hdr_info(&m.id),
@@ -98,17 +96,6 @@ impl PreprobedCaptureDevices {
         {
             let _ = (target, monitors);
             self
-        }
-    }
-
-    pub fn is_populated(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.avfoundation.is_some()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            true
         }
     }
 }
@@ -144,7 +131,7 @@ pub(crate) fn spawn_session_recording_off_lock(
         return Err("FFmpeg binary not found for full-session recording.".into());
     };
     if display_missing(&config.recording.capture_target, monitors)
-        || !layout_is_current(pinned_layout(&config.recording.capture_target, monitors).as_deref())
+        || !layout_is_current(pinned_layout(&config.recording.capture_target, monitors).as_ref())
     {
         return Err("The selected display changed. Check the display in Recorder.".into());
     }
@@ -217,6 +204,9 @@ pub(crate) fn spawn_session_recording_off_lock(
             feeds.stop();
             format!("Couldn't start recording: {e}")
         })?;
+        if profile.input_args.iter().any(|s| s == "gdigrab") {
+            child.fixed_region = pinned_layout(&config.recording.capture_target, monitors);
+        }
         if !child.wait_for_video() {
             feeds.stop();
             return Err("Couldn’t start hardware HDR capture.".to_owned());
@@ -254,24 +244,6 @@ pub(crate) fn spawn_session_recording_off_lock(
             }
         })?;
     Ok(((child, temp_mkv, dest_mp4, game_name), clock, shared))
-}
-
-/// Probes platform capture device indices (AVFoundation on macOS; no-op elsewhere).
-pub fn probe_capture_devices(
-    target: &CaptureTarget,
-    cancel: Option<&AtomicBool>,
-) -> PreprobedCaptureDevices {
-    #[cfg(target_os = "macos")]
-    {
-        PreprobedCaptureDevices {
-            avfoundation: Some(probe_avfoundation_indices(target, cancel)),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (target, cancel);
-        PreprobedCaptureDevices::default()
-    }
 }
 
 /// One way to capture the screen: FFmpeg inputs and video encoding. Audio inputs and the
@@ -461,7 +433,7 @@ pub struct LiveCaptureSupervisor {
     produced_finalized_segment: bool,
     profiles: Vec<CaptureProfile>,
     target: CaptureTarget,
-    pinned_layout: Option<Vec<MonitorInfo>>,
+    pinned_layout: Option<DisplayPlacement>,
     active_profile_idx: usize,
     failed_profiles: HashMap<String, Instant>,
     native_retry: NativeRetry,
@@ -486,7 +458,7 @@ impl LiveCaptureSupervisor {
     ) -> Self {
         let _ = fs::create_dir_all(&ring_dir);
         sweep_ring_dir(&ring_dir);
-        let preprobed = probe_capture_devices(&config.recording.capture_target, None);
+        let preprobed = PreprobedCaptureDevices::default();
         let profiles = build_capture_profiles(config, gpu, monitors, &preprobed);
         Self {
             ring_dir,
@@ -558,6 +530,13 @@ impl LiveCaptureSupervisor {
             .map(|(child, ..)| child)
             .or(self.child.as_ref())
             .map(|child| child.color)
+    }
+
+    pub fn session_region_changed(&self) -> bool {
+        self.session_child
+            .as_ref()
+            .and_then(|(child, ..)| child.fixed_region.as_ref())
+            .is_some_and(|old| !old.same_rectangle(self.pinned_layout.as_ref()))
     }
 
     pub fn capture_retrying(&self) -> bool {
@@ -1044,7 +1023,7 @@ impl LiveCaptureSupervisor {
         let Some(ffmpeg) = locate_binary("ffmpeg") else {
             return;
         };
-        if self.profiles.is_empty() || !layout_is_current(self.pinned_layout.as_deref()) {
+        if self.profiles.is_empty() || !layout_is_current(self.pinned_layout.as_ref()) {
             // Never reopen an old output number on a rearranged desktop.
             // The watcher rebuilds the profiles for the current layout.
             return;
@@ -2413,22 +2392,48 @@ pub(crate) fn display_missing(target: &CaptureTarget, monitors: &[MonitorInfo]) 
     matches!(target, CaptureTarget::Monitor {id, ..} if !monitors.iter().any(|m| m.id == *id))
 }
 
-fn pinned_layout(target: &CaptureTarget, monitors: &[MonitorInfo]) -> Option<Vec<MonitorInfo>> {
-    matches!(target, CaptureTarget::Monitor { .. }).then(|| monitors.to_vec())
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DisplayPlacement {
+    id: String,
+    index: usize,
+    rectangle: (i32, i32, u32, u32),
 }
 
-// Only re-enumerate when opening a pinned capture. DXGI and AVFoundation
-// take numeric indices that can be reassigned before the next watcher tick.
-fn layout_is_current(pinned: Option<&[MonitorInfo]>) -> bool {
+impl DisplayPlacement {
+    fn find(id: &str, monitors: &[MonitorInfo]) -> Option<Self> {
+        let (index, m) = monitors.iter().enumerate().find(|(_, m)| m.id == id)?;
+        Some(Self {
+            id: id.to_owned(),
+            index,
+            rectangle: (m.offset_x, m.offset_y, m.width, m.height),
+        })
+    }
+
+    fn same_rectangle(&self, other: Option<&Self>) -> bool {
+        other.is_some_and(|new| self.id == new.id && self.rectangle == new.rectangle)
+    }
+}
+
+fn pinned_layout(target: &CaptureTarget, monitors: &[MonitorInfo]) -> Option<DisplayPlacement> {
+    if let CaptureTarget::Monitor { id, .. } = target {
+        DisplayPlacement::find(id, monitors)
+    } else {
+        None
+    }
+}
+
+// Display indices may be reassigned before the next watcher tick.
+// Refresh rate and the names of other screens do not affect the input.
+fn layout_is_current(pinned: Option<&DisplayPlacement>) -> bool {
     pinned.is_none_or(|expected| {
         crate::ipc_server::platform_detector()
             .list_monitors()
-            .is_ok_and(|now| now == expected)
+            .is_ok_and(|now| DisplayPlacement::find(&expected.id, &now).as_ref() == Some(expected))
     })
 }
 
-#[cfg(target_os = "windows")]
-fn resolve_windows_monitor<'a>(
+#[cfg(any(windows, target_os = "macos", test))]
+fn resolve_monitor<'a>(
     monitors: &'a [MonitorInfo],
     target: &CaptureTarget,
 ) -> Option<(usize, &'a MonitorInfo)> {
@@ -2442,94 +2447,15 @@ fn resolve_windows_monitor<'a>(
         .or_else(|| monitors.first().map(|m| (0, m)))
 }
 
-#[cfg(target_os = "macos")]
-fn probe_avfoundation_indices(
-    target: &CaptureTarget,
-    cancel: Option<&AtomicBool>,
-) -> (String, Option<String>) {
-    // Pinned display names are resolved from the same monitor list as
-    // the capture geometry, once that list has been checked.
-    let target_label = "Capture screen 0".to_string();
-
-    // AVFoundation accepts a screen name. A cached numeric input can
-    // become a different screen or even a camera after a hotplug.
-    if matches!(target, CaptureTarget::Monitor { .. })
-        || !truongclips_platform_mac::has_screen_recording_permission()
-    {
-        return (target_label, None);
+// AVFoundation names screen inputs separately. Numeric device indices
+// include cameras and can change when USB devices come and go.
+#[cfg(any(target_os = "macos", test))]
+fn avfoundation_screen(target: &CaptureTarget, monitors: &[MonitorInfo]) -> Option<String> {
+    if display_missing(target, monitors) {
+        return None;
     }
-
-    if let Some(ffmpeg) = locate_binary("ffmpeg") {
-        let probe_args: Vec<std::ffi::OsString> = [
-            "-hide_banner",
-            "-f",
-            "avfoundation",
-            "-list_devices",
-            "true",
-            "-i",
-            "",
-        ]
-        .into_iter()
-        .map(std::ffi::OsString::from)
-        .collect();
-        if let Ok((_, _, stderr_bytes)) = truongclips_media::run_binary_cancellable(
-            &ffmpeg,
-            &probe_args,
-            Duration::from_secs(10),
-            cancel,
-            64 * 1024,
-            128 * 1024,
-        ) {
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
-            let mut in_video = false;
-            let mut in_audio = false;
-            let mut first_screen: Option<String> = None;
-            let mut matched_screen: Option<String> = None;
-            let mut first_audio: Option<String> = None;
-            let target_prefix = format!("{target_label} ");
-
-            for line in stderr.lines() {
-                if line.contains("AVFoundation video devices:") {
-                    in_video = true;
-                    in_audio = false;
-                    continue;
-                }
-                if line.contains("AVFoundation audio devices:") {
-                    in_video = false;
-                    in_audio = true;
-                    continue;
-                }
-                // Parse `[N] Device Name` strictly after the `[AVFoundation ...]` log prefix so
-                // bracketed device names like `[0] USB Audio [Stereo]` are never skipped.
-                let after_prefix = line.find(']').map(|p| &line[p + 1..]).unwrap_or(line);
-                if let Some(idx_start) = after_prefix.find('[') {
-                    if let Some(idx_rel_end) = after_prefix[idx_start + 1..].find(']') {
-                        let idx_str =
-                            after_prefix[idx_start + 1..idx_start + 1 + idx_rel_end].trim();
-                        if idx_str.chars().all(|c| c.is_ascii_digit()) && !idx_str.is_empty() {
-                            let rest = after_prefix[idx_start + 1 + idx_rel_end + 1..].trim();
-                            if in_video && rest.starts_with("Capture screen") {
-                                if first_screen.is_none() {
-                                    first_screen = Some(idx_str.to_string());
-                                }
-                                if rest == target_label || rest.starts_with(&target_prefix) {
-                                    matched_screen = Some(idx_str.to_string());
-                                }
-                            } else if in_audio && first_audio.is_none() {
-                                first_audio = Some(idx_str.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(screen) = matched_screen.or(first_screen) {
-                return (screen, first_audio);
-            }
-        }
-    }
-    // Never fall back to device index `"0"` (which is typically the FaceTime webcam on Macs);
-    // fall back to AVFoundation's screen device name so the camera is never opened by mistake.
-    (target_label, None)
+    let index = resolve_monitor(monitors, target).map_or(0, |(index, _)| index);
+    Some(format!("Capture screen {index}"))
 }
 
 fn is_hardware_encoder_backend(backend: EncoderBackend) -> bool {
@@ -2956,7 +2882,7 @@ fn build_capture_profiles(
     monitors: &[MonitorInfo],
     preprobed: &PreprobedCaptureDevices,
 ) -> Vec<CaptureProfile> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(windows))]
     let _ = preprobed;
     let fps = config.recording.fps.clamp(15, 240);
     let cqp = config.recording.cqp.clamp(14, 38);
@@ -3039,7 +2965,7 @@ fn build_capture_profiles(
             config.recording.capture_target,
             CaptureTarget::Window { .. }
         );
-        let selected_mon = resolve_windows_monitor(monitors, &config.recording.capture_target);
+        let selected_mon = resolve_monitor(monitors, &config.recording.capture_target);
         let selected_mon_info = selected_mon.map(|(_, m)| m);
         let hdr_info = selected_mon_info
             .filter(|_| !is_window_target)
@@ -3555,22 +3481,9 @@ fn build_capture_profiles(
         let scale_vf = shrink_to_fit_vf(target_w, target_h, "nv12");
         let x264_scale_vf =
             shrink_to_fit_vf(target_w.min(cpu_max_w), target_h.min(cpu_max_h), "yuv420p");
-        let screen_idx = match &config.recording.capture_target {
-            CaptureTarget::Monitor { id, .. } => {
-                let Some(index) = monitors.iter().position(|m| m.id == *id) else {
-                    return profiles;
-                };
-                format!("Capture screen {index}")
-            }
-            _ => {
-                preprobed
-                    .avfoundation
-                    .clone()
-                    .unwrap_or_else(|| {
-                        probe_avfoundation_indices(&config.recording.capture_target, None)
-                    })
-                    .0
-            }
+        let Some(screen_idx) = avfoundation_screen(&config.recording.capture_target, monitors)
+        else {
+            return profiles;
         };
         // Sound comes from the daemon's own feeds (FFmpeg's AVFoundation input cannot record
         // system audio), so the screen is opened video-only.
@@ -3773,6 +3686,57 @@ mod tests {
         assert!(!recovery.retry(false, Some(AVERROR_EXTERNAL), true));
         assert!(!recovery.retry(true, Some(1), false));
         assert!(!recovery.retry(true, None, true));
+    }
+
+    #[test]
+    fn display_selection_tracks_ids_and_coordinates_without_restarting_for_refresh_changes() {
+        let mut displays = [
+            MonitorInfo {
+                id: "A".into(),
+                name: "Panel".into(),
+                width: 1920,
+                height: 1080,
+                offset_x: 0,
+                offset_y: 0,
+                refresh_hz: 144,
+                is_primary: false,
+            },
+            MonitorInfo {
+                id: "B".into(),
+                name: "Desktop".into(),
+                width: 1920,
+                height: 1080,
+                offset_x: 1920,
+                offset_y: 0,
+                refresh_hz: 60,
+                is_primary: true,
+            },
+        ];
+        let pin = CaptureTarget::Monitor {
+            id: "A".into(),
+            name: "Panel".into(),
+        };
+        let old = pinned_layout(&pin, &displays).unwrap();
+        assert_eq!(
+            avfoundation_screen(&CaptureTarget::ActiveGameOrDisplay, &displays).as_deref(),
+            Some("Capture screen 1")
+        );
+        assert_eq!(
+            avfoundation_screen(&pin, &displays).as_deref(),
+            Some("Capture screen 0")
+        );
+        assert_eq!(avfoundation_screen(&pin, &displays[1..]), None);
+        displays[0].refresh_hz = 60;
+        displays[1].name = "Something else".into();
+        assert_eq!(old, pinned_layout(&pin, &displays).unwrap());
+        displays[0].offset_x = 1920;
+        displays[1].offset_x = 0;
+        assert!(!old.same_rectangle(pinned_layout(&pin, &displays).as_ref()));
+        displays.swap(0, 1);
+        assert_eq!(
+            avfoundation_screen(&pin, &displays).as_deref(),
+            Some("Capture screen 1")
+        );
     }
 
     #[cfg(windows)]

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub struct CaptureChild {
     pub(super) mux: Child,
     pub(super) color: CaptureColor,
+    pub(super) fixed_region: Option<DisplayPlacement>,
     source: Option<Child>,
     pub(super) native_meter: Option<metrics::Meter>,
 }
@@ -17,6 +18,7 @@ impl CaptureChild {
         Self {
             mux,
             color: CaptureColor::Sdr,
+            fixed_region: None,
             source: None,
             native_meter: None,
         }
@@ -58,6 +60,7 @@ impl CaptureChild {
                 Ok(mux) => Ok(Self {
                     mux,
                     color: _profile.color,
+                    fixed_region: None,
                     source: Some(source),
                     native_meter: Some(meter),
                 }),

@@ -1,9 +1,9 @@
 use crate::capture_engine::{
-    display_missing, finalize_session_recording, probe_capture_devices,
-    recover_interrupted_session, remux_preview_segments_to_mp4,
-    remux_staged_segments_to_mp4_with_tail_trim, spawn_session_recording_off_lock,
-    stage_remux_segments_off_lock_limited, stage_remux_segments_with_timing, stop_child_blocking,
-    Delivery, DetachedRingChild, LiveCaptureSupervisor, PreprobedCaptureDevices,
+    display_missing, finalize_session_recording, recover_interrupted_session,
+    remux_preview_segments_to_mp4, remux_staged_segments_to_mp4_with_tail_trim,
+    spawn_session_recording_off_lock, stage_remux_segments_off_lock_limited,
+    stage_remux_segments_with_timing, stop_child_blocking, Delivery, DetachedRingChild,
+    LiveCaptureSupervisor, PreprobedCaptureDevices,
 };
 use crate::capture_engine::{finalize_session_with_preview, CaptureChild, EditorInput};
 use crate::facecam::{Facecam, Window as CameraWindow};
@@ -598,10 +598,13 @@ impl DaemonState {
             effects.ring_children_to_stop.push(prev);
         }
 
-        if self.low_disk_paused || self.sensitive_paused || self.display_missing() {
+        // GDI records a desktop rectangle. Its coordinates can belong to a
+        // different display even though the selected screen is still connected.
+        let moved = self.capture.session_region_changed();
+        if self.low_disk_paused || self.sensitive_paused || self.display_missing() || moved {
             if self.recorder_state == RecorderState::RecordingSession {
                 self.session_boundary = Instant::now();
-                if self.display_missing() {
+                if moved || self.display_missing() {
                     self.recording_interrupted = true;
                     effects.meta.3.interrupted = true;
                 }
@@ -619,6 +622,8 @@ impl DaemonState {
                 RecorderState::PausedLowDisk
             } else if self.sensitive_paused {
                 RecorderState::PausedSensitiveWindow
+            } else if self.replay_enabled && !self.display_missing() {
+                RecorderState::Buffering
             } else {
                 RecorderState::Idle
             };
@@ -2618,7 +2623,7 @@ async fn dispatch_at(
             )
         }
         IpcRequest::ReloadConfig => {
-            let (cfg_path, _probe_job, cancel_probe, stop_generation) = {
+            let (cfg_path, _probe_job, stop_generation) = {
                 let guard = state.read().await;
                 if guard.shutting_down {
                     return (
@@ -2632,7 +2637,6 @@ async fn dispatch_at(
                 (
                     guard.config_path.clone(),
                     JobGuard::acquire(&guard.in_flight_jobs),
-                    Arc::clone(&guard.cancel_snapshots),
                     guard.camera_stop_generation,
                 )
             };
@@ -2642,7 +2646,7 @@ async fn dispatch_at(
                 let preprobed = cfg
                     .as_ref()
                     .map(|c| {
-                        probe_capture_devices(&c.recording.capture_target, Some(&cancel_probe))
+                        PreprobedCaptureDevices::default()
                             .with_display(&c.recording.capture_target, &mons)
                     })
                     .unwrap_or_default();
@@ -2883,7 +2887,7 @@ async fn dispatch_at(
                     false,
                 );
             }
-            let (_probe_job, cancel_probe) = {
+            let _probe_job = {
                 let guard = state.read().await;
                 if guard.shutting_down {
                     return (
@@ -2894,16 +2898,13 @@ async fn dispatch_at(
                         false,
                     );
                 }
-                (
-                    JobGuard::acquire(&guard.in_flight_jobs),
-                    Arc::clone(&guard.cancel_snapshots),
-                )
+                JobGuard::acquire(&guard.in_flight_jobs)
             };
             let probe_target = target.clone();
             let (mons, preprobed) = tokio::task::spawn_blocking(move || {
                 let mons = platform_detector().list_monitors().unwrap_or_default();
-                let preprobed = probe_capture_devices(&probe_target, Some(&cancel_probe))
-                    .with_display(&probe_target, &mons);
+                let preprobed =
+                    PreprobedCaptureDevices::default().with_display(&probe_target, &mons);
                 (mons, preprobed)
             })
             .await
@@ -3135,45 +3136,6 @@ async fn dispatch_at(
                     false,
                 )
             };
-            let (already_recording, target, _probe_job, cancel_probe) = {
-                let guard = state.read().await;
-                if guard.shutting_down {
-                    return (
-                        IpcResponse::Error {
-                            code: "shutting_down".into(),
-                            message: "The recorder is restarting. Try again in a moment.".into(),
-                        },
-                        false,
-                    );
-                }
-                if !guard.valid_session_trigger(triggered, voice) {
-                    return stale();
-                }
-                if desired == Some(guard.recorder_state == RecorderState::RecordingSession) {
-                    return (
-                        IpcResponse::Ack {
-                            message: "Recording state already set.".into(),
-                        },
-                        false,
-                    );
-                }
-                (
-                    guard.recorder_state == RecorderState::RecordingSession,
-                    guard.capture_target.clone(),
-                    JobGuard::acquire(&guard.in_flight_jobs),
-                    Arc::clone(&guard.cancel_snapshots),
-                )
-            };
-            let mut preprobed = if !already_recording {
-                let c = Arc::clone(&cancel_probe);
-                let t = target.clone();
-                tokio::task::spawn_blocking(move || probe_capture_devices(&t, Some(&c)))
-                    .await
-                    .unwrap_or_default()
-            } else {
-                PreprobedCaptureDevices::default()
-            };
-
             enum TogglePlan {
                 Stop {
                     _job: JobGuard,
@@ -3200,157 +3162,139 @@ async fn dispatch_at(
                     config: Box<AppConfig>,
                     gpu: GpuCapabilities,
                     monitors: Vec<MonitorInfo>,
-                    preprobed: PreprobedCaptureDevices,
                 },
             }
 
-            let plan = loop {
-                let reprobe_target = {
-                    let mut guard = state.write().await;
-                    if guard.shutting_down {
+            let plan = {
+                let mut guard = state.write().await;
+                if guard.shutting_down {
+                    return (
+                        IpcResponse::Error {
+                            code: "shutting_down".into(),
+                            message: "The recorder is restarting. Try again in a moment.".into(),
+                        },
+                        false,
+                    );
+                }
+                if !guard.valid_session_trigger(triggered, voice) {
+                    return stale();
+                }
+                if desired == Some(guard.recorder_state == RecorderState::RecordingSession) {
+                    return (
+                        IpcResponse::Ack {
+                            message: "Recording state already set.".into(),
+                        },
+                        false,
+                    );
+                }
+                if guard.recorder_state == RecorderState::RecordingSession {
+                    guard.session_boundary = Instant::now();
+                    guard.recorder_state = if guard.replay_enabled {
+                        RecorderState::Buffering
+                    } else {
+                        RecorderState::Idle
+                    };
+                    let job_guard = JobGuard::acquire(&guard.in_flight_jobs);
+                    let fin_guard = AtomicFlagGuard::acquire(&guard.session_finalizing);
+                    let handle = guard.capture.take_session_recording();
+                    let dest_res = guard.session_dest_reservation.take();
+                    guard.sync_facecam();
+                    let sleep_guard = guard.sleep_guard.take();
+                    let bookmarks: Vec<PendingBookmark> =
+                        std::mem::take(&mut guard.session_bookmarks);
+                    let cancel_remux = Arc::clone(&guard.cancel_remux);
+                    TogglePlan::Stop {
+                        _job: job_guard,
+                        _fin_guard: fin_guard,
+                        handle,
+                        dest_res,
+                        sleep_guard,
+                        w: guard.config.recording.width,
+                        h: guard.config.recording.height,
+                        fps: guard.config.recording.fps,
+                        delivery: guard.capture.session_health(),
+                        bookmarks,
+                        cancel_remux,
+                    }
+                } else {
+                    let Some(start_guard) = AtomicFlagGuard::try_acquire(&guard.session_finalizing)
+                    else {
                         return (
                             IpcResponse::Error {
-                                code: "shutting_down".into(),
-                                message: "The recorder is restarting. Try again in a moment."
+                                code: "session_busy".into(),
+                                message:
+                                    "The last recording is still finishing. Try again in a moment."
+                                        .into(),
+                            },
+                            false,
+                        );
+                    };
+                    if guard.display_missing() {
+                        return (
+                            IpcResponse::Error {
+                                code: "display_missing".into(),
+                                message: "Check the selected display in Recorder before starting."
                                     .into(),
                             },
                             false,
                         );
                     }
-                    if !guard.valid_session_trigger(triggered, voice) {
-                        return stale();
-                    }
-                    if desired == Some(guard.recorder_state == RecorderState::RecordingSession) {
+                    if guard.sensitive_paused {
                         return (
-                            IpcResponse::Ack {
-                                message: "Recording state already set.".into(),
+                            IpcResponse::Error {
+                                code: "private_window".into(),
+                                message: "Close the private window before recording.".into(),
                             },
                             false,
                         );
                     }
-                    if guard.recorder_state == RecorderState::RecordingSession {
-                        guard.session_boundary = Instant::now();
-                        guard.recorder_state = if guard.replay_enabled {
-                            RecorderState::Buffering
-                        } else {
-                            RecorderState::Idle
-                        };
-                        let job_guard = JobGuard::acquire(&guard.in_flight_jobs);
-                        let fin_guard = AtomicFlagGuard::acquire(&guard.session_finalizing);
-                        let handle = guard.capture.take_session_recording();
-                        let dest_res = guard.session_dest_reservation.take();
-                        guard.sync_facecam();
-                        let sleep_guard = guard.sleep_guard.take();
-                        let bookmarks: Vec<PendingBookmark> =
-                            std::mem::take(&mut guard.session_bookmarks);
-                        let cancel_remux = Arc::clone(&guard.cancel_remux);
-                        break TogglePlan::Stop {
-                            _job: job_guard,
-                            _fin_guard: fin_guard,
-                            handle,
-                            dest_res,
-                            sleep_guard,
-                            w: guard.config.recording.width,
-                            h: guard.config.recording.height,
-                            fps: guard.config.recording.fps,
-                            delivery: guard.capture.session_health(),
-                            bookmarks,
-                            cancel_remux,
-                        };
-                    } else if !preprobed.is_populated() {
-                        // Session exited between the read and write lock; probe off-lock so we
-                        // never run `ffmpeg -list_devices` while holding `state.write().await`.
-                        guard.capture_target.clone()
-                    } else {
-                        let Some(start_guard) =
-                            AtomicFlagGuard::try_acquire(&guard.session_finalizing)
-                        else {
-                            return (
-                                IpcResponse::Error {
-                                    code: "session_busy".into(),
-                                    message: "The last recording is still finishing. Try again in a moment."
-                                        .into(),
-                                },
-                                false,
-                            );
-                        };
-                        if guard.display_missing() || guard.capture_target != target {
-                            return (
-                                IpcResponse::Error {
-                                    code: "display_missing".into(),
-                                    message:
-                                        "Check the selected display in Recorder before starting."
-                                            .into(),
-                                },
-                                false,
-                            );
-                        }
-                        if guard.sensitive_paused {
-                            return (
-                                IpcResponse::Error {
-                                    code: "private_window".into(),
-                                    message: "Close the private window before recording.".into(),
-                                },
-                                false,
-                            );
-                        }
-                        if guard.low_disk_paused {
-                            guard.play_chime(ChimeKind::Warning);
-                            return (
-                                IpcResponse::Error {
-                                    code: "low_disk".into(),
-                                    message: "The disk is almost full. Free up space to record."
-                                        .into(),
-                                },
-                                false,
-                            );
-                        }
-                        let game = guard
-                            .active_game
-                            .clone()
-                            .unwrap_or_else(|| "Desktop".to_string());
-                        let raw_dest = session_destination(&guard.config, &game);
-                        // On macOS, ScreenCaptureKit (`SLSDisplayStreamCreateProxying`) stalls when
-                        // two AVFoundation screen captures from the same app bundle run at once;
-                        // pause and release the ring capture before spawning the session recorder.
-                        let profile = crate::capture_engine::SessionSource {
-                            profile: guard.capture.active_profile().cloned(),
-                            replay_dir: guard
-                                .capture
-                                .ring_running()
-                                .then(|| guard.capture.ring_dir().to_path_buf()),
-                        };
-                        let ring_child_to_stop = if cfg!(target_os = "macos") {
-                            guard.saves.interrupt(false);
-                            guard.replay_boundary = Some(Instant::now());
-                            guard.capture.set_paused(true)
-                        } else {
-                            None
-                        };
-                        break TogglePlan::Start {
-                            _job: JobGuard::acquire(&guard.in_flight_jobs),
-                            _start_guard: start_guard,
-                            ring_child_to_stop,
-                            raw_dest,
-                            db_path: guard.saves.db_path().to_owned(),
-                            reserved: Arc::clone(&guard.reserved_dest_paths),
-                            game,
-                            profile,
-                            config: Box::new(guard.config.clone()),
-                            gpu: guard.gpu.clone(),
-                            monitors: guard.monitors_cached.clone(),
-                            preprobed,
-                        };
+                    if guard.low_disk_paused {
+                        guard.play_chime(ChimeKind::Warning);
+                        return (
+                            IpcResponse::Error {
+                                code: "low_disk".into(),
+                                message: "The disk is almost full. Free up space to record.".into(),
+                            },
+                            false,
+                        );
                     }
-                };
-                let c = Arc::clone(&cancel_probe);
-                preprobed = tokio::task::spawn_blocking(move || {
-                    probe_capture_devices(&reprobe_target, Some(&c))
-                })
-                .await
-                .unwrap_or_default();
+                    let game = guard
+                        .active_game
+                        .clone()
+                        .unwrap_or_else(|| "Desktop".to_string());
+                    let raw_dest = session_destination(&guard.config, &game);
+                    // On macOS, ScreenCaptureKit (`SLSDisplayStreamCreateProxying`) stalls when
+                    // two AVFoundation screen captures from the same app bundle run at once;
+                    // pause and release the ring capture before spawning the session recorder.
+                    let profile = crate::capture_engine::SessionSource {
+                        profile: guard.capture.active_profile().cloned(),
+                        replay_dir: guard
+                            .capture
+                            .ring_running()
+                            .then(|| guard.capture.ring_dir().to_path_buf()),
+                    };
+                    let ring_child_to_stop = if cfg!(target_os = "macos") {
+                        guard.saves.interrupt(false);
+                        guard.replay_boundary = Some(Instant::now());
+                        guard.capture.set_paused(true)
+                    } else {
+                        None
+                    };
+                    TogglePlan::Start {
+                        _job: JobGuard::acquire(&guard.in_flight_jobs),
+                        _start_guard: start_guard,
+                        ring_child_to_stop,
+                        raw_dest,
+                        db_path: guard.saves.db_path().to_owned(),
+                        reserved: Arc::clone(&guard.reserved_dest_paths),
+                        game,
+                        profile,
+                        config: Box::new(guard.config.clone()),
+                        gpu: guard.gpu.clone(),
+                        monitors: guard.monitors_cached.clone(),
+                    }
+                }
             };
-            drop(_probe_job);
 
             match plan {
                 TogglePlan::Start {
@@ -3365,8 +3309,8 @@ async fn dispatch_at(
                     config,
                     gpu,
                     monitors,
-                    preprobed,
                 } => {
+                    let target = config.recording.capture_target.clone();
                     let mut start_guard = Some(_start_guard);
                     // Reserve unique path + stop conflicting macOS ring stream + spawn FFmpeg +
                     // acquire SleepGuard completely off-lock.
@@ -3398,7 +3342,7 @@ async fn dispatch_at(
                                 &config,
                                 &gpu,
                                 &monitors,
-                                &preprobed,
+                                &PreprobedCaptureDevices::default(),
                             )?;
                             dest_res.clock = Some(clock.clone());
                             Some((handle, shared.map(|sig| (sig, clock))))
