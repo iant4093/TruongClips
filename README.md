@@ -14,50 +14,39 @@ Instant replay, a clip library and a simple editor for games and your screen, on
 
 </div>
 
-TruongClips keeps the last few minutes of your screen and audio ready. Press your replay shortcut or say “Clip that” to save what just happened. Voice activation is optional and runs locally.
+TruongClips keeps the last few minutes of your screen and audio ready. Press your replay shortcut or say “Clip that” to save what just happened, then trim it and paste it into Discord. Everything, voice commands included, runs on your computer.
 
-## Using TruongClips 2.1
+## Screenshots
 
-**Recorder** has separate controls for Instant Replay and Screen Recording. Use **Save last** for a moment that already happened. Choose **Start recording** for a new session and **Stop & Save** to finish it. On Mac, replay pauses during a session and resumes afterward if it was on. The two modes share the same source, audio, quality and HDR settings. Under **Settings → Storage → Screen Recording**, you can give sessions a separate folder and file name.
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/1-clips.webp" alt="Library of saved clips with thumbnails"><p align="center"><sub><b>Clips</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/2-editor.webp" alt="Trimming a clip with audio mix and crop options"><p align="center"><sub><b>Editor</b></sub></p></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/3-recorder.webp" alt="Instant replay and screen recording controls"><p align="center"><sub><b>Recorder</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/4-quick-share.webp" alt="Sharing a clip under a size limit"><p align="center"><sub><b>Quick Share</b></sub></p></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/5-collections.webp" alt="A collection of two clips"><p align="center"><sub><b>Collections</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/6-commands.webp" alt="Voice and keyboard commands for saving clips"><p align="center"><sub><b>Commands</b></sub></p></td>
+  </tr>
+</table>
 
-**Recorder → Display** lets you choose a specific screen. If you unplug that display, TruongClips pauses replay and finishes any recording it can save. Reconnect it or choose another display to continue. On Mac, if you pinned a display in an older version, select it again once after updating. **Main screen** follows the system default.
+<sub>Clips shown: [Sintel](https://durian.blender.org/) and [Big Buck Bunny](https://peach.blender.org/), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).</sub>
 
-Facecam is off by default. In **Settings → Audio & camera**, choose **Find cameras**, select a camera, and optionally check **Test frame**. Enable **Instant Replay**, **Screen Recording**, or both, then select **Save Changes**. With replay facecam enabled, the camera runs while the replay buffer is active, including in the background. With only recording facecam enabled, it runs during a standalone recording. The Recorder shows the camera status and lets you turn both switches off. Muting the microphone only affects audio.
+## Features
 
-**Editor** opens the original video and plays the combined audio until you change the mix. You can play or scrub while the waveform loads. Recent recordings keep a small, temporary copy of their audio to speed up the first open. Older clips may take a few seconds to fill in the waveform the first time.
+- **Instant Replay and Screen Recording:** save up to the last hour, or record a whole session, from a game or a chosen display, with hardware encoding (NVIDIA NVENC, AMD AMF, Intel QSV, Apple VideoToolbox) and a CPU fallback.
+- **Separate audio tracks:** game, voice chat, system and mic, each with its own level, mute and sync, plus ducking and loudness leveling.
+- **Voice and shortcuts:** your own phrases and keys, such as “Clip last 30 seconds”, “Clip 30 seconds ago” or “Scratch that”, with a built-in test. Voice is off until you turn it on.
+- **Facecam:** off by default; recorded as its own file, so you can move, resize or hide it later. It sits in `.truongclips-facecam` beside the clip, so move both together.
+- **Editor:** trim, cut out the middle, crop to any shape, place the facecam, add offline captions, stitch clips into a montage, and export losslessly where possible.
+- **Quick Share:** pick a range, tracks and a size (10, 25 or 50 MB), then copy an MP4 for Discord. The original and your edit stay unchanged.
+- **Library:** search, collections, tags, favorites, clips found again after a drive changes, and Recently Deleted.
+- **HDR:** records HDR, or converts it to SDR on an NVIDIA GPU or through FFmpeg.
 
-**Crop & Framing → Custom** lets you move the selection while the clip plays. Drag an edge or corner to resize, or drag outside the selection to draw a new one. Choose **Free** or lock an aspect ratio. For precise adjustments, enter the width, height, left and top in source pixels, or use the arrow keys on a handle. **Done cropping** previews one frame for the entire clip, including across cuts. **No Crop** restores the full picture.
-
-**Facecam in the editor** lets you position the camera after capture. Pick a corner or choose **Custom**. Drag the camera on the video and pull a corner to resize it. You can also enter the width, height, left and top in pixels. The camera keeps its 16:9 shape and stays inside your crop. Arrow keys move a focused handle by 2 pixels and Shift increases the step to 20 pixels. Press Escape to cancel a drag. **Done** hides the handles. The editor saves one position for the whole clip.
-
-Quick Share starts from your saved edit. Camera changes in the popup apply only to that copy. The Discord shortcut on the save notification shares gameplay without facecam. When you include facecam with an HDR recording, the export converts gameplay to SDR before adding the camera. Hide the camera to export full-quality HDR with conversion off.
-
-The silent 640 × 360, 30 fps camera file lives in `.truongclips-facecam` beside the gameplay file. Keep the folder with your clips when moving them to another drive. Hiding a camera in an edit keeps that file. Deleting both files from disk through Recently Deleted removes it. Trims and cuts apply to both tracks in an export. **Trim File** is unavailable for paired clips. Turning the camera off or changing devices during a recording ends that camera track and keeps earlier footage. Start a new recording to use the camera again.
-
-**Settings → Commands** lets you add phrases, aliases and shortcuts. The existing phrase, post-roll and shortcuts carry over on upgrade. Add only the commands you want, then save the settings. You can test a typed phrase first. For a microphone test, turn on voice activation, wait for **Test active** and speak. Voice actions are suspended during the 12-second test.
-
-| Optional example | What happens |
-|---|---|
-| Save the clutch | Saves 45 seconds before the command and 5 seconds of reactions. You can mark the replay as a favorite or file it in a collection. |
-| Clip last 30 seconds | With the “Last duration” template, saves the 30 seconds ending at the command. |
-| Clip 30 seconds ago | With the “Earlier moment” template, saves from 45 seconds ago to 15 seconds ago. If the moment is outside the buffer, the app tells you. |
-| Scratch that | With Undo enabled, cancels the latest eligible voice replay or moves it to Recently Deleted. The default window is 15 seconds. |
-
-Other actions include bookmarks, separate start and stop commands and muting the microphone. Voice needs an active microphone feed. Use the app or a hotkey to unmute. Voice undo cannot delete a standalone recording, a manual save or a replay you have already opened for editing or sharing.
-
-**Clips** shows each save as it progresses. A countdown means the recorder is still capturing reactions. If the file is on disk but waiting for the library, use **Show file** to find it. Indexing retries automatically. You can cancel a replay independently while other saves finish.
-
-Click the **Quick Share** icon beside the pencil under a clip. Choose the full clip or a custom range. The last 15 and 30 seconds are available on longer clips. The range follows the saved trim and cuts. Select the tracks to include and choose 10, 25 or 50 MB. A combined track cannot isolate voices. Muting audio leaves captions visible. Choose **Copy for Discord** to prepare an MP4 for pasting, or **Save a copy** to pick a destination. Discord copies convert HDR to SDR and leave the original and your saved edit unchanged. If you copy something else during export, use **Copy again** when you're ready. To reopen a minimized export, click the same share icon.
-
-## Capture and editing
-
-- Hardware encoding with NVIDIA NVENC, AMD AMF, Intel QSV and Apple VideoToolbox, plus a CPU fallback.
-- Replay buffering up to an hour with a disk space safeguard. Saving reuses the captured streams.
-- Separate game, voice chat, system and mic audio with per-track levels, mute, sync adjustment, ducking and loudness normalization.
-- Clip search, collections, tags, drive matching and Recently Deleted.
-- Trim, middle cuts, crop presets and custom framing, lossless Smart Cut, offline captions and montage stitching.
-
-On Windows x64, **Convert HDR to SDR** can run directly on an NVIDIA GPU for unscaled H.264 monitor capture up to 2560×1440 and 120 FPS. TruongClips checks the display and color conversion at startup. If the native capture path is unavailable, TruongClips tries FFmpeg with the same color conversion. If conversion is unavailable on a detected HDR display, the recorder retries and shows the problem. Your game’s FPS limit and recording settings stay unchanged.
+If you pinned a display in an older Mac version, choose it again once under **Recorder › Display**.
 
 ## Install
 
