@@ -36,6 +36,10 @@
 .workspace-body > :not(.inspector-slot),
 .content-viewport > * { animation: motion-rise-in var(--motion-normal) var(--ease-out) backwards; }
 
+/* Present the first video frames without animating the whole editor over them. */
+.workspace-body > .is-editor-viewport,
+.content-viewport.is-editor-viewport > * { animation: none; }
+
 /* Dialogs: the backdrop fades and the dialog grows in. */
 .modal-backdrop { animation: motion-fade-in var(--motion-fast) ease-out backwards; }
 .modal-backdrop > * { animation: motion-pop-in var(--motion-normal) var(--ease-out) backwards; }

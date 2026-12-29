@@ -130,6 +130,35 @@ it('blocks export and Discord copy when the quick cut removes the whole clip', a
   expect(button('Copy for Discord')).toBeDisabled();
 });
 
+it('paints partial and complete waveform bars without starting a gradient during playback', async () => {
+  const fillRect = vi.fn();
+  const createLinearGradient = vi.fn(() => ({ addColorStop: vi.fn() }));
+  const context = {
+    setTransform: vi.fn(),
+    clearRect: vi.fn(),
+    beginPath: vi.fn(),
+    moveTo: vi.fn(),
+    lineTo: vi.fn(),
+    stroke: vi.fn(),
+    createLinearGradient,
+    fillRect,
+  };
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(
+    context as unknown as CanvasRenderingContext2D,
+  );
+  const prepare = vi.spyOn(api, 'prepareAudioPreviewTracks').mockResolvedValue([]);
+  editor(() => []);
+  await waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+  const publish = prepare.mock.calls[0][1];
+  act(() => publish([1, -1]));
+  const firstPass = fillRect.mock.calls.length;
+  expect(firstPass).toBeGreaterThan(0);
+  fillRect.mockClear();
+  act(() => publish([1, 0.5]));
+  expect(fillRect.mock.calls.length).toBeGreaterThan(firstPass);
+  expect(createLinearGradient).not.toHaveBeenCalled();
+});
+
 it('shows the first bars before the mixer finishes and ignores a previous clip arriving late', async () => {
   const paint = vi
     .spyOn(timeline, 'TimelineEditor')

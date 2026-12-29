@@ -447,12 +447,9 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
     const barCount = Math.max(40, Math.floor(cssW / pitch));
     const maxHalfH = midY - 7;
 
-    const keptGrad = ctx.createLinearGradient(0, 6, 0, cssH - 6);
-    keptGrad.addColorStop(0, '#adc3eb');
-    keptGrad.addColorStop(0.5, '#7f98c7');
-    keptGrad.addColorStop(1, '#adc3eb');
-
-    ctx.fillStyle = keptGrad;
+    // The first gradient fill can stall WebView2 video presentation for
+    // several frames when an uncached waveform arrives during playback.
+    ctx.fillStyle = '#98b3dc';
     for (let i = 0; i < barCount; i++) {
       const startRatio = i / barCount;
       const endRatio = (i + 1) / barCount;

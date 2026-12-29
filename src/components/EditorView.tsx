@@ -2000,7 +2000,7 @@ const SelectedEditor: React.FC = React.memo(function SelectedEditor() {
                           : "Can't open this file. It may have been moved or deleted.",
                     );
                   }}
-                  stageStyle={{ ...stageStyle, borderRadius: 6 }}
+                  stageStyle={stageStyle}
                   pictureStyle={picture}
                   style={
                     cropping || edit.crop.preset === 'none'
@@ -2010,7 +2010,7 @@ const SelectedEditor: React.FC = React.memo(function SelectedEditor() {
                   overlay={stageOverlays}
                 />
               ) : (
-                <div style={{ ...stageStyle, borderRadius: 6 }}>{stageOverlays}</div>
+                <div style={stageStyle}>{stageOverlays}</div>
               )}
             </div>
           </div>
