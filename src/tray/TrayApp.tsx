@@ -1,7 +1,14 @@
 import React, { useCallback, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Circle, Pause, Play, Save, Square } from 'lucide-react';
-import { MiniActions, MiniRow, MiniView, useMiniViewVisibility, type MiniTone } from './MiniView';
+import {
+  MiniActions,
+  MiniNote,
+  MiniRow,
+  MiniView,
+  useMiniViewVisibility,
+  type MiniTone,
+} from './MiniView';
 import {
   getDaemonStatus,
   setReplayEnabled,
@@ -145,7 +152,7 @@ export const TrayApp: React.FC = () => {
                   ? 'Stop & Save · ' + formatClock((status?.recording_secs ?? 0) * 1000)
                   : status?.recording_transition
                     ? 'Please wait…'
-                    : 'Start recording'}
+                    : 'Start Recording'}
               </span>
             </button>
           </MiniActions>
@@ -156,7 +163,7 @@ export const TrayApp: React.FC = () => {
         {!status
           ? 'Not running'
           : permBlocked
-            ? 'Needs permission'
+            ? 'Needs Screen Recording'
             : status.health?.capture_retrying
               ? 'Retrying capture'
               : status.state === 'buffering' && buffer && buffer.buffered_secs < buffer.target_secs
@@ -166,18 +173,16 @@ export const TrayApp: React.FC = () => {
                   : stateText(status.state)}
       </MiniRow>
       <MiniRow label="Replay buffer">
-        {!status
+        {!status || permBlocked
           ? '—'
-          : permBlocked
-            ? 'Needs Screen Recording'
-            : replayOn && buffer
-              ? `${formatClock(1000 * Math.floor(buffer.buffered_secs))} of ${formatClock(1000 * buffer.target_secs)}`
-              : 'Off'}
+          : replayOn && buffer
+            ? `${formatClock(1000 * Math.floor(buffer.buffered_secs))} of ${formatClock(1000 * buffer.target_secs)}`
+            : 'Off'}
       </MiniRow>
       {status?.facecam && status.facecam.state !== 'off' && (
         <MiniRow label="Facecam">
           {status.facecam.state === 'live'
-            ? 'Camera on'
+            ? 'On'
             : status.facecam.state === 'starting'
               ? 'Starting…'
               : status.facecam.state === 'stopping'
@@ -187,7 +192,7 @@ export const TrayApp: React.FC = () => {
       )}
       <MiniRow label="Game">{status?.active_game || 'None'}</MiniRow>
       <MiniRow label="Saved this session">{(status?.clips_saved ?? 0).toLocaleString()}</MiniRow>
-      {notice && <div className="mini-view-row">{notice}</div>}
+      {notice && <MiniNote>{notice}</MiniNote>}
     </MiniView>
   );
 };
