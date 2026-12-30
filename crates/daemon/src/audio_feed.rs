@@ -1789,12 +1789,10 @@ fn local_voice_phrase_triggers_one_replay() {
         return;
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let work = tempfile::tempdir().unwrap();
     let listener = crate::wake_word::WakeListener::start(
         "Clip that".into(),
         Vec::new(),
         model.clone().into(),
-        work.path().to_owned(),
         tx,
     )
     .unwrap();
@@ -1851,14 +1849,9 @@ fn local_voice_phrase_triggers_one_replay() {
         ..Default::default()
     }));
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let listener = crate::wake_word::WakeListener::start(
-        "Clip that".into(),
-        commands,
-        model.into(),
-        work.path().to_owned(),
-        tx,
-    )
-    .unwrap();
+    let listener =
+        crate::wake_word::WakeListener::start("Clip that".into(), commands, model.into(), tx)
+            .unwrap();
     let send = |name: &str| {
         let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{name}.pcm"))).unwrap();
         let samples = bytes

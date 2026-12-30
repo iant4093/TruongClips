@@ -407,16 +407,10 @@ impl DaemonState {
         };
         // Stop the old one before the new one takes the microphone copy.
         self.wake_listener = None;
-        let work_dir = self.cache_dir.join("voice_work");
-        if let Err(e) = std::fs::create_dir_all(&work_dir) {
-            self.voice_trigger_note = Some(format!("Couldn't start listening: {e}"));
-            return;
-        }
         match crate::wake_word::WakeListener::start(
             phrase.clone(),
             self.config.hotkeys.commands.clone(),
             model,
-            work_dir,
             tx,
         ) {
             Ok(listener) => {

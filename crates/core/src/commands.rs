@@ -322,7 +322,7 @@ pub fn replay_requested(input: &str, phrase: &[String]) -> bool {
                 (last, prev),
                 (Some("i"), _)
                     | (Some("you"), Some("did" | "didn't"))
-                    | (Some("to"), Some("forgot" | "forget"))
+                    | (Some("to"), Some("forgot" | "forget" | "tried"))
             ) || (last == Some("to")
                 && prev == Some("going")
                 && matches!(
@@ -338,10 +338,12 @@ pub fn replay_requested(input: &str, phrase: &[String]) -> bool {
             ) {
                 return false;
             }
-            let context =
-                before.iter().rev().map(String::as_str).find(|w| {
-                    !matches!(*w, "ever" | "please" | "just" | "you" | "actually" | "to")
-                });
+            // Look through "want (you) to" and "mean to" only when
+            // checking for negation. Positive requests still match.
+            let context = before.iter().rev().map(String::as_str).find(|w| {
+                !(matches!(*w, "ever" | "please" | "just" | "you" | "actually" | "to")
+                    || last == Some("to") && matches!(*w, "want" | "mean"))
+            });
             !context.is_some_and(|w| {
                 w.ends_with("n't")
                     || matches!(
@@ -516,12 +518,19 @@ mod tests {
                 "don’t you clip that",
                 "I should clip that",
                 "I forgot to clip that",
+                "I tried to clip that already",
+                "I don't want to clip that",
+                "I don’t want you to clip that",
+                "I didn't mean to clip that",
             ] {
                 assert_eq!(m.recognize(text), None, "{text}");
             }
             for text in [
                 "Please clip that",
                 "Could you clip that?",
+                "I want to clip that",
+                "I want you to clip that",
+                "I tried to clip that. Could you clip that?",
                 "clip that!",
                 "Oh my gosh clip that",
                 "HeyClip that!",

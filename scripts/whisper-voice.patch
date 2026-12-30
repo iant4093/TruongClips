@@ -1,0 +1,70 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1236,4 +1236,5 @@
+     char * context_buffer;
+     size_t context_buffer_size;
++    bool voice_scratch;
+
+     bool op_offload;
+@@ -1486,4 +1487,21 @@
+     sched->n_graph_inputs = 0;
+     sched->is_reset = false;
++
++    // The previous graph is finished. Keep the upstream worst-case allowance
++    // per split, with at least 512 entries and room for every node and leaf.
++    // Only the temporary metadata arena changes, never the model or graph cap.
++    if (sched->voice_scratch) {
++        const size_t count = std::max<size_t>(512, (size_t) graph->n_nodes + graph->n_leafs);
++        const size_t bytes = count * GGML_SCHED_MAX_SPLIT_INPUTS * 2 * sizeof(struct ggml_tensor)
++                           + ggml_graph_overhead_custom(count, false);
++        if (bytes > sched->context_buffer_size) {
++            ggml_free(sched->ctx);
++            sched->ctx = nullptr;
++            char * arena = (char *) realloc(sched->context_buffer, bytes);
++            GGML_ASSERT(arena != nullptr);
++            sched->context_buffer = arena;
++            sched->context_buffer_size = bytes;
++        }
++    }
+
+     struct ggml_init_params params = {
+@@ -2341,5 +2359,11 @@
+
+     sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
+-    sched->context_buffer = (char *) malloc(sched->context_buffer_size);
++    sched->voice_scratch = getenv("TRUONGCLIPS_VOICE") != nullptr;
++    if (sched->voice_scratch) {
++        sched->context_buffer_size = 0;
++        sched->context_buffer = nullptr;
++    } else {
++        sched->context_buffer = (char *) malloc(sched->context_buffer_size);
++    }
+
+     const int initial_splits_capacity = 16;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -348,4 +348,9 @@
+     }
+
++    // In the voice worker, let Windows schedule the game during the last
++    // part of a GPU dispatch too. Keep the same fence and error checks.
++    if (getenv("TRUONGCLIPS_VOICE_GPU_WAIT")) {
++        VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "voice_fence", ctx->device);
++    }
+     // Spin (w/pause) waiting for the graph to finish executing.
+     vk::Result result;
+diff --git a/src/whisper.cpp b/src/whisper.cpp
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -3569,5 +3569,8 @@
+     }
+
+-    state->logits.reserve(ctx->vocab.n_vocab * ctx->model.hparams.n_text_ctx);
++    // whisper_decode_internal resizes logits to the full actual batch.
++    // Avoid reserving space for 448 tokens on every short voice command.
++    const int reserve_tokens = getenv("TRUONGCLIPS_VOICE") ? 32 : ctx->model.hparams.n_text_ctx;
++    state->logits.reserve(ctx->vocab.n_vocab * reserve_tokens);
+
+     state->batch = whisper_batch_init(ctx->model.hparams.n_text_ctx, WHISPER_MAX_DECODERS);

@@ -6,6 +6,7 @@
 //! thread. Silence and steady room/fan noise cost almost nothing, and nothing leaves the computer.
 
 mod quiet;
+mod recognizer;
 mod schedule;
 use quiet::QuietSpeech;
 use schedule::{Budget, CpuSample};
@@ -17,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
-use truongclips_ai_local::{transcribe_wake_snippet, WakeWordGuard};
+use truongclips_ai_local::WakeWordGuard;
 use truongclips_core::commands::{Action, Command, Matched, Matcher};
 
 use crate::hotkeys::HotkeyAction;
@@ -70,6 +71,7 @@ fn prefer_pending_speech(pending: &QueuedUtterance, newer: &QueuedUtterance, now
 struct UtteranceQueue {
     items: Mutex<VecDeque<QueuedUtterance>>,
     ready: Condvar,
+    receiving: AtomicBool,
     waiting: AtomicBool,
     superseded: Mutex<Option<Instant>>,
     peak: AtomicU32,
@@ -80,6 +82,7 @@ impl UtteranceQueue {
         Self {
             items: Mutex::new(VecDeque::with_capacity(MAX_QUEUED_UTTERANCES)),
             ready: Condvar::new(),
+            receiving: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             superseded: Mutex::new(None),
             peak: AtomicU32::new(0),
@@ -97,19 +100,35 @@ impl UtteranceQueue {
         }
     }
 
-    fn pop_wait(&self, stop: &AtomicBool) -> Option<QueuedUtterance> {
-        let mut q = self.items.lock().ok()?;
+    // Only the detector changes this flag. Wake the owner once on the
+    // first mic packet, without starting a process on the audio thread.
+    fn input(&self, active: bool) {
+        if self.receiving.load(Ordering::Relaxed) != active {
+            self.receiving.store(active, Ordering::Release);
+            self.wake_all();
+        }
+    }
+
+    fn pop_wait(&self, stop: &AtomicBool, mut idle: impl FnMut(bool)) -> Option<QueuedUtterance> {
+        let mut active = false;
         loop {
-            if stop.load(Ordering::Relaxed) {
+            let (mut q, _) = self
+                .ready
+                .wait_timeout_while(self.items.lock().ok()?, Duration::from_secs(2), |q| {
+                    q.is_empty()
+                        && !stop.load(Ordering::Acquire)
+                        && self.receiving.load(Ordering::Acquire) == active
+                })
+                .ok()?;
+            if stop.load(Ordering::Acquire) {
                 return None;
             }
             if let Some(u) = q.pop_front() {
                 return Some(u);
             }
-            match self.ready.wait_timeout(q, Duration::from_millis(250)) {
-                Ok((guard, _)) => q = guard,
-                Err(_) => return None,
-            }
+            active = self.receiving.load(Ordering::Acquire);
+            drop(q);
+            idle(active);
         }
     }
 
@@ -235,7 +254,6 @@ impl WakeListener {
         phrase: String,
         commands: Vec<Command>,
         model: PathBuf,
-        work_dir: PathBuf,
         tx: mpsc::Sender<HotkeyAction>,
     ) -> std::io::Result<Self> {
         let rules = Arc::new(ListenerRules {
@@ -264,15 +282,11 @@ impl WakeListener {
             let model = model.clone();
             std::thread::Builder::new()
                 .name("wake-whisper".into())
-                .spawn(move || {
-                    run_whisper(
-                        &phrase, &model, &work_dir, &queue, &tx, &stop, &status, &rules,
-                    )
-                })?;
+                .spawn(move || run_whisper(&phrase, &model, &queue, &tx, &stop, &status, &rules))?;
         }
 
         crate::audio_feed::set_voice_tap(Some(sample_tx));
-        info!("Listening for the wake phrase \"{phrase}\"");
+        info!("Listening for voice commands");
         Ok(Self {
             stop,
             queue,
@@ -362,6 +376,7 @@ fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
         }
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(stereo_48k) => {
+                queue.input(true);
                 mono.clear();
                 down.push(&stereo_48k, &mut mono);
                 let utterances = vad.push_with_tail(&mono);
@@ -395,6 +410,7 @@ fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
             }
             // No mic audio (muted, or not recording): forget any half-heard speech.
             Err(RecvTimeoutError::Timeout) => {
+                queue.input(false);
                 vad.reset();
                 cpu = None;
             }
@@ -403,11 +419,9 @@ fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_whisper(
     phrase: &str,
     model: &std::path::Path,
-    work_dir: &std::path::Path,
     queue: &UtteranceQueue,
     tx: &mpsc::Sender<HotkeyAction>,
     stop: &AtomicBool,
@@ -415,6 +429,7 @@ fn run_whisper(
     rules: &ListenerRules,
 ) {
     let mut guard = WakeWordGuard::new(phrase, true);
+    let mut recognizer = recognizer::Recognizer::new(model, phrase);
     let started = Instant::now();
     let mut last_save: Option<Instant> = None;
     let mut last_custom: Option<(usize, Instant)> = None;
@@ -422,7 +437,10 @@ fn run_whisper(
     let mut budget = Budget::new(started);
     let mut deferred = None;
     loop {
-        let Some(utterance) = deferred.take().or_else(|| queue.pop_wait(stop)) else {
+        let Some(utterance) = deferred
+            .take()
+            .or_else(|| queue.pop_wait(stop, |active| recognizer.idle(active)))
+        else {
             return;
         };
         queue.waiting.store(false, Ordering::Relaxed);
@@ -502,14 +520,7 @@ fn run_whisper(
                 utterance.cpu_threads
             };
 
-        match transcribe_wake_snippet(
-            &utterance.samples,
-            threads,
-            model,
-            work_dir,
-            Some(phrase),
-            Some(stop),
-        ) {
+        match recognizer.transcribe(&utterance.samples, threads, stop) {
             Ok(text) => {
                 if failures > 0 {
                     failures = 0;
@@ -577,6 +588,7 @@ fn run_whisper(
                 };
                 let _ = tx.blocking_send(action);
             }
+            Err(_) if stop.load(Ordering::Acquire) => return,
             Err(e) => {
                 failures = failures.saturating_add(1);
                 warn!("Wake phrase check failed ({failures}): {e}");
@@ -872,6 +884,29 @@ mod tests {
     }
 
     #[test]
+    fn first_mic_packet_wakes_model_owner_without_holding_the_queue() {
+        let queue = UtteranceQueue::new();
+        let stop = AtomicBool::new(false);
+        queue.input(true);
+        let mut starts = 0;
+        let item = queue.pop_wait(&stop, |receiving| {
+            assert!(receiving);
+            assert!(queue.items.try_lock().is_ok());
+            starts += 1;
+            queue.push_latest(QueuedUtterance {
+                samples: vec![0.5],
+                phrase_ended_at: Instant::now(),
+                cpu_threads: 1,
+                queued_cpu: None,
+            });
+        });
+        assert_eq!(item.unwrap().samples, [0.5]);
+        assert_eq!(starts, 1);
+        queue.input(false);
+        assert!(!queue.receiving.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn budget_wait_keeps_the_final_phrase_and_stops_on_shutdown() {
         let queue = UtteranceQueue::new();
         let stop = AtomicBool::new(false);
@@ -891,7 +926,7 @@ mod tests {
         assert!(queue.newer_before(Duration::ZERO, &stop).is_none());
         stop.store(true, Ordering::Release);
         assert!(queue.newer_before(Duration::from_secs(15), &stop).is_none());
-        assert!(queue.pop_wait(&stop).is_none());
+        assert!(queue.pop_wait(&stop, |_| {}).is_none());
     }
 
     #[test]

@@ -14,8 +14,8 @@ runs:
           src-tauri/resources/bin/whisper-cli
           src-tauri/resources/bin/whisper-cli.exe
           target/whisper-cli-version
-        # Rebuilt when the pinned whisper.cpp release or this file (Vulkan version) changes.
-        key: whisper-cli-${{ runner.os }}-${{ hashFiles('scripts/build-whisper.mjs', '.github/actions/ci-prepare/action.yml') }}
+        # Also invalidate the static binary when its private voice entry point changes.
+        key: whisper-cli-${{ runner.os }}-${{ hashFiles('scripts/build-whisper.mjs', 'scripts/whisper-voice.cpp', 'scripts/whisper-voice.patch', '.github/actions/ci-prepare/action.yml') }}
     - name: Install Vulkan SDK (Windows GPU captions)
       if: runner.os == 'Windows' && steps.whisper-cache.outputs.cache-hit != 'true'
       shell: pwsh

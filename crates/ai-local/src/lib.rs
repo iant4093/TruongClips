@@ -1998,74 +1998,10 @@ fn prepare_wake_audio(samples_16k: &[f32]) -> Vec<f32> {
     out
 }
 
-/// Turns a few seconds of 16 kHz mono speech into text, tuned for speed and reliability on short
-/// wake phrases. Runs `whisper-cli` with greedy decoding, non-speech suppression, optional phrase
-/// prompt biasing, and DC-corrected, normalized, silence-padded audio.
-pub fn transcribe_wake_snippet(
-    samples_16k: &[f32],
-    cpu_threads: usize,
-    model_path: &Path,
-    work_dir: &Path,
-    prompt_phrase: Option<&str>,
-    cancel: Option<&AtomicBool>,
-) -> Result<String, AiError> {
-    let whisper_bin = locate_binary("whisper-cli").ok_or(AiError::RuntimeNotFound)?;
-    verify_safe_dir(work_dir)?;
-    let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let wav_path = work_dir.join(format!("wake_{}_{seq}.wav", std::process::id()));
-    let _guard = TempFileGuard::new(wav_path.clone());
-    let prepared = prepare_wake_audio(samples_16k);
-    fs::write(&wav_path, pcm16_wav_bytes(&prepared, 16_000))?;
-    let is_en_only = model_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.contains(".en."));
-    let lang = if is_en_only { "en" } else { "auto" };
-    // A BELOW_NORMAL process can starve in a CPU-bound game. The listener
-    // samples CPU load during speech. Captions keep their background priority.
-    let threads = cpu_threads.clamp(1, 2).to_string();
-    let mut args: Vec<OsString> = vec![
-        "-m".into(),
-        model_path.as_os_str().to_os_string(),
-        "-f".into(),
-        wav_path.as_os_str().to_os_string(),
-        "-l".into(),
-        lang.into(),
-        "-t".into(),
-        threads.into(),
-        "-bs".into(),
-        "1".into(),
-        "-bo".into(),
-        "1".into(),
-        "-nt".into(),
-        "-np".into(),
-        "-sns".into(),
-        // Keep background wake-word listening on CPU so it never competes with fullscreen games for GPU/VRAM.
-        "-ng".into(),
-    ];
-    if let Some(phrase) = prompt_phrase.map(str::trim).filter(|p| !p.is_empty()) {
-        args.push("--prompt".into());
-        args.push(format!("{phrase}.").into());
-    }
-    #[cfg(windows)]
-    let run_check = truongclips_media::run_binary_cancellable;
-    #[cfg(not(windows))]
-    let run_check = run_binary_cancellable_background;
-    let (status, stdout, stderr) = run_check(
-        &whisper_bin,
-        &args,
-        Duration::from_secs(15),
-        cancel,
-        16 * 1024,
-        16 * 1024,
-    )?;
-    if !status.success() {
-        return Err(AiError::ExecutionFailed(format!(
-            "whisper-cli exited with status {status}: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+/// Normalize and pad speech for the offline listener. The fixed 44-byte
+/// WAV header is followed by little-endian 16 kHz mono signed PCM16.
+pub fn prepare_wake_wave(samples_16k: &[f32]) -> Vec<u8> {
+    pcm16_wav_bytes(&prepare_wake_audio(samples_16k), 16_000)
 }
 
 fn pcm16_wav_bytes(samples: &[f32], rate: u32) -> Vec<u8> {

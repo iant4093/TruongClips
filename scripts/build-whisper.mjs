@@ -7,6 +7,7 @@
 // AVX2 + Vulkan GPU (when Vulkan SDK is installed) on Windows x64, Metal GPU on Apple Silicon.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
@@ -37,7 +38,17 @@ const exeName = isWin ? 'whisper-cli.exe' : 'whisper-cli';
 const dest = join(targetDir, exeName);
 // Kept outside resources/bin so it is not bundled into the app.
 const marker = join(root, 'target', 'whisper-cli-version');
-const markerValue = `${WHISPER_COMMIT}${useVulkan ? '+vulkan' : ''}`;
+const voiceSource = join(root, 'scripts', 'whisper-voice.cpp');
+const voicePatch = readFileSync(join(root, 'scripts', 'whisper-voice.patch'), 'utf8').replaceAll(
+  '\r\n',
+  '\n',
+);
+const voiceRevision = createHash('sha256')
+  .update(voicePatch)
+  .update(readFileSync(voiceSource))
+  .update(readFileSync(fileURLToPath(import.meta.url)))
+  .digest('hex');
+const markerValue = `${WHISPER_COMMIT}${useVulkan ? '+vulkan' : ''}-${voiceRevision}`;
 
 if (!isWin && !isMac) {
   console.log(`[whisper] Skipping on unsupported platform: ${process.platform}`);
@@ -91,6 +102,8 @@ try {
   run('git', [
     '-c',
     'advice.detachedHead=false',
+    '-c',
+    'core.autocrlf=false',
     'clone',
     '--depth',
     '1',
@@ -103,6 +116,38 @@ try {
   if (head !== WHISPER_COMMIT) {
     throw new Error(`whisper.cpp ${WHISPER_TAG} is at ${head}, expected ${WHISPER_COMMIT}`);
   }
+
+  if (isWin) {
+    // Only voice helpers opt into smaller scratch reservations and sleeping
+    // on the final GPU fence. Apply against the verified, pinned source.
+    // A patch conflict must stop the build instead of shipping a partial fix.
+    execFileSync(
+      'git',
+      ['-c', 'core.autocrlf=false', '-C', src, 'apply', '--whitespace=error-all', '-'],
+      {
+        input: voicePatch,
+        stdio: ['pipe', 'inherit', 'inherit'],
+      },
+    );
+  }
+
+  // One static runtime for captions and the private, in-memory voice pipe.
+  const cli = join(src, 'examples', 'cli');
+  copyFileSync(voiceSource, join(cli, 'whisper-voice.cpp'));
+  writeFileSync(
+    join(cli, 'CMakeLists.txt'),
+    `
+# Preserve the upstream CLI as the entry point for every normal invocation.
+set_source_files_properties(cli.cpp PROPERTIES COMPILE_DEFINITIONS "main=tc_caption_main")
+target_sources(whisper-cli PRIVATE whisper-voice.cpp)
+target_compile_features(whisper-cli PRIVATE cxx_std_17)
+if(WIN32 AND GGML_VULKAN)
+    target_compile_definitions(whisper-cli PRIVATE TC_VULKAN)
+    target_link_libraries(whisper-cli PRIVATE dxgi user32)
+endif()
+`,
+    { flag: 'a' },
+  );
 
   const common = [
     '-DCMAKE_BUILD_TYPE=Release',
@@ -149,8 +194,24 @@ try {
     chmodSync(built, 0o755);
     run('codesign', ['--force', '--sign', '-', built]);
   }
-  // Health check: `--help` exits 0 and needs no model.
+  // Exercise both entry points before caching the executable. The pinned
+  // source ships a tiny, weightless model for protocol tests on CI.
   execFileSync(built, ['--help'], { stdio: 'ignore' });
+  const word = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(n);
+    return b;
+  };
+  const model = Buffer.from(join(src, 'models', 'for-tests-ggml-tiny.en.bin'));
+  const hello = execFileSync(built, ['--truongclips-voice-v1'], {
+    input: Buffer.concat([word(2), word(model.length), model, word(0)]),
+    env: { ...process.env, TRUONGCLIPS_VOICE: '1', GGML_DISABLE_VULKAN: '1' },
+    timeout: 30_000,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  if (!hello.equals(Buffer.concat([word(8), Buffer.from('TCV1:cpu')]))) {
+    throw new Error('Unexpected reply from bundled voice helper');
+  }
 
   const tmpDest = `${dest}.${process.pid}.tmp`;
   copyFileSync(built, tmpDest);
