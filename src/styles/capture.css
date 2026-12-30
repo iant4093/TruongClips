@@ -23,6 +23,10 @@
 .is-recording.card {border-color:color-mix(in srgb,var(--danger-text) 44%,var(--border))}
 .is-recording .record-button,.stop-mini.button {font-variant-numeric:tabular-nums;background:var(--danger-bg);color:var(--danger-text)}
 .command-settings {margin:12px 0}
+.mic-test {display:grid;grid-template-columns:minmax(0,1fr) 6em;align-items:center;gap:12px}
+.mic-level {border-radius:4px;height:6px;overflow:hidden;background:var(--border-strong)}
+.mic-level>span {display:block;height:100%;background:var(--accent-blue);transform-origin:left;transition:transform .12s linear}
+@media (prefers-reduced-motion:reduce) {.mic-level>span {transition:none}}
 .v2-fields {grid-template-columns:repeat(auto-fit,minmax(min(100%,125px),1fr));gap:10px}
 .v2-fields label {min-width:0;display:grid;gap:5px;color:var(--text-secondary);font-size:12px}
 .command-settings select,.v2-wrap select {background:var(--surface-input);color:var(--text-primary);width:auto;max-width:100%}

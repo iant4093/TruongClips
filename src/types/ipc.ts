@@ -188,6 +188,7 @@ export interface DaemonStatus {
   shortcut_states?: Record<string, 'registered' | 'fallback' | 'conflict' | 'unavailable'>;
   shortcut_test?: [number, string | null] | null;
   voice_test?: [number, string | null] | null;
+  voice_test_level?: number | null;
   protocol_version: number;
   daemon_version: string;
   pid: number;

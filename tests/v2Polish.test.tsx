@@ -515,6 +515,51 @@ it('avoids overwriting a transcript when the DB read fails', async () => {
   expect(calls.some(([n]) => n === 'save_transcript')).toBe(false);
 });
 
+it('shows microphone input only for a live test and hides feedback on mute', async () => {
+  mockCommands({});
+  useStudioStore.setState({
+    daemonStatus: { ...status, voice_test: [11000, null], voice_test_level: 23 },
+  });
+  render(<SettingsView />);
+  fireEvent.click(button('Commands'));
+  expect(screen.getByRole('meter', { name: 'Microphone input' })).toHaveAttribute(
+    'aria-valuenow',
+    '23',
+  );
+  expect(screen.getByText('Low input')).toBeInTheDocument();
+  for (const [level, label] of [
+    [0, 'No input'],
+    [39, 'Low input'],
+    [40, 'Mic active'],
+  ] as const) {
+    act(() =>
+      useStudioStore.setState({
+        daemonStatus: { ...status, voice_test: [9900, null], voice_test_level: level },
+      }),
+    );
+    expect(screen.getByText(label)).toBeInTheDocument();
+  }
+  act(() =>
+    useStudioStore.setState({
+      daemonStatus: { ...status, voice_test: [0, 'Too quiet. Move closer to the microphone.'] },
+    }),
+  );
+  expect(screen.queryByRole('meter')).toBeNull();
+  expect(screen.getByText(/Too quiet/)).toBeInTheDocument();
+  act(() =>
+    useStudioStore.setState({
+      daemonStatus: {
+        ...status,
+        privacy_mode_active: true,
+        voice_test: [8000, 'private phrase'],
+        voice_test_level: 75,
+      },
+    }),
+  );
+  expect(screen.queryByRole('meter')).toBeNull();
+  expect(screen.queryByText('private phrase')).toBeNull();
+});
+
 it('separates apply, retry and shortcut testing from draft changes', async () => {
   const calls = mockCommands({ retry_camera: () => null, capture_control: () => null });
   useStudioStore.setState({

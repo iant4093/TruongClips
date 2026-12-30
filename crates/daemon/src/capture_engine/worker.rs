@@ -101,9 +101,16 @@ impl CaptureChild {
         // inputs. Surface the failure immediately so the replay supervisor
         // can try the next profile. After the first packet always let the mux
         // finish the trailer, including when the source exits unexpectedly.
-        if status.is_none() && self.native_meter.as_ref().is_some_and(|m| !m.has_encoded()) {
-            if let Some(source) = self.source.as_mut() {
+        if let Some(source) = self.source.as_mut() {
+            if status.is_none() && self.native_meter.as_ref().is_some_and(|m| !m.has_encoded()) {
                 return source.try_wait();
+            }
+            // EOF is normal for the muxer even when the video producer
+            // crashed. Keep a successful trailer, but report the real exit.
+            if status.is_some_and(|s| s.success()) {
+                if let Some(failed) = source.try_wait()?.filter(|s| !s.success()) {
+                    return Ok(Some(failed));
+                }
             }
         }
         Ok(status)

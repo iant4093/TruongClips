@@ -40,6 +40,13 @@ pub fn mic_missing() -> bool {
     !MIC_MUTED.load(Ordering::Relaxed)
         && chime_gate_now_ms().saturating_sub(LAST_MIC_PACKET.load(Ordering::Relaxed)) > 10_000
 }
+
+/// Used only at capture recovery. Never log sample data or device names.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn mic_packet_age_ms() -> Option<u64> {
+    let at = LAST_MIC_PACKET.load(Ordering::Relaxed);
+    (at != 0 && !MIC_MUTED.load(Ordering::Relaxed)).then(|| chime_gate_now_ms().saturating_sub(at))
+}
 static MIC_MUTED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_mic_muted(muted: bool) {
@@ -494,6 +501,33 @@ enum Source {
     Mic,
 }
 
+/// Reuse the packets already passing through the recorder. Store only
+/// a short deadline. Mic and chat can be routed to unrelated devices.
+#[derive(Default)]
+struct OutputActivity(AtomicU64);
+static OUTPUT_ACTIVITY: OutputActivity = OutputActivity(AtomicU64::new(0));
+
+impl OutputActivity {
+    fn observe(&self, source: Source, stereo: &[f32], now_ms: u64) {
+        if matches!(source, Source::Game | Source::System)
+            && stereo
+                .chunks_exact(2)
+                .step_by(16)
+                .any(|p| p[0].abs().max(p[1].abs()) > 0.002)
+        {
+            self.0.store(now_ms.saturating_add(250), Ordering::Relaxed);
+        }
+    }
+
+    fn recent(&self, now_ms: u64) -> bool {
+        now_ms < self.0.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) fn output_active() -> bool {
+    cfg!(windows) && OUTPUT_ACTIVITY.recent(chime_gate_now_ms())
+}
+
 impl Source {
     fn label(self) -> &'static str {
         match self {
@@ -782,6 +816,8 @@ fn run_feed(
                 LAST_MIC_PACKET.store(chime_gate_now_ms(), Ordering::Relaxed);
             }
             send_to_voice_tap(&stereo);
+        } else if cfg!(windows) && !stereo.is_empty() {
+            OUTPUT_ACTIVITY.observe(source, &stereo, chime_gate_now_ms());
         }
 
         // Keep the stream on the wall clock: guard against large OS sleep/wake jumps (>5 s) so
@@ -1397,6 +1433,24 @@ impl Converter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_activity_expires_and_does_not_follow_the_mic_or_silence() {
+        let activity = OutputActivity::default();
+        assert!(!activity.recent(0));
+        for source in [Source::Voice, Source::Mic] {
+            activity.observe(source, &[0.5, 0.3], 10);
+        }
+        activity.observe(Source::Game, &[0.; 960], 20);
+        activity.observe(Source::System, &[0.0001, -0.0001], 20);
+        assert!(!activity.recent(21));
+        activity.observe(Source::Game, &[0., 0.12], 25);
+        assert!(activity.recent(125));
+        activity.observe(Source::Game, &[0.; 960], 270);
+        assert!(!activity.recent(275));
+        activity.observe(Source::System, &[-0.03, 0.], 400);
+        assert!(activity.recent(500));
+    }
 
     #[test]
     fn routing_plan_separates_game_voice_and_system_without_overlap() {

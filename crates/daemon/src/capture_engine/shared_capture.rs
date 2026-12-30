@@ -555,6 +555,17 @@ mod native_tests {
     #[test]
     #[ignore = "requires FFmpeg. Simulated H.264 frames with the real four PCM inputs, five AAC tracks and replay tee"]
     fn native_packet_pipe() {
+        verify_packet_pipe(Duration::ZERO);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg. Decode flash/click sync during and after a blocked video pipe"]
+    fn delayed_native_packet_pipe_preserves_all_audio_clocks() {
+        verify_packet_pipe(Duration::from_secs(2));
+    }
+
+    fn verify_packet_pipe(delay: Duration) {
+        use std::io::{Read, Write};
         let ff = locate_binary("ffmpeg").unwrap();
         let root = tempfile::tempdir().unwrap();
         let stage = root.path().join("stage");
@@ -610,7 +621,26 @@ mod native_tests {
         let live;
         {
             let mut pipe = mux.stdin.take().unwrap();
-            std::io::copy(&mut source.stdout.take().unwrap(), &mut pipe).unwrap();
+            let mut encoded = source.stdout.take().unwrap();
+            if !delay.is_zero() {
+                // Keep the producer and the four independent PCM feeds
+                // running in real time. Deliver the first packets, then hold
+                // video across two of the three visible flashes.
+                let mut pending = Vec::new();
+                let mut block = [0; 16 * 1024];
+                while start.elapsed() < delay {
+                    let n = encoded.read(&mut block).unwrap();
+                    assert_ne!(n, 0);
+                    if start.elapsed() < Duration::from_millis(200) {
+                        pipe.write_all(&block[..n]).unwrap();
+                    } else {
+                        pending.extend_from_slice(&block[..n]);
+                    }
+                }
+                assert!(!pending.is_empty());
+                pipe.write_all(&pending).unwrap();
+            }
+            std::io::copy(&mut encoded, &mut pipe).unwrap();
             // The video pipe is still OPEN. Raw H.264 without input timestamps
             // can otherwise leave every packet buffered until EOF.
             live = dir.join("seg_g000001_000001.mkv").is_file();

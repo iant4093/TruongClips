@@ -18,11 +18,13 @@ const RECONNECT_LIMIT: Duration = Duration::from_secs(12);
 struct Stage {
     total: u64,
     worst: u64,
+    last: u64,
 }
 
 impl Stage {
     fn record(&mut self, since: Instant) {
         let micros = since.elapsed().as_micros() as u64;
+        self.last = micros;
         self.total += micros;
         self.worst = self.worst.max(micros);
     }
@@ -264,9 +266,76 @@ pub(super) fn capture(source: &Source, stop: &AtomicBool, writer: impl Write + S
     encode(&gpu, &pool, encoder, stop, writer, start, acquire)
 }
 
-/// The muxer can take several frame intervals to read a single keyframe
-/// when all CPU cores are busy. Move owned, compressed packets to a bounded
-/// FIFO. The GPU surfaces never leave the capture thread.
+// Only compressed CPU packets can queue behind a slow muxer. Keep GPU
+// ownership fixed at SLOTS. The channel allocates slots, not packet buffers.
+// Account for actual Vec capacity, including recycled large keyframe buffers.
+const SMALL_QUEUE: usize = 8 * 1024 * 1024;
+const MAX_PENDING_BYTES: usize = 96 * 1024 * 1024;
+
+fn packet_budget(available: u64) -> usize {
+    // At most 1/64 of spare memory above the small working queue.
+    ((available / 64) as usize).clamp(SMALL_QUEUE, MAX_PENDING_BYTES)
+}
+
+fn available_packet_budget() -> usize {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength describes the entire writable structure.
+    if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok() {
+        packet_budget(memory.ullAvailPhys.min(memory.ullAvailPageFile))
+    } else {
+        SMALL_QUEUE
+    }
+}
+
+struct Backlog {
+    limit: usize,
+    byte_limit: Option<usize>,
+    pending: usize,
+    bytes: usize,
+}
+
+impl Backlog {
+    fn new(fps: u32) -> Self {
+        Self {
+            limit: (fps as usize * 4).clamp(SLOTS, 480),
+            byte_limit: None,
+            pending: 0,
+            bytes: 0,
+        }
+    }
+
+    fn full(&mut self, next: usize) -> bool {
+        if self.pending == 0 {
+            return false; // An unusually large keyframe still has to pass.
+        }
+        let total = self.bytes.saturating_add(next);
+        // Only query the OS if the writer is already falling behind. New
+        // clips and normal frames don't allocate or poll for spare memory.
+        self.pending >= self.limit
+            || (total > SMALL_QUEUE
+                && total > *self.byte_limit.get_or_insert_with(available_packet_budget))
+    }
+
+    fn queue(&mut self, size: usize) {
+        self.pending += 1;
+        self.bytes += size;
+    }
+
+    fn release(&mut self, size: usize) {
+        self.pending -= 1;
+        self.bytes -= size;
+        if self.bytes < SMALL_QUEUE / 2 {
+            self.byte_limit = None;
+        }
+    }
+}
+
+/// Isolate the capture clock from short downstream stalls. Each queued
+/// packet reserves one return slot until the writer releases ownership.
 pub(super) fn encode(
     gpu: &Gpu,
     pool: &[Surface],
@@ -278,30 +347,54 @@ pub(super) fn encode(
 ) -> Result<()> {
     use std::sync::mpsc::sync_channel;
     std::thread::scope(|scope| {
-        let (tx, packets) = sync_channel::<Packet>(SLOTS);
-        let (recycle, returned) = sync_channel(SLOTS);
+        let mut backlog = Backlog::new(gpu.settings.fps);
+        let (tx, packets) = sync_channel::<Packet>(backlog.limit);
+        let (recycle, returned) = sync_channel(backlog.limit);
         let output = std::thread::Builder::new()
             .name("capture-output".into())
             .spawn_scoped(scope, move || -> std::io::Result<()> {
+                let mut last_warning = None;
                 for packet in packets {
+                    let started = Instant::now();
                     writer.write_all(&packet.data)?;
                     writer.flush()?;
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_millis(250)
+                        && last_warning
+                            .is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(30))
+                    {
+                        eprintln!(
+                            "compressed video output blocked for {} ms at frame {}",
+                            elapsed.as_millis(),
+                            packet.pts
+                        );
+                        last_warning = Some(Instant::now());
+                    }
                     if packet.pts == 0 {
                         eprintln!("tc.packet");
                     }
-                    // Reusing the allocation is optional. Never wait for
-                    // the encoder while it is waiting for pipe space.
-                    let _ = recycle.try_send(packet);
+                    // In-flight count includes returns. This cannot block
+                    // even during the final drain after the sender is gone.
+                    let _ = recycle.send(packet);
                 }
                 Ok(())
             })?;
         let result = encode_frames(gpu, pool, encoder, stop, start, acquire, |packet, enc| {
-            tx.send(packet)
-                .map_err(|_| anyhow::anyhow!("capture pipe closed"))?;
+            let size = packet.data.capacity();
             for spare in returned.try_iter() {
+                backlog.release(spare.data.capacity());
                 enc.recycle_packet(spare);
             }
-            Ok(())
+            while backlog.full(size) {
+                let spare = returned
+                    .recv()
+                    .context("capture pipe closed while draining")?;
+                backlog.release(spare.data.capacity());
+                enc.recycle_packet(spare);
+            }
+            backlog.queue(size);
+            tx.send(packet)
+                .map_err(|_| anyhow::anyhow!("capture pipe closed"))
         });
         drop(tx);
         output
@@ -311,7 +404,44 @@ pub(super) fn encode(
     })
 }
 
-/// One acquisition per scheduled frame. A false result reuses the previous
+/// An encoder can run at exactly the requested rate, one or more ticks
+/// behind. Repeating every overdue tick would then freeze video indefinitely.
+/// A successful grab already owns one input (direct or copy-only) until the
+/// next grab. Keep it bound until its original wall-clock tick, without an
+/// extra surface, a second conversion or a change to A/V timing.
+#[derive(Default)]
+struct PendingInput {
+    due: Option<u64>,
+    last_poll: u64,
+}
+
+impl PendingInput {
+    fn take(&mut self, frame: u64) -> bool {
+        if self.due == Some(frame) {
+            self.due = None;
+            return true;
+        }
+        false
+    }
+
+    fn tick_at(elapsed: Duration, fps: u32) -> u64 {
+        // Inverse of tick's rounded-down duration, including exact edges.
+        (((elapsed.as_nanos() + 1) * u128::from(fps) - 1) / 1_000_000_000) as u64
+    }
+
+    fn should_poll(&self, elapsed: Duration, fps: u32) -> bool {
+        self.due.is_none() && Self::tick_at(elapsed, fps) > self.last_poll
+    }
+
+    fn polled(&mut self, frame: u64, elapsed: Duration, fps: u32, acquired: bool) {
+        self.last_poll = Self::tick_at(elapsed, fps);
+        if acquired {
+            self.due = Some(self.last_poll.max(frame + 1));
+        }
+    }
+}
+
+/// At most one acquisition per scheduled frame. If no input is due, reuse the previous
 /// image without dispatching the HDR shader a second time.
 fn encode_frames(
     gpu: &Gpu,
@@ -330,6 +460,7 @@ fn encode_frames(
     let mut delivered = 0;
     let mut content = [0; SLOTS];
     let mut last_report = clock;
+    let mut pending_input = PendingInput::default();
     while !stop.load(Ordering::Acquire) {
         let n = stats.frames;
         let next = tick(n, fps);
@@ -341,15 +472,23 @@ fn encode_frames(
         }
         let before = Instant::now();
         let behind = clock.elapsed().saturating_sub(next);
-        ensure!(behind < Duration::from_secs(3), "capture stopped advancing");
+        if behind >= Duration::from_secs(3) {
+            // Include the final interval even when the process must exit.
+            // A scheduler pause will show no corresponding long GPU stage.
+            stats.report();
+            anyhow::bail!(
+                "capture stopped advancing ({} ms late at frame {n}, last stage times in us: acquire={} convert={} submit={} output={})",
+                behind.as_millis(), stats.grab.last, stats.convert.last, stats.submit.last, stats.output.last
+            );
+        }
         // A late acquisition belongs to the current time. Preserve CFR and
         // wall-clock audio sync by reusing the previous converted surface for
         // missed deadlines; never tone-map a duplicate or speed up the clip.
         let overdue = n != 0 && behind >= tick(1, fps);
         let resets = stats.resets;
-        let fresh = if n == 0 {
+        let fresh = if n == 0 || pending_input.take(n) {
             true
-        } else if overdue {
+        } else if overdue || pending_input.due.is_some() {
             stats.late += 1;
             false
         } else {
@@ -383,6 +522,17 @@ fn encode_frames(
         encoder.send_texture(&frame).context("NVENC submit")?;
         stats.submit.record(before);
         stats.frames += 1;
+        // Having submitted the previous image, it is safe to bind the
+        // next one. Never wait for the compositor while catching up or
+        // poll repeatedly during a burst of back-to-back submissions.
+        if overdue && pending_input.should_poll(clock.elapsed(), fps) {
+            let before = Instant::now();
+            let resets = stats.resets;
+            let grabbed = acquire(&mut stats.resets, 0)?;
+            pending_input.polled(n, clock.elapsed(), fps, grabbed);
+            stats.grab.record(before);
+            stats.recovering |= resets != stats.resets;
+        }
         let before = Instant::now();
         // A fixed two-frame delay can block the next grab on
         // a single slow GPU completion. Drain ready output in order, only
@@ -423,6 +573,84 @@ fn encode_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_input_preserves_capture_time_even_if_the_encoder_never_catches_up() {
+        for fps in [30, 60, 120] {
+            for delay in [1, 2, 4, 8] {
+                let mut pending = PendingInput::default();
+                let mut delivered = Vec::new();
+                for n in 1..=240 {
+                    let elapsed = tick(n + delay, fps);
+                    if pending.take(n) {
+                        delivered.push(n);
+                        assert!(!pending.take(n));
+                    }
+                    if pending.should_poll(elapsed, fps) {
+                        pending.polled(n, elapsed, fps, true);
+                        assert_eq!(pending.due, Some(n + delay));
+                    }
+                    // A held resource must not be released by another grab.
+                    assert!(!pending.should_poll(elapsed + tick(1, fps), fps));
+                }
+                assert_eq!(
+                    delivered,
+                    (1 + delay..=240)
+                        .step_by(delay as usize)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catching_up_polls_once_per_wall_clock_tick_and_never_replays_an_empty_input() {
+        for fps in [30, 60, 120] {
+            let mut pending = PendingInput::default();
+            for n in [1, 2, 119, 120, 7199, 5_184_000] {
+                let start = tick(n, fps);
+                let end = tick(n + 1, fps) - Duration::from_nanos(1);
+                assert_eq!(PendingInput::tick_at(start, fps), n);
+                assert_eq!(PendingInput::tick_at(end, fps), n);
+                assert!(pending.should_poll(start, fps));
+                pending.polled(0, start, fps, false);
+                assert!(!pending.should_poll(end, fps));
+                assert!(!pending.take(n));
+            }
+        }
+    }
+
+    #[test]
+    fn packet_backlog_is_bounded_by_duration_and_allocation_size() {
+        for fps in [30, 60, 120] {
+            let mut q = Backlog::new(fps);
+            for _ in 0..fps * 4 {
+                assert!(!q.full(1200));
+                q.queue(1200);
+            }
+            assert!(q.full(1));
+            q.release(1200);
+            assert!(!q.full(1));
+        }
+        assert_eq!(packet_budget(0), SMALL_QUEUE);
+        assert_eq!(packet_budget(2 << 30), 32 << 20);
+        assert_eq!(packet_budget(16 << 30), MAX_PENDING_BYTES);
+        let mut q = Backlog::new(60);
+        q.byte_limit = Some(MAX_PENDING_BYTES);
+        q.queue(MAX_PENDING_BYTES - 1);
+        assert!(!q.full(1));
+        assert!(q.full(2));
+        q.release(MAX_PENDING_BYTES - 1);
+        assert_eq!(q.byte_limit, None);
+        q.byte_limit = Some(SMALL_QUEUE);
+        q.queue(SMALL_QUEUE);
+        assert!(q.full(1));
+        q.release(SMALL_QUEUE);
+        // A single unusually large IDR still has to go through.
+        assert!(!q.full(MAX_PENDING_BYTES + 1));
+        q.queue(MAX_PENDING_BYTES + 1);
+        assert!(q.full(1));
+    }
 
     #[test]
     fn display_loss_does_not_block_ticks_or_reset_the_timeout() {

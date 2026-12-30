@@ -107,6 +107,40 @@ it('does not launch an old waveform scan during drag, buffering or after leaving
   expect(scan).toHaveBeenCalledTimes(1);
 });
 
+it('keeps the longer seek window on paused clips even with prioritized reads', () => {
+  vi.useFakeTimers();
+  const { video } = player();
+  video.pause();
+  const scan = vi.fn();
+  const stop = afterPlaybackSettles(video, scan, true);
+  vi.advanceTimersByTime(1199);
+  expect(scan).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(scan).toHaveBeenCalledTimes(1);
+  stop();
+});
+
+it('starts a prioritized waveform scan sooner only after playback settles', () => {
+  vi.useFakeTimers();
+  const { video, event, done } = player();
+  const scan = vi.fn();
+  const stop = afterPlaybackSettles(video, scan, true);
+  vi.advanceTimersByTime(400);
+  event('waiting');
+  vi.advanceTimersByTime(1500);
+  event('playing');
+  vi.advanceTimersByTime(300);
+  video.currentTime = 18;
+  event('seeking');
+  vi.advanceTimersByTime(1500);
+  done();
+  vi.advanceTimersByTime(449);
+  expect(scan).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(scan).toHaveBeenCalledTimes(1);
+  stop();
+});
+
 it('distinguishes buffering, seeks and decoder drops from later gaps in video timestamps', () => {
   vi.useFakeTimers();
   const { video, drop, event } = player();

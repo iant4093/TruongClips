@@ -120,6 +120,9 @@ impl Preview {
             },
             None => run(stems)?,
         };
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(MediaError::Cancelled);
+        }
         let bytes: Vec<_> = peaks.iter().flat_map(|v| v.to_le_bytes()).collect();
         (self.report)(peaks);
         self.ready = true;
@@ -174,10 +177,19 @@ pub fn editor_audio_cache(input: &Path, dir: &Path, duration_ms: i64) -> (Option
     let Ok(prefix) = cache_prefix(input, duration_ms) else {
         return (None, false);
     };
-    let peaks = Preview::cached(&dir.join(format!("{prefix}mix-v1.peaks")));
     let packed = input_path(dir, &prefix)
-        .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0));
-    (peaks, packed)
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0));
+    let peaks = Preview::cached(&dir.join(format!("{prefix}mix-v1.peaks")))
+        .or_else(|| Preview::cached(&packed.as_ref()?.with_extension("peaks")));
+    (peaks, packed.is_some())
+}
+
+fn remove_input(path: &Path) -> bool {
+    if fs::remove_file(path).is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(path.with_extension("peaks"));
+    true
 }
 
 fn clean_inputs(root: &Path, removing: Option<&str>) {
@@ -197,11 +209,13 @@ fn clean_inputs(root: &Path, removing: Option<&str>) {
         }
         if let Some(key) = removing {
             if name.starts_with(key) {
-                let _ = fs::remove_file(file.path());
+                remove_input(&file.path());
             }
         } else if let Ok(meta) = file.metadata() {
-            size = size.saturating_add(meta.len());
-            inputs.push((meta.modified().ok(), file.path(), meta.len()));
+            // Include space for the optional waveform before it exists.
+            let len = meta.len().saturating_add((4 * BARS) as u64);
+            size = size.saturating_add(len);
+            inputs.push((meta.modified().ok(), file.path(), len));
         }
     }
     if size > INPUT_BUDGET {
@@ -210,7 +224,7 @@ fn clean_inputs(root: &Path, removing: Option<&str>) {
             if size <= INPUT_BUDGET {
                 break;
             }
-            if fs::remove_file(path).is_ok() {
+            if remove_input(&path) {
                 size = size.saturating_sub(len);
             }
         }
@@ -225,26 +239,64 @@ pub fn discard_editor_input(dir: &Path) {
     }
 }
 
-pub fn cache_editor_input(temp: &Path, dir: &Path, video: &Path, duration_ms: i64) {
-    let Ok(prefix) = cache_prefix(video, duration_ms) else {
-        return;
-    };
-    let Some(target) = input_path(dir, &prefix) else {
-        return;
-    };
+/// Idle work on a bounded local cache only. Never fall back to reading
+/// the original recording here. Keep the warm peaks with their compact
+/// input so unopened clips do not accumulate mixer directories.
+#[derive(Debug)]
+pub struct CachedMix {
+    packed: PathBuf,
+}
+
+impl CachedMix {
+    pub fn prepare(&self, cancel: &AtomicBool) {
+        let Some(root) = self.packed.parent() else {
+            return;
+        };
+        let path = self.packed.with_extension("peaks");
+        if cancel.load(Ordering::Acquire)
+            || !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+            || !fs::symlink_metadata(&self.packed)
+                .is_ok_and(|m| m.is_file() && (1024..30 * 1024 * 1024).contains(&m.len()))
+            || Preview::cached(&path).is_some()
+        {
+            return;
+        }
+        let mut preview = Preview {
+            path,
+            samples: 0,
+            report: Arc::new(|_| {}),
+            ready: false,
+            scan: None,
+        };
+        let _ = preview.extract(&self.packed, &[], Some(cancel));
+        // A simultaneous deletion, mixer request or eviction wins.
+        if !self.packed.is_file() {
+            let _ = fs::remove_file(preview.path);
+        }
+    }
+}
+
+pub fn cache_editor_input(
+    temp: &Path,
+    dir: &Path,
+    video: &Path,
+    duration_ms: i64,
+) -> Option<CachedMix> {
+    let prefix = cache_prefix(video, duration_ms).ok()?;
+    let target = input_path(dir, &prefix)?;
     if temp.parent() != dir.parent() || duration_ms <= 0 {
-        return;
+        return None;
     }
     // The muxer stops the optional output at 32 MiB. Never consume
     // anything that could have hit that limit or a canceled write.
     if fs::symlink_metadata(temp)
         .is_ok_and(|m| m.is_file() && (1024..30 * 1024 * 1024).contains(&m.len()))
-        && fs::rename(temp, target).is_ok()
+        && fs::rename(temp, &target).is_ok()
     {
-        if let Some(root) = dir.parent() {
-            clean_inputs(root, None);
-        }
+        clean_inputs(dir.parent()?, None);
+        return Some(CachedMix { packed: target });
     }
+    None
 }
 
 pub fn prepare_editor_audio(
@@ -278,6 +330,17 @@ pub fn prepare_prioritized_audio(
         scan,
         ready: false,
     };
+    let packed =
+        input_path(dir, &prefix).filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
+    // A user opening the mixer now owns a regular cache entry. Move any
+    // prepared waveform into it before consuming the temporary tracks.
+    if let Some(input) = &packed {
+        let ready = input.with_extension("peaks");
+        if fs::symlink_metadata(&ready).is_ok_and(|m| m.is_file()) {
+            let _ = fs::create_dir_all(dir);
+            let _ = fs::rename(ready, &preview.path);
+        }
+    }
     if let Some(peaks) = Preview::cached(&preview.path) {
         (preview.report)(peaks);
         preview.ready = true;
@@ -288,8 +351,6 @@ pub fn prepare_prioritized_audio(
     }
     // Avoid reading the entire interleaved video from a slower drive
     // alongside playback. Old clips and evicted inputs use the original.
-    let packed =
-        input_path(dir, &prefix).filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
     if packed.is_some() {
         // The compact input finishes quickly. Paint the whole waveform
         // together instead of progressively rescaling it while it fills in.
@@ -306,7 +367,7 @@ pub fn prepare_prioritized_audio(
             let _ = preview.extract(path, &[], cancel);
         }
         if !cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            let _ = fs::remove_file(path);
+            remove_input(path);
             if result.is_err() {
                 preview.samples = duration_ms.clamp(0, 86_400_000) as usize * 4;
                 preview.scan = scan;

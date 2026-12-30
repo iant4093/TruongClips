@@ -218,6 +218,55 @@ fn slow_muxer_does_not_freeze_capture_and_broken_pipes_are_reported() -> Result<
     Ok(())
 }
 
+/// Exercises a stall longer than the native clock watchdog without recycling
+/// a still-owned GPU texture, skipping packet bytes or opening the desktop.
+#[test]
+#[ignore = "requires NVIDIA DX11 and NVENC. Generated pixels only"]
+fn delayed_output_preserves_capture_clock_and_packet_order() -> Result<()> {
+    use std::io::{self, Write};
+    use std::time::{Duration, Instant};
+    struct BlockedOutput {
+        packets: u64,
+    }
+    impl Write for BlockedOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.packets == 0 {
+                std::thread::sleep(Duration::from_millis(3300));
+            }
+            self.packets += 1;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let s = settings(640, 360, 0.2);
+    let gpu = gpu::Gpu::new(s, &phase::mask(s.width).unwrap())?;
+    let input = gpu.input()?;
+    gpu.upload(&input, &pattern(s.width, s.height), s.height);
+    gpu.bind(&input);
+    let pool = (0..stream::SLOTS)
+        .map(|_| gpu.output())
+        .collect::<Result<Vec<_>>>()?;
+    let mut dest = BlockedOutput { packets: 0 };
+    let stop = AtomicBool::default();
+    let mut acquired = 1;
+    let encoder = gpu.encoder()?;
+    let start = Instant::now();
+    stream::encode(&gpu, &pool, encoder, &stop, &mut dest, start, |_, _| {
+        if start.elapsed() >= Duration::from_secs(4) {
+            stop.store(true, Ordering::Release);
+            return Ok(false);
+        }
+        acquired += 1;
+        gpu.bind(&input);
+        Ok(true)
+    })?;
+    eprintln!("delayed output: {acquired} fresh, {} packets", dest.packets);
+    assert!(dest.packets >= 239 && acquired >= 228);
+    Ok(())
+}
+
 // Exercise a continuously changing image even on a locked or idle desktop.
 // No duplication, screen data, microphone or facecam. Copy a panning 16-bit
 // texture on the GPU and exercise the production clock, shader and encoder.

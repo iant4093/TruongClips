@@ -33,7 +33,7 @@ use truongclips_core::{
     GpuCapabilities, HealthSnapshot, IpcRequest, IpcResponse, LiveBufferInfo, MacPermissionStatus,
     MonitorSummary, NamingContext, NewClip, PlatformKind, RecorderState, IPC_PROTOCOL_VERSION,
 };
-use truongclips_media::{synthesize_chime_wav, ChimeKind};
+use truongclips_media::ChimeKind;
 
 const MAX_CONCURRENT_IPC_CONNS: usize = 16;
 const MAX_PENDING_BOOKMARKS: usize = 256;
@@ -764,7 +764,8 @@ impl DaemonState {
         if cfg!(test) {
             return;
         }
-        let wav = synthesize_chime_wav(kind);
+        let wav =
+            truongclips_media::audio_dsp::action_chime(kind, crate::audio_feed::output_active());
         // Notify the System Audio capture feed of this chime's exact duration (+140 ms buffer for
         // Windows WinMM / macOS afplay start/teardown) so if our process isn't natively excluded
         // at the OS mixer level, System Audio smoothly gates out TruongClips's own feedback sound.
@@ -913,6 +914,11 @@ impl DaemonState {
                 None
             } else {
                 self.wake_listener.as_ref().and_then(|w| w.test_status())
+            },
+            voice_test_level: if self.privacy_mode || self.sensitive_paused {
+                None
+            } else {
+                self.wake_listener.as_ref().and_then(|w| w.test_level())
             },
             saving_replay: SAVING_IN_FLIGHT.load(Ordering::Acquire) > 0,
             screen_permission_missing: {
@@ -4176,6 +4182,7 @@ async fn init_daemon_runtime(
         );
         retry_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut retry_task: Option<tokio::task::JoinHandle<()>> = None;
+        let mut preview_task: Option<tokio::task::JoinHandle<()>> = None;
         let mut interval = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_millis(500),
             Duration::from_secs(2),
@@ -4218,6 +4225,26 @@ async fn init_daemon_runtime(
                 }
                 _ = interval.tick() => {
                     run_watcher_cycle(&watcher_state,false).await;
+                    // Warm only the latest small audio cache, outside the save
+                    // and without ever scanning the user's recording here.
+                    if maintain_library && preview_task.as_ref().is_none_or(|t| t.is_finished()) {
+                        let guard = watcher_state.read().await;
+                        if !guard.shutting_down
+                            && !guard.pause_recovery.load(Ordering::Acquire)
+                            && guard.in_flight_jobs.load(Ordering::Acquire) == 0
+                            && SAVING_IN_FLIGHT.load(Ordering::Acquire) == 0
+                            && guard.session_finalizing.load(Ordering::Acquire) == 0
+                        {
+                            if let Some(mix) = EditorInput::next_preview() {
+                                let job = JobGuard::acquire(&guard.in_flight_jobs);
+                                let cancel = Arc::clone(&guard.pause_recovery);
+                                preview_task = Some(tokio::task::spawn_blocking(move || {
+                                    let _job = job;
+                                    mix.prepare(&cancel);
+                                }));
+                            }
+                        }
+                    }
                 }
                 // A fullscreen transition can invalidate DXGI twice within a
                 // second. Poll only the process handle, leaving disk scans and

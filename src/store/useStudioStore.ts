@@ -38,6 +38,7 @@ export interface ToastItem {
 
 interface StudioState {
   activeView: StudioView;
+  windowHidden: boolean;
   settingsTarget?: string;
   pendingReplayRequests: number;
   recordingBusy: boolean;
@@ -134,6 +135,7 @@ let macModalDismissed = false;
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeView: 'library',
+  windowHidden: false,
   shareClipId: null,
   shareMinimized: false,
   pendingReplayRequests: 0,
@@ -469,6 +471,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         daemon.status &&
         !daemon.status.game_in_foreground &&
         !get().recordingBusy &&
+        !get().windowHidden &&
         !document.hidden
       ) {
         deferredLibraryRefresh = false;
@@ -555,7 +558,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       get().pushToast('info', msg);
       await get().refreshDaemon();
       if (stopping) {
-        if (get().daemonStatus?.game_in_foreground || document.hidden)
+        if (get().daemonStatus?.game_in_foreground || get().windowHidden || document.hidden)
           deferredLibraryRefresh = true;
         else {
           deferredLibraryRefresh = false;

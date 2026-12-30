@@ -25,12 +25,16 @@ use updater::UpdaterAppState;
 /// Export completion, edits and update events still need to run in the tray.
 #[cfg(windows)]
 fn set_window_memory_target(window: &tauri::WebviewWindow, hidden: bool) {
+    use tauri::Emitter;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     };
     use windows_core::Interface;
 
+    // WebView2 can still report a visible document after a native tray hide.
+    // Reuse the actual window transitions, including restore, without polling.
+    let _ = window.emit("studio-window-hidden", hidden);
     let _ = window.with_webview(move |webview| {
         // SAFETY: Tauri invokes this closure on the owning UI thread. Query
         // the interface first so older WebView2 runtimes simply opt out.
@@ -526,11 +530,14 @@ pub fn run() {
                             });
                             return;
                         }
-                        let _ = win_handle.hide();
                         #[cfg(windows)]
-                        if !low_memory.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        if win_handle.hide().is_ok()
+                            && !low_memory.swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
                             set_window_memory_target(&win_handle, true);
                         }
+                        #[cfg(not(windows))]
+                        let _ = win_handle.hide();
                     }
                 }
             });

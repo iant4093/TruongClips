@@ -5,9 +5,13 @@
 //! while Whisper runs), and hands completed speech utterances to a background Whisper worker
 //! thread. Silence and steady room/fan noise cost almost nothing, and nothing leaves the computer.
 
+mod quiet;
+mod schedule;
+use quiet::QuietSpeech;
+use schedule::{Budget, CpuSample};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -42,19 +46,33 @@ const NOISE_WINDOW_FRAMES: usize = 200;
 const MAX_NOISE_FLOOR_RMS: f32 = 0.035;
 /// Minimum frames before trusting the adaptive noise floor (~300 ms).
 const NOISE_WARMUP_FRAMES: usize = 10;
-/// At most this many voice checks a minute, so nonstop talking or loud game audio can't saturate CPU.
-const MAX_CHECKS_PER_MINUTE: usize = 30;
 /// Keep only the newest few pending utterances so Whisper never falls seconds behind live speech.
 const MAX_QUEUED_UTTERANCES: usize = 3;
+// Coalesce a backlog only after waiting longer than a typical full recognition.
+const STALE_AFTER: Duration = Duration::from_millis(1_200);
 
 struct QueuedUtterance {
     samples: Vec<f32>,
     phrase_ended_at: Instant,
+    cpu_threads: usize,
+    queued_cpu: Option<CpuSample>,
+}
+
+/// Only break ties when we would already have to skip a check. A later
+/// keyboard burst shouldn't displace a recent command. Always prefer newer
+/// voiced speech. An isolated request never has to pass this extra check.
+fn prefer_pending_speech(pending: &QueuedUtterance, newer: &QueuedUtterance, now: Instant) -> bool {
+    now.saturating_duration_since(pending.phrase_ended_at) <= Duration::from_secs(4)
+        && !quiet::voiced(&newer.samples)
+        && quiet::voiced(&pending.samples)
 }
 
 struct UtteranceQueue {
     items: Mutex<VecDeque<QueuedUtterance>>,
     ready: Condvar,
+    waiting: AtomicBool,
+    superseded: Mutex<Option<Instant>>,
+    peak: AtomicU32,
 }
 
 impl UtteranceQueue {
@@ -62,13 +80,17 @@ impl UtteranceQueue {
         Self {
             items: Mutex::new(VecDeque::with_capacity(MAX_QUEUED_UTTERANCES)),
             ready: Condvar::new(),
+            waiting: AtomicBool::new(false),
+            superseded: Mutex::new(None),
+            peak: AtomicU32::new(0),
         }
     }
 
     fn push_latest(&self, utterance: QueuedUtterance) {
         if let Ok(mut q) = self.items.lock() {
-            while q.len() >= MAX_QUEUED_UTTERANCES {
+            if q.len() >= MAX_QUEUED_UTTERANCES {
                 q.pop_front();
+                self.skipped();
             }
             q.push_back(utterance);
             self.ready.notify_one();
@@ -91,7 +113,41 @@ impl UtteranceQueue {
         }
     }
 
+    fn catch_up(&self, at: Instant, now: Instant) -> Option<QueuedUtterance> {
+        if now.saturating_duration_since(at) < STALE_AFTER {
+            return None;
+        }
+        self.items.lock().ok()?.pop_front()
+    }
+
+    /// Keep the final utterance through a short budget delay. If more speech
+    /// arrives, prefer fresh audio over replaying a stale queue of commands.
+    fn newer_before(&self, wait: Duration, stop: &AtomicBool) -> Option<QueuedUtterance> {
+        let q = self.items.lock().ok()?;
+        let (mut q, _) = self
+            .ready
+            .wait_timeout_while(q, wait, |q| q.is_empty() && !stop.load(Ordering::Acquire))
+            .ok()?;
+        let newest = q.pop_back();
+        q.clear();
+        newest
+    }
+
+    fn skipped(&self) {
+        if let Ok(mut at) = self.superseded.lock() {
+            *at = Some(Instant::now());
+        }
+    }
+
+    fn recently_skipped(&self) -> bool {
+        self.superseded
+            .lock()
+            .is_ok_and(|at| at.is_some_and(|t| t.elapsed() < Duration::from_secs(6)))
+    }
+
     fn wake_all(&self) {
+        // Synchronize with the wait predicate on shutdown.
+        let _guard = self.items.lock();
         self.ready.notify_all();
     }
 }
@@ -102,6 +158,7 @@ impl UtteranceQueue {
 struct Probe {
     start: Option<Instant>,
     result: Option<String>,
+    peak_level: u8,
 }
 const PROBE_LEN: Duration = Duration::from_secs(12);
 impl Probe {
@@ -230,9 +287,11 @@ impl WakeListener {
         &self.rules.commands
     }
     pub fn test_mic(&self) {
-        *self.rules.probe.lock().unwrap_or_else(|e| e.into_inner()) = Probe {
+        let mut probe = self.rules.probe.lock().unwrap_or_else(|e| e.into_inner());
+        self.queue.peak.store(0, Ordering::Relaxed);
+        *probe = Probe {
             start: Some(Instant::now()),
-            result: None,
+            ..Probe::default()
         };
     }
     pub fn test_status(&self) -> Option<(u64, Option<String>)> {
@@ -242,12 +301,49 @@ impl WakeListener {
             probe.result = None;
             return None;
         }
+        if elapsed >= PROBE_LEN && probe.result.is_none() {
+            let level = probe.peak_level.max(self.take_level());
+            probe.result = Some(
+                if self.queue.waiting.load(Ordering::Relaxed) {
+                    "Voice is busy. Try again in a moment."
+                } else if level == 0 {
+                    "No input detected. Check the selected microphone."
+                } else if level < 40 {
+                    "Too quiet. Move closer to the microphone."
+                } else {
+                    "No words recognized. Try the phrase again."
+                }
+                .into(),
+            );
+        }
         Some((
             PROBE_LEN.saturating_sub(elapsed).as_millis() as u64,
             probe.result.clone(),
         ))
     }
+
+    fn take_level(&self) -> u8 {
+        let rms = f32::from_bits(self.queue.peak.swap(0, Ordering::Relaxed));
+        // -72 to -12 dBFS, peak of 30 ms RMS frames since the last poll.
+        ((20.0 * rms.log10() + 72.0) * (100.0 / 60.0)).clamp(0., 100.) as u8
+    }
+
+    pub fn test_level(&self) -> Option<u8> {
+        let mut probe = self.rules.probe.lock().ok()?;
+        if probe.start?.elapsed() >= PROBE_LEN {
+            return None;
+        }
+        let current = self.take_level();
+        probe.peak_level = probe.peak_level.max(current);
+        Some(current)
+    }
     pub fn status_note(&self) -> String {
+        if self.queue.recently_skipped() {
+            return "Voice was busy and skipped a phrase.".into();
+        }
+        if self.queue.waiting.load(Ordering::Relaxed) {
+            return "Voice is busy. Checking your phrase shortly.".into();
+        }
         self.status
             .lock()
             .map(|s| s.clone())
@@ -259,6 +355,7 @@ fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
     let mut down = Downsampler::default();
     let mut vad = Detector::default();
     let mut mono = Vec::with_capacity(RATE);
+    let mut cpu = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -267,7 +364,12 @@ fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
             Ok(stereo_48k) => {
                 mono.clear();
                 down.push(&stereo_48k, &mut mono);
-                for (samples, trailing_silence_frames) in vad.push_with_tail(&mono) {
+                let utterances = vad.push_with_tail(&mono);
+                if vad.peak > 0.0 {
+                    queue.peak.fetch_max(vad.peak.to_bits(), Ordering::Relaxed);
+                    vad.peak = 0.0;
+                }
+                for (samples, trailing_silence_frames) in utterances {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
@@ -281,11 +383,21 @@ fn run_vad(rx: &Receiver<Vec<f32>>, queue: &UtteranceQueue, stop: &AtomicBool) {
                     queue.push_latest(QueuedUtterance {
                         samples,
                         phrase_ended_at,
+                        cpu_threads: CpuSample::threads(cpu.take()),
+                        queued_cpu: CpuSample::read(),
                     });
+                }
+                if !vad.in_speech && !vad.quiet.active() {
+                    cpu = None;
+                } else if cpu.is_none() {
+                    cpu = CpuSample::read();
                 }
             }
             // No mic audio (muted, or not recording): forget any half-heard speech.
-            Err(RecvTimeoutError::Timeout) => vad.reset(),
+            Err(RecvTimeoutError::Timeout) => {
+                vad.reset();
+                cpu = None;
+            }
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
@@ -307,40 +419,92 @@ fn run_whisper(
     let mut last_save: Option<Instant> = None;
     let mut last_custom: Option<(usize, Instant)> = None;
     let mut failures = 0u32;
-    let mut recent_checks: VecDeque<Instant> = VecDeque::with_capacity(MAX_CHECKS_PER_MINUTE);
-
-    while let Some(utterance) = queue.pop_wait(stop) {
-        if stop.load(Ordering::Relaxed) {
+    let mut budget = Budget::new(started);
+    let mut deferred = None;
+    loop {
+        let Some(utterance) = deferred.take().or_else(|| queue.pop_wait(stop)) else {
+            return;
+        };
+        queue.waiting.store(false, Ordering::Relaxed);
+        if stop.load(Ordering::Acquire) {
             return;
         }
         let at = utterance.phrase_ended_at;
         let span = Duration::from_secs_f64(utterance.samples.len() as f64 / RATE as f64);
         let from = at.checked_sub(span).unwrap_or(at);
-        let testing = rules.probe.lock().is_ok_and(|p| p.overlaps(from, at));
+        let testing = {
+            let probe = rules.probe.lock().unwrap_or_else(|e| e.into_inner());
+            if probe.start.is_some_and(|s| at < s) {
+                continue;
+            }
+            probe.overlaps(from, at)
+        };
+        // Measure cooldown between spoken requests. A queued check or
+        // slow model must not extend the four-second duplicate guard.
+        let phrase_ms = at.saturating_duration_since(started).as_millis() as i64;
         // Keep the v1 shortcut that skips model launches entirely during cooldown
         // when no custom commands need to handle an immediate follow-up.
         let repeat =
             last_save.is_some_and(|t| at.saturating_duration_since(t) < Duration::from_secs(4));
         if !testing
-            && ((rules.matcher.empty() && guard.cooling_down(started.elapsed().as_millis() as i64))
+            && ((rules.matcher.empty() && guard.cooling_down(phrase_ms))
                 || (repeat && !rules.matcher.has_follow_up))
         {
             continue;
         }
         let now = Instant::now();
-        while recent_checks
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
-        {
-            recent_checks.pop_front();
-        }
-        if recent_checks.len() >= MAX_CHECKS_PER_MINUTE {
+        // Under sustained CPU pressure the model can fall behind even
+        // with budget left. Catch up before spending another slot,
+        // while preserving isolated requests and ordered custom actions.
+        let replacement = if !testing && rules.matcher.empty() {
+            queue.catch_up(at, now)
+        } else {
+            None
+        };
+        let newer = match replacement {
+            Some(next) => Some(next),
+            None => match budget.reserve(now, testing) {
+                Ok(()) => None,
+                Err(delay) => {
+                    queue.waiting.store(true, Ordering::Relaxed);
+                    let Some(next) = queue.newer_before(delay, stop) else {
+                        deferred = Some(utterance);
+                        continue;
+                    };
+                    Some(next)
+                }
+            },
+        };
+        if let Some(newer) = newer {
+            queue.skipped();
+            let same_session = !testing
+                && rules
+                    .probe
+                    .lock()
+                    .is_ok_and(|probe| probe.start.is_none_or(|s| at > s + PROBE_LEN));
+            deferred = Some(
+                if same_session && prefer_pending_speech(&utterance, &newer, Instant::now()) {
+                    utterance
+                } else {
+                    newer
+                },
+            );
             continue;
         }
-        recent_checks.push_back(now);
+        let threads =
+            if cfg!(windows) && now.saturating_duration_since(at) > Duration::from_millis(350) {
+                // If speech waited for a credit, the first CPU sample can
+                // be stale. Require headroom during the wait as well.
+                utterance
+                    .cpu_threads
+                    .min(CpuSample::threads(utterance.queued_cpu))
+            } else {
+                utterance.cpu_threads
+            };
 
         match transcribe_wake_snippet(
             &utterance.samples,
+            threads,
             model,
             work_dir,
             Some(phrase),
@@ -367,7 +531,7 @@ fn run_whisper(
                     continue;
                 }
                 let action = if rules.matcher.empty() {
-                    if !guard.check_utterance(&text, started.elapsed().as_millis() as i64) {
+                    if !guard.check_utterance(&text, phrase_ms) {
                         continue;
                     }
                     HotkeyAction::VoiceSaveReplay {
@@ -447,10 +611,10 @@ impl Downsampler {
     }
 }
 
-/// Finds stretches of speech by loudness against a continuous 20th-percentile ambient room noise
+/// Finds stretches of speech by loudness against a continuous 15th-percentile ambient room noise
 /// estimate (minimum-statistics VAD), with DC-offset removal and hysteresis.
 ///
-/// Unlike a simple idle-only smoother, tracking the 20th percentile across the last 3 seconds
+/// Unlike a simple idle-only smoother, tracking the 15th percentile across the last 6 seconds
 /// adapts automatically to steady room noise (PC fans, AC, quiet background music at -45..-30 dB)
 /// without ever getting stuck permanently in `in_speech`.
 struct Detector {
@@ -464,6 +628,9 @@ struct Detector {
     silent_run: usize,
     loud_run: usize,
     noise_floor: f32,
+    room_floor: f32,
+    peak: f32,
+    quiet: QuietSpeech,
 }
 
 impl Default for Detector {
@@ -479,6 +646,9 @@ impl Default for Detector {
             silent_run: 0,
             loud_run: 0,
             noise_floor: 0.002,
+            room_floor: 0.,
+            peak: 0.,
+            quiet: QuietSpeech::default(),
         }
     }
 }
@@ -487,8 +657,11 @@ impl Detector {
     fn reset(&mut self) {
         // A muted microphone may time out repeatedly. Keep scratch storage.
         self.frame.clear();
+        self.peak = 0.;
+        self.quiet.reset();
         self.history.clear();
         self.rms_window.clear();
+        self.room_floor = 0.;
         self.utterance.clear();
         self.in_speech = false;
         self.speech_frames = 0;
@@ -553,10 +726,15 @@ impl Detector {
             / frame.len() as f32)
             .sqrt();
 
+        self.peak = self.peak.max(rms);
         self.update_noise_floor(rms);
 
-        let enter_thresh = (self.noise_floor * 2.4).max(MIN_SPEECH_RMS);
-        let exit_thresh = (self.noise_floor * 1.5).max(MIN_SPEECH_RMS * 0.65);
+        if rms < self.room_floor * 0.6 {
+            self.room_floor = 0.;
+        }
+        let floor = self.noise_floor.max(self.room_floor);
+        let enter_thresh = (floor * 2.4).max(MIN_SPEECH_RMS);
+        let exit_thresh = (floor * 1.5).max(MIN_SPEECH_RMS * 0.65);
 
         if !self.in_speech {
             self.history.extend(frame.iter().copied());
@@ -577,7 +755,11 @@ impl Detector {
                 self.in_speech = true;
                 self.speech_frames = self.loud_run;
                 self.silent_run = 0;
+                self.quiet.reset();
                 self.utterance.extend(self.history.drain(..));
+            } else if let Some(samples) = self.quiet.push(frame, rms, floor, &self.history) {
+                self.history.clear();
+                return Some((samples, END_SILENCE_FRAMES));
             }
             return None;
         }
@@ -592,10 +774,21 @@ impl Detector {
 
         let frames = self.utterance.len() / FRAME;
         let hit_max = frames >= MAX_UTTERANCE_FRAMES;
+        if !hit_max
+            && self.silent_run == 0
+            && frames.is_multiple_of(3)
+            && rms < 0.012
+            && self.speech_frames >= MIN_SPEECH_FRAMES
+        {
+            if let Some(level) = quiet::returned_to_room(&self.utterance) {
+                self.room_floor = level;
+                self.silent_run = END_SILENCE_FRAMES;
+            }
+        }
         if self.silent_run >= END_SILENCE_FRAMES || hit_max {
             let enough = self.speech_frames >= MIN_SPEECH_FRAMES;
             let trailing_silence = self.silent_run;
-            let utterance = std::mem::take(&mut self.utterance);
+            let mut utterance = std::mem::take(&mut self.utterance);
             self.in_speech = false;
             self.loud_run = 0;
             self.speech_frames = 0;
@@ -606,6 +799,20 @@ impl Detector {
                 let tail_start = utterance.len() - SPLIT_OVERLAP_FRAMES * FRAME;
                 self.history.clear();
                 self.history.extend(utterance[tail_start..].iter().copied());
+            }
+            // A quiet first syllable can enter the normal path on the last
+            // word and then miss its minimum. Use the same strict voicing
+            // check on the pre-roll, never promote a loud transient.
+            if !enough
+                && !hit_max
+                && self.noise_floor * 2.4 < MIN_SPEECH_RMS
+                && utterance.iter().all(|v| v.abs() < 0.04)
+                && quiet::voiced(&utterance)
+            {
+                for v in &mut utterance {
+                    *v *= 3.;
+                }
+                return Some((utterance, trailing_silence));
             }
             return enough.then_some((utterance, trailing_silence));
         }
@@ -618,6 +825,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_keyboard_burst_does_not_displace_fresh_speech_at_the_limit() {
+        let at = Instant::now();
+        let mut voice = tone(10, 0.09);
+        voice.extend(tone(8, 0.05));
+        let packet = |samples| QueuedUtterance {
+            samples,
+            phrase_ended_at: at,
+            cpu_threads: 1,
+            queued_cpu: None,
+        };
+        let speech = packet(voice);
+        let mut burst = vec![0.; FRAME * 12];
+        for i in (0..burst.len()).step_by(FRAME * 2) {
+            burst[i] = 0.2;
+        }
+        let keys = packet(burst);
+        assert!(prefer_pending_speech(&speech, &keys, at));
+        assert!(!prefer_pending_speech(&speech, &speech, at));
+        assert!(!prefer_pending_speech(&keys, &speech, at));
+        assert!(!prefer_pending_speech(&keys, &keys, at));
+        assert!(!prefer_pending_speech(
+            &speech,
+            &keys,
+            at + Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn model_pressure_only_replaces_stale_work_with_a_pending_request() {
+        let queue = UtteranceQueue::new();
+        let at = Instant::now();
+        let late = at + STALE_AFTER;
+        assert!(queue.catch_up(at, late).is_none());
+        queue.push_latest(QueuedUtterance {
+            samples: vec![1.],
+            phrase_ended_at: late,
+            cpu_threads: 1,
+            queued_cpu: None,
+        });
+        assert!(queue
+            .catch_up(at, at + Duration::from_millis(400))
+            .is_none());
+        assert_eq!(queue.catch_up(at, late).unwrap().phrase_ended_at, late);
+        assert!(queue.catch_up(at, late).is_none());
+    }
+
+    #[test]
+    fn budget_wait_keeps_the_final_phrase_and_stops_on_shutdown() {
+        let queue = UtteranceQueue::new();
+        let stop = AtomicBool::new(false);
+        let time = Instant::now();
+        for i in 0..=MAX_QUEUED_UTTERANCES {
+            queue.push_latest(QueuedUtterance {
+                samples: vec![i as f32],
+                phrase_ended_at: time,
+                cpu_threads: 1,
+                queued_cpu: None,
+            });
+        }
+        assert!(queue.recently_skipped());
+        let newest = queue.newer_before(Duration::ZERO, &stop).unwrap();
+        assert_eq!(newest.samples, [MAX_QUEUED_UTTERANCES as f32]);
+        assert_eq!(newest.phrase_ended_at, time);
+        assert!(queue.newer_before(Duration::ZERO, &stop).is_none());
+        stop.store(true, Ordering::Release);
+        assert!(queue.newer_before(Duration::from_secs(15), &stop).is_none());
+        assert!(queue.pop_wait(&stop).is_none());
+    }
+
+    #[test]
     fn test_mode_catches_the_end_of_a_phrase_and_queued_audio() {
         let now = Instant::now();
         let rules = ListenerRules {
@@ -625,7 +902,7 @@ mod tests {
             matcher: Matcher::new("clip that", &[]),
             probe: Mutex::new(Probe {
                 start: Some(now),
-                result: None,
+                ..Probe::default()
             }),
         };
         let one = Duration::from_secs(1);
@@ -668,6 +945,45 @@ mod tests {
         let prefix = (PRE_ROLL_FRAMES - 2) * FRAME;
         assert_eq!(&got[0][..prefix], &quiet[quiet.len() - prefix..]);
         assert_eq!(&got[0][prefix..prefix + speech.len()], &speech);
+    }
+
+    #[test]
+    fn quiet_speech_is_detected_without_changing_the_input_or_double_firing() {
+        let mut detector = Detector::default();
+        assert!(detector.push(&tone(40, 0.)).is_empty());
+        let mut speech = tone(6, 0.0028);
+        speech.extend(tone(6, 0.0048));
+        speech.extend(tone(18, 0.));
+        let unchanged = speech.clone();
+        let found = detector.push_with_tail(&speech);
+        assert_eq!(speech, unchanged);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, END_SILENCE_FRAMES);
+        assert!(found[0].0.iter().any(|x| x.abs() > 0.01));
+        assert!(detector.push(&tone(25, 0.)).is_empty());
+    }
+
+    #[test]
+    fn a_new_steady_fan_after_silence_does_not_hold_or_retrigger_a_command() {
+        let mut d = Detector::default();
+        assert!(d.push(&tone(220, 0.)).is_empty());
+        let mut seed = 23u32;
+        let mut fan = |frames: usize| {
+            (0..FRAME * frames)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed as i32 as f32 / i32::MAX as f32) * 0.009
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(d.push(&fan(30)).is_empty());
+        assert!(d.push(&tone(10, 0.09)).is_empty());
+        assert!(d.push(&tone(10, 0.04)).is_empty());
+        assert_eq!(d.push(&fan(20)).len(), 1);
+        assert!(d.push(&fan(90)).is_empty());
+        assert!(d.push(&tone(25, 0.)).is_empty());
+        assert!(d.push(&tone(10, 0.007)).is_empty());
+        assert_eq!(d.push(&tone(15, 0.)).len(), 1);
     }
 
     #[test]

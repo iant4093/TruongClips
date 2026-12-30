@@ -2,6 +2,7 @@ import { SaveActivity } from './components/SaveCards';
 import { QuickShareHost } from './components/QuickShare';
 import React, { useEffect } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
 import {
   Download,
@@ -165,12 +166,15 @@ export const App: React.FC = () => {
     let timerId = 0;
     let offlinePolls = 0;
     let autoRecoverAttempts = 0;
-    const intervalMs = 1000;
-
     const scheduleNext = () => {
+      // Reuse the non-overlapping poll for the input meter. Never increase
+      // the background rate when the window is hidden or the test ends.
+      const { activeView, daemonStatus, windowHidden } = useStudioStore.getState();
+      const measuring = activeView === 'settings' && (daemonStatus?.voice_test?.[0] ?? 0) > 0;
+      const intervalMs = measuring && !windowHidden && !document.hidden ? 250 : 1000;
       timerId = window.setTimeout(() => {
         if (cancelled) return;
-        if (document.hidden) {
+        if (document.hidden || useStudioStore.getState().windowHidden) {
           scheduleNext();
           return;
         }
@@ -208,8 +212,19 @@ export const App: React.FC = () => {
   // and clear visit-only New badges once hidden if all new clips were already seen.
   useEffect(() => {
     let lastFocusRefresh = Date.now();
+    let nativeHidden = false;
+    let observed = false;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
     const onFocus = () => {
       if (document.hidden) return;
+      observed = true;
+      nativeHidden = false;
+      if (useStudioStore.getState().windowHidden) {
+        onVisibilityChange();
+        return;
+      }
       if (useStudioStore.getState().appInfo?.platform === 'mac_os') {
         void refreshMacPermissions();
       }
@@ -218,7 +233,10 @@ export const App: React.FC = () => {
       void refreshLibrary();
     };
     const onVisibilityChange = () => {
-      if (document.hidden) {
+      const windowHidden = nativeHidden || document.hidden;
+      if (useStudioStore.getState().windowHidden === windowHidden) return;
+      useStudioStore.setState({ windowHidden });
+      if (windowHidden) {
         // Minimized or hidden to tray. Losing focus on a second monitor
         // keeps playback running. The player also pauses its synced stems.
         document.querySelectorAll<HTMLMediaElement>('video,audio').forEach((media) => {
@@ -236,11 +254,34 @@ export const App: React.FC = () => {
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    onVisibilityChange();
+    if (isWin) {
+      // A tray start can precede the listener. Read the native state once
+      // after subscribing and ignore the snapshot if a newer event won.
+      void listen<boolean>('studio-window-hidden', ({ payload }) => {
+        if (!active) return;
+        observed = true;
+        nativeHidden = payload;
+        onVisibilityChange();
+      })
+        .then(async (off) => {
+          if (!active) return off();
+          unlisten = off;
+          const win = getCurrentWindow();
+          const [visible, minimized] = await Promise.all([win.isVisible(), win.isMinimized()]);
+          if (!active || observed) return;
+          nativeHidden = visible === false || minimized === true;
+          onVisibilityChange();
+        })
+        .catch(() => {}); // Browser visibility and focus events remain available.
+    }
     return () => {
+      active = false;
+      unlisten?.();
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [refreshDaemon, refreshLibrary, refreshMacPermissions, syncHighlightedNewClips]);
+  }, [isWin, refreshDaemon, refreshLibrary, refreshMacPermissions, syncHighlightedNewClips]);
 
   // React immediately when the corner post-clip toast requests opening a clip or when background
   // saves finish while the main window is open.
@@ -259,7 +300,7 @@ export const App: React.FC = () => {
       else unlisteners.push(fn);
     });
     void listen<[number, number] | null>('clips-updated', ({ payload }) => {
-      if (!active || document.hidden) return;
+      if (!active || document.hidden || useStudioStore.getState().windowHidden) return;
       const status = useStudioStore.getState().daemonStatus;
       if (!payload || !status) {
         // Edits from other windows carry no save counter.

@@ -6,6 +6,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
   emit: vi.fn().mockResolvedValue(undefined),
 }));
+import { listen } from '@tauri-apps/api/event';
 import App from '../src/App';
 import { mockCommands, resetTauriMock } from './tauriMock';
 import { mockConvertFileSrc } from '@tauri-apps/api/mocks';
@@ -41,6 +42,7 @@ describe('TruongClips Studio Shell', () => {
     window.localStorage.removeItem('truongclips.clips.seen.v1');
     useStudioStore.setState({
       activeView: 'library',
+      windowHidden: false,
       libraryScope: 'all',
       selectedClipId: null,
       appInfo: null,
@@ -153,6 +155,113 @@ describe('TruongClips Studio Shell', () => {
       thumbnail.mockRestore();
       view.unmount();
     }
+  });
+
+  describe('Windows tray visibility', () => {
+    function mountWindow(visible: boolean | Promise<boolean>, withClip = false) {
+      const previous = useStudioStore.getState();
+      const refreshDaemon = vi.fn().mockResolvedValue(undefined);
+      const refreshLibrary = vi.fn().mockResolvedValue(undefined);
+      useStudioStore.setState({
+        appInfo: { platform: 'windows' } as NonNullable<typeof previous.appInfo>,
+        daemonConnected: true,
+        refreshDaemon,
+        refreshLibrary,
+        clips: withClip ? [{ ...sampleClip, id: 'tray-preview' }] : [],
+      });
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      mockConvertFileSrc('windows');
+      vi.mocked(listen).mockClear();
+      mockCommands({
+        'plugin:window|is_visible': () => visible,
+        'plugin:window|is_minimized': () => false,
+        'plugin:window|is_maximized': () => false,
+        'plugin:window|is_fullscreen': () => false,
+      });
+      const view = render(<App />);
+      const send = (event: string, payload: unknown) => {
+        const callback = vi.mocked(listen).mock.calls.find(([name]) => name === event)?.[1];
+        if (!callback) throw new Error(`Missing listener for ${event}`);
+        act(() => callback({ id: 1, event, payload }));
+      };
+      const dispose = async () => {
+        view.unmount();
+        hidden.mockRestore();
+        useStudioStore.setState(previous);
+        vi.useRealTimers();
+        await resetTauriMock();
+      };
+      return { view, send, dispose, refreshDaemon, refreshLibrary };
+    }
+
+    it('pauses media and defers library work when the tray hides a visible WebView', async () => {
+      const thumbnail = vi.spyOn(api, 'clipThumbnail').mockResolvedValue('tray.jpg');
+      const { view, send, dispose, refreshDaemon, refreshLibrary } = mountWindow(true, true);
+      const poster = () => view.container.querySelector('img[src*="tray.jpg"]');
+      const video = document.createElement('video');
+      Object.defineProperty(video, 'paused', { value: false });
+      const pause = vi.spyOn(video, 'pause').mockImplementation(() => {});
+      document.body.append(video);
+      try {
+        await waitFor(() => expect(poster()).toBeInTheDocument());
+        fireEvent.blur(window);
+        expect(pause).not.toHaveBeenCalled();
+        send('studio-window-hidden', true);
+        fireEvent(document, new Event('visibilitychange'));
+        send('clips-updated', null);
+        expect(poster()).toBeNull();
+        expect(pause).toHaveBeenCalledOnce();
+        expect(refreshLibrary).not.toHaveBeenCalled();
+        send('studio-window-hidden', false);
+        fireEvent.focus(window);
+        expect(refreshLibrary).toHaveBeenCalledOnce();
+        expect(refreshDaemon).toHaveBeenCalledOnce();
+        expect(poster()).toBeInTheDocument();
+        expect(thumbnail).toHaveBeenCalledOnce();
+      } finally {
+        video.remove();
+        thumbnail.mockRestore();
+        await dispose();
+      }
+    });
+
+    it('defers polling at login until the hidden window is reopened', async () => {
+      vi.useFakeTimers();
+      const { dispose, refreshDaemon, refreshLibrary } = mountWindow(false);
+      try {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2500);
+        });
+        expect(useStudioStore.getState().windowHidden).toBe(true);
+        expect(refreshDaemon).not.toHaveBeenCalled();
+        fireEvent.focus(window);
+        expect(refreshDaemon).toHaveBeenCalledOnce();
+        expect(refreshLibrary).toHaveBeenCalledOnce();
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+        expect(refreshDaemon).toHaveBeenCalledTimes(2);
+      } finally {
+        await dispose();
+      }
+    });
+
+    it('keeps the latest window event when the startup visibility check is slow', async () => {
+      let resolve!: (visible: boolean) => void;
+      const { send, dispose } = mountWindow(
+        new Promise<boolean>((done) => {
+          resolve = done;
+        }),
+      );
+      try {
+        await act(async () => {});
+        send('studio-window-hidden', false);
+        await act(async () => resolve(false));
+        expect(useStudioStore.getState().windowHidden).toBe(false);
+      } finally {
+        await dispose();
+      }
+    });
   });
 
   it('cancels just the Discord copy and allows retry even during a library refresh', async () => {

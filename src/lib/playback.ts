@@ -70,18 +70,28 @@ export function useClipMedia(
 
 // Wait only for scans that would read the original interleaved recording.
 // A packed audio sidecar, cached waveform or explicit mix takes priority.
-export function afterPlaybackSettles(video: HTMLVideoElement, start: () => void) {
+export function afterPlaybackSettles(
+  video: HTMLVideoElement,
+  start: () => void,
+  prioritized = false,
+) {
+  // The local stream reader gives moving playback priority. A paused
+  // editor often opens directly into a jump. Keep its longer head start
+  // and the same protection on the asset fallback.
   let timer = 0;
   const stop = () => window.clearTimeout(timer);
   const schedule = () => {
     stop();
     if (video.seeking || video.dataset.scrubbing || (!video.paused && video.readyState < 3)) return;
-    timer = window.setTimeout(() => {
-      if (video.seeking || video.dataset.scrubbing || (!video.paused && video.readyState < 3))
-        return;
-      dispose();
-      start();
-    }, 1200);
+    timer = window.setTimeout(
+      () => {
+        if (video.seeking || video.dataset.scrubbing || (!video.paused && video.readyState < 3))
+          return;
+        dispose();
+        start();
+      },
+      prioritized && !video.paused && video.readyState >= 3 ? 450 : 1200,
+    );
   };
   const events = ['loadeddata', 'canplay', 'playing', 'pause', 'seeked', 'scrubend', 'error'];
   const blocks = ['waiting', 'seeking', 'scrubstart'];

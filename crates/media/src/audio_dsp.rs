@@ -122,6 +122,21 @@ pub enum ChimeKind {
 /// notes, gentle raised-cosine attack, natural exponential decay, and zero-padded tails so
 /// playback never pops or startles over headphones.
 pub fn synthesize_chime_wav(kind: ChimeKind) -> Vec<u8> {
+    chime_wav(kind, 0.160)
+}
+
+/// A playing game usually keeps the output device awake. Keep enough
+/// lead for the system loopback gate to finish its 15 ms fade before the
+/// first transient. Preserve the full wake-up carrier after silence.
+pub fn action_chime(kind: ChimeKind, output_active: bool) -> Vec<u8> {
+    if output_active && kind == ChimeKind::ReplayAccepted {
+        chime_wav(kind, 0.030)
+    } else {
+        synthesize_chime_wav(kind)
+    }
+}
+
+fn chime_wav(kind: ChimeKind, lead_secs: f32) -> Vec<u8> {
     let sample_rate = 44_100u32;
 
     // Each note is `(start_secs, freq_hz, dur_secs, decay_rate, harmonic_warmth, gain)`.
@@ -176,9 +191,6 @@ pub fn synthesize_chime_wav(kind: ChimeKind) -> Vec<u8> {
         ],
     };
 
-    // 160 ms wake-up lead prevents idle Windows WinMM / USB / Bluetooth / HDMI audio endpoints
-    // from swallowing the first note when the app triggers a chime in the background after silence.
-    let lead_secs = 0.160f32;
     let tail_secs = 0.040f32;
     let total_secs = notes
         .iter()
@@ -299,6 +311,30 @@ mod tests {
         assert!(!det.feed(&dc_bias, 3000));
         assert!(det.feed(&dc_bias, 2500));
         assert!(!det.feed(&[0.2, -0.2, 0.15], 100));
+    }
+
+    #[test]
+    fn only_a_replay_over_active_output_shortens_the_wake_carrier() {
+        fn onset(wav: &[u8]) -> usize {
+            wav[44..]
+                .chunks_exact(2)
+                .position(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs() > 65)
+                .unwrap()
+        }
+        let idle = action_chime(ChimeKind::ReplayAccepted, false);
+        let live = action_chime(ChimeKind::ReplayAccepted, true);
+        let (a, b) = (onset(&idle), onset(&live));
+        assert!((7000..7200).contains(&a));
+        assert!((1323..1450).contains(&b));
+        // Same first note, including level and attack.
+        assert_eq!(
+            &idle[44 + a * 2..44 + a * 2 + 6000],
+            &live[44 + b * 2..44 + b * 2 + 6000]
+        );
+        assert_eq!(
+            action_chime(ChimeKind::Warning, true),
+            synthesize_chime_wav(ChimeKind::Warning)
+        );
     }
 
     #[test]

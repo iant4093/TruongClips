@@ -142,6 +142,8 @@ export function CommandSettings({
   };
   const testStatus = daemonStatus?.voice_test;
   const testing = (testStatus?.[0] ?? 0) > 0;
+  const level =
+    testing && !daemonStatus?.privacy_mode_active ? daemonStatus?.voice_test_level : null;
   const conflict = useMemo(() => commandConflict(draft), [draft]);
   const micUnavailable = !draft.ai.wake_word_enabled
     ? 'Enable voice activation to test the microphone.'
@@ -495,7 +497,26 @@ export function CommandSettings({
                 : micUnavailable || 'Pauses voice commands for 12 seconds. No clips are saved.'}
           </span>
         </div>
-        {testStatus?.[1] && <div role="status">{testStatus[1]}</div>}
+        {level != null && (
+          <div className="mic-test">
+            <div
+              role="meter"
+              aria-label="Microphone input"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={level}
+              className="mic-level"
+            >
+              <span style={{ transform: `scaleX(${level / 100})` }} />
+            </div>
+            <span className="muted">
+              {level === 0 ? 'No input' : level < 40 ? 'Low input' : 'Mic active'}
+            </span>
+          </div>
+        )}
+        {!daemonStatus?.privacy_mode_active && testStatus?.[1] && (
+          <div role="status">{testStatus[1]}</div>
+        )}
       </div>
     </section>
   );

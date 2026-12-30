@@ -421,12 +421,7 @@ export const LibraryView: React.FC = React.memo(function LibraryView() {
   };
   const unseenSet = useMemo(() => new Set(unseenClipIds), [unseenClipIds]);
   const highlightedNewSet = useMemo(() => new Set(highlightedNewClipIds), [highlightedNewClipIds]);
-  const [windowVisible, setWindowVisible] = useState(() => !document.hidden);
-  useEffect(() => {
-    const onVis = () => setWindowVisible(!document.hidden);
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
+  const windowVisible = useStudioStore((s) => !s.windowHidden) && !document.hidden;
   const handleMarkClipSeen = React.useCallback(
     (id: string) => {
       markClipsSeen([id]);

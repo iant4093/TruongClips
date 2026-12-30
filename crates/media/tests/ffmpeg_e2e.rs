@@ -108,6 +108,80 @@ fn waveform_first_paint_and_reopen() {
 }
 
 #[test]
+fn idle_waveform_reads_only_the_packed_mix_and_retains_tracks_for_editing() {
+    use std::sync::atomic::AtomicBool;
+    use truongclips_media::ffmpeg::{cache_editor_input, discard_editor_input, editor_audio_cache};
+    if locate_binary("ffmpeg").is_none() {
+        return;
+    }
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("audio_stems");
+    fs::create_dir(&root).unwrap();
+    let input = root.join("mux-qa.mp4");
+    // No playable video is available. Only the compact audio can supply peaks.
+    let video = tmp.path().join("game.mp4");
+    fs::write(&video, b"test revision").unwrap();
+    run_ffmpeg(
+        &[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2:r=48000",
+            "-map",
+            "0:a",
+            "-map",
+            "0:a",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ]
+        .map(str::to_owned),
+    )
+    .unwrap();
+    let expected = extract_waveform_peaks(&input, 0, 480).unwrap();
+    let other = root.join("mux-other.mp4");
+    fs::copy(&input, &other).unwrap();
+    let target = root.join("game");
+    let pending = cache_editor_input(&input, &target, &video, 2000).unwrap();
+    pending.prepare(&AtomicBool::new(true));
+    assert_eq!(editor_audio_cache(&video, &target, 2000), (None, true));
+    pending.prepare(&AtomicBool::new(false));
+    assert_eq!(
+        editor_audio_cache(&video, &target, 2000),
+        (Some(expected.clone()), true)
+    );
+    assert_eq!(editor_audio_cache(&video, &target, 2200), (None, false));
+    assert!(!target.exists(), "idle work must not grow the mixer cache");
+    discard_editor_input(&target);
+    pending.prepare(&AtomicBool::new(false));
+    assert!(!target.exists());
+    let remaining: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(remaining, std::slice::from_ref(&other));
+
+    // Consuming the temporary tracks promotes their waveform to the
+    // regular editor cache, avoiding a second read on the next open.
+    let mix = cache_editor_input(&other, &target, &video, 2000).unwrap();
+    mix.prepare(&AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tracks =
+        truongclips_media::prepare_editor_audio(&video, &[], &target, 2000, None, move |peaks| {
+            tx.send(peaks).unwrap()
+        })
+        .unwrap();
+    assert!(tracks.is_empty());
+    assert_eq!(rx.into_iter().collect::<Vec<_>>(), vec![expected.clone()]);
+    assert_eq!(
+        editor_audio_cache(&video, &target, 2000),
+        (Some(expected), false)
+    );
+}
+
+#[test]
 fn audio_only_cache_requires_the_same_origin_as_the_primary_mp4() {
     if locate_binary("ffmpeg").is_none() || locate_binary("ffprobe").is_none() {
         return;

@@ -250,10 +250,121 @@ struct Rule {
     action: Action,
 }
 
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+/// Word boundaries for conversational replay requests. Keep apostrophes and
+/// intra-word hyphens intact so "clip that's" and "un-clip that" cannot match.
+pub fn wake_words(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = input.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                current.push(lc);
+            }
+        } else if is_combining_mark(ch) && !current.is_empty() {
+            current.push(ch);
+        } else if matches!(ch, '\'' | '\u{2019}' | '-')
+            && !current.is_empty()
+            && chars
+                .get(idx + 1)
+                .is_some_and(|next| next.is_alphanumeric())
+        {
+            current.push(if ch == '\u{2019}' { '\'' } else { ch });
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Only the default replay phrase can appear inside conversation. Keep the
+/// preview, microphone test and live listener on the same interpretation.
+/// Explicit custom commands still require a whole-utterance match.
+pub fn replay_requested(input: &str, phrase: &[String]) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    let tokens = wake_words(input);
+    // With the default prompt Whisper sometimes joins a leading "Hey"
+    // to "Clip". Accept only this complete request, never similar verbs
+    // ("click") or an approximation of a user's custom command.
+    if phrase == ["clip", "that"] && tokens == ["heyclip", "that"] {
+        return true;
+    }
+    tokens
+        .windows(phrase.len())
+        .enumerate()
+        .any(|(i, candidate)| {
+            if candidate != phrase {
+                return false;
+            }
+            let before = &tokens[..i];
+            let mut prior = before.iter().rev().map(String::as_str);
+            let last = prior.next();
+            let prev = prior.next();
+            // Statements and questions about an action aren't requests. Leave
+            // "could you clip that for me" and ordinary exclamations alone.
+            if matches!(
+                (last, prev),
+                (Some("i"), _)
+                    | (Some("you"), Some("did" | "didn't"))
+                    | (Some("to"), Some("forgot" | "forget"))
+            ) || (last == Some("to")
+                && prev == Some("going")
+                && matches!(
+                    prior.next(),
+                    Some("you" | "he" | "she" | "they" | "we" | "i")
+                ))
+            {
+                return false;
+            }
+            if matches!(
+                (last, prev),
+                (Some("will" | "can" | "would" | "should"), Some("i"))
+            ) {
+                return false;
+            }
+            let context =
+                before.iter().rev().map(String::as_str).find(|w| {
+                    !matches!(*w, "ever" | "please" | "just" | "you" | "actually" | "to")
+                });
+            !context.is_some_and(|w| {
+                w.ends_with("n't")
+                    || matches!(
+                        w,
+                        "not"
+                            | "never"
+                            | "dont"
+                            | "didnt"
+                            | "wont"
+                            | "cannot"
+                            | "cant"
+                            | "shouldnt"
+                            | "wouldnt"
+                    )
+            })
+        })
+}
+
 #[derive(Clone, Default)]
 pub struct Matcher {
     rules: Vec<Rule>,
     default: Vec<String>,
+    replay: Vec<String>,
     pub can_undo: bool,
     pub has_follow_up: bool,
 }
@@ -262,6 +373,7 @@ impl Matcher {
     pub fn new(phrase: &str, commands: &[Command]) -> Self {
         let mut m = Self {
             default: words(phrase),
+            replay: wake_words(phrase),
             ..Self::default()
         };
         for (index, command) in commands.iter().enumerate().filter(|(_, c)| c.enabled) {
@@ -347,11 +459,7 @@ impl Matcher {
         {
             return None;
         }
-        found.or_else(|| {
-            (!self.default.is_empty()
-                && input.windows(self.default.len()).any(|w| w == self.default))
-            .then_some(Matched::DefaultReplay)
-        })
+        found.or_else(|| replay_requested(text, &self.replay).then_some(Matched::DefaultReplay))
     }
 }
 
@@ -387,6 +495,47 @@ mod tests {
         cmd.phrases = vec!["Delete that".into(), "Scratch that".into()];
         Matcher::new("Clip that", &[recent, cmd])
     }
+    #[test]
+    fn conversational_replays_exclude_negatives_and_reports() {
+        for m in [matcher(), Matcher::new("Clip that", &[])] {
+            for text in [
+                "Don't clip that",
+                "I said don’t ever clip that!",
+                "Do not clip that",
+                "Did you clip that?",
+                "Are you going to clip that?",
+                "I clip that",
+                "I can't clip that",
+                "I didn't clip that",
+                "Never clip that",
+                "un-clip that",
+                "Don't heyclip that",
+                "Heyclick that",
+                "Theyclip that",
+                "clip that's wrong",
+                "don’t you clip that",
+                "I should clip that",
+                "I forgot to clip that",
+            ] {
+                assert_eq!(m.recognize(text), None, "{text}");
+            }
+            for text in [
+                "Please clip that",
+                "Could you clip that?",
+                "clip that!",
+                "Oh my gosh clip that",
+                "HeyClip that!",
+                "did you see that? clip that!",
+                "don't clip that. Actually, clip that.",
+            ] {
+                assert_eq!(m.recognize(text), Some(Matched::DefaultReplay), "{text}");
+            }
+        }
+        let m = Matcher::new("Don't miss this", &[]);
+        assert_eq!(m.recognize("Don't miss this"), Some(Matched::DefaultReplay));
+        assert_eq!(Matcher::new("!!!", &[]).recognize("Clip that"), None);
+    }
+
     #[test]
     fn temporal_commands() {
         let m = matcher();

@@ -30,6 +30,54 @@ struct Counters {
     recovering: bool,
 }
 
+/// A worker can recover from a burst of late frames without exiting. Keep
+/// evidence for these incidents in the daemon, off the frame submission path.
+/// Unchanged desktop images do not count as missed deadlines.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+#[derive(Default)]
+struct LateFrames {
+    last: Counters,
+    warned: Option<Instant>,
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+impl LateFrames {
+    fn observe(&mut self, sample: Counters, now: Instant) -> Option<u64> {
+        let frames = sample.frames.saturating_sub(self.last.frames);
+        let late = sample.duplicated.saturating_sub(self.last.duplicated);
+        self.last = sample;
+        if late < 3
+            || late < frames.div_ceil(10)
+            || self
+                .warned
+                .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(60))
+        {
+            return None;
+        }
+        self.warned = Some(now);
+        Some(late)
+    }
+}
+
+#[test]
+fn late_frame_reports_are_rate_limited_and_exclude_static_desktops() {
+    let mut events = LateFrames::default();
+    let start = Instant::now();
+    let mut observe = |sec, frames, fresh, late| {
+        events.observe(
+            Counters::native(frames, fresh, late, false),
+            start + Duration::from_secs(sec),
+        )
+    };
+    assert_eq!(observe(1, 60, 1, 0), None);
+    assert_eq!(observe(2, 120, 59, 2), None);
+    assert_eq!(observe(3, 180, 107, 14), Some(12));
+    assert_eq!(observe(4, 240, 144, 37), None);
+    assert_eq!(observe(63, 300, 204, 37), None);
+    assert_eq!(observe(64, 420, 312, 49), Some(12));
+    assert_eq!(observe(125, 540, 424, 57), None);
+}
+
 impl Counters {
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
     fn from_worker(fields: &str) -> Option<Self> {
@@ -187,6 +235,15 @@ impl Meter {
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(super) fn media_end(&self, origin: Instant, fps: u32) -> Option<Instant> {
+        let last = self.0.lock().ok()?.samples.back()?.1.frames;
+        if last == 0 || fps == 0 {
+            return None;
+        }
+        origin.checked_add(Duration::from_secs_f64(last as f64 / f64::from(fps)))
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) fn watch_native(
         &self,
         feedback: std::process::ChildStderr,
@@ -196,6 +253,11 @@ impl Meter {
         std::thread::Builder::new()
             .name("capture-timing".into())
             .spawn(move || {
+                // Retain only the last three one-second samples, in memory.
+                // On failure this distinguishes a delayed grab, encode,
+                // output pipe and a clock gap without logging every frame.
+                let mut timings = VecDeque::with_capacity(3);
+                let mut late_frames = LateFrames::default();
                 for line in BufReader::new(feedback).lines().map_while(Result::ok) {
                     if line.starts_with("tc.start=") {
                         clock.start();
@@ -215,9 +277,20 @@ impl Meter {
                                 h.push(Instant::now(), sample);
                             }
                             tracing::debug!("{line}");
+                            if timings.len() == 3 { timings.pop_front(); }
+                            timings.push_back(line);
+                            if let Some(late) = late_frames.observe(sample, Instant::now()) {
+                                tracing::warn!(
+                                    "Native video missed {late} deadlines in one sample. Mic packet age ms={:?}, recent tc.frames={timings:?}",
+                                    crate::audio_feed::mic_packet_age_ms(),
+                                );
+                            }
                         }
                     } else if !line.is_empty() {
-                        tracing::warn!("Native video: {line}");
+                        tracing::warn!(
+                            "Native video: {line}. Mic packet age ms={:?}, recent tc.frames={timings:?}",
+                            crate::audio_feed::mic_packet_age_ms(),
+                        );
                     }
                 }
             })?;
@@ -345,6 +418,23 @@ impl Meter {
         h.last_write.is_some_and(|t| t.elapsed() >= limit)
             || h.last_advance.is_some_and(|t| t.elapsed() >= video_limit)
     }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[test]
+fn media_end_tracks_encoded_time_instead_of_notification_delay() {
+    let meter = Meter::default();
+    let origin = Instant::now();
+    assert_eq!(meter.media_end(origin, 60), None);
+    meter.0.lock().unwrap().push(
+        origin + Duration::from_secs(9),
+        Counters::native(300, 298, 2, false),
+    );
+    assert_eq!(
+        meter.media_end(origin, 60),
+        Some(origin + Duration::from_secs(5))
+    );
+    assert_eq!(meter.media_end(origin, 0), None);
 }
 
 #[test]

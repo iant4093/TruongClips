@@ -1,10 +1,17 @@
 //! A small audio-only input for the first editor open. Copy the packets
 //! as they pass through the existing save. No second read of the game,
 //! audio encoding, or changes to the primary MP4's output options.
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use truongclips_core::ClipRecord;
+use truongclips_media::ffmpeg::CachedMix;
 use truongclips_media::MediaError;
+
+// Only the newest jobs can have inputs left in the 128 MiB compact cache.
+// Never hold this lock for a disk operation or FFmpeg invocation.
+static PREVIEWS: Mutex<VecDeque<CachedMix>> = Mutex::new(VecDeque::new());
 
 #[derive(Default)]
 pub(crate) struct EditorInput(Option<tempfile::TempPath>);
@@ -26,14 +33,25 @@ impl EditorInput {
     pub fn publish(self, video: &Path, row: &ClipRecord) {
         if let Some(file) = self.0 {
             if let Some(root) = file.parent() {
-                truongclips_media::ffmpeg::cache_editor_input(
+                if let Some(mix) = truongclips_media::ffmpeg::cache_editor_input(
                     &file,
                     &root.join(&row.id),
                     video,
                     row.duration_ms,
-                );
+                ) {
+                    if let Ok(mut q) = PREVIEWS.lock() {
+                        if q.len() == 32 {
+                            q.pop_front();
+                        }
+                        q.push_back(mix);
+                    }
+                }
             }
         }
+    }
+
+    pub(crate) fn next_preview() -> Option<CachedMix> {
+        PREVIEWS.lock().ok()?.pop_back()
     }
 
     #[cfg(test)]

@@ -751,8 +751,8 @@ const SelectedEditor: React.FC = React.memo(function SelectedEditor() {
     if (!audioTicket || !run || (!needsMixer && audioTicket.peaks)) return;
     const video = videoRef.current;
     if (needsMixer || audioTicket.compact_audio || !video) queueMicrotask(run);
-    else return afterPlaybackSettles(video, run);
-  }, [audioTicket, needsMixer, previewKey, videoMountKey]);
+    else return afterPlaybackSettles(video, run, media.streamed);
+  }, [audioTicket, needsMixer, previewKey, videoMountKey, media.streamed]);
   const { active: mixerReady } = useMultiTrackAudioPreview({
     videoRef,
     stems: preview?.stems ?? NO_STEMS,

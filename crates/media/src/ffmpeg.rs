@@ -20,7 +20,7 @@ use truongclips_core::{
 };
 pub use waveform::{
     cache_editor_input, discard_editor_input, editor_audio_cache, prepare_editor_audio,
-    prepare_prioritized_audio, STEM_BUDGET,
+    prepare_prioritized_audio, CachedMix, STEM_BUDGET,
 };
 
 #[cfg(target_os = "windows")]

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
+use truongclips_core::commands::{replay_requested, wake_words};
 use truongclips_core::{CaptionSegment, CaptionWord};
 use truongclips_media::{
     locate_binary, run_binary_cancellable_background,
@@ -1913,17 +1914,6 @@ fn is_known_srt_html_tag(trimmed: &str) -> bool {
     false
 }
 
-fn is_combining_mark(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
-    )
-}
-
 fn strip_srt_markup(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
@@ -1949,34 +1939,6 @@ fn strip_srt_markup(raw: &str) -> String {
         i += 1;
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn tokenize_words(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = input.chars().collect();
-    for (idx, &ch) in chars.iter().enumerate() {
-        if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                current.push(lc);
-            }
-        } else if is_combining_mark(ch) && !current.is_empty() {
-            current.push(ch);
-        } else if matches!(ch, '\'' | '\u{2019}' | '-')
-            && !current.is_empty()
-            && chars
-                .get(idx + 1)
-                .is_some_and(|next| next.is_alphanumeric())
-        {
-            current.push(if ch == '\u{2019}' { '\'' } else { ch });
-        } else if !current.is_empty() {
-            tokens.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
 }
 
 /// The fastest installed model for listening for the wake phrase, or `None` when none is
@@ -2041,6 +2003,7 @@ fn prepare_wake_audio(samples_16k: &[f32]) -> Vec<f32> {
 /// prompt biasing, and DC-corrected, normalized, silence-padded audio.
 pub fn transcribe_wake_snippet(
     samples_16k: &[f32],
+    cpu_threads: usize,
     model_path: &Path,
     work_dir: &Path,
     prompt_phrase: Option<&str>,
@@ -2058,16 +2021,9 @@ pub fn transcribe_wake_snippet(
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.contains(".en."));
     let lang = if is_en_only { "en" } else { "auto" };
-    // A BELOW_NORMAL process can get no time slice for the whole 15 s
-    // deadline in a CPU-bound game. On Windows give only short, VAD-gated
-    // commands one normal-priority thread. Captions stay in the background.
-    #[cfg(windows)]
-    let threads = String::from("1");
-    #[cfg(not(windows))]
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(2))
-        .unwrap_or(2)
-        .to_string();
+    // A BELOW_NORMAL process can starve in a CPU-bound game. The listener
+    // samples CPU load during speech. Captions keep their background priority.
+    let threads = cpu_threads.clamp(1, 2).to_string();
     let mut args: Vec<OsString> = vec![
         "-m".into(),
         model_path.as_os_str().to_os_string(),
@@ -2148,7 +2104,7 @@ pub struct WakeWordGuard {
 impl WakeWordGuard {
     pub fn new(phrase: impl Into<String>, enabled: bool) -> Self {
         let raw = phrase.into();
-        let phrase_tokens = tokenize_words(&raw);
+        let phrase_tokens = wake_words(&raw);
         let normalized = phrase_tokens.join(" ");
         Self {
             phrase: normalized,
@@ -2165,7 +2121,7 @@ impl WakeWordGuard {
 
     pub fn set_phrase(&mut self, phrase: impl Into<String>) {
         let raw = phrase.into();
-        self.phrase_tokens = tokenize_words(&raw);
+        self.phrase_tokens = wake_words(&raw);
         self.phrase = self.phrase_tokens.join(" ");
         self.last_trigger_ms = None;
     }
@@ -2191,11 +2147,7 @@ impl WakeWordGuard {
         if !self.enabled || self.phrase_tokens.is_empty() || self.cooling_down(now_ms) {
             return false;
         }
-        let words = tokenize_words(utterance);
-        let matched = words.len() >= self.phrase_tokens.len()
-            && words
-                .windows(self.phrase_tokens.len())
-                .any(|w| w == self.phrase_tokens.as_slice());
+        let matched = replay_requested(utterance, &self.phrase_tokens);
         if matched {
             self.last_trigger_ms = Some(now_ms);
             return true;
@@ -2283,6 +2235,9 @@ mod tests {
         assert!(!ww.check_utterance("unclip thatcher", 0));
         assert!(!ww.check_utterance("clip that's crazy", 0));
         assert!(!ww.check_utterance("un-clip that", 0));
+        assert!(!ww.check_utterance("Don't clip that.", 0));
+        assert!(!ww.check_utterance("Did you clip that?", 0));
+        assert!(!ww.cooling_down(0));
         assert!(ww.check_utterance("yo, Clip, that!", 0));
         assert!(!ww.check_utterance("clip that again", 2500));
         assert!(ww.check_utterance("clip  that now", 6000));

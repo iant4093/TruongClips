@@ -248,6 +248,9 @@ pub struct DaemonStatus {
     pub shortcut_test: Option<(u64, Option<String>)>,
     #[serde(default)]
     pub voice_test: Option<(u64, Option<String>)>,
+    /// Recent input level, 0 to 100. Present only during a user-requested test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_test_level: Option<u8>,
     /// True on macOS when the daemon lacks Screen Recording permission and is waiting before
     /// starting capture (so the UI can explain why the buffer is empty instead of looking stuck).
     #[serde(default)]

@@ -423,6 +423,8 @@ pub struct LiveCaptureSupervisor {
     child: Option<CaptureChild>,
     feed_stop: Option<Arc<AtomicBool>>,
     media_clock: Option<MediaClock>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    interrupted_at: Option<(Instant, Instant)>,
     stopping_ring_children: Arc<AtomicUsize>,
     started_at: Option<Instant>,
     last_segment_progress_at: Option<Instant>,
@@ -475,6 +477,8 @@ impl LiveCaptureSupervisor {
             child: None,
             feed_stop: None,
             media_clock: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            interrupted_at: None,
             stopping_ring_children: Arc::new(AtomicUsize::new(0)),
             started_at: None,
             last_segment_progress_at: None,
@@ -573,6 +577,10 @@ impl LiveCaptureSupervisor {
     /// Detaches the active ring-capture child so callers can stop it off-lock in `spawn_blocking`.
     /// Increments `stopping_ring_children` until the returned `DetachedRingChild` is stopped/dropped.
     pub fn take_ring_child(&mut self) -> Option<DetachedRingChild> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            self.interrupted_at = None;
+        }
         self.sharing = false;
         self.started_at = None;
         self.last_segment_progress_at = None;
@@ -808,6 +816,19 @@ impl LiveCaptureSupervisor {
                     let produced =
                         self.produced_finalized_segment || has_completed_segment(&current_gen_segs);
                     let shared = std::mem::take(&mut self.sharing);
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    if !shared && produced {
+                        if let (Some(origin), Some(source)) = (
+                            self.media_clock.as_ref().and_then(MediaClock::origin),
+                            self.active_profile().and_then(|p| p.native.as_ref()),
+                        ) {
+                            if let Some(end) =
+                                self.ring_meter.media_end(origin, source.settings.fps)
+                            {
+                                self.interrupted_at = Some((end, Instant::now()));
+                            }
+                        }
+                    }
                     if !shared || !status.success() {
                         warn!("Capture worker exited ({status}) after {:.1}s (produced_segment={produced}) on profile '{}'",
                             ran_for.as_secs_f32(), self.active_profile().map_or("unknown", |p| p.label.as_str()));
@@ -831,6 +852,19 @@ impl LiveCaptureSupervisor {
                     }
                 }
                 Ok(None) => {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    if let Some((last, exit)) = self.interrupted_at {
+                        if let Some(first) = self.media_clock.as_ref().and_then(MediaClock::origin)
+                        {
+                            self.interrupted_at = None;
+                            warn!(
+                                "Capture resumed. Estimated video gap={} ms, restart={} ms, mic packet age ms={:?}",
+                                first.saturating_duration_since(last).as_millis(),
+                                first.saturating_duration_since(exit).as_millis(),
+                                crate::audio_feed::mic_packet_age_ms()
+                            );
+                        }
+                    }
                     // Capture the first segment's initial PTS once per generation so voice cutoff
                     // calculations remain accurate even after FFmpeg rotates older CSV lines out.
                     if self.first_segment_pts.is_none() && !current_gen_segs.is_empty() {
