@@ -21,6 +21,7 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(15);
 const GPU_LIMIT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(30);
 const COLD_RETRY: Duration = Duration::from_secs(60);
+const MEMORY_RECHECK: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
@@ -279,6 +280,7 @@ pub(super) struct Recognizer<'a> {
     worker: Option<Worker>,
     next_start: Instant,
     last_request: Instant,
+    last_eviction: Option<Instant>,
     acceleration: Acceleration,
     slow: u8,
 }
@@ -292,6 +294,7 @@ impl<'a> Recognizer<'a> {
             worker: None,
             next_start: now,
             last_request: now,
+            last_eviction: None,
             acceleration: if cfg!(windows) {
                 Acceleration::Auto
             } else {
@@ -376,13 +379,24 @@ impl<'a> Recognizer<'a> {
         }
     }
 
+    fn evict_for_memory(&mut self, now: Instant) {
+        self.worker = None;
+        // A level load can briefly consume the commit reserve. Check for
+        // the full startup headroom at the next idle tick. If the worker
+        // gets evicted again too soon, avoid repeated loads for a minute.
+        let repeated = self
+            .last_eviction
+            .replace(now)
+            .is_some_and(|last| now.saturating_duration_since(last) < COLD_RETRY);
+        self.next_start = now + if repeated { COLD_RETRY } else { MEMORY_RECHECK };
+    }
+
     fn maintain(&mut self) {
         let Some(worker) = &mut self.worker else {
             return;
         };
         if !memory_available(false) {
-            self.worker = None;
-            self.next_start = Instant::now() + COLD_RETRY;
+            self.evict_for_memory(Instant::now());
             return;
         }
         if worker.ready.is_none() {
@@ -540,6 +554,21 @@ mod tests {
         }
         assert!(!has_headroom(2 * gib, 2 * gib, true));
         assert!(has_headroom(2 * gib, 2 * gib, false));
+    }
+
+    #[test]
+    fn brief_memory_pressure_recovers_but_repeated_eviction_backs_off() {
+        let mut r = Recognizer::new(Path::new("unloaded.en.bin"), "Test");
+        let start = Instant::now();
+        r.evict_for_memory(start);
+        assert_eq!(r.next_start, start + MEMORY_RECHECK);
+        let second = start + Duration::from_secs(12);
+        r.evict_for_memory(second);
+        assert_eq!(r.next_start, second + COLD_RETRY);
+        let later = second + COLD_RETRY + Duration::from_secs(5);
+        r.evict_for_memory(later);
+        assert_eq!(r.next_start, later + MEMORY_RECHECK);
+        assert!(r.worker.is_none());
     }
 
     #[test]

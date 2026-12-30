@@ -58,7 +58,16 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
 diff --git a/src/whisper.cpp b/src/whisper.cpp
 --- a/src/whisper.cpp
 +++ b/src/whisper.cpp
-@@ -3569,5 +3569,8 @@
+@@ -1320,4 +1320,8 @@
+     ggml_backend_t backend_gpu = whisper_backend_init_gpu(params);
+
++    // Let the listener retry explicitly on the CPU. A requested GPU must
++    // never be reported as active after a silent CPU fallback.
++    if (params.use_gpu && !backend_gpu && getenv("TRUONGCLIPS_VOICE")) return result;
++
+     if (backend_gpu) {
+         result.push_back(backend_gpu);
+@@ -3569,5 +3573,8 @@
      }
 
 -    state->logits.reserve(ctx->vocab.n_vocab * ctx->model.hparams.n_text_ctx);

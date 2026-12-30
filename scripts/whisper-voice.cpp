@@ -183,7 +183,21 @@ int listen_for_commands() {
             pcm[i] = sample * (1.0f / 32768.0f);
         }
         p.n_threads = cp.use_gpu ? 1 : static_cast<int>(threads);
-        if (whisper_full(ctx.get(), p, pcm.data(), static_cast<int>(pcm.size()))) return 9;
+#if defined(_WIN32) && defined(TC_VULKAN)
+        // One thread is the listener's low-headroom setting. Under saturation,
+        // keep the short gaps between GPU submissions from costing a whole
+        // time slice. The thread still sleeps on fences. Never boost startup,
+        // CPU inference, the microphone, or the rest of the process.
+        const auto self = GetCurrentThread();
+        const bool raised = cp.use_gpu && threads == 1 &&
+            GetThreadPriority(self) == THREAD_PRIORITY_NORMAL &&
+            SetThreadPriority(self, THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+        const int status = whisper_full(ctx.get(), p, pcm.data(), static_cast<int>(pcm.size()));
+#if defined(_WIN32) && defined(TC_VULKAN)
+        if (raised && !SetThreadPriority(self, THREAD_PRIORITY_NORMAL)) return 8;
+#endif
+        if (status) return 9;
         std::string text;
         for (int i = 0; i < whisper_full_n_segments(ctx.get()); ++i) {
             if (i) text += '\n';
