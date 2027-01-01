@@ -30,7 +30,10 @@ concurrency:
   cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish) }}
 
 jobs:
+  dependencies:
+    uses: ./.github/workflows/audit.yml
   ci:
+    needs: dependencies
     uses: iant4093/TruongTemplate/.github/workflows/tauri-desktop.yml@048ebb8be79ff089bb6cb439b150c1afd9a2b4b6 # 2026-12-31
     permissions:
       actions: read
