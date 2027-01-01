@@ -73,13 +73,17 @@ export function useClipMedia(
 export function afterPlaybackSettles(
   video: HTMLVideoElement,
   start: () => void,
-  prioritized = false,
+  mode: 'direct' | 'stream' | 'shared' = 'direct',
 ) {
-  // The local stream reader gives moving playback priority. A paused
-  // editor often opens directly into a jump. Keep its longer head start
-  // and the same protection on the asset fallback.
+  // Only a reader that tracks completed player reads may start this early.
+  // After the first jump, give a paused editor its full seek window.
+  let opening = mode === 'shared';
   let timer = 0;
   const stop = () => window.clearTimeout(timer);
+  const block = (event: Event) => {
+    if (event.type !== 'waiting') opening = false;
+    stop();
+  };
   const schedule = () => {
     stop();
     if (video.seeking || video.dataset.scrubbing || (!video.paused && video.readyState < 3)) return;
@@ -90,7 +94,11 @@ export function afterPlaybackSettles(
         dispose();
         start();
       },
-      prioritized && !video.paused && video.readyState >= 3 ? 450 : 1200,
+      opening && video.readyState >= 2
+        ? 100
+        : mode !== 'direct' && !video.paused && video.readyState >= 3
+          ? 450
+          : 1200,
     );
   };
   const events = ['loadeddata', 'canplay', 'playing', 'pause', 'seeked', 'scrubend', 'error'];
@@ -98,10 +106,10 @@ export function afterPlaybackSettles(
   const dispose = () => {
     stop();
     for (const name of events) video.removeEventListener(name, schedule);
-    for (const name of blocks) video.removeEventListener(name, stop);
+    for (const name of blocks) video.removeEventListener(name, block);
   };
   for (const name of events) video.addEventListener(name, schedule);
-  for (const name of blocks) video.addEventListener(name, stop);
+  for (const name of blocks) video.addEventListener(name, block);
   schedule();
   return dispose;
 }

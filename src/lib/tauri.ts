@@ -49,6 +49,7 @@ export interface PlaybackTicket {
   stream: string | null;
   peaks?: number[] | null;
   compact_audio?: boolean;
+  shared_audio_reads?: boolean;
 }
 export const openClipMedia = (clipId: string, expectedPath: string, editor: boolean) =>
   invoke<PlaybackTicket>('open_clip_media', { clipId, expectedPath, editor });

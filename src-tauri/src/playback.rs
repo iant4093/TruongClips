@@ -24,7 +24,7 @@ pub(crate) struct Source {
     mime: &'static str,
     revoked: AtomicBool,
     #[cfg(windows)]
-    priority: Mutex<std::time::Instant>,
+    priority: Mutex<server::Priority>,
     // Kept in native code. Never serialized into the playback ticket.
     scan: std::sync::OnceLock<(u16, u128)>,
 }
@@ -42,15 +42,8 @@ impl Source {
             revoked: AtomicBool::new(false),
             scan: std::sync::OnceLock::new(),
             #[cfg(windows)]
-            priority: Mutex::new(std::time::Instant::now()),
+            priority: Mutex::new(server::Priority::new(meta.len())),
         }))
-    }
-
-    #[cfg(windows)]
-    fn prioritize(&self) {
-        if let Ok(mut stamp) = self.priority.lock() {
-            *stamp = std::time::Instant::now();
-        }
     }
 
     pub fn scan(&self) -> Option<(u16, u128)> {
@@ -98,6 +91,7 @@ fn parse_range(header: &str, size: u64) -> Option<Range<u64>> {
 pub struct Ticket {
     pub token: String,
     stream: Option<String>,
+    shared_audio_reads: bool,
     revision: String,
 }
 
@@ -155,6 +149,7 @@ impl Sessions {
         if sessions.len() >= 64 {
             return Err("Too many open media files. Close the player and try again.".into());
         }
+        let shared_audio_reads = source.scan().is_some();
         sessions.insert(
             token.clone(),
             Session {
@@ -170,6 +165,7 @@ impl Sessions {
         Ok(Ticket {
             token,
             stream,
+            shared_audio_reads,
             revision,
         })
     }

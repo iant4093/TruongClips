@@ -112,7 +112,7 @@ it('keeps the longer seek window on paused clips even with prioritized reads', (
   const { video } = player();
   video.pause();
   const scan = vi.fn();
-  const stop = afterPlaybackSettles(video, scan, true);
+  const stop = afterPlaybackSettles(video, scan, 'stream');
   vi.advanceTimersByTime(1199);
   expect(scan).not.toHaveBeenCalled();
   vi.advanceTimersByTime(1);
@@ -124,7 +124,7 @@ it('starts a prioritized waveform scan sooner only after playback settles', () =
   vi.useFakeTimers();
   const { video, event, done } = player();
   const scan = vi.fn();
-  const stop = afterPlaybackSettles(video, scan, true);
+  const stop = afterPlaybackSettles(video, scan, 'stream');
   vi.advanceTimersByTime(400);
   event('waiting');
   vi.advanceTimersByTime(1500);
@@ -219,4 +219,35 @@ it('serializes overlapping saves and retains the newest draft after a drive fail
   await saveDraft(newer);
   expect(readDraft('sample', 'revision')).toBeUndefined();
   expect(localStorage.getItem('truongclips.draft.1/sample/revision')).toBeNull();
+});
+
+it.each([false, true])('starts early with shared opening reads (paused %s)', (paused) => {
+  vi.useFakeTimers();
+  const { video } = player();
+  if (paused) video.pause();
+  const scan = vi.fn();
+  const stop = afterPlaybackSettles(video, scan, 'shared');
+  vi.advanceTimersByTime(99);
+  expect(scan).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(scan).toHaveBeenCalledOnce();
+  stop();
+});
+
+it('preserves the quiet window when the first action is a jump', () => {
+  vi.useFakeTimers();
+  const { video, event, done } = player();
+  video.pause();
+  const scan = vi.fn();
+  const stop = afterPlaybackSettles(video, scan, 'shared');
+  vi.advanceTimersByTime(80);
+  video.currentTime = 12;
+  event('seeking');
+  vi.advanceTimersByTime(2000);
+  done();
+  vi.advanceTimersByTime(1199);
+  expect(scan).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(scan).toHaveBeenCalledOnce();
+  stop();
 });

@@ -132,7 +132,9 @@ fn respond<T>(
         return builder.body(empty()).unwrap();
     }
     if player {
-        src.prioritize();
+        if let Ok(mut p) = src.priority.lock() {
+            p.request(range.start);
+        }
     }
     // Hyper polls one chunk at a time. A canceled seek drops the future, so
     // at most one small blocking read outlives the browser request.
@@ -147,14 +149,15 @@ fn respond<T>(
             }
             // Delay before issuing a disk read. Waiting on decoded audio
             // would let FFmpeg's own buffers keep the drive busy for seconds.
+            let next = range.start.saturating_add(CHUNK).min(range.end);
             if scan {
                 loop {
-                    let elapsed = src
+                    let delay = src
                         .priority
                         .lock()
                         .map_err(|_| io::ErrorKind::Other)?
-                        .elapsed();
-                    let Some(delay) = Duration::from_millis(650).checked_sub(elapsed) else {
+                        .delay(range.start, next);
+                    let Some(delay) = delay else {
                         break;
                     };
                     tokio::time::sleep(delay).await;
@@ -166,14 +169,92 @@ fn respond<T>(
             {
                 tokio::time::sleep(delay).await;
             }
-            let next = range.start.saturating_add(256 * 1024).min(range.end);
-            let buf = tokio::task::spawn_blocking(move || src.read(range.start..next)).await??;
+            let buf = tokio::task::spawn_blocking(move || {
+                let bytes = src.read(range.start..next)?;
+                // Count only completed player reads, never the speculative request length.
+                if player
+                    && src.scan().is_some()
+                    && (range.start < HEAD || range.start >= size.saturating_sub(TAIL))
+                {
+                    if let Ok(mut p) = src.priority.lock() {
+                        p.completed(range.start, next);
+                    }
+                }
+                Ok::<_, io::Error>(bytes)
+            })
+            .await??;
             Ok(Some((Frame::data(Bytes::from(buf)), next..range.end)))
         }
     });
     builder
         .body(StreamBody::new(chunks).boxed_unsync())
         .unwrap()
+}
+
+const CHUNK: u64 = 256 * 1024;
+const HEAD: u64 = 16 * 1024 * 1024;
+const TAIL: u64 = 2 * 1024 * 1024;
+
+/// For the initial MP4 open, the player has usually already read the index
+/// at the end and the first seconds of audio. Let FFmpeg read those ranges
+/// from the OS file cache. Don't allocate another copy or speculate on holes.
+pub(super) struct Priority {
+    last_request: std::time::Instant,
+    opening: Option<std::time::Instant>,
+    prefix: u64,
+    tail: std::ops::Range<u64>,
+    size: u64,
+}
+
+impl Priority {
+    pub(super) fn new(size: u64) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            last_request: now,
+            opening: None,
+            prefix: 0,
+            tail: size..size,
+            size,
+        }
+    }
+
+    fn request(&mut self, start: u64) {
+        self.last_request = std::time::Instant::now();
+        if start == 0 && self.prefix == 0 {
+            self.opening = Some(self.last_request);
+        } else if start > self.prefix
+            && (start < self.size.saturating_sub(TAIL) || !self.tail.is_empty())
+        {
+            // Allow the initial request for a trailing MP4 index. A jump
+            // to an unrelated range gets the full quiet period.
+            self.opening = None;
+        }
+    }
+
+    fn completed(&mut self, start: u64, end: u64) {
+        if start <= self.prefix {
+            self.prefix = self.prefix.max(end.min(HEAD));
+        }
+        if start >= self.size.saturating_sub(TAIL) {
+            if start <= self.tail.end && end >= self.tail.start {
+                self.tail.start = start.min(self.tail.start);
+                self.tail.end = end.max(self.tail.end);
+            } else {
+                self.tail = start..end;
+            }
+        }
+    }
+
+    fn delay(&self, start: u64, end: u64) -> Option<Duration> {
+        if self
+            .opening
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1200))
+            && (end <= self.prefix || (start >= self.tail.start && end <= self.tail.end))
+        {
+            return None;
+        }
+        Duration::from_millis(650).checked_sub(self.last_request.elapsed())
+    }
 }
 
 // Give every new seek an immediate burst (~one keyframe interval) then
@@ -212,6 +293,29 @@ impl ReadAhead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_contiguous_player_reads_can_skip_the_initial_delay() {
+        let size = 4 * HEAD;
+        let mut p = Priority::new(size);
+        p.request(0);
+        assert!(p.delay(0, CHUNK).is_some());
+        p.completed(0, CHUNK);
+        assert!(p.delay(0, CHUNK).is_none());
+        assert!(p.delay(48, CHUNK + 48).is_some());
+        p.completed(2 * CHUNK, 3 * CHUNK);
+        assert!(p.delay(CHUNK, 2 * CHUNK).is_some());
+        p.request(size - 2 * CHUNK);
+        p.completed(size - 2 * CHUNK, size - CHUNK);
+        assert!(p.delay(size - 100, size).is_some());
+        p.completed(size - CHUNK, size);
+        assert!(p.delay(size - 2 * CHUNK, size).is_none());
+        assert!(p.delay(size - 100, size).is_none());
+        assert!(p.delay(size - 2 * CHUNK - 1, size).is_some());
+        p.request(2 * HEAD);
+        assert!(p.delay(0, CHUNK).is_some());
+        assert!(p.delay(size - 100, size).is_some());
+    }
+
     #[test]
     fn speculation_is_short_and_scales_with_the_recording() {
         let slow = ReadAhead::new(100_000_000, 60000);
