@@ -2441,15 +2441,12 @@ fn native_profile(input: NativeInput) -> Option<CaptureProfile> {
             "32768",
             "-analyzeduration",
             "1",
-            "-framerate",
-            &fps.to_string(),
-            // Annex B has no packet PTS. Prime FFmpeg's input scheduler so
-            // -shortest can interleave audio while recording is in progress.
-            // setts below replaces pipe arrival times with exact CFR ticks.
-            "-use_wallclock_as_timestamps",
-            "1",
-            "-f",
+            // The worker uses IVF framing on this private pipe so that
+            // scheduling uses capture ticks, even if packet zero was delayed.
+            "-c:v",
             "h264",
+            "-f",
+            "ivf",
             "-i",
             "pipe:0",
         ]

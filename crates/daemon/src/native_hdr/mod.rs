@@ -1,6 +1,7 @@
 //! Direct3D 11 desktop duplication, linear HDR conversion and NVENC.
 //! Desktop pixels stay on the GPU. Only a synthetic color strip is read back.
 mod gpu;
+pub(crate) mod packet;
 mod phase;
 #[cfg(test)]
 mod reference;

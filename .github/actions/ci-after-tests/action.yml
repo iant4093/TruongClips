@@ -14,6 +14,12 @@ runs:
           facecam::tests::a_delayed_camera_spool_preserves_the_replay_tail
           ipc_server::tests::failed_probes_preserve_the_camera_bookmarks_and_all_audio_on_retry
         )
+        if [[ "$RUNNER_OS" == "Windows" ]]; then
+          # The bundled demuxer must accept the worker pipe before we ship.
+          tests+=(
+            capture_engine::shared_capture::native_tests::delayed_first_packet_keeps_the_live_stream_on_capture_time
+          )
+        fi
         # A renamed, removed or platform-gated test must not quietly pass with zero matches.
         report="$(mktemp)"
         cargo test --locked -p truongclips-daemon --lib -- \

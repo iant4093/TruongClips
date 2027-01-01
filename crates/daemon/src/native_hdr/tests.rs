@@ -152,6 +152,9 @@ fn slow_muxer_does_not_freeze_capture_and_broken_pipes_are_reported() -> Result<
     }
     impl Write for Mux {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
             if self.packets == 0 {
                 self.blocked.send(()).unwrap();
                 // The capture loop must still take the next frame even
@@ -162,9 +165,6 @@ fn slow_muxer_does_not_freeze_capture_and_broken_pipes_are_reported() -> Result<
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             self.packets += 1;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
@@ -230,13 +230,13 @@ fn delayed_output_preserves_capture_clock_and_packet_order() -> Result<()> {
     }
     impl Write for BlockedOutput {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
             if self.packets == 0 {
                 std::thread::sleep(Duration::from_millis(3300));
             }
             self.packets += 1;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }

@@ -104,7 +104,10 @@ impl CaptureChild {
             if !matches!(source.try_wait(), Ok(None)) || !matches!(self.mux.try_wait(), Ok(None)) {
                 return false;
             }
-            if meter.has_encoded() {
+            // We also have proof of a working encoder when its first
+            // packets are queued behind a slow reader. Don't discard the
+            // beginning of this recording by restarting another profile.
+            if meter.has_encoded() || meter.draining() {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -276,6 +279,8 @@ fn recording_stop_drains_queued_video() {
     let mut child = CaptureChild::plain(mux);
     child.source = Some(source);
     child.native_meter = Some(meter);
+    // This source has reported queued frames, but no pipe acknowledgement yet.
+    assert!(child.wait_for_video());
     let session = (child, temp, dest.clone(), "Generated".into());
     let mut delivery = Delivery::default();
     finalize_session_with_preview(

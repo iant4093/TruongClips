@@ -375,7 +375,8 @@ pub(super) fn encode(
 ) -> Result<()> {
     use std::sync::mpsc::sync_channel;
     std::thread::scope(|scope| {
-        let mut backlog = Backlog::new(gpu.settings.fps);
+        let settings = gpu.settings;
+        let mut backlog = Backlog::new(settings.fps);
         let (tx, packets) = sync_channel::<Packet>(backlog.limit);
         let (recycle, returned) = sync_channel(backlog.limit);
         let output = std::thread::Builder::new()
@@ -384,8 +385,7 @@ pub(super) fn encode(
                 let mut last_warning = None;
                 for packet in packets {
                     let started = Instant::now();
-                    writer.write_all(&packet.data)?;
-                    writer.flush()?;
+                    super::packet::send(&mut writer, settings, packet.pts, &packet.data)?;
                     let elapsed = started.elapsed();
                     if elapsed >= Duration::from_millis(250)
                         && last_warning

@@ -16,15 +16,15 @@ struct SlowPipe {
 impl Write for SlowPipe {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         // Simulate the muxer holding a full pipe once per minute.
-        if self.frame % (60 * self.fps) == self.block_at {
+        if self.frame == self.block_at {
+            self.block_at += 60 * self.fps;
             std::thread::sleep(self.pause);
         }
-        self.pipe.write_all(data)?;
-        self.frame += 1;
-        Ok(data.len())
+        self.pipe.write(data)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.frame += 1;
         self.pipe.flush()
     }
 }

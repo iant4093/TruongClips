@@ -43,7 +43,7 @@ pub(super) fn add_output(args: &mut Vec<String>, path: &Path, config: &AppConfig
     };
     // Stdout becomes the anonymous media pipe. Progress and the first-frame
     // clock signal are both line-oriented and share stderr.
-    if args.windows(3).any(|w| w == ["h264", "-i", "pipe:0"]) {
+    if args.windows(2).any(|w| w == ["-i", "pipe:0"]) {
         // First-frame timing is carried on the independent video worker pipe.
         append_tee(args, path, config);
         return true;
@@ -539,9 +539,8 @@ mod native_tests {
         let input = profile(60);
         let args = assemble_capture_args(&input, vec!["pcm-inputs".into()], 192);
         let args = args.join(" ");
-        assert!(args.contains(
-            "pcm-inputs -probesize 32768 -analyzeduration 1 -framerate 60 -use_wallclock_as_timestamps 1 -f h264 -i pipe:0"
-        ));
+        assert!(args
+            .contains("pcm-inputs -probesize 32768 -analyzeduration 1 -c:v h264 -f ivf -i pipe:0"));
         assert!(args.contains("-map 4:v:0 -map [mixa] -map 0:a -map 1:a -map 2:a -map 3:a"));
         assert!(args.contains("-c:v copy"));
         for filter in ["hwdownload", "libplacebo", "metadata=mode", "h264_nvenc"] {
@@ -555,17 +554,22 @@ mod native_tests {
     #[test]
     #[ignore = "requires FFmpeg. Simulated H.264 frames with the real four PCM inputs, five AAC tracks and replay tee"]
     fn native_packet_pipe() {
-        verify_packet_pipe(Duration::ZERO);
+        verify_packet_pipe(Duration::ZERO, Duration::ZERO);
     }
 
     #[test]
     #[ignore = "requires FFmpeg. Decode flash/click sync during and after a blocked video pipe"]
     fn delayed_native_packet_pipe_preserves_all_audio_clocks() {
-        verify_packet_pipe(Duration::from_secs(2));
+        verify_packet_pipe(Duration::from_millis(200), Duration::from_secs(2));
     }
 
-    fn verify_packet_pipe(delay: Duration) {
-        use std::io::{Read, Write};
+    #[test]
+    #[ignore = "requires FFmpeg. No video packets reach the muxer for 2.45 seconds"]
+    fn delayed_first_packet_keeps_the_live_stream_on_capture_time() {
+        verify_packet_pipe(Duration::ZERO, Duration::from_millis(2450));
+    }
+
+    fn verify_packet_pipe(block_at: Duration, resume_at: Duration) {
         let ff = locate_binary("ffmpeg").unwrap();
         let root = tempfile::tempdir().unwrap();
         let stage = root.path().join("stage");
@@ -573,7 +577,48 @@ mod native_tests {
         let dir = stage.as_path();
         // No attached desktop or physical devices. The test-mode audio feeds
         // use production pacing, priming and clock with generated clicks.
+        let source = Command::new(&ff)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:r=60:d=3.25,drawbox=w=32:h=32:c=black:t=fill,drawbox=w=32:h=32:c=white:t=fill:enable='between(mod(n,60),30,32)'",
+                "-threads:v",
+                "1",
+                "-c:v",
+                "libx264",
+                "-tune",
+                "zerolatency",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "60",
+                "-x264-params",
+                "aud=1",
+                "-bf",
+                "0",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .output().unwrap();
+        assert!(source.status.success());
+        // Use x264's access unit delimiters to feed complete packets through
+        // the same timestamped writer as the native hardware encoder.
+        let data = &source.stdout;
+        let mut cuts: Vec<_> = data
+            .windows(5)
+            .enumerate()
+            .filter_map(|(i, b)| (b == [0, 0, 0, 1, 9]).then_some(i))
+            .collect();
+        assert_eq!(cuts.first(), Some(&0));
+        assert_eq!(cuts.len(), 195);
+        cuts.push(data.len());
         let input = profile(60);
+        let settings = input.native.as_ref().unwrap().settings;
         let feeds = AudioFeeds::start(input.anchor).unwrap();
         feeds.media_clock().enable_sync_fixture();
         let path = root.path().join("session.mkv");
@@ -589,63 +634,29 @@ mod native_tests {
         let mut relay = copy_command(&ff, mux.stdout.take().unwrap(), dir, 1, 1, 32, true)
             .spawn()
             .unwrap();
-        let mut source = Command::new(&ff)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=s=640x360:r=60:d=3.25,drawbox=w=32:h=32:c=black:t=fill,drawbox=w=32:h=32:c=white:t=fill:enable='between(mod(n,60),30,32)',realtime",
-                "-threads:v",
-                "1",
-                "-c:v",
-                "libx264",
-                "-tune",
-                "zerolatency",
-                "-preset",
-                "ultrafast",
-                "-g",
-                "60",
-                "-bf",
-                "0",
-                "-f",
-                "h264",
-                "pipe:1",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
         let start = feeds.media_clock().start();
         let live;
         {
             let mut pipe = mux.stdin.take().unwrap();
-            let mut encoded = source.stdout.take().unwrap();
-            if !delay.is_zero() {
-                // Keep the producer and the four independent PCM feeds
-                // running in real time. Deliver the first packets, then hold
-                // video across two of the three visible flashes.
-                let mut pending = Vec::new();
-                let mut block = [0; 16 * 1024];
-                while start.elapsed() < delay {
-                    let n = encoded.read(&mut block).unwrap();
-                    assert_ne!(n, 0);
-                    if start.elapsed() < Duration::from_millis(200) {
-                        pipe.write_all(&block[..n]).unwrap();
-                    } else {
-                        pending.extend_from_slice(&block[..n]);
-                    }
-                }
-                assert!(!pending.is_empty());
-                pipe.write_all(&pending).unwrap();
+            for (i, range) in cuts.windows(2).enumerate() {
+                let due = Duration::from_secs_f64(i as f64 / 60.0);
+                let at = if due < block_at {
+                    due
+                } else {
+                    due.max(resume_at)
+                };
+                std::thread::sleep(at.saturating_sub(start.elapsed()));
+                crate::native_hdr::packet::send(
+                    &mut pipe,
+                    settings,
+                    i as u64,
+                    &data[range[0]..range[1]],
+                )
+                .unwrap();
             }
-            std::io::copy(&mut encoded, &mut pipe).unwrap();
-            // The video pipe is still OPEN. Raw H.264 without input timestamps
-            // can otherwise leave every packet buffered until EOF.
+            // The relay must publish before EOF, including during a recording.
             live = dir.join("seg_g000001_000001.mkv").is_file();
         }
-        assert!(source.wait().unwrap().success());
         let end = Instant::now();
         while mux.try_wait().unwrap().is_none() && end.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(10));
