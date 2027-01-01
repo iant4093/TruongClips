@@ -77,3 +77,14 @@ diff --git a/src/whisper.cpp b/src/whisper.cpp
 +    state->logits.reserve(ctx->vocab.n_vocab * reserve_tokens);
 
      state->batch = whisper_batch_init(ctx->model.hparams.n_text_ctx, WHISPER_MAX_DECODERS);
+@@ -3637,7 +3644,8 @@
+                     const auto & hparams = ctx->model.hparams;
+
+-                    // TODO: make sure this is the worst-case scenario
+-                    const int n_tokens = hparams.n_text_ctx;
++                    // Only size the initial decoder workspace. The scheduler
++                    // grows it for the actual batch, including long prompts.
++                    const int n_tokens = std::min(hparams.n_text_ctx, reserve_tokens);
+                     const int n_past   = 0;
+
+                     whisper_batch_prep_legacy(state->batch, nullptr, n_tokens, n_past, 0);

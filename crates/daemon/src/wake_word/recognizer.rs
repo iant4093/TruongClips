@@ -255,9 +255,8 @@ fn memory_available(starting: bool) -> bool {
     if unsafe { GlobalMemoryStatusEx(&mut status) }.is_err() {
         return false;
     }
-    // The warm worker on Windows reserves ~350 MiB of commit with tiny.en.
-    // Leave headroom for initialization and a possible CPU retry. Hysteresis
-    // prevents cycles of loading and evicting it near the threshold.
+    // Leave headroom for initialization, longer prompts and a CPU retry.
+    // Hysteresis avoids repeatedly loading and evicting the worker.
     has_headroom(status.ullAvailPhys, status.ullAvailPageFile, starting)
 }
 
@@ -757,6 +756,21 @@ mod tests {
         listener.next_start = Instant::now() + COLD_RETRY;
         assert_eq!(listener.transcribe(&samples, 1, &stop).unwrap(), text);
         assert!(listener.worker.is_none());
+
+        // Requests can outgrow the initial decoder workspace. A long prompt
+        // should work in the same process without truncation or a CPU retry.
+        let phrase = format!(
+            "{}Clip that",
+            "One two three four five six seven eight nine ten. ".repeat(9)
+        );
+        let mut wide = Recognizer::new(&model, &phrase);
+        wide.acceleration = Acceleration::CpuOnly;
+        let first = wide.transcribe(&samples, 1, &stop).unwrap();
+        assert!(!first.is_empty());
+        let pid = wide.worker.as_ref().unwrap().child.id();
+        assert_eq!(wide.transcribe(&samples, 1, &stop).unwrap(), first);
+        assert_eq!(wide.worker.as_ref().unwrap().child.id(), pid);
+
         stop.store(true, Ordering::Release);
         assert_eq!(
             listener.transcribe(&samples, 1, &stop).unwrap_err().kind(),

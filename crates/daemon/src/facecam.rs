@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -495,14 +495,22 @@ fn feed_track(mut output: impl Write, header: &[u8], chunks: Vec<Chunk>) -> io::
     Ok(())
 }
 
-fn write_track(
-    path: &Path,
-    header: Arc<[u8]>,
-    chunks: Vec<Chunk>,
-    duration: Duration,
-    cancel: Option<&AtomicBool>,
-) -> Result<(), String> {
-    let mut cmd = background_ffmpeg(&[])?;
+fn camera_command(args: &[String]) -> Result<Command, String> {
+    let mut cmd = background_ffmpeg(args)?;
+    cmd.stdin(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // When all cores are busy a below-normal process can miss the entire
+        // save deadline before reading the pipe. Start both live capture and
+        // its video-only stream copy at normal priority. Exports are separate.
+        cmd.creation_flags(crate::capture_engine::LIVE_CAPTURE_FLAGS);
+    }
+    Ok(cmd)
+}
+
+fn start_camera_copy(path: &Path, duration: Duration) -> Result<Guard, String> {
+    let mut cmd = camera_command(&[])?;
     cmd.args([
         "-y",
         "-hide_banner",
@@ -526,10 +534,19 @@ fn write_track(
         "mp4",
     ])
     .arg(path)
-    .stdin(Stdio::piped())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
-    let mut child = Guard(cmd.spawn().map_err(|e| e.to_string())?);
+    cmd.spawn().map(Guard).map_err(|e| e.to_string())
+}
+
+fn write_track(
+    path: &Path,
+    header: Arc<[u8]>,
+    chunks: Vec<Chunk>,
+    duration: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let mut child = start_camera_copy(path, duration)?;
     let output = child.0.stdin.take().ok_or("No facecam input pipe.")?;
     let writer = std::thread::Builder::new()
         .name("facecam-copy".into())
@@ -637,18 +654,8 @@ fn capture_camera(
         ]
         .map(String::from),
     );
-    let mut cmd = background_ffmpeg(&args)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // Below normal can starve live input for several seconds on a
-        // busy CPU, leaving a replay without its camera track. Give only
-        // capture normal priority. Remux and exports stay in the background.
-        cmd.creation_flags(crate::capture_engine::LIVE_CAPTURE_FLAGS);
-    }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = camera_command(&args)?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stop() {
         return Ok(());
     }
@@ -839,6 +846,23 @@ fn read_fragments(pipe: impl Read, dir: &Path, stream: &Stream) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the bundled FFmpeg, waits for synthetic pipe input"]
+    fn camera_copy_starts_at_normal_priority_before_the_first_fragment() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{GetPriorityClass, NORMAL_PRIORITY_CLASS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let child =
+            start_camera_copy(&dir.path().join("test.mp4"), Duration::from_secs(2)).unwrap();
+        assert!(child.0.stdin.is_some());
+        // SAFETY: Guard owns the process and keeps its input pipe open.
+        let priority = unsafe { GetPriorityClass(HANDLE(child.0.as_raw_handle())) };
+        assert_eq!(priority, NORMAL_PRIORITY_CLASS.0);
+    }
 
     fn fake(stream: &Arc<Stream>, start: Instant) -> Facecam {
         Facecam {
