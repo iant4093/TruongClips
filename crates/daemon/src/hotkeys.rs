@@ -27,7 +27,7 @@ unsafe extern "system" fn foreground_changed(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
-    SaveReplay,
+    SaveReplay(Option<std::time::Instant>),
     /// Triggered by spoken wake phrase ("Clip that"): chimes immediately on recognition, then
     /// cuts off cleanly at `phrase_ended_at + wake_word_post_secs` (trimming segment rollover tail).
     VoiceSaveReplay {
@@ -49,7 +49,7 @@ pub enum HotkeyAction {
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 impl HotkeyAction {
     fn pressed(mut self) -> Self {
-        if let Self::Command { pressed_at, .. } = &mut self {
+        if let Self::Command { pressed_at, .. } | Self::SaveReplay(pressed_at) = &mut self {
             *pressed_at = Some(std::time::Instant::now());
         }
         self
@@ -59,7 +59,7 @@ impl HotkeyAction {
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn all_bindings(cfg: &HotkeyConfig) -> impl Iterator<Item = (&str, HotkeyAction)> {
     [
-        (cfg.save_replay.as_str(), HotkeyAction::SaveReplay),
+        (cfg.save_replay.as_str(), HotkeyAction::SaveReplay(None)),
         (&cfg.toggle_recording, HotkeyAction::ToggleRecording),
         (&cfg.drop_bookmark, HotkeyAction::DropBookmark),
         (&cfg.toggle_privacy_mode, HotkeyAction::TogglePrivacyMode),
@@ -212,6 +212,74 @@ impl Drop for HotkeyController {
     }
 }
 
+#[cfg(windows)]
+fn register_missing(
+    cfg: &HotkeyConfig,
+    registered: &mut Vec<(i32, HotkeyAction)>,
+    first: bool,
+    parse: impl Fn(&str) -> Option<(u32, u32)>,
+    mut register: impl FnMut(i32, u32, u32) -> bool,
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = false;
+    for (pos, (combo, action)) in all_bindings(cfg).enumerate() {
+        let id = pos as i32 + 1;
+        let Some((mods, vk)) = parse(combo).filter(|&key| seen.insert(key)) else {
+            if first {
+                tracing::warn!("Invalid or duplicate hotkey for {action:?}");
+            }
+            continue;
+        };
+        if registered.iter().any(|&(key, _)| key == id) {
+            continue;
+        }
+        if register(id, mods, vk) {
+            registered.push((id, action));
+        } else {
+            pending = true;
+            if first {
+                tracing::warn!("Global hotkey {combo} busy, will retry");
+            }
+        }
+    }
+    pending
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct RetryTimer {
+    id: usize,
+    attempt: usize,
+}
+
+#[cfg(windows)]
+impl RetryTimer {
+    fn delay(&self) -> u32 {
+        [2_000, 5_000, 15_000, 30_000, 60_000][self.attempt.min(4)]
+    }
+
+    fn arm(&mut self) {
+        // A windowless timer posts to the existing hotkey thread. No polling
+        // thread or periodic wakeup when all the bindings are registered.
+        // SAFETY: called on the message loop thread, with no callback.
+        self.id = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetTimer(None, 0, self.delay(), None)
+        };
+        self.attempt = self.attempt.saturating_add(1);
+        if self.id == 0 {
+            tracing::warn!("Could not schedule hotkey retry");
+        }
+    }
+
+    fn cancel(&mut self) {
+        if self.id != 0 {
+            // SAFETY: kill only our thread's outstanding timer.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(None, self.id) };
+            self.id = 0;
+        }
+    }
+}
+
 /// Spawns a background global hotkey thread on Windows using Win32 `RegisterHotKey`.
 pub fn spawn_global_hotkeys(
     hotkeys: HotkeyConfig,
@@ -235,14 +303,14 @@ pub fn spawn_global_hotkeys(
         let worker_states = Arc::clone(&states);
 
         let join_handle = std::thread::spawn(move || {
-            use tracing::{info, warn};
+            use tracing::warn;
             use windows::Win32::System::Threading::GetCurrentThreadId;
             use windows::Win32::UI::Input::KeyboardAndMouse::{
                 RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
                 MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
             };
             use windows::Win32::UI::WindowsAndMessaging::{
-                GetMessageW, PeekMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY,
+                GetMessageW, PeekMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY, WM_TIMER,
             };
 
             let mut init_msg = MSG::default();
@@ -251,36 +319,21 @@ pub fn spawn_global_hotkeys(
             thread_tid.store(tid, Ordering::Release);
             let _ = tid_tx.send(tid);
 
-            fn register_all(cfg: &HotkeyConfig) -> Vec<(i32, HotkeyAction)> {
-                let mut registered = Vec::new();
-                let mut seen_combos = std::collections::HashSet::new();
-                for (pos, (combo, action)) in all_bindings(cfg).enumerate() {
-                    let id = pos as i32 + 1;
-                    match parse_windows_hotkey(combo) {
-                        Some((mods, vk)) => {
-                            if !seen_combos.insert((mods, vk)) {
-                                warn!(
-                                    "Duplicate global hotkey binding '{combo}' for {action:?}; skipping redundant registration"
-                                );
-                                continue;
-                            }
-                            let flags = HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0);
-                            if unsafe { RegisterHotKey(None, id, flags, vk) }.is_ok() {
-                                info!("Registered global hotkey {combo} -> {action:?}");
-                                registered.push((id, action));
-                            } else {
-                                warn!(
-                                    "Could not register global hotkey {combo} (may be held by another app)"
-                                );
-                            }
-                        }
-                        None => {
-                            warn!("Invalid or unsupported global hotkey binding '{combo}' for {action:?}");
-                        }
-                    }
+            let register = |cfg: &HotkeyConfig, registered: &mut Vec<_>, timer: &mut RetryTimer| {
+                if register_missing(
+                    cfg,
+                    registered,
+                    timer.attempt == 0,
+                    parse_windows_hotkey,
+                    |id, mods, vk| {
+                        let flags = HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0);
+                        // SAFETY: thread-bound registrations with stable, unique ids.
+                        unsafe { RegisterHotKey(None, id, flags, vk) }.is_ok()
+                    },
+                ) {
+                    timer.arm();
                 }
-                registered
-            }
+            };
 
             fn unregister_all(registered: &mut Vec<(i32, HotkeyAction)>) {
                 for (id, _) in registered.drain(..) {
@@ -288,7 +341,10 @@ pub fn spawn_global_hotkeys(
                 }
             }
 
-            let mut registered = register_all(&hotkeys);
+            let mut hotkeys = hotkeys;
+            let mut registered = Vec::new();
+            let mut timer = RetryTimer::default();
+            register(&hotkeys, &mut registered, &mut timer);
 
             // `RegisterHotKey` never fires while some fullscreen games have focus (games that
             // read the keyboard through raw input or exclusive input turn off app hotkeys). A
@@ -378,6 +434,13 @@ pub fn spawn_global_hotkeys(
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
+                } else if msg.message == WM_TIMER && timer.id != 0 && msg.wParam.0 == timer.id {
+                    timer.cancel();
+                    let before = registered.len();
+                    register(&hotkeys, &mut registered, &mut timer);
+                    if registered.len() != before {
+                        publish(&hotkeys, &registered);
+                    }
                 } else if msg.message == WM_APP + 1 {
                     let mut latest = None;
                     let mut should_exit = false;
@@ -391,14 +454,18 @@ pub fn spawn_global_hotkeys(
                         break;
                     }
                     if let Some(new_cfg) = latest {
+                        timer.cancel();
+                        timer.attempt = 0;
                         unregister_all(&mut registered);
-                        registered = register_all(&new_cfg);
-                        publish(&new_cfg, &registered);
-                        win_hook::set(hook_bindings(&new_cfg), tx.clone());
+                        hotkeys = new_cfg;
+                        register(&hotkeys, &mut registered, &mut timer);
+                        publish(&hotkeys, &registered);
+                        win_hook::set(hook_bindings(&hotkeys), tx.clone());
                     }
                 }
             }
 
+            timer.cancel();
             unregister_all(&mut registered);
             if !focus.0.is_null() {
                 let _ = unsafe { UnhookWinEvent(focus) };
@@ -1206,6 +1273,62 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::{mac_keycode, split_combo};
+
+    #[cfg(windows)]
+    #[test]
+    fn busy_bindings_retry_without_replacing_active_or_duplicate_bindings() {
+        use super::{register_missing, HotkeyAction, HotkeyConfig, RetryTimer};
+        let cfg = HotkeyConfig {
+            save_replay: "busy".into(),
+            toggle_recording: "ready".into(),
+            drop_bookmark: "duplicate".into(),
+            toggle_privacy_mode: String::new(),
+            commands: vec![],
+            undo_seconds: 15,
+        };
+        let parse = |key: &str| match key {
+            "busy" | "duplicate" => Some((1, 3)),
+            "ready" => Some((1, 4)),
+            _ => None,
+        };
+        let mut entries = vec![];
+        assert!(register_missing(
+            &cfg,
+            &mut entries,
+            true,
+            parse,
+            |id, _, _| id == 2
+        ));
+        assert_eq!(entries, vec![(2, HotkeyAction::ToggleRecording)]);
+        let mut attempts = vec![];
+        assert!(!register_missing(
+            &cfg,
+            &mut entries,
+            false,
+            parse,
+            |id, _, _| {
+                attempts.push(id);
+                true
+            }
+        ));
+        assert_eq!(attempts, vec![1]);
+        assert_eq!(entries[1], (1, HotkeyAction::SaveReplay(None)));
+        assert!(matches!(
+            entries[1].1.pressed(),
+            HotkeyAction::SaveReplay(Some(_))
+        ));
+        assert!(!register_missing(
+            &cfg,
+            &mut entries,
+            false,
+            parse,
+            |_, _, _| panic!()
+        ));
+        let mut timer = RetryTimer::default();
+        assert_eq!(timer.delay(), 2000);
+        timer.attempt = 500;
+        assert_eq!(timer.delay(), 60_000);
+    }
 
     #[test]
     fn parses_mac_default_hotkeys() {

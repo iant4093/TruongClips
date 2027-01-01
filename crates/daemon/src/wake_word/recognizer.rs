@@ -29,9 +29,9 @@ enum Backend {
     Integrated,
 }
 
-// A single scheduling stall can coincide with a game loading a level. Let a
-// previously healthy integrated adapter try again once after a quiet minute.
-// Never loop on driver errors, changed displays or sustained slow inference.
+// A timeout or a burst of slow replies can coincide with a level load.
+// Retry once after a quiet minute. Driver errors and a slow second
+// attempt stay on CPU for the rest of this listener's lifetime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Acceleration {
     Auto,
@@ -358,6 +358,23 @@ impl<'a> Recognizer<'a> {
         }
     }
 
+    fn integrated_reply(&mut self, elapsed: Duration) {
+        self.slow = if elapsed > Duration::from_millis(950) {
+            self.slow.saturating_add(1)
+        } else {
+            0
+        };
+        if self.slow >= 3 {
+            self.acceleration = if self.acceleration == Acceleration::Auto {
+                Acceleration::CpuUntilQuiet
+            } else {
+                Acceleration::CpuOnly
+            };
+            self.worker = None;
+            info!("Using CPU for voice after slow integrated graphics");
+        }
+    }
+
     pub fn idle(&mut self, receiving: bool) {
         // Enabling voice without an active mic feed should cost no model
         // memory. Keep short capture restarts warm, and retry a deferred
@@ -469,16 +486,7 @@ impl<'a> Recognizer<'a> {
                         // Deliver the finished request once, then retire an
                         // adapter that repeatedly misses the latency budget.
                         if mode == Backend::Integrated {
-                            self.slow = if sent.elapsed() > Duration::from_millis(950) {
-                                self.slow + 1
-                            } else {
-                                0
-                            };
-                            if self.slow >= 3 {
-                                self.acceleration = Acceleration::CpuOnly;
-                                self.worker = None;
-                                info!("Using CPU for voice after slow integrated graphics");
-                            }
+                            self.integrated_reply(sent.elapsed());
                         }
                         return Ok(text);
                     }
@@ -568,6 +576,37 @@ mod tests {
         r.evict_for_memory(later);
         assert_eq!(r.next_start, later + MEMORY_RECHECK);
         assert!(r.worker.is_none());
+    }
+
+    #[test]
+    fn slow_gpu_burst_gets_one_idle_retry_without_repeating_the_command() {
+        let mut listener = Recognizer::new(Path::new("unloaded.en.bin"), "Test");
+        listener.next_start = Instant::now() + COLD_RETRY;
+        listener.acceleration = Acceleration::Auto;
+        let slow = Duration::from_millis(980);
+        listener.integrated_reply(slow);
+        listener.integrated_reply(slow);
+        listener.integrated_reply(Duration::from_millis(200));
+        for _ in 0..2 {
+            listener.integrated_reply(slow);
+        }
+        assert_eq!(listener.acceleration, Acceleration::Auto);
+        listener.integrated_reply(slow);
+        listener.acceleration.ready(Backend::Cpu);
+        listener.idle(true);
+        assert_eq!(listener.acceleration, Acceleration::CpuUntilQuiet);
+        listener.last_request = Instant::now() - COLD_RETRY;
+        listener.idle(false);
+        assert_eq!(listener.acceleration, Acceleration::CpuUntilQuiet);
+        listener.idle(true);
+        assert_eq!(listener.acceleration, Acceleration::Retry);
+        assert_eq!(listener.slow, 0);
+        for _ in 0..3 {
+            listener.integrated_reply(slow);
+        }
+        listener.idle(true);
+        assert_eq!(listener.acceleration, Acceleration::CpuOnly);
+        assert!(listener.worker.is_none());
     }
 
     #[test]
