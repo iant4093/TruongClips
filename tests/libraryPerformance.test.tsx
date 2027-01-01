@@ -49,6 +49,41 @@ afterEach(async () => {
   store.setState(store.getInitialState(), true);
 });
 
+it('shows the specific save problem on the right card and keeps healthy cards clear', async () => {
+  const warnings = [
+    { reason: 'missing_end', ms: 3450 },
+    { reason: 'timing_unknown' },
+    { reason: 'privacy' },
+    { reason: 'display_changed' },
+    { reason: 'low_disk' },
+    { reason: 'worker_exited' },
+  ];
+  const clips = library(warnings.length + 1);
+  warnings.forEach((warning, i) => {
+    clips[i].health_json = JSON.stringify({ save_warning: warning, duplicated_frames: 4 });
+  });
+  const calls = mockCommands({ clip_thumbnail: () => null, check_missing_clips: () => noMissing });
+  store.setState({ clips });
+  const { container } = render(<LibraryView />);
+  await waitFor(() =>
+    expect(calls.filter(([cmd]) => cmd === 'clip_thumbnail')).toHaveLength(clips.length),
+  );
+  expect(
+    Array.from(
+      container.querySelectorAll('.selectable-card'),
+      (card) => card.querySelector('.badge-warn')?.textContent,
+    ),
+  ).toEqual([
+    'Last 3.5s missing',
+    'Check the end of this clip',
+    'Stopped for privacy',
+    'Stopped · display changed',
+    'Stopped · low disk space',
+    'Recording ended early',
+    undefined,
+  ]);
+});
+
 it('loads 5,000 records in cursor order and favorites without reloading any lists', async () => {
   const rows = library(5000);
   const calls = mockCommands({

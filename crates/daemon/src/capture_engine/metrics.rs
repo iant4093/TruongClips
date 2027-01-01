@@ -14,7 +14,7 @@ pub struct Delivery {
     /// Includes intentional holds when the desktop hasn't changed.
     pub source_repeats: Option<u64>,
     pub recovering: bool,
-    pub interrupted: bool,
+    pub warning: Option<truongclips_core::ipc::SaveWarning>,
     pub bytes: u64,
     pub dropped: u64,
     pub duplicated: u64,
@@ -27,6 +27,7 @@ struct Counters {
     dropped: u64,
     duplicated: u64,
     fresh: Option<u64>,
+    backlog: bool,
     recovering: bool,
 }
 
@@ -83,14 +84,21 @@ impl Counters {
     fn from_worker(fields: &str) -> Option<Self> {
         // The first three fields are cumulative encoded, acquired and late
         // counters. A reset counter and four total/worst timing pairs
-        // precede the optional display-recovery flag.
+        // precede the optional display-recovery flag. Later workers append
+        // peak queued packets/bytes, cumulative/worst pipe wait in µs,
+        // and the current queue depth. Old workers omit these fields.
         let mut words = fields.split_whitespace();
-        Some(Self::native(
+        let mut sample = Self::native(
             words.next()?.parse().ok()?,
             words.next()?.parse().ok()?,
             words.next()?.parse().ok()?,
             words.nth(9) == Some("1"),
-        ))
+        );
+        sample.backlog = words
+            .nth(4)
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|n| n >= 8);
+        Some(sample)
     }
 
     #[cfg(any(test, all(windows, target_arch = "x86_64")))]
@@ -129,6 +137,7 @@ struct History {
     encoded: bool,
     samples: VecDeque<(Instant, Counters)>,
     last_advance: Option<Instant>,
+    last_backlog: Option<Instant>,
     last_write: Option<Instant>,
     bytes: u64,
 }
@@ -148,6 +157,9 @@ impl History {
                 .is_none_or(|(_, old)| c.frames > old.frames)
         {
             self.last_advance = Some(now);
+            if c.backlog {
+                self.last_backlog = Some(now);
+            }
         }
         self.samples.push_back((now, c));
         // A 1 h replay plus post-roll, staging and its two boundary samples.
@@ -230,6 +242,23 @@ impl History {
 #[derive(Default, Clone, Debug)]
 pub(super) struct Meter(Arc<Mutex<History>>);
 impl Meter {
+    /// A queue high-water mark alone cannot justify extending a deadline.
+    /// Require recent forward progress with compressed video still in flight.
+    pub(super) fn draining(&self) -> bool {
+        self.0.lock().is_ok_and(|h| {
+            h.last_backlog
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(4))
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn worker_sample(&self, fields: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(Instant::now(), Counters::from_worker(fields).unwrap());
+    }
+
     pub(super) fn has_encoded(&self) -> bool {
         self.0.lock().is_ok_and(|h| h.encoded)
     }
@@ -458,6 +487,30 @@ fn native_delivery_counts_updates_and_distinguishes_still_desktops() {
             assert!(!m.stalled);
         }
     }
+}
+
+#[test]
+fn only_recent_advancing_packets_extend_the_stall_deadline() {
+    let meter = Meter::default();
+    let now = Instant::now();
+    let sample = |frames, pending| {
+        Counters::from_worker(&format!(
+            "{frames} 7 0 0 1 2 3 4 5 6 7 8 0 720 41943040 1000 500 {pending}"
+        ))
+        .unwrap()
+    };
+    let push = |at, frames, pending| meter.0.lock().unwrap().push(at, sample(frames, pending));
+    push(now - Duration::from_secs(5), 10, 600);
+    assert!(!meter.draining());
+    // Repeating the last report on worker exit must not reset the timeout.
+    push(now, 10, 600);
+    assert!(!meter.draining());
+    // An earlier peak of 720 packets isn't an active backlog.
+    push(now, 11, 1);
+    assert!(!meter.draining());
+    push(now, 12, 60);
+    assert!(meter.draining());
+    assert!(!Counters::from_worker("12 10 0").unwrap().backlog);
 }
 
 #[test]

@@ -1,0 +1,21 @@
+name: "TruongClips media checks"
+description: "Exercise the actual packaged media tools on generated footage before packaging."
+runs:
+  using: composite
+  steps:
+    - name: Verify replay, recording recovery, facecam and audio tracks
+      shell: bash
+      run: |
+        set -euo pipefail
+        tests=(
+          capture_engine::tests::synthetic_capture_saves_clip_with_mix_game_and_mic_tracks
+          capture_engine::worker::recording_stop_drains_queued_video
+          facecam::tests::generated_camera_covers_replay_and_session_with_one_encoder
+          facecam::tests::a_delayed_camera_spool_preserves_the_replay_tail
+          ipc_server::tests::failed_probes_preserve_the_camera_bookmarks_and_all_audio_on_retry
+        )
+        # A renamed, removed or platform-gated test must not quietly pass with zero matches.
+        report="$(mktemp)"
+        cargo test --locked -p truongclips-daemon --lib -- \
+          --ignored --test-threads=1 --exact "${tests[@]}" | tee "$report"
+        grep -Fq "test result: ok. ${#tests[@]} passed;" "$report"

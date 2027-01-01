@@ -84,3 +84,32 @@ it('refreshes without repeating the tray confirmation when the editor wakes', as
   expect(refreshLibrary).toHaveBeenCalledOnce();
   expect(pushToast).not.toHaveBeenCalled();
 });
+
+it.each([
+  [false, 'Saved · last 1.5s missing'],
+  [true, 'Saved early · low disk space'],
+] as const)(
+  'reports the specific interruption only once (recording %s)',
+  async (session, detail) => {
+    let saved = 0;
+    mockCommands({
+      get_daemon_status: () => ({
+        connected: true,
+        status: {
+          clips_saved: saved,
+          game_in_foreground: false,
+          health: { recording_interrupted: session && !!saved },
+          saves: saved ? [{ id: 'a', session, phase: 'ready', detail }] : [],
+        },
+      }),
+    });
+    const pushToast = vi.fn();
+    useStudioStore.setState({ refreshLibrary: vi.fn().mockResolvedValue(undefined), pushToast });
+    const { refreshDaemon } = useStudioStore.getState();
+    await refreshDaemon();
+    saved++;
+    await refreshDaemon();
+    await refreshDaemon();
+    expect(pushToast).toHaveBeenCalledExactlyOnceWith('info', detail);
+  },
+);

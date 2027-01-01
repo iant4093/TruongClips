@@ -17,6 +17,8 @@ use truongclips_media::camera::{
     background_ffmpeg, camera_input, native_camera_mode, CAMERA_FILTER,
 };
 
+const STALE_CAMERA: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 pub(crate) struct Facecam {
     worker: Option<Worker>,
@@ -124,6 +126,47 @@ impl Stream {
         drop(history);
         self.signal.notify_all();
         drop(retired);
+    }
+
+    /// The camera normally finishes a half-second fragment by the time
+    /// gameplay is saved. If the spool is briefly behind, don't truncate
+    /// a live track just because the missing tail exceeds one second.
+    /// The gameplay file is already safe. Never hold the mutex while waiting.
+    fn fragments_until(
+        &self,
+        end: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> MutexGuard<'_, History> {
+        let mut h = self.lock();
+        let started = Instant::now();
+        while !h.done && !cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let budget = match h.chunks.back() {
+                Some(last) if last.end >= end => break,
+                None if h.origin.is_none() => break,
+                Some(_) if !self.stop.load(Ordering::Acquire) => {
+                    // Don't wait beyond the live camera's own stall timeout.
+                    let age = h.recent.map_or(STALE_CAMERA, |at| at.elapsed());
+                    STALE_CAMERA
+                        .saturating_sub(age)
+                        .min(STALE_CAMERA.saturating_sub(started.elapsed()))
+                }
+                // No completed fragment yet, or a shutdown is in progress.
+                _ => Duration::from_millis(720).saturating_sub(started.elapsed()),
+            };
+            if budget.is_zero() {
+                break;
+            }
+            let timeout = if cancel.is_some() {
+                budget.min(Duration::from_millis(80))
+            } else {
+                budget
+            };
+            (h, _) = self
+                .signal
+                .wait_timeout(h, timeout)
+                .unwrap_or_else(|err| err.into_inner());
+        }
+        h
     }
 
     fn finished(&self, err: Option<String>) {
@@ -410,20 +453,10 @@ impl Window {
             return Ok(None);
         };
         let (header, chunks) = {
-            let history = self.stream.lock();
-            // Wait only for a final half-second fragment, never for camera
-            // retries. The clean gameplay file is already safely on disk.
-            let (history, _) = self
-                .stream
-                .signal
-                .wait_timeout_while(history, Duration::from_millis(720), |h| {
-                    !h.done
-                        && !cancel.is_some_and(|c| c.load(Ordering::Acquire))
-                        && h.chunks.back().map_or(h.origin.is_some(), |c| {
-                            c.end < end && end.duration_since(c.end) < Duration::from_secs(1)
-                        })
-                })
-                .unwrap_or_else(|err| err.into_inner());
+            let history = self.stream.fragments_until(end, cancel);
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(None);
+            }
             let selected = history
                 .chunks
                 .iter()
@@ -716,7 +749,7 @@ fn capture_camera(
         let h = shared.lock();
         if h.recent.map_or_else(
             || started.elapsed() > Duration::from_secs(12),
-            |t| t.elapsed() > Duration::from_secs(5),
+            |t| t.elapsed() > STALE_CAMERA,
         ) {
             break;
         }
@@ -844,7 +877,7 @@ fn read_fragments(pipe: impl Read, dir: &Path, stream: &Stream) -> io::Result<()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[cfg(windows)]
@@ -970,16 +1003,13 @@ mod tests {
         assert_eq!(s.lock().chunks.len(), 2);
     }
 
-    #[test]
-    #[ignore = "requires the bundled FFmpeg and FFprobe, uses only synthetic video"]
-    fn generated_camera_covers_replay_and_session_with_one_encoder() {
+    fn generated_camera(dir: &Path) -> (Facecam, Window, Instant, i64) {
         let s = Arc::new(Stream::default());
-        let d = tempfile::tempdir().unwrap();
         let t = Instant::now();
         let cam = fake(&s, t);
         let session = cam.recording(MediaClock::with_origin(t)).unwrap();
         // Finite pipe simulates a camera being unplugged after 7.2 seconds.
-        let run = run_camera(&s, d.path(), || {
+        let run = run_camera(&s, dir, || {
             Ok([
                 "-filter_threads",
                 "1",
@@ -998,7 +1028,24 @@ mod tests {
         s.finished(run.err());
         let start = s.lock().origin.unwrap();
         assert_eq!(s.lock().chunks.len(), 15);
-        let end = start + Duration::from_millis(6367);
+        (
+            cam,
+            session,
+            start + Duration::from_millis(6367),
+            start.duration_since(t).as_millis() as i64,
+        )
+    }
+
+    pub(crate) fn generated_replay(dir: &Path) -> (Window, Instant) {
+        let (cam, _session, end, _) = generated_camera(dir);
+        (cam.replay(end, 3).unwrap(), end)
+    }
+
+    #[test]
+    #[ignore = "requires the bundled FFmpeg and FFprobe, uses only synthetic video"]
+    fn generated_camera_covers_replay_and_session_with_one_encoder() {
+        let d = tempfile::tempdir().unwrap();
+        let (cam, session, end, expected_offset) = generated_camera(d.path());
         let replay = cam.replay(end, 3).unwrap();
         let dest = d.path().join("game.mp4");
         std::fs::write(&dest, b"original is unchanged").unwrap();
@@ -1007,7 +1054,7 @@ mod tests {
         assert_eq!(play.duration_ms, 3367);
         let record = session.save(&dest, end, 12000, None).unwrap().unwrap();
         assert_ne!(play.id, record.id);
-        assert_eq!(record.offset_ms, start.duration_since(t).as_millis() as i64);
+        assert_eq!(record.offset_ms, expected_offset);
         for track in [play, record] {
             let file = track.path(&dest).unwrap();
             let probe = truongclips_media::probe_clip(&file).unwrap();
@@ -1036,6 +1083,42 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "requires the bundled FFmpeg and FFprobe, uses only synthetic video"]
+    fn a_delayed_camera_spool_preserves_the_replay_tail() {
+        let d = tempfile::tempdir().unwrap();
+        let (cam, _session, end, _) = generated_camera(d.path());
+        let replay = cam.replay(end, 3).unwrap();
+        let stream = &replay.stream;
+        let dest = d.path().join("game.mp4");
+        std::fs::write(&dest, b"clean gameplay").unwrap();
+        // Delay the last fragments as if the spool were waiting on storage.
+        // At save time only 5 of the requested 6.367 seconds have arrived.
+        let tail = {
+            let mut history = stream.lock();
+            let tail = history.chunks.split_off(10);
+            history.spool_bytes = history.chunks.iter().map(|c| c.len).sum();
+            history.done = false;
+            history.recent = Some(Instant::now());
+            tail
+        };
+        let track = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(850));
+                for part in tail {
+                    stream.push(part);
+                }
+                stream.finished(None);
+            });
+            replay.save(&dest, end, 3000, None).unwrap().unwrap()
+        });
+        let probe = truongclips_media::probe_clip(&track.path(&dest).unwrap()).unwrap();
+        assert_eq!(track.offset_ms, -367);
+        assert!((probe.duration_ms + track.offset_ms - 3000).abs() < 40);
+        assert!(probe.tracks.is_empty());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"clean gameplay");
+    }
+
+    #[test]
     fn capture_reset_never_places_new_camera_frames_over_a_previous_game() {
         let s = Arc::new(Stream::default());
         let start = Instant::now();
@@ -1056,6 +1139,46 @@ mod tests {
             fresh.interval(trigger, Duration::from_secs(5)),
             Some((game, trigger))
         );
+    }
+
+    #[test]
+    fn a_live_camera_can_finish_a_delayed_tail_but_a_stale_camera_cannot_block_a_save() {
+        let s = Stream::default();
+        let end = Instant::now();
+        let begin = end - Duration::from_secs(3);
+        let file = Arc::new(Mutex::new(tempfile::tempfile().unwrap()));
+        let push = |i: u64| {
+            s.push(Chunk {
+                file: Arc::clone(&file),
+                pos: 0,
+                len: 10,
+                start: begin + Duration::from_millis(i * 500),
+                end: begin + Duration::from_millis((i + 1) * 500),
+            })
+        };
+        s.lock().retain = Duration::from_secs(6);
+        for i in 0..3 {
+            push(i);
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(25));
+                for i in 3..6 {
+                    push(i);
+                }
+            });
+            let h = s.fragments_until(end, None);
+            assert_eq!(h.chunks.back().unwrap().end, end);
+        });
+        let future = end + Duration::from_millis(500);
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(s.fragments_until(future, Some(&cancelled)).chunks.len(), 6);
+        s.lock().recent = Some(Instant::now() - STALE_CAMERA);
+        let before = Instant::now();
+        assert_eq!(s.fragments_until(future, None).chunks.len(), 6);
+        assert!(before.elapsed() < Duration::from_secs(1));
+        s.finished(Some("unplugged".into()));
+        assert_eq!(s.fragments_until(future, None).chunks.len(), 6);
     }
 
     #[test]

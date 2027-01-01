@@ -408,24 +408,21 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const daemon = await api.getDaemonStatus();
       if (seq !== daemonReqSeq) return;
       const prevStatus = get().daemonStatus;
-      const newlyUndone = daemon.status?.saves?.filter(
-        (job) =>
-          job.phase === 'canceled' &&
-          job.clip_id &&
-          !prevStatus?.saves?.some((old) => old.id === job.id && old.phase === 'canceled'),
-      );
-      if (prevStatus && daemon.status?.saves) {
-        for (const job of daemon.status.saves) {
-          if (!prevStatus.saves?.some((old) => old.id === job.id && old.phase === job.phase)) {
-            if (job.phase === 'ready' && job.detail) get().pushToast('info', job.detail);
-            if (job.phase === 'failed' && job.detail) get().pushToast('error', job.detail);
-            if (job.phase === 'canceled')
-              get().pushToast(
-                'info',
-                job.clip_id ? 'Replay moved to Recently Deleted.' : 'Replay canceled.',
-              );
-          }
-        }
+      const changes = prevStatus
+        ? (daemon.status?.saves?.filter(
+            (job) => !prevStatus.saves?.some((old) => old.id === job.id && old.phase === job.phase),
+          ) ?? [])
+        : [];
+      const newlyUndone = changes.filter((job) => job.phase === 'canceled' && job.clip_id);
+      const completed = changes.filter((job) => job.phase === 'ready');
+      for (const job of changes) {
+        if (job.phase === 'ready' && job.detail) get().pushToast('info', job.detail);
+        if (job.phase === 'failed' && job.detail) get().pushToast('error', job.detail);
+        if (job.phase === 'canceled')
+          get().pushToast(
+            'info',
+            job.clip_id ? 'Replay moved to Recently Deleted.' : 'Replay canceled.',
+          );
       }
       const prevSaved = prevStatus?.clips_saved;
       const nextSaved = daemon.status?.clips_saved;
@@ -434,7 +431,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       // Reconcile after a restart too, even when the new daemon's counter
       // has already reset to zero or a status poll briefly disconnected.
       const restarted = prevStatus && prevStatus.pid !== daemon.status?.pid;
-      const changed = restarted || recovered || added > 0 || (prevStatus && newlyUndone?.length);
+      const changed = restarted || recovered || added > 0 || newlyUndone.length > 0;
       const recorders = daemon.status?.competing_recorders;
       const current = get().competingRecorders;
       // Keep the memoized library out of the recorder's heartbeat.
@@ -459,7 +456,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (changed) deferredLibraryRefresh = true;
       if (
         daemon.status?.health?.recording_interrupted &&
-        !prevStatus?.health?.recording_interrupted
+        !prevStatus?.health?.recording_interrupted &&
+        !changes.some((j) => j.session && j.detail && (j.phase === 'ready' || j.phase === 'failed'))
       ) {
         get().pushToast(
           'error',
@@ -477,22 +475,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         deferredLibraryRefresh = false;
         // The tray already acknowledged the save, even if this window
         // was minimized. Don't replay the success toast when it wakes.
-        if (added > 0 && !get().config?.daemon?.borderless_toast_enabled) {
-          const recording = daemon.status.saves?.some(
-            (j) =>
-              j.session &&
-              j.phase === 'ready' &&
-              !prevStatus?.saves?.some((prev) => prev.id === j.id && prev.phase === 'ready'),
-          );
+        // A specific warning replaces the generic "saved" message for that file.
+        const confirmations = added - completed.filter((j) => j.detail).length;
+        if (confirmations > 0 && !get().config?.daemon?.borderless_toast_enabled) {
+          const recording = completed.some((j) => j.session && !j.detail);
           get().pushToast(
             'success',
-            added === 1
+            confirmations === 1
               ? recording
                 ? daemon.status.health?.recording_interrupted
                   ? 'Partial recording recovered.'
                   : 'Recording saved!'
                 : 'Replay saved!'
-              : added + ' clips saved!',
+              : confirmations + ' clips saved!',
           );
         }
         void get().refreshLibrary();

@@ -2512,9 +2512,25 @@ pub fn probe_clip_cancellable(
     probe_clip_with_sig_cancellable(path, cancel).map(|(info, _)| info)
 }
 
+/// A just-written local recording can defer indexing if its drive is busy.
+pub fn probe_fresh_capture(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<ProbedClipInfo, MediaError> {
+    probe_with_timeout(path, cancel, Duration::from_secs(5)).map(|(info, _)| info)
+}
+
 fn probe_clip_with_sig_cancellable(
     path: &Path,
     cancel: Option<&AtomicBool>,
+) -> Result<(ProbedClipInfo, StitchStreamSig), MediaError> {
+    probe_with_timeout(path, cancel, Duration::from_secs(30))
+}
+
+fn probe_with_timeout(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
 ) -> Result<(ProbedClipInfo, StitchStreamSig), MediaError> {
     if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(MediaError::CommandFailed {
@@ -2532,14 +2548,8 @@ fn probe_clip_with_sig_cancellable(
         OsString::from("-show_streams"),
         path.as_os_str().to_os_string(),
     ];
-    let (status, stdout, stderr) = run_binary_cancellable(
-        &ffprobe,
-        &args,
-        Duration::from_secs(30),
-        cancel,
-        8 * 1024 * 1024,
-        64 * 1024,
-    )?;
+    let (status, stdout, stderr) =
+        run_binary_cancellable(&ffprobe, &args, timeout, cancel, 8 * 1024 * 1024, 64 * 1024)?;
 
     if !status.success() {
         return Err(MediaError::CommandFailed {
@@ -2818,9 +2828,27 @@ fn run_with_progress(
             OsString::from("-progress"),
             OsString::from("pipe:1"),
             OsString::from("-stats_period"),
-            OsString::from("2"),
+            // A stream-copy replay often completes in under two seconds.
+            // Match the save card refresh rate without speeding up exports.
+            OsString::from(if watch.stall_limit.is_none() {
+                "0.5"
+            } else {
+                "2"
+            }),
         ];
         os_args.extend(args.iter().map(OsString::from));
+        // A single serialized replay only transfers packets. Below-normal
+        // priority can starve it for the entire time a game saturates all
+        // cores. Keep encodes, previews and other background work throttled.
+        #[cfg(windows)]
+        let cmd = if watch.stall_limit.is_none() {
+            let mut command = hidden_command(&ffmpeg);
+            command.args(&os_args);
+            command
+        } else {
+            build_background_command(&ffmpeg, &os_args)
+        };
+        #[cfg(not(windows))]
         let cmd = build_background_command(&ffmpeg, &os_args);
         let (status, _, stderr) = run_command_cancellable_with_stderr::<fn(&str)>(
             cmd,

@@ -34,7 +34,12 @@ fn outcome(phase: SavePhase) -> Popup {
     }
 }
 
-fn message(notice: &SaveNotice) -> &'static str {
+fn message(notice: &SaveNotice) -> String {
+    if outcome(notice.phase) == Popup::Saved {
+        if let Some(warning) = notice.warning {
+            return warning.saved_message();
+        }
+    }
     match (outcome(notice.phase), notice.session) {
         (Popup::Saving, true) if notice.interrupted => "Recording ended early",
         (Popup::Saved, true) if notice.interrupted => "Partial recording saved",
@@ -47,6 +52,7 @@ fn message(notice: &SaveNotice) -> &'static str {
         (Popup::Failed, false) => "Clip couldn't be saved",
         (Popup::Failed, true) => "Recording interrupted",
     }
+    .into()
 }
 
 impl Watcher {
@@ -144,7 +150,13 @@ async fn show(app: &AppHandle, notice: &SaveNotice, status: &SaveUpdate) {
             {
                 #[cfg(windows)]
                 let _ = app.run_on_main_thread(truongclips_platform_win::game_toast::dismiss);
-                clip_toast::show_clip_toast(app, clip, message(notice), seconds, status.discord_mb);
+                clip_toast::show_clip_toast(
+                    app,
+                    clip,
+                    &message(notice),
+                    seconds,
+                    status.discord_mb,
+                );
                 return;
             }
         }
@@ -153,13 +165,13 @@ async fn show(app: &AppHandle, notice: &SaveNotice, status: &SaveUpdate) {
     #[cfg(windows)]
     {
         let _ = app.run_on_main_thread(move || {
-            if let Err(err) = truongclips_platform_win::game_toast::show(text, seconds) {
+            if let Err(err) = truongclips_platform_win::game_toast::show(&text, seconds) {
                 tracing::warn!("Clip popup unavailable: {err}");
             }
         });
     }
     #[cfg(not(windows))]
-    clip_toast::show_notice(app, text, seconds);
+    clip_toast::show_notice(app, &text, seconds);
 }
 
 #[cfg(test)]
@@ -180,6 +192,7 @@ mod tests {
                 phase,
                 session: false,
                 interrupted: false,
+                warning: None,
                 clip_id: None,
             }],
         }
@@ -225,6 +238,22 @@ mod tests {
         started.notices[0].interrupted = false;
         started.notices[0].phase = SavePhase::Ready;
         assert_eq!(message(&started.notices[0]), "Recording saved");
+    }
+
+    #[test]
+    fn completed_saves_explain_interruptions_and_missing_ends() {
+        use truongclips_core::ipc::SaveWarning;
+        let mut receipt = update(1, SavePhase::Ready).notices.remove(0);
+        receipt.warning = Some(SaveWarning::MissingEnd { ms: 3450 });
+        assert_eq!(message(&receipt), "Saved · last 3.5s missing");
+        receipt.session = true;
+        receipt.interrupted = true;
+        receipt.warning = Some(SaveWarning::LowDisk);
+        assert!(message(&receipt).contains("disk space"));
+        receipt.warning = Some(SaveWarning::Privacy);
+        assert!(message(&receipt).contains("privacy"));
+        receipt.phase = SavePhase::Failed;
+        assert_eq!(message(&receipt), "Recovery failed");
     }
 
     #[test]

@@ -264,9 +264,28 @@ function captureWarning(healthJson: string): string | null {
       facecam_missing?: boolean;
       facecam_partial?: boolean;
       recording_interrupted?: boolean;
+      save_warning?: { reason?: string; ms?: number };
     };
     const drops = parsed.dropped_frames ?? 0;
     const repeats = parsed.duplicated_frames ?? 0;
+    const warning = parsed.save_warning;
+    switch (warning?.reason) {
+      case 'low_disk':
+        return 'Stopped · low disk space';
+      case 'privacy':
+        return 'Stopped for privacy';
+      case 'display_changed':
+        return 'Stopped · display changed';
+      case 'worker_exited':
+        return 'Recording ended early';
+      case 'missing_end':
+        if (typeof warning.ms === 'number' && warning.ms > 0) {
+          return 'Last ' + (warning.ms / 1000).toFixed(1) + 's missing';
+        }
+        break;
+      case 'timing_unknown':
+        return 'Check the end of this clip';
+    }
     if (parsed.recording_interrupted) return 'Recording ended early';
     if (parsed.facecam_missing) return 'Camera track unavailable';
     if (parsed.facecam_partial) return 'Facecam covers part of this clip';
@@ -2001,7 +2020,9 @@ export const LibraryView: React.FC = React.memo(function LibraryView() {
                         const warning = captureWarning(clip.health_json);
                         return warning ? (
                           <div className="row-wrap" style={{ gap: 4 }}>
-                            <span className="badge badge-warn">{warning}</span>
+                            <span className="badge badge-warn" style={{ whiteSpace: 'normal' }}>
+                              {warning}
+                            </span>
                           </div>
                         ) : null;
                       })()}

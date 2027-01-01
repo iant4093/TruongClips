@@ -280,14 +280,35 @@ fn motion_hdr() -> Result<()> {
 }
 
 fn measure_motion(fps: u32) -> Result<()> {
-    use std::time::{Duration, Instant};
-    use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
     let s = Settings {
         fps,
         ..settings(2560, 1440, 0.2)
     };
+    let secs = 3;
+    let distinct = render_motion(s, secs, std::io::sink(), || {})?;
+    let requested = u64::from(fps) * secs;
+    eprintln!("{fps} fps, {distinct} of {requested} generated frames submitted");
+    assert!(distinct * 100 >= requested * 95);
+    Ok(())
+}
+
+// Forward the real worker progress to the in-process synthetic mux test.
+std::thread_local! {
+    pub(crate) static REPORTS: std::cell::RefCell<Option<std::sync::mpsc::Sender<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn render_motion(
+    s: Settings,
+    secs: u64,
+    writer: impl std::io::Write + Send,
+    ready: impl FnOnce(),
+) -> Result<u64> {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
     let phase = phase::mask(s.width).unwrap();
     let gpu = gpu::Gpu::new(s, &phase)?;
+    stream::prioritize_capture();
     let pool = (0..stream::SLOTS)
         .map(|_| gpu.output())
         .collect::<Result<Vec<_>>>()?;
@@ -299,12 +320,14 @@ fn measure_motion(fps: u32) -> Result<()> {
     unsafe {
         gpu.context.CopyResource(&img.texture, &input.texture);
     }
-    let secs = 3;
+    gpu.bind(&input);
     let mut distinct = 1u64;
     let mut x = 0;
     let stop = AtomicBool::default();
+    let _task = stream::CaptureTask::enter();
+    ready();
     let start = Instant::now();
-    stream::encode(&gpu, &pool, enc, &stop, std::io::sink(), start, |_, _| {
+    stream::encode(&gpu, &pool, enc, &stop, writer, start, |_, _| {
         if start.elapsed() >= Duration::from_secs(secs) {
             stop.store(true, Ordering::Release);
             return Ok(false);
@@ -340,10 +363,7 @@ fn measure_motion(fps: u32) -> Result<()> {
         gpu.bind(&input);
         Ok(true)
     })?;
-    let requested = u64::from(fps) * secs;
-    eprintln!("{fps} fps, {distinct} of {requested} generated frames submitted");
-    assert!(distinct * 100 >= requested * 95);
-    Ok(())
+    Ok(distinct)
 }
 
 #[test]

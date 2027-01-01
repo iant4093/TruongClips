@@ -171,6 +171,32 @@ pub struct SaveStatus {
     pub detail: Option<String>,
 }
 
+/// Clip-specific warnings survive delayed indexing. Only send the reason,
+/// never a private window title, process name or drive path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum SaveWarning {
+    LowDisk,
+    Privacy,
+    DisplayChanged,
+    WorkerExited,
+    MissingEnd { ms: u64 },
+    TimingUnknown,
+}
+
+impl SaveWarning {
+    pub fn saved_message(self) -> String {
+        match self {
+            Self::LowDisk => "Saved early · low disk space".into(),
+            Self::Privacy => "Saved early · privacy pause".into(),
+            Self::DisplayChanged => "Saved early · display changed".into(),
+            Self::WorkerExited => "Partial recording saved".into(),
+            Self::MissingEnd { ms } => format!("Saved · last {:.1}s missing", ms as f64 / 1000.0),
+            Self::TimingUnknown => "Saved · check the ending".into(),
+        }
+    }
+}
+
 /// A tray notification never needs the clip path, game title or library.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveNotice {
@@ -178,6 +204,8 @@ pub struct SaveNotice {
     pub session: bool,
     #[serde(default)]
     pub interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<SaveWarning>,
     pub phase: SavePhase,
     pub clip_id: Option<String>,
 }

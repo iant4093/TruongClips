@@ -144,7 +144,7 @@ impl LiveCaptureSupervisor {
         let generation = self.generation.checked_add(1)?;
         let size = (self.max_duration_secs / self.segment_secs.max(1) + 16).max(64);
         #[cfg(windows)]
-        self.cache.prepare(&self.ring_dir, generation, 0);
+        self.prepare_cache(generation);
         let child = match copy_command(
             &locate_binary("ffmpeg")?,
             input,

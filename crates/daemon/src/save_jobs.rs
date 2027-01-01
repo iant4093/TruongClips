@@ -12,7 +12,7 @@ use std::{
 use truongclips_core::{
     commands::Command,
     db::SaveOptions,
-    ipc::{SaveNotice, SavePhase as Phase, SaveStatus},
+    ipc::{SaveNotice, SavePhase as Phase, SaveStatus, SaveWarning},
     ClipRecord,
 };
 
@@ -30,7 +30,7 @@ impl Default for Saves {
 }
 struct Entry {
     status: SaveStatus,
-    interrupted: bool,
+    warning: Option<SaveWarning>,
     trigger: Instant,
     cutoff: Instant,
     undo_until: Instant,
@@ -51,7 +51,7 @@ enum Request<'a> {
         command: Option<&'a Command>,
     },
     Recording {
-        interrupted: bool,
+        warning: Option<SaveWarning>,
     },
     Rejected(&'a str),
 }
@@ -86,7 +86,8 @@ impl Saves {
             .map(|e| SaveNotice {
                 id: e.status.id.clone(),
                 session: e.status.session,
-                interrupted: e.interrupted,
+                interrupted: e.status.session && e.warning.is_some(),
+                warning: e.warning,
                 phase: e.status.phase,
                 clip_id: e.status.clip_id.clone(),
             })
@@ -134,15 +135,15 @@ impl Saves {
         );
     }
 
-    pub fn recording(&self, game: String, stopped_at: Instant, interrupted: bool) -> Ticket {
+    pub fn recording(
+        &self,
+        game: String,
+        stopped_at: Instant,
+        warning: Option<SaveWarning>,
+    ) -> Ticket {
         // Only new replay requests are subject to the queue limit.
-        self.insert(
-            game,
-            stopped_at,
-            stopped_at,
-            Request::Recording { interrupted },
-        )
-        .expect("a recording always has a receipt")
+        self.insert(game, stopped_at, stopped_at, Request::Recording { warning })
+            .expect("a recording always has a receipt")
     }
 
     pub fn begin(
@@ -174,7 +175,10 @@ impl Saves {
         request: Request<'_>,
     ) -> Result<Ticket, String> {
         let session = matches!(request, Request::Recording { .. });
-        let interrupted = matches!(request, Request::Recording { interrupted: true });
+        let warning = match request {
+            Request::Recording { warning } => warning,
+            _ => None,
+        };
         let (requested_secs, voice_undo, command, error) = match request {
             Request::Recording { .. } => (0, None, None, None),
             Request::Rejected(reason) => (0, None, None, Some(reason)),
@@ -223,7 +227,7 @@ impl Saves {
         let created_ms = chrono::Local::now().timestamp_millis()
             - now.saturating_duration_since(trigger).as_millis() as i64;
         entries.push_front(Entry {
-            interrupted,
+            warning,
             trigger,
             cutoff,
             undo_until: now + Duration::from_secs(voice_undo.unwrap_or(0).into()),
@@ -429,7 +433,13 @@ impl Saves {
             e.status.clip_id = Some(clip.id.clone());
             e.status.phase = Phase::Ready;
             e.done = Some(Instant::now());
-            e.status.detail = if missing_collection {
+            e.status.detail = if let Some(warning) = e.warning {
+                let mut detail = warning.saved_message();
+                if missing_collection {
+                    detail.push_str(". The collection no longer exists.");
+                }
+                Some(detail)
+            } else if missing_collection {
                 Some("Saved. The collection no longer exists.".into())
             } else if !e.status.session
                 && clip.duration_ms > 0
@@ -467,6 +477,11 @@ impl Saves {
 }
 
 impl Ticket {
+    pub fn warn(&self, warning: SaveWarning) {
+        self.saves
+            .change(&self.options.job_id, |e| e.warning = Some(warning));
+    }
+
     pub fn phase(&self, phase: Phase) {
         self.saves
             .change(&self.options.job_id, |e| e.status.phase = phase);
@@ -536,8 +551,8 @@ mod tests {
     fn recovery_notice_stays_with_the_interrupted_file() {
         let saves = Saves::default();
         let now = Instant::now();
-        let interrupted = saves.recording("First".into(), now, true);
-        let normal = saves.recording("Second".into(), now, false);
+        let interrupted = saves.recording("First".into(), now, Some(SaveWarning::WorkerExited));
+        let normal = saves.recording("Second".into(), now, None);
         let notices = saves.notices();
         assert_eq!(notices[0].id, normal.options.job_id);
         assert!(!notices[0].interrupted);
@@ -569,7 +584,7 @@ mod tests {
                 .any(|s| s.id == ticket.options.job_id && s.can_undo));
         }
         assert!(saves.undo(None, now).is_err());
-        let recording = saves.recording("Session".into(), now, false);
+        let recording = saves.recording("Session".into(), now, None);
         assert!(saves.undo(Some(&recording.options.job_id), now).is_err());
         drop(tickets);
         assert!(replay().is_ok());
@@ -652,7 +667,7 @@ mod tests {
         s.undo(None, now).unwrap();
         assert!(c.canceled() && !b.canceled());
         assert!(s.undo(None, now).is_err());
-        let recording = s.recording("D".into(), now, false);
+        let recording = s.recording("D".into(), now, None);
         assert!(s.undo(Some(&recording.options.job_id), now).is_err());
     }
 }

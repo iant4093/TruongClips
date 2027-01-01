@@ -25,7 +25,7 @@ use truongclips_core::config::{
 use truongclips_core::{
     commands::{Action, Command},
     db::SaveOptions,
-    ipc::SavePhase,
+    ipc::{SavePhase, SaveWarning},
 };
 use truongclips_core::{
     normalize_clip_path, read_frame, render_clip_path, write_frame, AppConfig, AudioDeviceSummary,
@@ -570,7 +570,7 @@ impl DaemonState {
                 warn!("Full-session recording worker exited unexpectedly; recovering state.");
                 self.session_boundary = Instant::now();
                 self.recording_interrupted = true;
-                effects.meta.3.interrupted = true;
+                effects.meta.3.warning = Some(SaveWarning::WorkerExited);
                 self.recorder_state = if self.replay_enabled {
                     RecorderState::Buffering
                 } else {
@@ -598,10 +598,14 @@ impl DaemonState {
         if self.low_disk_paused || self.sensitive_paused || self.display_missing() || moved {
             if self.recorder_state == RecorderState::RecordingSession {
                 self.session_boundary = Instant::now();
-                if moved || self.display_missing() {
-                    self.recording_interrupted = true;
-                    effects.meta.3.interrupted = true;
-                }
+                self.recording_interrupted = true;
+                effects.meta.3.warning = Some(if self.low_disk_paused {
+                    SaveWarning::LowDisk
+                } else if self.sensitive_paused {
+                    SaveWarning::Privacy
+                } else {
+                    SaveWarning::DisplayChanged
+                });
                 effects.session_to_finalize = self.capture.take_session_recording();
                 if effects.session_to_finalize.is_some() {
                     effects.bookmarks = std::mem::take(&mut self.session_bookmarks);
@@ -1047,6 +1051,8 @@ fn reserve_unique_dest_path(
     }
 }
 
+mod saved_media;
+
 type BookmarkRows = Vec<(i64, String, String, i64)>;
 
 fn persist_pending(
@@ -1093,13 +1099,33 @@ fn defer_index(
     result
 }
 
-// Idempotent even if the daemon exited between committing the row and deleting the receipt.
+#[cfg(test)]
 fn retry_pending(
     dir: &std::path::Path,
     db_path: &std::path::Path,
     pending: &mut std::collections::HashSet<String>,
     saves: &Saves,
 ) -> u64 {
+    retry_pending_batch(
+        dir,
+        db_path,
+        pending,
+        saves,
+        &mut Default::default(),
+        &AtomicBool::new(false),
+    )
+}
+
+// Idempotent even if the daemon exited between committing the row and deleting the receipt.
+fn retry_pending_batch(
+    dir: &std::path::Path,
+    db_path: &std::path::Path,
+    pending: &mut std::collections::HashSet<String>,
+    saves: &Saves,
+    probes: &mut saved_media::ProbeRetries,
+    cancel: &AtomicBool,
+) -> u64 {
+    let mut attempted = false;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -1115,7 +1141,7 @@ fn retry_pending(
         let Ok(bytes) = std::fs::read(entry.path()) else {
             continue;
         };
-        let Ok((clip, rows, options)) =
+        let Ok((mut clip, mut rows, mut options)) =
             serde_json::from_slice::<(NewClip, BookmarkRows, SaveOptions)>(&bytes).or_else(|_| {
                 serde_json::from_slice::<(NewClip, BookmarkRows)>(&bytes)
                     .map(|(clip, rows)| (clip, rows, SaveOptions::default()))
@@ -1147,6 +1173,18 @@ fn retry_pending(
         if busy || added >= 8 {
             continue;
         }
+        if options.needs_probe {
+            // Keep library retries moving even when one drive is slow.
+            if attempted || !probes.due(&key) || cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            attempted = true;
+            let Some(info) = probes.check(&key, path, cancel) else {
+                continue;
+            };
+            saved_media::refresh(&mut clip, &mut rows, info);
+            options.needs_probe = false;
+        }
         let row = match Database::open_for_capture(db_path)
             .and_then(|db| index_with_options(&db, &clip, &rows, &options, Some(saves)))
         {
@@ -1168,6 +1206,7 @@ fn retry_pending(
             added += 1;
         }
     }
+    probes.prune(pending);
     added
 }
 
@@ -1223,9 +1262,6 @@ fn index_saved_clip_detached(
     camera: Option<&CameraWindow>,
 ) -> Result<Option<truongclips_core::ClipRecord>, String> {
     let metadata = std::fs::symlink_metadata(path).ok();
-    let identity = metadata
-        .as_ref()
-        .and_then(|m| truongclips_core::db::file_identity(m).ok());
     let detector = platform_detector();
     let drive_uuid = detector
         .resolve_volume_for_path(path)
@@ -1233,18 +1269,31 @@ fn index_saved_clip_detached(
         .flatten()
         .map(|v| v.drive_uuid);
 
-    let probed = truongclips_media::probe_clip_cancellable(path, cancel).ok();
+    let probed = saved_media::probe(path, cancel);
+    let metadata = metadata.or_else(|| std::fs::symlink_metadata(path).ok());
+    let identity = metadata
+        .as_ref()
+        .and_then(|m| truongclips_core::db::file_identity(m).ok());
     let size = metadata
         .map(|m| m.len() as i64)
         .or_else(|| probed.as_ref().map(|p| p.file_size_bytes))
         .unwrap_or(0);
-    let duration_ms = probed.as_ref().map_or(0, |p| p.duration_ms);
+    let duration_ms = probed
+        .as_ref()
+        .map(|p| p.duration_ms)
+        .or_else(|| {
+            camera
+                .filter(|_| !cancel.is_some_and(|c| c.load(Ordering::Acquire)))
+                .and_then(|_| saved_media::movie_duration(path))
+        })
+        .unwrap_or(0);
     let mut health = serde_json::json!({
         "dropped_frames": delivery.dropped,
         "duplicated_frames": delivery.duplicated,
         "source_repeats": delivery.source_repeats,
         "encoded_fps": delivery.encoded_fps,
-        "recording_interrupted": delivery.interrupted,
+        "recording_interrupted": matches!(delivery.warning, Some(SaveWarning::LowDisk | SaveWarning::Privacy | SaveWarning::DisplayChanged | SaveWarning::WorkerExited)),
+        "save_warning": delivery.warning,
         "avg_fps": delivery.fps,
         "stalled": delivery.stalled,
     });
@@ -1301,13 +1350,12 @@ fn index_saved_clip_detached(
         let age_ms = saved_at
             .saturating_duration_since(bm.dropped_at)
             .as_millis() as i64;
-        if duration_ms > 0 && age_ms > duration_ms {
-            continue;
-        }
-        let ts_ms = if duration_ms > 0 {
-            (duration_ms - age_ms).max(0)
+        let ts_ms = if probed.is_none() {
+            age_ms // resolved once a retry knows the exact encoded duration
+        } else if age_ms <= duration_ms {
+            duration_ms - age_ms
         } else {
-            0
+            continue;
         };
         let safe_source = if bm.source == "voice" {
             "voice".to_string()
@@ -1320,6 +1368,19 @@ fn index_saved_clip_detached(
     let mut options = ticket.map(|t| t.options.clone()).unwrap_or_default();
     options.file_identity = identity;
     let db_path = ticket.map_or_else(default_db_path, |t| t.saves().db_path().to_owned());
+    if probed.is_none() {
+        warn!("Deferring the saved clip's library entry until its metadata is readable");
+        options.needs_probe = true;
+        defer_index(
+            &db_path.with_file_name("pending-clips"),
+            &new_clip,
+            &bm_rows,
+            options,
+            ticket,
+        )
+        .map_err(|e| format!("Clip saved, but the library couldn't queue it: {e}"))?;
+        return Ok(None);
+    }
     match Database::open_for_capture(&db_path).and_then(|db| {
         index_with_options(
             &db,
@@ -1623,6 +1684,62 @@ impl RecoveryScan {
     }
 }
 
+/// Directory work must advance even if an OS probe waits on an unplugged
+/// volume or foreground changes keep resetting the window poll. Poll both
+/// futures in one task so shutdown also stops scheduling new scans.
+async fn watch_with_ring_maintenance(
+    state: Arc<RwLock<DaemonState>>,
+    mut scans: tokio::time::Interval,
+    watcher: impl std::future::Future<Output = ()>,
+) {
+    scans.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let maintain = async {
+        loop {
+            scans.tick().await;
+            start_ring_maintenance(&state).await;
+        }
+    };
+    tokio::select! {
+        _ = watcher => {}
+        _ = maintain => {}
+    }
+}
+
+async fn start_ring_maintenance(state: &Arc<RwLock<DaemonState>>) {
+    let (request, job) = {
+        let mut guard = state.write().await;
+        if guard.shutting_down {
+            return;
+        }
+        let Some(request) = guard.capture.begin_maintenance() else {
+            return;
+        };
+        (request, JobGuard::acquire(&guard.in_flight_jobs))
+    };
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let _job = job;
+        let Ok(Some(update)) = tokio::task::spawn_blocking(move || request.run()).await else {
+            return;
+        };
+        let detached = {
+            let mut guard = state.write().await;
+            if guard.shutting_down {
+                return;
+            }
+            let game = guard.game_in_foreground;
+            let detached = guard.capture.finish_maintenance(update, game);
+            if detached.is_some() {
+                guard.sync_facecam();
+            }
+            detached
+        };
+        if let Some(child) = detached {
+            let _ = tokio::task::spawn_blocking(move || child.stop_blocking()).await;
+        }
+    });
+}
+
 async fn run_watcher_cycle(state: &Arc<RwLock<DaemonState>>, focus_only: bool) {
     let (output_dir, ring_dir, do_slow_poll, probe_displays, target) = {
         let guard = state.read().await;
@@ -1749,15 +1866,20 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
     // Issue the interruption notice before any potentially slow child
     // shutdown. The same receipt follows this recording through recovery.
     let recovery = effects.crashed_session_to_salvage.take().map(|session| {
-        let ticket = saves.recording(session.3.clone(), effects.saved_at, true);
+        let ticket = saves.recording(session.3.clone(), effects.saved_at, effects.meta.3.warning);
+        (session, ticket)
+    });
+    let finalizing = effects.session_to_finalize.take().map(|session| {
+        let ticket = saves.recording(session.3.clone(), effects.saved_at, effects.meta.3.warning);
         (session, ticket)
     });
     // Keep listening for privacy events while old workers flush or large sessions
     // remux. Job guards still keep shutdown and macOS capture restart serialized.
     tokio::spawn(async move {
         let _guards = (watcher_job, watcher_fin);
+        let mut finalizing = finalizing;
         // Signal the session before waiting for the replay process to drain.
-        if let Some((child, _, _, _)) = effects.session_to_finalize.as_mut() {
+        if let Some(((child, _, _, _), _)) = finalizing.as_mut() {
             child.request_stop();
         }
         // Stop detached FFmpeg children, drop SleepGuard, or finalize/salvage recordings off-lock.
@@ -1782,12 +1904,7 @@ async fn apply_watcher_result(state: &Arc<RwLock<DaemonState>>, probe: WatcherPr
         let mut bookmarks_opt = Some(effects.bookmarks);
         let mut session_res_opt = effects.session_dest_reservation;
         let saved_at = effects.saved_at;
-        if let Some(session_handle) = effects.session_to_finalize {
-            let ticket = saves.recording(
-                session_handle.3.clone(),
-                saved_at,
-                effects.meta.3.interrupted,
-            );
+        if let Some((session_handle, ticket)) = finalizing {
             let (w, h, fps, delivery) = effects.meta;
             let bms = bookmarks_opt.take().unwrap_or_default();
             let res_guard = session_res_opt.take();
@@ -2144,6 +2261,16 @@ async fn restore_bookmarks(
     }
 }
 
+fn replay_warning(target: Option<f64>, actual: Option<f64>) -> Option<SaveWarning> {
+    let target = target?;
+    let Some(end) = actual else {
+        return Some(SaveWarning::TimingUnknown);
+    };
+    // Ignore encoder priming and timestamp rounding at segment boundaries.
+    let ms = ((target - end) * 1000.0).round() as u64;
+    (ms > 250).then_some(SaveWarning::MissingEnd { ms })
+}
+
 async fn write_replay(
     state: &Arc<RwLock<DaemonState>>,
     plan: ReplayPlan,
@@ -2201,11 +2328,24 @@ async fn write_replay(
     let tail = custom.as_ref().map(|_| limit + snap.segment_secs * 2);
     let center_from_end = custom.as_ref().map_or(0., |c| f64::from(c.after_secs));
     // Stage finalized segments completely off-lock in `spawn_blocking` BEFORE draining bookmarks!
+    let staging = Arc::clone(ticket);
     let staged_res = tokio::task::spawn_blocking(move || {
-        stage_remux_segments_with_timing(&snap, true, tail, target_media_end_secs)
+        stage_remux_segments_with_timing(
+            &snap,
+            true,
+            tail,
+            target_media_end_secs,
+            Some(&staging.cancel),
+        )
     })
     .await;
-    let (stage_dir, segments, trim_tail_secs, delivery) = match staged_res {
+    let (stage_dir, segments, trim_tail_secs, delivery, saved_at) = match staged_res {
+        _ if ticket.canceled() => {
+            if let Ok(Ok(staged)) = staged_res {
+                discard_staged(staged.stage_dir).await;
+            }
+            return save_error("Replay canceled.");
+        }
         Ok(Ok(staged)) => {
             let trim_tail = match (target_media_end_secs, staged.last_segment_media_end_secs) {
                 (Some(target), Some(seg_end)) if seg_end > target => Some(seg_end - target),
@@ -2232,12 +2372,19 @@ async fn write_replay(
                     )
                 })
                 .map_or(saved_at, |t| saved_at.min(t));
-            let delivery = if multiple_generations && staged.last_segment_media_end_secs.is_none() {
-                Delivery::default()
-            } else {
-                measure(end, limit)
-            };
-            (staged.stage_dir, staged.segments, trim_tail, delivery)
+            let mut delivery =
+                if multiple_generations && staged.last_segment_media_end_secs.is_none() {
+                    Delivery::default()
+                } else {
+                    measure(end, limit)
+                };
+            if let Some(warning) =
+                replay_warning(target_media_end_secs, staged.last_segment_media_end_secs)
+            {
+                delivery.warning = Some(warning);
+                ticket.warn(warning);
+            }
+            (staged.stage_dir, staged.segments, trim_tail, delivery, end)
         }
         Ok(Err(err)) => {
             state.read().await.play_chime(ChimeKind::Warning);
@@ -3645,7 +3792,7 @@ async fn dispatch_at(
                         let (ticket, cache) = {
                             let st = state.read().await;
                             (
-                                st.saves.recording(handle.3.clone(), saved_at, false),
+                                st.saves.recording(handle.3.clone(), saved_at, None),
                                 st.cache_dir.clone(),
                             )
                         };
@@ -3655,11 +3802,16 @@ async fn dispatch_at(
                             let _keep_awake = sleep_guard;
                             let _dest_res = dest_res;
                             let mut editor_input = EditorInput::new(&cache);
+                            let mut delivery = delivery;
                             let out = finalize_session_with_preview(
                                 handle,
                                 Some(&cancel_remux),
                                 &mut editor_input,
+                                &mut delivery,
                             )?;
+                            if let Some(warning) = delivery.warning {
+                                worker_ticket.warn(warning);
+                            }
                             if let Some((ref dest, ref game)) = out {
                                 if let Some(row) = index_saved_clip_detached(
                                     dest,
@@ -3992,7 +4144,7 @@ fn test_shortcut(state: &mut DaemonState, action: HotkeyAction) -> bool {
     }
     let h = &state.config.hotkeys;
     let combo = match action {
-        HotkeyAction::SaveReplay => &h.save_replay,
+        HotkeyAction::SaveReplay(_) => &h.save_replay,
         HotkeyAction::ToggleRecording => &h.toggle_recording,
         HotkeyAction::DropBookmark => &h.drop_bookmark,
         HotkeyAction::TogglePrivacyMode => &h.toggle_privacy_mode,
@@ -4028,7 +4180,7 @@ async fn handle_hotkey(
     let req = match action {
         HotkeyAction::Command { .. }
         | HotkeyAction::VoiceSaveReplay { .. }
-        | HotkeyAction::SaveReplay => {
+        | HotkeyAction::SaveReplay(_) => {
             if let HotkeyAction::Command {
                 index,
                 binding_id,
@@ -4064,6 +4216,8 @@ async fn handle_hotkey(
                 at = voice_at.or(pressed_at).unwrap_or(at);
                 voice = voice_at.is_some();
                 custom = Some(cmd);
+            } else if let HotkeyAction::SaveReplay(Some(pressed)) = action {
+                at = pressed;
             } else if let HotkeyAction::VoiceSaveReplay { phrase_ended_at } = action {
                 at = phrase_ended_at;
                 voice = true;
@@ -4166,10 +4320,13 @@ async fn init_daemon_runtime(
     // Background capture supervisor & off-lock OS watcher
     let watcher_state = Arc::clone(&state);
     let mut watcher_shutdown = shutdown_tx.subscribe();
-    let watcher_task = tokio::spawn(async move {
+    let watcher = async move {
         #[cfg(windows)]
         let mut last_window = 0usize;
-        let recovery = Arc::new(std::sync::Mutex::new(RecoveryScan::new()));
+        let recovery = Arc::new(std::sync::Mutex::new((
+            RecoveryScan::new(),
+            saved_media::ProbeRetries::default(),
+        )));
         let mut retry_timer = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(5),
             Duration::from_secs(15),
@@ -4197,16 +4354,21 @@ async fn init_daemon_runtime(
                             let scan=Arc::clone(&recovery);
                             let saves=guard.saves.clone();
                             let root=guard.config.output_dir.clone();
-                            let cancel=Arc::clone(&guard.pause_recovery);
+                            let cancel = Arc::clone(&guard.pause_recovery);
+                            let shutdown = Arc::clone(&guard.cancel_remux);
                             retry_task = Some(tokio::task::spawn_blocking(move || {
-                                let _job=job;
-                                let mut pending=std::collections::HashSet::new();
-                                let db=default_db_path();
-                                let n=retry_pending(&default_data_dir().join("pending-clips"),&db,&mut pending,&saves);
-                                if n>0 {CLIPS_SAVED.fetch_add(n,Ordering::Relaxed);}
-                                if let Ok(mut scan)=scan.lock(){
-                                    let n=scan.batch(&root,&db,&pending,&cancel);
-                                    if n>0 {RECOVERED.fetch_add(n,Ordering::Relaxed);}
+                                let _job = job;
+                                let mut pending = std::collections::HashSet::new();
+                                let db = default_db_path();
+                                if let Ok(mut recovery) = scan.lock() {
+                                    let (scanner, probes) = &mut *recovery;
+                                    let n = retry_pending_batch(
+                                        &default_data_dir().join("pending-clips"), &db,
+                                        &mut pending, &saves, probes, &shutdown,
+                                    );
+                                    if n > 0 { CLIPS_SAVED.fetch_add(n, Ordering::Relaxed); }
+                                    let n = scanner.batch(&root, &db, &pending, &cancel);
+                                    if n > 0 { RECOVERED.fetch_add(n, Ordering::Relaxed); }
                                 }
                             }));
                         }
@@ -4261,8 +4423,15 @@ async fn init_daemon_runtime(
                 }
             }
         }
-    });
+    };
 
+    // Offset scans from the status/preview poll at 500 ms. A directory job
+    // counts as in-flight and would otherwise suppress an idle audio warmup.
+    let scans = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(1500),
+        Duration::from_secs(2),
+    );
+    let watcher_task = tokio::spawn(watch_with_ring_maintenance(state.clone(), scans, watcher));
     Ok((state, hk_task, watcher_task))
 }
 
@@ -4869,6 +5038,51 @@ mod tests {
     use truongclips_core::{read_frame, write_frame};
 
     #[tokio::test]
+    async fn slow_watcher_does_not_starve_ring_progress_or_leave_a_scan_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut cfg = AppConfig {
+            output_dir: dir.path().join("clips"),
+            ..AppConfig::default()
+        };
+        cfg.buffer.cache_dir = Some(dir.path().join("ring"));
+        cfg.save_atomic(&path).unwrap();
+        let mut daemon = DaemonState::new(path);
+        let ring = daemon.capture.ring_dir().to_owned();
+        std::fs::create_dir_all(&ring).unwrap();
+        daemon.capture.use_fixture(Instant::now());
+        let state = Arc::new(RwLock::new(daemon));
+        let watcher = async {
+            // Stand in for an OS probe awaiting a drive. It can't return
+            // until two independent scans have seen new completed files.
+            for i in 1..=2 {
+                let name = format!("seg_g000001_{i:06}.mkv");
+                std::fs::write(ring.join(name), [0u8; 2048]).unwrap();
+                loop {
+                    let guard = state.read().await;
+                    if guard.capture.ring_stats().total_bytes == i * 2048
+                        && guard.in_flight_jobs.load(Ordering::Acquire) == 0
+                    {
+                        break;
+                    }
+                    drop(guard);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let scans = tokio::time::interval(Duration::from_millis(40));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            watch_with_ring_maintenance(state.clone(), scans, watcher),
+        )
+        .await
+        .unwrap();
+        let guard = state.read().await;
+        assert_eq!(guard.capture.ring_stats().total_bytes, 4096);
+        assert_eq!(guard.in_flight_jobs.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
     async fn replay_chime_and_tray_wake_at_acceptance_for_voice_and_keybind() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -5127,7 +5341,7 @@ mod tests {
         };
         st.shortcut_test = Some((at + Duration::from_secs(10), None));
         assert!(!test_shortcut(&mut st, spoken));
-        assert!(test_shortcut(&mut st, HotkeyAction::SaveReplay));
+        assert!(test_shortcut(&mut st, HotkeyAction::SaveReplay(None)));
         assert_eq!(
             st.shortcut_test.as_ref().unwrap().1.as_ref().unwrap(),
             &st.config.hotkeys.save_replay
@@ -5461,6 +5675,48 @@ mod tests {
     }
 
     #[test]
+    fn low_space_marks_only_the_interrupted_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("settings.json");
+        let mut config = AppConfig::default();
+        config.buffer.cache_dir = Some(dir.path().join("ring"));
+        config.save_atomic(&config_path).unwrap();
+        let mut state = DaemonState::new(config_path);
+        state.recorder_state = RecorderState::RecordingSession;
+        let probe = || WatcherProbeResult {
+            fg: None,
+            volume: Some(VolumeInfo {
+                mount_point: "test".into(),
+                drive_uuid: "disk".into(),
+                available_bytes: Some(0),
+            }),
+            cache_volume: None,
+            slow_poll: None,
+            monitors: None,
+        };
+        let effects = state.apply_watcher_probe(probe());
+        assert!(state.recording_interrupted);
+        assert_eq!(state.recorder_state, RecorderState::PausedLowDisk);
+        assert_eq!(effects.meta.3.warning, Some(SaveWarning::LowDisk));
+        assert!(state.apply_watcher_probe(probe()).meta.3.warning.is_none());
+    }
+
+    #[test]
+    fn replay_warning_compares_the_trigger_with_the_real_end_not_clip_length() {
+        assert_eq!(
+            replay_warning(Some(61.5), Some(60.0)),
+            Some(SaveWarning::MissingEnd { ms: 1500 })
+        );
+        assert_eq!(
+            replay_warning(Some(61.5), None),
+            Some(SaveWarning::TimingUnknown)
+        );
+        assert_eq!(replay_warning(None, None), None);
+        assert_eq!(replay_warning(Some(60.02), Some(60.0)), None);
+        assert_eq!(replay_warning(Some(59.0), Some(60.0)), None);
+    }
+
+    #[test]
     fn private_window_ends_session_and_prevents_replay_even_when_buffer_was_off() {
         let root = std::env::temp_dir().join(format!("tc-private-{}", std::process::id()));
         let config_path = root.join("settings.json");
@@ -5488,7 +5744,9 @@ mod tests {
                 slow_poll: None,
                 monitors: None,
             };
-            let _ = state.apply_watcher_probe(probe);
+            let effects = state.apply_watcher_probe(probe);
+            assert_eq!(effects.meta.3.warning, Some(SaveWarning::Privacy));
+            assert!(state.recording_interrupted);
             assert!(state.should_pause_ring());
             assert_eq!(state.recorder_state, RecorderState::PausedSensitiveWindow);
             assert!(state.wake_listener.is_none());
@@ -5743,6 +6001,112 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Requires FFmpeg and FFprobe. Generated video and camera only"]
+    fn failed_probes_preserve_the_camera_bookmarks_and_all_audio_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db_path = root.join("library.sqlite");
+        let db = Database::open(&db_path).unwrap();
+        let saves = Saves::new(db_path.clone());
+        let (camera, end) = crate::facecam::tests::generated_replay(root);
+        let mut args = [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=160x90:rate=30:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=3:sample_rate=48000",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+            "-map",
+            "0:v",
+        ]
+        .map(String::from)
+        .to_vec();
+        for _ in 0..5 {
+            args.extend(["-map".into(), "1:a".into()]);
+        }
+        for failures in [1, 3] {
+            let dest = root.join(format!("capture-{failures}.mp4"));
+            let ticket = saves.begin("Game".into(), 3, end, end, None, None).unwrap();
+            args.push(dest.to_string_lossy().into_owned());
+            truongclips_media::run_ffmpeg(&args).unwrap();
+            args.pop();
+            let before = std::fs::read(&dest).unwrap();
+            let duration = saved_media::movie_duration(&dest).unwrap();
+            assert!((duration - 3000).abs() <= 50);
+            saved_media::MISSED_PROBES.with(|n| n.set(failures));
+            let bookmark = |secs| PendingBookmark {
+                dropped_at: end - Duration::from_secs(secs),
+                note: "Marker".into(),
+                source: "manual".into(),
+            };
+            index_saved_clip_detached(
+                &dest,
+                "Game",
+                1920,
+                1080,
+                60,
+                Delivery::default(),
+                vec![bookmark(1), bookmark(4)],
+                end,
+                None,
+                Some(&ticket),
+                Some(&camera),
+            )
+            .unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), before);
+            if failures == 3 {
+                assert_eq!(saves.snapshot()[0].phase, SavePhase::Indexing);
+                assert!(db
+                    .find_clip_id_by_path(&normalize_clip_path(&dest))
+                    .unwrap()
+                    .is_none());
+                let restarted = Saves::new(db_path.clone());
+                let pending = root.join("pending-clips");
+                assert_eq!(
+                    retry_pending(&pending, &db_path, &mut Default::default(), &restarted),
+                    1
+                );
+                assert_eq!(
+                    retry_pending(&pending, &db_path, &mut Default::default(), &restarted),
+                    0
+                );
+            } else {
+                assert_eq!(saves.snapshot()[0].phase, SavePhase::Ready);
+            }
+            let id = db
+                .find_clip_id_by_path(&normalize_clip_path(&dest))
+                .unwrap()
+                .unwrap();
+            let row = db.get_clip(&id).unwrap().unwrap();
+            assert_eq!((row.width, row.height), (160, 90));
+            assert!((row.duration_ms - duration).abs() < 40);
+            assert_eq!(
+                serde_json::from_str::<Vec<serde_json::Value>>(&row.tracks_json)
+                    .unwrap()
+                    .len(),
+                5
+            );
+            let marks = db.list_bookmarks(&id).unwrap();
+            assert_eq!(marks.len(), 1);
+            assert_eq!(marks[0].timestamp_ms, row.duration_ms - 1000);
+            let track =
+                truongclips_core::facecam::FacecamTrack::from_health(&row.health_json).unwrap();
+            let info = truongclips_media::probe_clip(&track.path(&dest).unwrap()).unwrap();
+            assert!((info.duration_ms + track.offset_ms - row.duration_ms).abs() < 60);
+        }
+    }
+
+    #[test]
     fn deleted_original_and_session_backup_stay_out_of_a_new_scan() {
         if truongclips_media::locate_binary("ffmpeg").is_none()
             || truongclips_media::locate_binary("ffprobe").is_none()
@@ -5872,6 +6236,59 @@ mod tests {
         let rows = Database::open(&db_path).unwrap().list_clips(false).unwrap();
         assert_eq!(rows[0].width, 80);
         assert_eq!(rescan(), 0);
+    }
+
+    #[test]
+    fn failed_metadata_retries_are_bounded_and_rotate_without_blocking_normal_receipts() {
+        let d = tempfile::tempdir().unwrap();
+        let db_path = d.path().join("library.db");
+        let dir = d.path().join("pending");
+        let saves = Saves::new(db_path.clone());
+        for i in 0..3 {
+            let path = d.path().join(format!("media-{i}.mp4"));
+            std::fs::write(&path, b"vid").unwrap();
+            let clip = NewClip {
+                file_path: normalize_clip_path(&path),
+                drive_uuid: None,
+                game_name: "Game".into(),
+                session_id: None,
+                created_at: 1,
+                duration_ms: 5000,
+                width: 1280,
+                height: 720,
+                fps: 60.0,
+                codec: "h264".into(),
+                is_hdr: false,
+                file_size_bytes: 3,
+                tracks_json: "[]".into(),
+                health_json: "{}".into(),
+            };
+            let options = SaveOptions {
+                needs_probe: i < 2,
+                ..Default::default()
+            };
+            persist_pending(&dir, &clip, &vec![], &options).unwrap();
+        }
+        saved_media::MISSED_PROBES.with(|n| n.set(3));
+        let mut probes = saved_media::ProbeRetries::default();
+        let mut batch = |cancel| {
+            let mut pending = Default::default();
+            let n = retry_pending_batch(
+                &dir,
+                &db_path,
+                &mut pending,
+                &saves,
+                &mut probes,
+                &AtomicBool::new(cancel),
+            );
+            assert!(pending.len() >= 2);
+            (n, saved_media::MISSED_PROBES.with(|n| n.get()))
+        };
+        assert_eq!(batch(true), (1, 3));
+        assert_eq!(batch(false), (0, 2));
+        assert_eq!(batch(false), (0, 1));
+        assert_eq!(batch(false), (0, 1));
+        saved_media::MISSED_PROBES.with(|n| n.set(0));
     }
 
     #[test]

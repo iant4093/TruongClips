@@ -51,6 +51,7 @@ impl Source {
 /// or preferences. The parent owns the capture and all three standard pipes.
 pub fn run() -> Result<()> {
     use std::io::Read;
+    use std::os::windows::io::AsHandle;
     use windows::Win32::{
         Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
         System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
@@ -76,8 +77,11 @@ pub fn run() -> Result<()> {
             let _ = std::io::stdin().read_exact(&mut [0]);
             input.store(true, Ordering::Release);
         })?;
-    stream::capture(&source, &stop, std::io::stdout())
+    // H.264 is binary. Avoid stdout's line buffering and extra writes on
+    // embedded newlines. Own only the duplicate, never the process handle.
+    let pipe = std::io::stdout().as_handle().try_clone_to_owned()?;
+    stream::capture(&source, &stop, std::fs::File::from(pipe))
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

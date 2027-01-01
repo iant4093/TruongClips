@@ -4,6 +4,23 @@ use super::*;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
+pub(super) enum Stop<'a> {
+    Discard,
+    Save(Option<&'a AtomicBool>),
+}
+
+impl Stop<'_> {
+    fn may_wait(&self, buffered: bool, extra: Duration) -> bool {
+        if !buffered || extra >= Duration::from_secs(BURST_SECS) {
+            return false;
+        }
+        match self {
+            Self::Discard => false,
+            Self::Save(cancel) => !cancel.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CaptureChild {
     pub(super) mux: Child,
@@ -124,25 +141,43 @@ impl CaptureChild {
         }
     }
 
-    pub(super) fn stop_native(&mut self) -> bool {
-        let Some(mut source) = self.source.take() else {
-            return false;
-        };
-        // Closing the command pipe requests a flush. EOF on the encoded
-        // stream then tells -shortest to finish the audio tracks and trailer.
+    /// None for an external capture process. A partial trailer may still
+    /// be recoverable, but must not look like a clean stop.
+    pub(super) fn stop_native(&mut self, mode: Stop<'_>) -> Option<bool> {
+        let mut source = self.source.take()?;
+        // Stop acquisition immediately. Only the flush of already encoded
+        // video can earn extra time on a busy drive.
         drop(source.stdin.take());
         let start = Instant::now();
+        let mut buffered = false;
+        let mut clean = true;
         for (proc, limit) in [(&mut source, 1500), (&mut self.mux, 3000)] {
-            while !matches!(proc.try_wait(), Ok(Some(_))) {
-                if start.elapsed() >= Duration::from_millis(limit) {
-                    let _ = proc.kill();
-                    let _ = proc.wait();
+            let normal = Duration::from_millis(limit);
+            loop {
+                if let Ok(Some(status)) = proc.try_wait() {
+                    clean &= status.success();
                     break;
+                }
+                let elapsed = start.elapsed();
+                if elapsed >= normal {
+                    // The encoder sends no progress after stopping. Remember
+                    // a recent active queue through the muxer's trailer flush.
+                    buffered = buffered
+                        || self
+                            .native_meter
+                            .as_ref()
+                            .is_some_and(metrics::Meter::draining);
+                    if !mode.may_wait(buffered, elapsed - normal) {
+                        clean = false;
+                        let _ = proc.kill();
+                        let _ = proc.wait();
+                        break;
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        true
+        Some(clean)
     }
 }
 
@@ -158,6 +193,111 @@ impl Drop for CaptureChild {
             }
         }
     }
+}
+
+#[test]
+fn only_pending_recordings_can_extend_the_stop_timeout() {
+    let cancel = AtomicBool::new(false);
+    let stop = Stop::Save(Some(&cancel));
+    assert!(!Stop::Discard.may_wait(true, Duration::ZERO));
+    assert!(!stop.may_wait(false, Duration::ZERO));
+    assert!(stop.may_wait(true, Duration::from_secs(2)));
+    assert!(!stop.may_wait(true, Duration::from_secs(BURST_SECS)));
+    cancel.store(true, Ordering::Release);
+    assert!(!stop.may_wait(true, Duration::from_secs(2)));
+}
+
+#[test]
+#[ignore = "two FFmpeg processes and generated footage only"]
+fn recording_stop_drains_queued_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("queued.mkv");
+    let temp = dir.path().join("session.mkv");
+    let dest = dir.path().join("saved.mp4");
+    let binary = locate_binary("ffmpeg").unwrap();
+    let ff = || {
+        let mut cmd = Command::new(&binary);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(["-v", "error", "-nostdin"]);
+        cmd
+    };
+    // All media exists before Stop. Throttle the pipe so emptying the
+    // queue takes longer than the ordinary 1.5 second source timeout.
+    assert!(ff()
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=30:d=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000:d=4",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac"
+        ])
+        .arg(&fixture)
+        .status()
+        .unwrap()
+        .success());
+    let mut source = ff()
+        .args(["-re", "-i"])
+        .arg(fixture)
+        .args([
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-f",
+            "matroska",
+            "-cluster_time_limit",
+            "100",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mux = ff()
+        .args(["-i", "pipe:0", "-map", "0", "-c", "copy"])
+        .arg(&temp)
+        .stdin(source.stdout.take().unwrap())
+        .spawn()
+        .unwrap();
+    let meter = metrics::Meter::default();
+    meter.worker_sample("120 120 0 0 1 2 3 4 5 6 7 8 0 120 4194304 0 0 120");
+    let mut child = CaptureChild::plain(mux);
+    child.source = Some(source);
+    child.native_meter = Some(meter);
+    let session = (child, temp, dest.clone(), "Generated".into());
+    let mut delivery = Delivery::default();
+    finalize_session_with_preview(
+        session,
+        Some(&AtomicBool::new(false)),
+        &mut EditorInput::default(),
+        &mut delivery,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(delivery.warning.is_none());
+    let info = truongclips_media::probe_clip(&dest).unwrap();
+    eprintln!(
+        "Finalized recording with {} ms of queued media",
+        info.duration_ms
+    );
+    assert_eq!(info.tracks.len(), 1);
+    assert!(
+        info.duration_ms.abs_diff(4000) <= 60,
+        "saved only {} ms",
+        info.duration_ms
+    );
 }
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]

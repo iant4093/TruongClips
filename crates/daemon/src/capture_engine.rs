@@ -5,12 +5,17 @@
 use crate::audio_feed::{AudioAnchor, AudioFeeds, MediaClock};
 mod editor_input;
 pub(crate) use editor_input::EditorInput;
+mod maintenance;
 mod metrics;
 #[cfg(windows)]
 mod ring_cache;
 mod shared_capture;
 mod worker;
 pub use worker::CaptureChild;
+
+// Stay below the 30-second audio queue. The writer, save and watchdog
+// share a limit so none discards frames that another is still draining.
+pub(super) const BURST_SECS: u64 = 24;
 #[cfg(all(windows, target_arch = "x86_64"))]
 type NativeInput = crate::native_hdr::Source;
 #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -413,7 +418,10 @@ pub struct LiveCaptureSupervisor {
     hold_until: Option<Instant>,
     max_disk_cache_bytes: u64,
     #[cfg(windows)]
-    cache: ring_cache::SegmentCache,
+    cache: Arc<std::sync::Mutex<ring_cache::SegmentCache>>,
+    #[cfg(windows)]
+    ram_cap_mb: u32,
+    scanning: std::sync::Weak<AtomicBool>,
     audio_kbps: u32,
     generation: u64,
     /// Earlier capture runs whose segments match the current run's stream layout, so a restart
@@ -469,7 +477,12 @@ impl LiveCaptureSupervisor {
             hold_until: None,
             max_disk_cache_bytes: u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024,
             #[cfg(windows)]
-            cache: ring_cache::SegmentCache::new(config.buffer.ram_cap_mb),
+            cache: Arc::new(std::sync::Mutex::new(ring_cache::SegmentCache::new(
+                config.buffer.ram_cap_mb,
+            ))),
+            #[cfg(windows)]
+            ram_cap_mb: config.buffer.ram_cap_mb,
+            scanning: std::sync::Weak::new(),
             audio_kbps: config.audio.bitrate_kbps,
             generation: 0,
             kept_gens: Vec::new(),
@@ -577,6 +590,7 @@ impl LiveCaptureSupervisor {
     /// Detaches the active ring-capture child so callers can stop it off-lock in `spawn_blocking`.
     /// Increments `stopping_ring_children` until the returned `DetachedRingChild` is stopped/dropped.
     pub fn take_ring_child(&mut self) -> Option<DetachedRingChild> {
+        self.invalidate_scan();
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             self.interrupted_at = None;
@@ -662,10 +676,17 @@ impl LiveCaptureSupervisor {
         let segment_secs = config.buffer.disk_segment_secs.clamp(2, 5);
         let audio_kbps = config.audio.bitrate_kbps;
         let profiles = build_capture_profiles(config, gpu, monitors, preprobed);
-        self.max_duration_secs = config.buffer.duration_secs.max(5);
-        self.max_disk_cache_bytes = u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024;
+        let duration = config.buffer.duration_secs.max(5);
+        let max_bytes = u64::from(config.buffer.max_disk_cache_mb) * 1024 * 1024;
+        if (self.max_duration_secs, self.max_disk_cache_bytes) != (duration, max_bytes) {
+            self.invalidate_scan();
+            self.max_duration_secs = duration;
+            self.max_disk_cache_bytes = max_bytes;
+        }
         #[cfg(windows)]
-        self.cache.set_budget(config.buffer.ram_cap_mb);
+        {
+            self.ram_cap_mb = config.buffer.ram_cap_mb;
+        }
         let dir_changed = ring_dir != self.ring_dir;
         let pinned = pinned_layout(&config.recording.capture_target, monitors);
         let target_changed = self.target != config.recording.capture_target;
@@ -695,6 +716,7 @@ impl LiveCaptureSupervisor {
             let _ = fs::create_dir_all(&ring_dir);
             sweep_ring_dir(&ring_dir);
             self.ring_dir = ring_dir;
+            self.cached_ring_stats = RingStats::default();
             self.kept_gens.clear();
             self.last_spawn_sig = None;
         }
@@ -792,8 +814,6 @@ impl LiveCaptureSupervisor {
     }
 
     pub fn tick(&mut self, game_in_foreground: bool, busy: bool) -> Option<DetachedRingChild> {
-        let current_gen_segs = self.prune_and_scan_segments();
-
         if self.paused || capture_disabled_by_env() {
             return None;
         }
@@ -811,10 +831,8 @@ impl LiveCaptureSupervisor {
                         .started_at
                         .map(|t| t.elapsed())
                         .unwrap_or(Duration::ZERO);
-                    // A short-lived worker may have rotated a segment since the
-                    // last scan, before the watcher ever saw it running.
-                    let produced =
-                        self.produced_finalized_segment || has_completed_segment(&current_gen_segs);
+                    let produced = self.produced_finalized_segment;
+                    self.invalidate_scan();
                     let shared = std::mem::take(&mut self.sharing);
                     #[cfg(all(windows, target_arch = "x86_64"))]
                     if !shared && produced {
@@ -865,73 +883,6 @@ impl LiveCaptureSupervisor {
                             );
                         }
                     }
-                    // Capture the first segment's initial PTS once per generation so voice cutoff
-                    // calculations remain accurate even after FFmpeg rotates older CSV lines out.
-                    if self.first_segment_pts.is_none() && !current_gen_segs.is_empty() {
-                        self.first_segment_pts =
-                            read_segment_csv_first_start(&self.ring_dir, self.generation);
-                    }
-                    // Stall watchdog: ensure the active FFmpeg process is actually writing and
-                    // rotating segments rather than silently hung on D3D11/WGC/AVFoundation/audio.
-                    // Track the newest segment's monotonic sequence number and byte size (NOT
-                    // total ring count/bytes, which stay flat or drop once pruning caps the ring).
-                    if has_completed_segment(&current_gen_segs) {
-                        self.produced_finalized_segment = true;
-                    }
-                    if update_segment_progress(
-                        &current_gen_segs,
-                        &mut self.last_seen_newest_seq,
-                        &mut self.last_seen_newest_bytes,
-                    ) {
-                        self.last_segment_progress_at = Some(Instant::now());
-                    }
-
-                    let startup_stall = !self.produced_finalized_segment
-                        && self.started_at.is_some_and(|t| {
-                            t.elapsed()
-                                >= Duration::from_secs(u64::from(self.segment_secs * 3).max(10))
-                        });
-                    let runtime_stall = self.produced_finalized_segment
-                        && self
-                            .last_segment_progress_at
-                            .or(self.started_at)
-                            .is_some_and(|t| {
-                                t.elapsed()
-                                    >= Duration::from_secs(u64::from(self.segment_secs * 5).max(16))
-                            });
-
-                    // A stalled relay never changes the hardware profile. Start
-                    // independent replay immediately. This worker is only a
-                    // packet copier, so no DXGI or audio device must be released.
-                    if self.shared_output_stalled() {
-                        warn!("Shared output stopped advancing. Resuming independent replay.");
-                        orphaned_child = self.take_ring_child();
-                        self.spawn_ring_capture();
-                        return orphaned_child;
-                    }
-
-                    // WGC can stop delivering frames for several seconds, then
-                    // advance several segments at once with CFR duplicates. This
-                    // evades the normal 16s hang timeout. Only intervene in a
-                    // foreground game when we have a DXGI alternative.
-                    if !self.sharing && self.recover_stalled_game_fallback(game_in_foreground) {
-                        orphaned_child = self.take_ring_child();
-                        return orphaned_child;
-                    }
-                    if startup_stall || runtime_stall {
-                        let shared_copy = self.sharing;
-                        let reason = if startup_stall {
-                            "startup stall (no finalized segments)"
-                        } else {
-                            "runtime stall (segments stopped advancing)"
-                        };
-                        orphaned_child = self.take_ring_child();
-                        if !shared_copy {
-                            self.record_profile_failure(reason);
-                        }
-                        return orphaned_child;
-                    }
-
                     // If we fell back to a lower-priority profile (e.g. CPU libx264 after a sleep
                     // or transient GPU TDR), promote back to the preferred GPU profile once its
                     // cooldown has expired so the daemon doesn't stay stuck on CPU forever.
@@ -1018,9 +969,9 @@ impl LiveCaptureSupervisor {
         let stalled = game_in_foreground
             && self.active_profile_idx > 0
             && self.produced_finalized_segment
-            && self
-                .last_segment_progress_at
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+            && self.last_segment_progress_at.is_some_and(|t| {
+                t.elapsed() >= Duration::from_secs(u64::from(self.segment_secs.max(4)))
+            })
             && self.profiles.first().is_some_and(CaptureProfile::is_dxgi)
             && self
                 .active_profile()
@@ -1073,6 +1024,7 @@ impl LiveCaptureSupervisor {
             self.failed_profiles.clear();
             self.active_profile_idx = 0;
         }
+        self.invalidate_scan();
         let Some(profile) = self.profiles.get(self.active_profile_idx) else {
             return;
         };
@@ -1103,7 +1055,7 @@ impl LiveCaptureSupervisor {
 
         let _ = fs::create_dir_all(&self.ring_dir);
         #[cfg(windows)]
-        self.cache.prepare(&self.ring_dir, next_gen, 0);
+        self.prepare_cache(next_gen);
         let mut cmd = Command::new(ffmpeg);
         cmd.current_dir(&self.ring_dir)
             .args(&args)
@@ -1173,6 +1125,7 @@ impl LiveCaptureSupervisor {
     }
 
     pub fn stop_ring_capture(&mut self) {
+        self.invalidate_scan();
         self.sharing = false;
         if let Some(mut child) = self.child.take() {
             graceful_stop_ffmpeg(&mut child);
@@ -1203,133 +1156,10 @@ impl LiveCaptureSupervisor {
         self.cached_ring_stats.clone()
     }
 
-    /// Single-pass `read_dir` scan: removes stale/orphan segments, enforces count and disk-cache
-    /// caps in-memory, refreshes `cached_ring_stats`, and returns segments belonging to the
-    /// active generation for the stall watchdog.
-    fn prune_and_scan_segments(&mut self) -> Vec<RingSegment> {
-        let gens = self.live_generations();
-        let order = |g: u64| gens.iter().position(|&x| x == g).unwrap_or(0);
-        let mut segs: Vec<RingSegment> = Vec::new();
-
-        if let Ok(entries) = fs::read_dir(&self.ring_dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() || !ft.is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if let Some((seg_gen, seq)) = parse_segment_name(fname) {
-                    if !gens.contains(&seg_gen) {
-                        let _ = fs::remove_file(path);
-                    } else if let Some(meta) = segment_metadata(&entry) {
-                        segs.push(RingSegment {
-                            generation: seg_gen,
-                            seq,
-                            path,
-                            bytes: meta.len(),
-                            modified: meta.modified().ok(),
-                        });
-                    }
-                } else if let Some(csv_gen) = parse_segment_list_name(fname) {
-                    if !gens.contains(&csv_gen) {
-                        let _ = fs::remove_file(path);
-                    }
-                }
-            }
-        }
-
-        segs.sort_by_key(|s| (order(s.generation), s.generation, s.seq));
-
-        // Protect at most 30 seconds of requested reactions until staging.
-        // The configured byte limit and low-space protection still take priority.
-        let extra = if self.hold_until.is_some_and(|t| Instant::now() < t) {
-            30
-        } else {
-            0
-        };
-        let max_keep = ((self.max_duration_secs + extra)
-            .div_ceil(self.segment_secs.max(1))
-            .max(2)
-            + 2) as usize;
-        let max_age = Duration::from_secs(u64::from(
-            self.max_duration_secs + extra + self.segment_secs,
-        ));
-        let excess = segs.len().saturating_sub(max_keep);
-        let mut kept: Vec<RingSegment> = Vec::with_capacity(segs.len());
-        for (i, seg) in segs.into_iter().enumerate() {
-            let stale = seg.generation != self.generation
-                && seg
-                    .modified
-                    .is_some_and(|m| m.elapsed().unwrap_or_default() > max_age);
-            if i < excess || stale {
-                let _ = fs::remove_file(&seg.path);
-            } else {
-                kept.push(seg);
-            }
-        }
-
-        // Enforce optional max disk cache byte limit while always preserving the 2 newest segments.
-        if self.max_disk_cache_bytes > 0 && kept.len() > 2 {
-            let mut total_bytes: u64 = kept.iter().map(|s| s.bytes).sum();
-            let mut drop_prefix = 0usize;
-            let limit = kept.len() - 2;
-            while drop_prefix < limit && total_bytes > self.max_disk_cache_bytes {
-                if fs::remove_file(&kept[drop_prefix].path).is_ok() {
-                    total_bytes = total_bytes.saturating_sub(kept[drop_prefix].bytes);
-                    drop_prefix += 1;
-                } else {
-                    break;
-                }
-            }
-            if drop_prefix > 0 {
-                kept.drain(..drop_prefix);
-            }
-        }
-
-        // Forget runs that have no segments left.
-        self.kept_gens
-            .retain(|g| kept.iter().any(|s| s.generation == *g));
-
-        // Update cached RingStats from the surviving in-memory segment list (zero extra syscalls).
-        let total_bytes: u64 = kept.iter().map(|s| s.bytes).sum();
-        let ready_slice = if self.child.is_some() && !kept.is_empty() {
-            &kept[..kept.len() - 1]
-        } else {
-            &kept[..]
-        };
-        let ready_paths: Vec<PathBuf> = ready_slice
-            .iter()
-            .filter(|s| s.bytes > 1024)
-            .map(|s| s.path.clone())
-            .collect();
-        let count = ready_paths.len();
-        let buffered_secs =
-            (count as f32 * self.segment_secs as f32).min(self.max_duration_secs as f32);
-        self.cached_ring_stats = RingStats {
-            segment_count: count,
-            buffered_secs,
-            total_bytes,
-            segments: ready_paths,
-        };
-
-        let cur_gen = self.generation;
-        #[cfg(windows)]
-        {
-            // Unlink expired files before releasing their cache handles.
-            self.cache
-                .sync(&self.ring_dir, &kept, cur_gen, self.child.is_some());
-        }
-        kept.into_iter()
-            .filter(|s| s.generation == cur_gen)
-            .collect()
-    }
-
     pub fn retain_reactions(&mut self, cutoff: Instant) {
+        if self.hold_until.is_none_or(|until| until <= Instant::now()) {
+            self.invalidate_scan();
+        }
         let until = cutoff + Duration::from_secs(u64::from(self.segment_secs) + 2);
         self.hold_until = Some(self.hold_until.map_or(until, |old| old.max(until)));
     }
@@ -1348,6 +1178,9 @@ impl LiveCaptureSupervisor {
             active_codec: self.active_profile().map(|p| p.codec),
             media_clock_origin: self.media_clock.as_ref().and_then(MediaClock::origin),
             first_segment_pts: self.first_segment_pts,
+            native_output: (!self.sharing
+                && self.active_profile().is_some_and(|p| p.native.is_some()))
+            .then(|| self.ring_meter.clone()),
         }
     }
 
@@ -1432,7 +1265,13 @@ impl LiveCaptureSupervisor {
     }
 
     pub fn take_session_recording(&mut self) -> Option<(CaptureChild, PathBuf, PathBuf, String)> {
-        self.session_child.take()
+        let mut session = self.session_child.take()?;
+        // Close only the native control pipe here. A busy finalizer or an
+        // older replay process must not delay the last captured frame.
+        if session.0.native_meter.is_some() {
+            session.0.request_stop();
+        }
+        Some(session)
     }
 
     pub fn stop_session_recording(&mut self) -> Result<Option<(PathBuf, String)>, String> {
@@ -1471,6 +1310,7 @@ pub struct RemuxSnapshot {
     /// Recorded `start` PTS of the very first segment in `current_generation` (persisted across
     /// CSV line evictions so multi-hour/24h uptime never drifts `rel_end`).
     pub first_segment_pts: Option<f64>,
+    native_output: Option<metrics::Meter>,
 }
 
 /// Parses `seg_g<gen>_<seq>.mkv`.
@@ -1707,7 +1547,8 @@ pub fn stage_remux_segments_off_lock(
     snap: &RemuxSnapshot,
     wait_for_current_segment: bool,
 ) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
-    let staged = stage_remux_segments_with_timing(snap, wait_for_current_segment, None, None)?;
+    let staged =
+        stage_remux_segments_with_timing(snap, wait_for_current_segment, None, None, None)?;
     Ok((staged.stage_dir, staged.segments, staged.buffered_secs))
 }
 
@@ -1718,12 +1559,17 @@ pub fn stage_remux_segments_off_lock_limited(
     wait_for_current_segment: bool,
     max_tail_secs: Option<u32>,
 ) -> Result<(PathBuf, Vec<PathBuf>, f32), String> {
-    let staged =
-        stage_remux_segments_with_timing(snap, wait_for_current_segment, max_tail_secs, None)?;
+    let staged = stage_remux_segments_with_timing(
+        snap,
+        wait_for_current_segment,
+        max_tail_secs,
+        None,
+        None,
+    )?;
     Ok((staged.stage_dir, staged.segments, staged.buffered_secs))
 }
 
-/// Stages finalized ring segments; when `target_media_end_secs` is supplied (voice triggers),
+/// Stages finalized ring segments; when the trigger has a known media time,
 /// waits until FFmpeg finalizes the segment covering `target_media_end_secs` in `segments_g<gen>.csv`
 /// and returns that segment's exact media end timestamp for zero-lag tail trimming.
 pub fn stage_remux_segments_with_timing(
@@ -1731,7 +1577,12 @@ pub fn stage_remux_segments_with_timing(
     wait_for_current_segment: bool,
     max_tail_secs: Option<u32>,
     target_media_end_secs: Option<f64>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<StagedRingSegments, String> {
+    let canceled = || cancel.is_some_and(|v| v.load(Ordering::Acquire));
+    if canceled() {
+        return Err("Replay canceled.".into());
+    }
     let list = || -> Vec<PathBuf> {
         list_ring_segments(&snap.ring_dir, &snap.generations)
             .into_iter()
@@ -1739,7 +1590,12 @@ pub fn stage_remux_segments_with_timing(
             .collect()
     };
     let mut segments = list();
-    if segments.is_empty() {
+    let wait_for_native = snap.is_capturing
+        && wait_for_current_segment
+        && target_media_end_secs.is_some()
+        && snap.media_clock_origin.is_some()
+        && snap.native_output.is_some();
+    if segments.is_empty() && !wait_for_native {
         return Err("Nothing recorded yet. Try again in a few seconds.".into());
     }
 
@@ -1750,13 +1606,26 @@ pub fn stage_remux_segments_with_timing(
             let csv_path = snap
                 .ring_dir
                 .join(format!("segments_g{:06}.csv", snap.current_generation));
+            // A slow muxer may still have the entire action queued. Return
+            // immediately when the target rolls, but allow the compressed
+            // queue to drain before settling for a partial replay.
             let deadline = Instant::now() + Duration::from_secs(u64::from(snap.segment_secs) + 2);
+            let drain_deadline = deadline + Duration::from_secs(BURST_SECS);
             let mut check_timing = true;
             let mut last_sig = None;
             let mut next = segments
                 .last()
-                .and_then(|p| next_segment(p, snap.current_generation));
+                .and_then(|p| next_segment(p, snap.current_generation))
+                .or_else(|| {
+                    wait_for_native.then(|| {
+                        snap.ring_dir
+                            .join(format!("seg_g{:06}_000000.mkv", snap.current_generation))
+                    })
+                });
             loop {
+                if canceled() {
+                    return Err("Replay canceled.".into());
+                }
                 let rolled = next.as_deref().is_some_and(segment_opened);
                 if rolled {
                     segments = list();
@@ -1793,7 +1662,14 @@ pub fn stage_remux_segments_with_timing(
                         }
                     }
                 }
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline
+                    && (!wait_for_native
+                        || Instant::now() >= drain_deadline
+                        || !snap
+                            .native_output
+                            .as_ref()
+                            .is_some_and(metrics::Meter::draining))
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(80));
@@ -1846,7 +1722,12 @@ pub fn stage_remux_segments_with_timing(
     let csv_durations = read_segment_csv_durations(&snap.ring_dir, &snap.generations);
     let mut staged = Vec::with_capacity(non_empty.len());
     let mut duration_lines = String::new();
+    let mut last_linked = None;
     for (i, seg) in non_empty.iter().enumerate() {
+        if canceled() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err("Replay canceled.".into());
+        }
         let dst_name = format!("seg_{i:06}.mkv");
         let dst = stage_dir.join(&dst_name);
         let staged_ok = match fs::hard_link(seg, &dst) {
@@ -1868,6 +1749,7 @@ pub fn stage_remux_segments_with_timing(
             },
         };
         if staged_ok {
+            last_linked = Some(*seg);
             let orig_name = seg.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if let Some(&dur) = csv_durations.get(orig_name) {
                 duration_lines.push_str(&format!("{dst_name},{dur:.6}\n"));
@@ -1878,6 +1760,16 @@ pub fn stage_remux_segments_with_timing(
     if staged.is_empty() {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err("Couldn't save. Try again.".into());
+    }
+    if target_media_end_secs.is_some() && last_linked != segments.last() {
+        let ends = read_segment_csv_rel_ends(
+            &snap.ring_dir,
+            snap.current_generation,
+            snap.first_segment_pts,
+        );
+        last_segment_media_end_secs = last_linked
+            .and_then(|p| p.file_name()?.to_str())
+            .and_then(|name| ends.get(name).copied());
     }
     if !duration_lines.is_empty() {
         let _ = fs::write(stage_dir.join("segment_durations.csv"), duration_lines);
@@ -2157,7 +2049,7 @@ fn remux_staged_segments_internal(
 
     let tmp_mp4 = make_sibling_temp_mp4(dest_mp4)?;
 
-    // Serialize saves at background priority, but never throttle the demuxer by media
+    // Serialize replay saves, but never throttle the demuxer by media
     // timestamps. With many short MKVs and five audio tracks that can stall for tens of
     // seconds even when a single-file stream copy with the same readrate looks fast.
     let mut args: Vec<String> = vec![
@@ -2168,6 +2060,8 @@ fn remux_staged_segments_internal(
         "32768".into(),
         "-analyzeduration".into(),
         "0".into(),
+        "-threads".into(),
+        "1".into(),
         "-f".into(),
         "concat".into(),
         "-safe".into(),
@@ -2215,14 +2109,14 @@ fn remux_staged_segments_internal(
     args.push(tmp_mp4.to_string_lossy().into_owned());
 
     let timeout = Duration::from_secs(30 * 60);
-    // Short saves don't need a progress pipe. Longer saves publish only a
-    // byte of measured progress and keep the same overall timeout.
+    // Even short replays can take seconds on a busy disk. Progress is
+    // sampled with the existing receipt, without per-frame IPC.
     editor_input
         .run(&args, cancel, |output| {
-            if let Some(percent) = percent.as_ref().filter(|_| length >= 120.0) {
+            if let Some(percent) = percent.as_ref().filter(|_| length > 0.0) {
                 let percent = Arc::clone(percent);
                 let progress = Arc::new(move |ms: u64| {
-                    percent.store(
+                    percent.fetch_max(
                         ((ms as f64 / (10.0 * length)) as u8).min(99),
                         Ordering::Relaxed,
                     );
@@ -2363,21 +2257,35 @@ pub fn finalize_session_recording(
     session: (CaptureChild, PathBuf, PathBuf, String),
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<(PathBuf, String)>, String> {
-    finalize_session_with_preview(session, cancel, &mut EditorInput::default())
+    finalize_session_with_preview(
+        session,
+        cancel,
+        &mut EditorInput::default(),
+        &mut Delivery::default(),
+    )
 }
 
 pub(crate) fn finalize_session_with_preview(
     (mut child, temp_mkv, dest_mp4, game_name): (CaptureChild, PathBuf, PathBuf, String),
     cancel: Option<&AtomicBool>,
     editor_input: &mut EditorInput,
+    delivery: &mut Delivery,
 ) -> Result<Option<(PathBuf, String)>, String> {
-    graceful_stop_ffmpeg(&mut child);
+    if !stop_ffmpeg(&mut child, worker::Stop::Save(cancel)) {
+        delivery
+            .warning
+            .get_or_insert(truongclips_core::ipc::SaveWarning::WorkerExited);
+    }
     salvage_session_mkv(temp_mkv, dest_mp4, game_name, cancel, editor_input)
 }
 
 fn graceful_stop_ffmpeg(worker: &mut CaptureChild) {
-    if worker.stop_native() {
-        return;
+    stop_ffmpeg(worker, worker::Stop::Discard);
+}
+
+fn stop_ffmpeg(worker: &mut CaptureChild, mode: worker::Stop<'_>) -> bool {
+    if let Some(clean) = worker.stop_native(mode) {
+        return clean;
     }
     let child = &mut worker.mux;
     if child.stdin.is_none() {
@@ -2385,7 +2293,7 @@ fn graceful_stop_ffmpeg(worker: &mut CaptureChild) {
         // pause must disconnect it immediately, even during a long recording.
         let _ = child.kill();
         let _ = child.wait();
-        return;
+        return false;
     }
     if let Some(ref mut stdin) = child.stdin {
         let _ = stdin.write_all(b"q\n");
@@ -2393,13 +2301,14 @@ fn graceful_stop_ffmpeg(worker: &mut CaptureChild) {
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.success();
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
     let _ = child.wait();
+    false
 }
 
 fn capture_disabled_by_env() -> bool {
@@ -3618,6 +3527,9 @@ fn build_capture_profiles(
     profiles
 }
 
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod pipeline_test;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4040,6 +3952,7 @@ mod tests {
             active_codec: None,
             media_clock_origin: None,
             first_segment_pts: None,
+            native_output: None,
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         assert_eq!(staged.len(), 2);
@@ -4068,7 +3981,7 @@ mod tests {
             "seg_g000003_000000.mkv,0,2\n",
         )
         .unwrap();
-        let staged = stage_remux_segments_with_timing(&snap, true, None, Some(1.4)).unwrap();
+        let staged = stage_remux_segments_with_timing(&snap, true, None, Some(1.4), None).unwrap();
         assert_eq!(staged.last_segment_media_end_secs, Some(2.0));
         assert_eq!(staged.segments.len(), 3);
         let _ = fs::remove_dir_all(staged.stage_dir);
@@ -4214,6 +4127,7 @@ mod tests {
             active_codec: Some(VideoCodec::H264),
             media_clock_origin: None,
             first_segment_pts: None,
+            native_output: None,
         };
         let (stage, staged, _) = stage_remux_segments_off_lock(&snap, false).unwrap();
         assert_eq!(staged.len(), 6);

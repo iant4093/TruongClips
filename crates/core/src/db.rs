@@ -60,6 +60,10 @@ pub struct SaveOptions {
     pub file_identity: Option<String>,
     #[serde(default)]
     pub undone_at: Option<i64>,
+    /// The saved file is real, but its first probe failed. Bookmark times
+    /// in this pending receipt are ages measured backwards from the end.
+    #[serde(default)]
+    pub needs_probe: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

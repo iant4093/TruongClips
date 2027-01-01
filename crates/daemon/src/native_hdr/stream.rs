@@ -36,6 +36,7 @@ struct Timings {
     convert: Stage,
     submit: Stage,
     output: Stage,
+    pipe: PipeStats,
     frames: u64,
     fresh: u64,
     late: u64,
@@ -47,8 +48,17 @@ impl Timings {
     fn report(&self) {
         // Elapsed CPU time spent *in* each stage, including waits. Neither
         // timestamps nor counters require copies of any desktop pixels.
-        eprintln!(
-            "tc.frames={} {} {} {} {} {} {} {} {} {} {} {} {}",
+        fn emit(fields: std::fmt::Arguments<'_>) {
+            eprintln!("tc.frames={fields}");
+            #[cfg(test)]
+            super::tests::REPORTS.with(|sink| {
+                if let Some(tx) = &*sink.borrow() {
+                    let _ = tx.send(fields.to_string());
+                }
+            });
+        }
+        emit(format_args!(
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             self.frames,
             self.fresh,
             self.late,
@@ -61,8 +71,13 @@ impl Timings {
             self.submit.worst,
             self.output.total,
             self.output.worst,
-            u8::from(self.recovering)
-        );
+            u8::from(self.recovering),
+            self.pipe.peak_packets,
+            self.pipe.peak_bytes,
+            self.pipe.wait.total,
+            self.pipe.wait.worst,
+            self.pipe.pending,
+        ));
     }
 }
 
@@ -93,7 +108,7 @@ pub(super) fn wait_ms(fps: u32, behind: Duration) -> u32 {
 /// Foreground 3D work can defer a background GPU submission for hundreds of
 /// milliseconds. Request GPU scheduling only for this short, frame-paced
 /// worker. The game, parent recorder and muxer keep their normal priorities.
-fn prioritize_capture() {
+pub(super) fn prioritize_capture() {
     use windows::Wdk::Graphics::Direct3D::{
         D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
     };
@@ -115,10 +130,10 @@ fn prioritize_capture() {
 /// CPU-bound games can delay a normal thread for several frame intervals.
 /// Register only the frame-paced capture loop with Windows' multimedia
 /// scheduler. The pipe writer, encoder helpers and game keep their priorities.
-struct CaptureTask(windows::Win32::Foundation::HANDLE);
+pub(super) struct CaptureTask(windows::Win32::Foundation::HANDLE);
 
 impl CaptureTask {
-    fn enter() -> Option<Self> {
+    pub(super) fn enter() -> Option<Self> {
         use windows::Win32::System::Threading::{
             AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
             THREAD_PRIORITY_ABOVE_NORMAL,
@@ -270,7 +285,20 @@ pub(super) fn capture(source: &Source, stop: &AtomicBool, writer: impl Write + S
 // ownership fixed at SLOTS. The channel allocates slots, not packet buffers.
 // Account for actual Vec capacity, including recycled large keyframe buffers.
 const SMALL_QUEUE: usize = 8 * 1024 * 1024;
-const MAX_PENDING_BYTES: usize = 96 * 1024 * 1024;
+// The byte limit usually binds first. Leave headroom inside the existing
+// 30 s audio queue, with no preallocation of compressed frame data.
+const QUEUE_SECONDS: usize = crate::capture_engine::BURST_SECS as usize;
+// A 1440p120 stream at high quality can exceed 200 MiB in a
+// 15-second outage. The ceiling applies only with 16 GiB to spare.
+const MAX_PENDING_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Default)]
+struct PipeStats {
+    pending: usize,
+    peak_packets: usize,
+    peak_bytes: usize,
+    wait: Stage,
+}
 
 fn packet_budget(available: u64) -> usize {
     // At most 1/64 of spare memory above the small working queue.
@@ -301,7 +329,7 @@ struct Backlog {
 impl Backlog {
     fn new(fps: u32) -> Self {
         Self {
-            limit: (fps as usize * 4).clamp(SLOTS, 480),
+            limit: (fps as usize * QUEUE_SECONDS).clamp(SLOTS, 240 * QUEUE_SECONDS),
             byte_limit: None,
             pending: 0,
             bytes: 0,
@@ -379,23 +407,41 @@ pub(super) fn encode(
                 }
                 Ok(())
             })?;
-        let result = encode_frames(gpu, pool, encoder, stop, start, acquire, |packet, enc| {
-            let size = packet.data.capacity();
-            for spare in returned.try_iter() {
-                backlog.release(spare.data.capacity());
-                enc.recycle_packet(spare);
-            }
-            while backlog.full(size) {
-                let spare = returned
-                    .recv()
-                    .context("capture pipe closed while draining")?;
-                backlog.release(spare.data.capacity());
-                enc.recycle_packet(spare);
-            }
-            backlog.queue(size);
-            tx.send(packet)
-                .map_err(|_| anyhow::anyhow!("capture pipe closed"))
-        });
+        let result = encode_frames(
+            gpu,
+            pool,
+            encoder,
+            stop,
+            start,
+            acquire,
+            |packet, enc, pipe| {
+                let size = packet.data.capacity();
+                for spare in returned.try_iter() {
+                    backlog.release(spare.data.capacity());
+                    enc.recycle_packet(spare);
+                }
+                if backlog.full(size) {
+                    let started = Instant::now();
+                    loop {
+                        let spare = returned
+                            .recv()
+                            .context("capture pipe closed while draining")?;
+                        backlog.release(spare.data.capacity());
+                        enc.recycle_packet(spare);
+                        if !backlog.full(size) {
+                            break;
+                        }
+                    }
+                    pipe.wait.record(started);
+                }
+                backlog.queue(size);
+                pipe.pending = backlog.pending;
+                pipe.peak_packets = pipe.peak_packets.max(backlog.pending);
+                pipe.peak_bytes = pipe.peak_bytes.max(backlog.bytes);
+                tx.send(packet)
+                    .map_err(|_| anyhow::anyhow!("capture pipe closed"))
+            },
+        );
         drop(tx);
         output
             .join()
@@ -450,7 +496,7 @@ fn encode_frames(
     stop: &AtomicBool,
     start: Instant,
     mut acquire: impl FnMut(&mut u64, u32) -> Result<bool>,
-    mut output: impl FnMut(Packet, &mut Encoder) -> Result<()>,
+    mut output: impl FnMut(Packet, &mut Encoder, &mut PipeStats) -> Result<()>,
 ) -> Result<()> {
     let fps = gpu.settings.fps;
     ensure!(pool.len() == SLOTS, "incomplete capture pool");
@@ -550,7 +596,7 @@ fn encode_frames(
                 break;
             };
             ensure!(packet.pts == delivered, "unexpected NVENC reordering");
-            output(packet, &mut encoder)?;
+            output(packet, &mut encoder, &mut stats.pipe)?;
             delivered += 1;
         }
         stats.output.record(before);
@@ -562,7 +608,7 @@ fn encode_frames(
     encoder.finish()?;
     while let Some(packet) = encoder.receive_packet()? {
         ensure!(packet.pts == delivered, "unexpected final NVENC reordering");
-        output(packet, &mut encoder)?;
+        output(packet, &mut encoder, &mut stats.pipe)?;
         delivered += 1;
     }
     stats.report();
@@ -622,9 +668,9 @@ mod tests {
 
     #[test]
     fn packet_backlog_is_bounded_by_duration_and_allocation_size() {
-        for fps in [30, 60, 120] {
+        for fps in [30, 60, 120, 240] {
             let mut q = Backlog::new(fps);
-            for _ in 0..fps * 4 {
+            for _ in 0..fps as usize * QUEUE_SECONDS {
                 assert!(!q.full(1200));
                 q.queue(1200);
             }
@@ -634,7 +680,9 @@ mod tests {
         }
         assert_eq!(packet_budget(0), SMALL_QUEUE);
         assert_eq!(packet_budget(2 << 30), 32 << 20);
+        assert_eq!(packet_budget(12 << 30), 192 << 20);
         assert_eq!(packet_budget(16 << 30), MAX_PENDING_BYTES);
+        assert_eq!(packet_budget(48 << 30), MAX_PENDING_BYTES);
         let mut q = Backlog::new(60);
         q.byte_limit = Some(MAX_PENDING_BYTES);
         q.queue(MAX_PENDING_BYTES - 1);
