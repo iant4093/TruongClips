@@ -436,6 +436,26 @@ pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), Str
         );
     }
 
+    #[cfg(windows)]
+    {
+        let ready = tokio::task::spawn_blocking(|| {
+            let Ok(exe) = std::env::current_exe() else {
+                return true;
+            };
+            exe.parent().is_none_or(|dir| {
+                wait_for_bundled_tools(&dir.join("resources/bin"), Duration::from_secs(2))
+            })
+        })
+        .await
+        .unwrap_or(false);
+        if !ready {
+            respawn_daemon_and_wait(&endpoint, &state).await;
+            return Err(busy(
+                "A recorder tool is still in use. Try again when it finishes.".into(),
+            ));
+        }
+    }
+
     // The window can still receive edits while the daemon is shutting down.
     if let Some(reason) = crate::window_work_reason(&app) {
         respawn_daemon_and_wait(&endpoint, &state).await;
@@ -542,4 +562,66 @@ fn macos_app_bundle_root(exe: &std::path::Path) -> Option<std::path::PathBuf> {
         return None;
     }
     Some(bundle_root.to_path_buf())
+}
+
+// NSIS replaces these executables in place. An outstanding FFmpeg process
+// can otherwise bring up an Abort/Retry/Ignore dialog halfway through an
+// unattended update. Never terminate someone else's process or touch its data.
+#[cfg(windows)]
+fn wait_for_bundled_tools(bin: &std::path::Path, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let busy = [
+            "ffmpeg.exe",
+            "ffprobe.exe",
+            "whisper-cli.exe",
+            "sherpa-onnx-offline.exe",
+            "truongclips-daemon.exe",
+        ]
+        .iter()
+        .any(|name| {
+            // OPEN_EXISTING, with no truncate or data writes. Missing tools
+            // can be repaired by Setup. Only a sharing/lock violation is busy.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(bin.join(name))
+                .is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 33)))
+        });
+        if !busy {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn installer_waits_for_locked_helpers_without_modifying_the_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir().join(format!("tc-update-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("ffmpeg.exe");
+    assert!(wait_for_bundled_tools(&dir, Duration::ZERO));
+    assert!(!path.exists());
+    std::fs::write(&path, b"fixture").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ
+        .open(&path)
+        .unwrap();
+    assert!(!wait_for_bundled_tools(&dir, Duration::ZERO));
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+        assert!(wait_for_bundled_tools(&dir, Duration::from_secs(2)));
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"fixture");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
